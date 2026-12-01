@@ -30,7 +30,7 @@ use crate::CanonicalMessage;
 use crate::checkpoint::{self, CheckpointBackend, CheckpointStore, VersionedCheckpoint};
 use crate::codec::CsvDialect;
 use crate::codec::csv::{CsvHeader, csv_append_record, parse_delimiter};
-use crate::codec::format::{decode_records, encode_record};
+use crate::codec::format::{append_record, decode_records};
 use crate::codec::framing::split_records;
 use crate::models::{
     Compression, DatePartitionStyle, DecodeErrorPolicy, FileFormat, NameBy, ObjectStoreConfig,
@@ -261,10 +261,7 @@ impl ObjectBody {
             )?;
             return Ok(());
         }
-        self.bytes
-            .extend_from_slice(&encode_record(msg, format, delimiter)?);
-        self.bytes.extend_from_slice(delimiter);
-        Ok(())
+        Ok(append_record(&mut self.bytes, msg, format, delimiter)?)
     }
 
     fn is_empty(&self) -> bool {

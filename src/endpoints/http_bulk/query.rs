@@ -603,7 +603,7 @@ fn log_usage(response: &Value) {
     }
 }
 
-#[cfg(all(test, feature = "plugin", feature = "test-utils"))]
+#[cfg(all(test, feature = "plugin-host", feature = "test-utils"))]
 mod tests {
     use crate::CanonicalMessage;
     use crate::endpoints::http_bulk::HttpBulkPublisher;

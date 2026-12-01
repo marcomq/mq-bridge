@@ -367,7 +367,7 @@ impl MessagePublisher for LlmHostedAgentPublisher {
     }
 }
 
-#[cfg(all(test, feature = "plugin", feature = "test-utils"))]
+#[cfg(all(test, feature = "plugin-host", feature = "test-utils"))]
 mod tests {
     use super::*;
     use crate::plugin::test_support::StubHttpServer;

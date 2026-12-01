@@ -7,7 +7,7 @@ use super::error::{ErrorKind, TransformError};
 use serde_json::{Number, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Ty {
+pub(crate) enum Ty {
     String,
     Integer,
     Number,
@@ -18,7 +18,7 @@ pub(super) enum Ty {
 }
 
 impl Ty {
-    pub(super) fn parse(s: &str) -> Option<Ty> {
+    pub(crate) fn parse(s: &str) -> Option<Ty> {
         Some(match s {
             "string" => Ty::String,
             "integer" => Ty::Integer,
@@ -31,7 +31,7 @@ impl Ty {
         })
     }
 
-    pub(super) fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Ty::String => "string",
             Ty::Integer => "integer",
@@ -43,7 +43,7 @@ impl Ty {
         }
     }
 
-    pub(super) fn matches(self, v: &Value) -> bool {
+    pub(crate) fn matches(self, v: &Value) -> bool {
         match (self, v) {
             (Ty::String, Value::String(_)) => true,
             (Ty::Integer, Value::Number(n)) => n.is_i64() || n.is_u64(),
@@ -57,7 +57,7 @@ impl Ty {
     }
 }
 
-pub(super) fn type_name(v: &Value) -> &'static str {
+pub(crate) fn type_name(v: &Value) -> &'static str {
     match v {
         Value::Null => "null",
         Value::Bool(_) => "boolean",
@@ -105,7 +105,7 @@ fn parse_boolean(text: &str) -> Option<bool> {
 
 /// `transform`'s only rules for text to integer, number or boolean. Surrounding
 /// whitespace is ignored.
-pub(super) fn parse_text(text: &str, ty: Ty) -> Option<Value> {
+pub(crate) fn parse_text(text: &str, ty: Ty) -> Option<Value> {
     let text = text.trim();
     match ty {
         Ty::Integer => parse_integer(text).map(Value::Number),
@@ -117,7 +117,7 @@ pub(super) fn parse_text(text: &str, ty: Ty) -> Option<Value> {
 
 /// Applies the one safe coercion for `ty`, or fails. Never best-effort: a value that
 /// cannot be converted losslessly is an error, not a silent substitution.
-pub(super) fn coerce(
+pub(crate) fn coerce(
     value: &mut Value,
     ty: Ty,
     crumbs: &[Crumb<'_>],
@@ -145,14 +145,14 @@ pub(super) fn coerce(
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(super) enum Crumb<'a> {
+pub(crate) enum Crumb<'a> {
     Key(&'a str),
     Index(usize),
 }
 
 /// Renders a location as `$.a[0].b`. A key that would read ambiguously there is written
 /// `['…']`, with `'` and `\` backslash-escaped.
-pub(super) fn render_path(crumbs: &[Crumb<'_>]) -> String {
+pub(crate) fn render_path(crumbs: &[Crumb<'_>]) -> String {
     let mut out = String::from("$");
     for crumb in crumbs {
         match crumb {

@@ -19,6 +19,8 @@ mod tests;
 use defaults::*;
 use serde_support::*;
 
+pub use crate::canonical_message::IdHash;
+pub use crate::route::{DeliveryGuarantee, RouteOptions};
 pub use defaults::DEFAULT_KAFKA_PARTITIONS;
 #[cfg(feature = "grpc")]
 pub(crate) use secrets::decode_secret_map_key;
@@ -130,98 +132,6 @@ pub struct Route {
     /// (Optional) Fine-tuning options for the route's execution.
     #[serde(flatten, default)]
     pub options: RouteOptions,
-}
-
-/// Fine-tuning options for a route's execution.
-///
-/// These options control concurrency, batching, and commit behavior for message processing.
-///
-/// # Examples
-///
-/// ```
-/// use mq_bridge::models::RouteOptions;
-///
-/// let options = RouteOptions {
-///     description: "My Route".to_string(),
-///     concurrency: 10,
-///     batch_size: 5,
-///     commit_concurrency_limit: 1024,
-///     ..Default::default()
-/// };
-/// ```
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
-pub struct RouteOptions {
-    /// A human-readable description of the route's purpose. Defaults to an empty string.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub description: String,
-    /// (Optional) Number of concurrent processing tasks for this route. While it improves throughput for high-latency
-    /// handlers, it adds synchronization overhead for ordered commits and may lead to out-of-order processing
-    /// in the handler. Above 1, whole batches may also reach the sink out of source order (rows keep their order
-    /// within a batch) unless the sink declares itself order-sensitive, as `file` does.
-    /// Defaults to 1.
-    #[serde(default = "default_concurrency")]
-    #[cfg_attr(feature = "schema", schemars(range(min = 1)))]
-    pub concurrency: usize,
-    /// (Optional) Maximum number of messages to process in a single batch. The consumer waits for at least one message
-    /// and then attempts to fetch more if available. Increasing this improves throughput but also increases
-    /// the potential impact of a single batch processing failure. Defaults to 512.
-    #[serde(default = "default_batch_size")]
-    #[cfg_attr(feature = "schema", schemars(range(min = 1)))]
-    pub batch_size: usize,
-    /// (Optional) The maximum number of batch commits queued or running at once. Once reached,
-    /// the route stops reading until a commit finishes. Defaults to 4096.
-    #[serde(default = "default_commit_concurrency_limit")]
-    #[cfg_attr(feature = "schema", schemars(range(min = 1)))]
-    pub commit_concurrency_limit: usize,
-    /// Time to wait for a route to establish connections before startup fails. Defaults to 5000ms.
-    #[serde(default = "default_startup_timeout_ms")]
-    pub startup_timeout_ms: u64,
-    /// Time to wait before reconnecting after a transient route failure. Defaults to 5000ms.
-    #[serde(default = "default_reconnect_interval_ms")]
-    pub reconnect_interval_ms: u64,
-    /// Delay after an empty receive batch to avoid hot polling. Set to 0 to only yield. Defaults to 10ms.
-    #[serde(default = "default_empty_batch_delay_ms")]
-    pub empty_batch_delay_ms: u64,
-    /// Allows fault-injection middleware such as random_panic. Disabled by default.
-    #[serde(default = "default_false", skip_serializing_if = "is_false")]
-    #[cfg_attr(feature = "schema", schemars(default = "default_false"))]
-    pub allow_fault_injection: bool,
-    /// If true, the route exits gracefully once the source yields an empty batch
-    /// (drain-then-exit). Off by default — routes normally poll indefinitely.
-    /// A drain that fails before it delivered anything ends at once; later it gives up after ten reconnects.
-    #[serde(default = "default_false", skip_serializing_if = "is_false")]
-    #[cfg_attr(feature = "schema", schemars(default = "default_false"))]
-    pub exit_on_empty: bool,
-    /// Fail the route at startup unless its inferred delivery guarantee is at least this.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub required_delivery: Option<DeliveryGuarantee>,
-}
-
-/// What a route guarantees about its sink effect, as inferred from its configuration.
-///
-/// Ordered weakest to strongest, so a requirement is met by any guarantee `>=` it.
-#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum DeliveryGuarantee {
-    /// The source forgets a message once it hands it over; a crash can lose it.
-    AtMostOnce,
-    /// Acked only after the sink accepted it; a crash or retry can repeat the write.
-    AtLeastOnce,
-    /// At-least-once delivery absorbed by an idempotent sink write: the effect lands once.
-    EffectivelyOnce,
-}
-
-impl std::fmt::Display for DeliveryGuarantee {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::AtMostOnce => "at-most-once",
-            Self::AtLeastOnce => "at-least-once",
-            Self::EffectivelyOnce => "effectively-once",
-        })
-    }
 }
 
 /// Represents a connection point for messages, which can be a source (input) or a sink (output).
@@ -569,7 +479,7 @@ pub struct DeduplicationMiddleware {
     #[serde(default)]
     pub key: Option<String>,
     /// Answer a duplicate request with the reply its first delivery produced. Off by default.
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub replay_response: bool,
 }
 
@@ -2934,18 +2844,6 @@ pub enum PostgresConsume {
     /// **One-shot backfill** — page the publication's tables by primary key, then end the
     /// route. Non-destructive, creates no slot, and captures no changes.
     Snapshot,
-}
-
-/// Hash that folds a key into a deterministic 128-bit `message_id`.
-#[derive(Debug, Deserialize, Serialize, Clone, Copy, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum IdHash {
-    /// FNV-1a, 128-bit. Default: the ids earlier releases produced, so existing dedup state keeps matching.
-    #[default]
-    Fnv1a,
-    /// First 128 bits of SHA-256. Collision-resistant, but every id changes, so dedup state from `fnv1a` no longer matches.
-    Sha256,
 }
 
 /// Postgres logical-replication CDC source (pgoutput). Source-only.

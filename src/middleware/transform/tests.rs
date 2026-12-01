@@ -5,12 +5,12 @@
 
 use super::TRANSFORM_ERROR_KEY;
 use super::compiled::Compiled;
-use super::error::{ErrorKind, TransformError};
 use super::path::{CompiledPath, Seg};
 use super::{TransformConsumer, TransformPublisher};
 use crate::CanonicalMessage;
 use crate::endpoints::memory::{MemoryConsumer, MemoryPublisher};
 use crate::models::TransformMiddleware;
+use crate::support::json_schema::error::{ErrorKind, TransformError};
 use crate::traits::{
     ConsumerError, MessageConsumer, MessageDisposition, MessagePublisher, PublisherError, Received,
     ReceivedBatch, SentBatch,
@@ -1102,7 +1102,7 @@ fn test_coerce_empty_as_null_leaves_fields_the_schema_does_not_mention() {
 /// Both paths share these rules, so comparing the paths can't catch a wrong one.
 #[test]
 fn text_conversion_rules_are_pinned() {
-    use super::coerce::{Ty, parse_text};
+    use crate::support::json_schema::coerce::{Ty, parse_text};
     let cases = [
         (Ty::Integer, "\u{a0}7 ", Some("7")),
         (Ty::Integer, "+007", Some("7")),
@@ -1750,7 +1750,7 @@ mod fast_path_equivalence {
             assert_eq!(out.fast, out.slow, "key {key:?}");
         }
 
-        use super::super::coerce::{Crumb, render_path};
+        use crate::support::json_schema::coerce::{Crumb, render_path};
         assert_eq!(
             render_path(&[
                 Crumb::Key("o"),

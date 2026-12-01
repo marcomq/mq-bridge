@@ -34,56 +34,15 @@ pub(super) fn check_fault_middleware_allowed(
             role
         ));
     }
-    for middleware in &endpoint.middlewares {
-        if let Middleware::Dlq(config) = middleware {
-            check_fault_middleware_allowed(&config.endpoint, route_name, role, depth + 1, visited)?;
-        }
-    }
-
-    for nested in crate::endpoints::streaming_endpoints(&endpoint.endpoint_type)
-        .into_iter()
-        .flatten()
-    {
-        check_fault_middleware_allowed(nested, route_name, role, depth + 1, visited)?;
-    }
-    match &endpoint.endpoint_type {
-        EndpointType::Ref(name) => {
-            if !visited.insert(name.clone()) {
-                return Ok(());
-            }
+    if let EndpointType::Ref(name) = &endpoint.endpoint_type {
+        if visited.insert(name.clone()) {
             if let Some(referenced) = get_endpoint(name) {
                 check_fault_middleware_allowed(&referenced, route_name, role, depth + 1, visited)?;
             }
         }
-        EndpointType::Fanout(endpoints) => {
-            for endpoint in endpoints {
-                check_fault_middleware_allowed(endpoint, route_name, role, depth + 1, visited)?;
-            }
-        }
-        EndpointType::Switch(cfg) => {
-            for endpoint in cfg.cases.values() {
-                check_fault_middleware_allowed(endpoint, route_name, role, depth + 1, visited)?;
-            }
-            for case in &cfg.when {
-                check_fault_middleware_allowed(&case.to, route_name, role, depth + 1, visited)?;
-            }
-            if let Some(endpoint) = &cfg.default {
-                check_fault_middleware_allowed(endpoint, route_name, role, depth + 1, visited)?;
-            }
-        }
-        EndpointType::Sequence(cfg) => {
-            for endpoint in &cfg.endpoints {
-                check_fault_middleware_allowed(endpoint, route_name, role, depth + 1, visited)?;
-            }
-        }
-        EndpointType::Request(cfg) => {
-            check_fault_middleware_allowed(&cfg.to, route_name, role, depth + 1, visited)?;
-            check_fault_middleware_allowed(&cfg.forward_to, route_name, role, depth + 1, visited)?;
-        }
-        EndpointType::Reader(inner) => {
-            check_fault_middleware_allowed(inner, route_name, role, depth + 1, visited)?;
-        }
-        _ => {}
+    }
+    for endpoint in endpoint.nested() {
+        check_fault_middleware_allowed(endpoint, route_name, role, depth + 1, visited)?;
     }
 
     Ok(())
@@ -113,26 +72,14 @@ pub(super) fn endpoint_tree_has_buffer(
                 && get_endpoint(name)
                     .is_some_and(|referenced| endpoint_tree_has_buffer(&referenced, visited_refs))
         }
-        EndpointType::Fanout(endpoints) => endpoints
-            .iter()
-            .any(|endpoint| endpoint_tree_has_buffer(endpoint, visited_refs)),
-        EndpointType::Switch(config) => config
-            .cases
-            .values()
-            .chain(config.when.iter().map(|case| &case.to))
-            .chain(config.default.iter().map(Box::as_ref))
-            .any(|endpoint| endpoint_tree_has_buffer(endpoint, visited_refs)),
         EndpointType::Reader(inner) => endpoint_tree_has_buffer(inner, visited_refs),
-        EndpointType::Request(config) => {
-            endpoint_tree_has_buffer(&config.to, visited_refs)
-                || endpoint_tree_has_buffer(&config.forward_to, visited_refs)
-        }
-        _ => false,
+        other => (other.output_legs().into_iter())
+            .any(|endpoint| endpoint_tree_has_buffer(endpoint, visited_refs)),
     }
 }
 
 /// Loads the plugins this endpoint tree names, so route analysis sees their factories.
-#[cfg(feature = "plugin")]
+#[cfg(feature = "plugin-host")]
 pub(super) fn load_named_plugins(
     endpoint: &Endpoint,
     depth: usize,
@@ -142,64 +89,27 @@ pub(super) fn load_named_plugins(
     if depth > MAX_DEPTH {
         return Ok(());
     }
-    let mut nested: Vec<&Endpoint> = Vec::new();
     for middleware in &endpoint.middlewares {
-        match middleware {
-            Middleware::Custom { name, .. } => {
-                if crate::extensions::get_middleware_factory(name).is_none() {
-                    crate::plugin::discover_middleware_plugin_or_scan(name)?;
-                }
+        if let Middleware::Custom { name, .. } = middleware {
+            if crate::extensions::get_middleware_factory(name).is_none() {
+                crate::plugin::discover_middleware_plugin_or_scan(name)?;
             }
-            Middleware::Dlq(config) => nested.push(&config.endpoint),
-            Middleware::Lookup(config) => {
-                nested.extend(config.from.iter());
-                nested.extend(config.entries.iter().map(|entry| &entry.from));
-            }
-            _ => {}
         }
     }
     match &endpoint.endpoint_type {
-        EndpointType::Custom { name, .. } => {
-            if crate::endpoints::named_endpoint_factory(name).is_none() {
-                crate::plugin::discover_endpoint_plugin_or_scan(name)?;
+        EndpointType::Custom { name, .. }
+            if crate::endpoints::named_endpoint_factory(name).is_none() =>
+        {
+            crate::plugin::discover_endpoint_plugin_or_scan(name)?;
+        }
+        EndpointType::Ref(name) if visited_refs.insert(name.clone()) => {
+            if let Some(referenced) = get_endpoint(name) {
+                load_named_plugins(&referenced, depth + 1, visited_refs)?;
             }
         }
-        EndpointType::Ref(name) => {
-            if visited_refs.insert(name.clone()) {
-                if let Some(referenced) = get_endpoint(name) {
-                    load_named_plugins(&referenced, depth + 1, visited_refs)?;
-                }
-            }
-        }
-        EndpointType::Fanout(endpoints) => nested.extend(endpoints),
-        EndpointType::Sequence(config) => nested.extend(&config.endpoints),
-        EndpointType::Switch(config) => nested.extend(
-            config
-                .cases
-                .values()
-                .chain(config.when.iter().map(|case| &case.to))
-                .chain(config.default.as_deref()),
-        ),
-        EndpointType::Reader(inner) => nested.push(inner),
-        EndpointType::Request(config) => nested.extend([&*config.to, &*config.forward_to]),
-        EndpointType::Http(config) => nested.extend(config.stream_response_to.as_deref()),
-        EndpointType::HttpBulk(config) => nested.extend(config.query.iter().flat_map(|query| {
-            query
-                .stream_to
-                .as_deref()
-                .into_iter()
-                .chain(query.cancel_from.as_deref())
-        })),
-        EndpointType::OpenAiChat(config) => nested.extend(
-            config
-                .stream_to
-                .as_deref()
-                .into_iter()
-                .chain(config.cancel_from.as_deref()),
-        ),
         _ => {}
     }
-    for endpoint in nested {
+    for endpoint in endpoint.nested() {
         load_named_plugins(endpoint, depth + 1, visited_refs)?;
     }
     Ok(())
@@ -221,27 +131,8 @@ pub(super) fn endpoint_tree_full_replay_sink(
             get_endpoint(name)
                 .and_then(|referenced| endpoint_tree_full_replay_sink(&referenced, visited_refs))
         }
-        EndpointType::Fanout(endpoints) => endpoints
-            .iter()
+        other => (other.output_legs().into_iter())
             .find_map(|endpoint| endpoint_tree_full_replay_sink(endpoint, visited_refs)),
-        EndpointType::Switch(config) => config
-            .cases
-            .values()
-            .chain(config.when.iter().map(|case| &case.to))
-            .chain(config.default.iter().map(Box::as_ref))
-            .find_map(|endpoint| endpoint_tree_full_replay_sink(endpoint, visited_refs)),
-        EndpointType::Request(config) => endpoint_tree_full_replay_sink(&config.to, visited_refs)
-            .or_else(|| endpoint_tree_full_replay_sink(&config.forward_to, visited_refs)),
-        _ => None,
-    }
-}
-
-/// The `load_mode` of a SQL or MongoDB endpoint.
-fn load_mode(endpoint: &Endpoint) -> Option<crate::models::SqlLoadMode> {
-    match &endpoint.endpoint_type {
-        EndpointType::Sqlx(config) => config.load_mode,
-        EndpointType::MongoDb(config) => config.load_mode,
-        _ => None,
     }
 }
 
@@ -251,19 +142,16 @@ fn nested_load_mode_sink(endpoint: &Endpoint, visited_refs: &mut HashSet<String>
     let nested = |endpoint: &Endpoint, visited: &mut HashSet<String>| {
         load_mode(endpoint).is_some() || nested_load_mode_sink(endpoint, visited)
     };
-    let in_middleware = endpoint
-        .middlewares
-        .iter()
-        .any(|middleware| match middleware {
-            Middleware::Dlq(config) => nested(&config.endpoint, visited_refs),
-            Middleware::Lookup(config) => config
-                .from
-                .iter()
-                .chain(config.entries.iter().map(|entry| &entry.from))
-                .any(|from| nested(from, visited_refs)),
-            _ => false,
-        });
-    if in_middleware {
+    let in_middleware = (endpoint.middlewares.iter())
+        .flat_map(Middleware::endpoints)
+        .any(|endpoint| nested(endpoint, visited_refs));
+    let streams = crate::endpoints::streaming_endpoints(&endpoint.endpoint_type);
+    if in_middleware
+        || streams
+            .into_iter()
+            .flatten()
+            .any(|e| nested(e, visited_refs))
+    {
         return true;
     }
     match &endpoint.endpoint_type {
@@ -271,38 +159,11 @@ fn nested_load_mode_sink(endpoint: &Endpoint, visited_refs: &mut HashSet<String>
             visited_refs.insert(name.clone())
                 && get_endpoint(name).is_some_and(|referenced| nested(&referenced, visited_refs))
         }
-        EndpointType::Fanout(endpoints) => endpoints.iter().any(|e| nested(e, visited_refs)),
-        EndpointType::Switch(config) => config
-            .cases
-            .values()
-            .chain(config.when.iter().map(|case| &case.to))
-            .chain(config.default.iter().map(Box::as_ref))
-            .any(|e| nested(e, visited_refs)),
-        EndpointType::Request(config) => {
-            nested(&config.to, visited_refs) || nested(&config.forward_to, visited_refs)
-        }
         EndpointType::Http(config) => config
             .stream_response_to
             .as_deref()
             .is_some_and(|e| nested(e, visited_refs)),
-        EndpointType::HttpBulk(config) => config
-            .query
-            .iter()
-            .flat_map(|query| {
-                query
-                    .stream_to
-                    .as_deref()
-                    .into_iter()
-                    .chain(query.cancel_from.as_deref())
-            })
-            .any(|e| nested(e, visited_refs)),
-        EndpointType::OpenAiChat(config) => config
-            .stream_to
-            .as_deref()
-            .into_iter()
-            .chain(config.cancel_from.as_deref())
-            .any(|e| nested(e, visited_refs)),
-        _ => false,
+        other => (other.output_legs().into_iter()).any(|e| nested(e, visited_refs)),
     }
 }
 
@@ -362,7 +223,7 @@ impl Route {
 
     /// Loads the plugins the route names before anything asks the factory registry.
     pub(super) fn load_named_plugins(&self) -> anyhow::Result<()> {
-        #[cfg(feature = "plugin")]
+        #[cfg(feature = "plugin-host")]
         {
             let mut visited_refs = HashSet::new();
             load_named_plugins(&self.input, 0, &mut visited_refs)?;
@@ -458,7 +319,7 @@ impl Route {
         self.check_load_mode(name, no_resume)?;
         if let Some(sink) = endpoint_tree_full_replay_sink(&self.output, &mut HashSet::new()) {
             if !source_replays_from_start(&self.input, no_resume, 0) {
-                let input = match self.resolved_input().as_deref().map(|i| &i.endpoint_type) {
+                let input = match self.resolved_input().as_ref().map(|i| &i.endpoint_type) {
                     Some(EndpointType::Custom { name, .. }) => name.clone(),
                     Some(endpoint_type) => endpoint_type.name().to_string(),
                     None => self.input.endpoint_type.name().to_string(),

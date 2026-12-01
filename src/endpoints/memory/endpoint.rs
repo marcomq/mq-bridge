@@ -10,6 +10,7 @@ use crate::event_store::{
     EventStore, EventStoreConsumer, event_store_exists, get_or_create_event_store,
 };
 use crate::models::MemoryConfig;
+use crate::outcomes::{OUTCOME_ACK, OUTCOME_RETRYABLE, REQUEST_OUTCOME, outcome_message};
 use crate::traits::{
     BatchCommitFunc, BoxFuture, ConsumerError, EndpointStatus, MessageConsumer, MessageDisposition,
     MessagePublisher, PublisherError, Received, ReceivedBatch, Sent, SentBatch,
@@ -1230,28 +1231,6 @@ impl MessageConsumer for TransportQueueConsumer {
     }
 }
 
-/// Marks a reply that only carries how a request ended: `ack`, or a failure whose
-/// error text is the payload. The requester turns it back into `Sent::Ack` or an error.
-pub(crate) const REQUEST_OUTCOME: &str = "mqb.request.outcome";
-const OUTCOME_ACK: &str = "ack";
-const OUTCOME_RETRYABLE: &str = "retryable";
-const OUTCOME_FAILED: &str = "failed";
-
-/// The reply a route gives a waiting requester whose message failed.
-pub(crate) fn failure_reply(message_id: u128, error: &PublisherError) -> CanonicalMessage {
-    let (outcome, inner) = match error {
-        PublisherError::Retryable(e) | PublisherError::Connection(e) => (OUTCOME_RETRYABLE, e),
-        PublisherError::NonRetryable(e) => (OUTCOME_FAILED, e),
-    };
-    outcome_message(outcome, format!("{inner:#}"), Some(message_id))
-}
-
-fn outcome_message(outcome: &str, text: String, message_id: Option<u128>) -> CanonicalMessage {
-    let mut message = CanonicalMessage::new(text.into_bytes(), message_id);
-    message.set_metadata(REQUEST_OUTCOME, outcome);
-    message
-}
-
 /// Turns what a requester received (or its timeout) into the result of its send.
 fn reply_result(
     cid: &str,
@@ -1343,6 +1322,9 @@ async fn handle_memory_reply(
 
 #[async_trait]
 impl MessageConsumer for MemoryConsumer {
+    fn receive_is_cancel_safe(&self) -> bool {
+        true
+    }
     // Delegate to the active backend: channel backends commit order-independently;
     // the Log (event-store) backend keeps the conservative default because its
     // per-subscriber cursor is position-based.
@@ -1451,6 +1433,7 @@ impl MessageConsumer for MemorySubscriber {
 mod tests {
     use super::*;
     use crate::models::{Endpoint, Route};
+    use crate::outcomes::failure_reply;
     use crate::traits::Handled;
     use crate::{CanonicalMessage, msg};
     use serde_json::json;

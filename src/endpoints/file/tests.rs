@@ -1710,6 +1710,99 @@ async fn test_file_custom_delimiter() {
     assert_eq!(received2.message.get_payload_str(), "msg2");
 }
 
+/// Records share one buffer while they are read, so one must not change the one before it.
+#[tokio::test]
+async fn test_file_records_do_not_run_into_each_other() {
+    // The record before ends in `a`, so `b` alone must not complete the delimiter `ab`.
+    let mut buf = b"1a".to_vec();
+    let csv = super::CsvDialect::default();
+    let n = super::read_record_sync(&mut &b"b2ab"[..], b"ab", &FileFormat::Raw, &csv, &mut buf)
+        .unwrap();
+    assert_eq!((n, &buf[..]), (4, &b"1ab2ab"[..]));
+
+    // The blank line must not take the `\r` at the end of the record before it.
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("records.log");
+    std::fs::write(&path, "a\r\r\n\nb\n").unwrap();
+    let config = FileConfig {
+        path: path.to_str().unwrap().to_string(),
+        format: FileFormat::Raw,
+        mode: Some(FileConsumerMode::Consume { delete: false }),
+        ..Default::default()
+    };
+    let mut consumer = FileConsumer::new(&config).await.unwrap();
+    for expected in ["a\r", "b"] {
+        let received = consumer.receive().await.unwrap();
+        assert_eq!(received.message.get_payload_str(), expected);
+    }
+}
+
+/// A record that can't be encoded is reported alone and leaves nothing behind in the file.
+#[tokio::test]
+async fn test_file_sink_skips_only_the_record_it_cannot_encode() {
+    // `]` is JSON syntax outside a string, so only the array can't be framed with it.
+    for (format, delimiter, payloads) in [
+        (FileFormat::Json, Some("]"), ["1", "[2]", "3"]),
+        (FileFormat::Csv, None, [r#"{"a":1}"#, "2", r#"{"a":3}"#]),
+    ] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("out");
+        let config = FileConfig {
+            path: path.to_str().unwrap().to_string(),
+            delimiter: delimiter.map(str::to_string),
+            format: format.clone(),
+            ..Default::default()
+        };
+        let publisher = FilePublisher::new(&config).await.unwrap();
+        let messages: Vec<crate::CanonicalMessage> = payloads.into_iter().map(Into::into).collect();
+        let good = [messages[0].clone(), messages[2].clone()];
+        match publisher.send_batch(messages).await.unwrap() {
+            crate::outcomes::SentBatch::Partial { failed, .. } => {
+                assert_eq!(failed.len(), 1, "{format:?}");
+                assert_eq!(failed[0].0.get_payload_str(), payloads[1]);
+            }
+            other => panic!("{format:?}: {other:?}"),
+        }
+        let written = std::fs::read(&path).unwrap();
+
+        std::fs::remove_file(&path).unwrap();
+        let publisher = FilePublisher::new(&config).await.unwrap();
+        publisher.send_batch(good.to_vec()).await.unwrap();
+        assert_eq!(written, std::fs::read(&path).unwrap(), "{format:?}");
+    }
+}
+
+/// One record without its delimiter.
+fn encode_record(
+    msg: &crate::CanonicalMessage,
+    format: &FileFormat,
+    delimiter: &[u8],
+) -> Result<Vec<u8>, serde_json::Error> {
+    let mut out = Vec::new();
+    super::append_record(&mut out, msg, format, delimiter)?;
+    out.truncate(out.len() - delimiter.len());
+    Ok(out)
+}
+
+/// A large batch is written in parts, which must not lose or reorder records.
+#[tokio::test]
+async fn test_file_sink_writes_a_large_batch_completely() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("out");
+    let config = FileConfig {
+        path: path.to_str().unwrap().to_string(),
+        format: FileFormat::Raw,
+        ..Default::default()
+    };
+    let publisher = FilePublisher::new(&config).await.unwrap();
+    let bodies: Vec<String> = ('a'..='h').map(|c| c.to_string().repeat(300_000)).collect();
+    let messages = bodies.iter().map(|b| b.as_str().into()).collect();
+    publisher.send_batch(messages).await.unwrap();
+
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert!(written.lines().eq(&bodies) && written.ends_with('\n'));
+}
+
 #[tokio::test]
 async fn test_file_xml_delimiter() {
     let dir = tempdir().unwrap();
@@ -3345,7 +3438,7 @@ fn test_json_format_payload_is_copied_verbatim() {
 #[test]
 fn test_json_format_round_trip_preserves_payload_bytes() {
     use crate::CanonicalMessage;
-    use crate::endpoints::file::{encode_record, parse_message};
+    use crate::endpoints::file::{parse_message, tests::encode_record};
 
     for payload in [
         r#"{"b":1,"a":2}"#,
@@ -3685,7 +3778,7 @@ mod at_rest_codec_mismatch {
 /// *textual* byte array `[40,181,47,…]`, so the reader's first byte was `[` (91).
 #[test]
 fn binary_payload_round_trips_through_json_and_text_formats() {
-    use crate::endpoints::file::{encode_record, parse_message};
+    use crate::endpoints::file::{parse_message, tests::encode_record};
 
     let payload = vec![0x28u8, 0xb5, 0x2f, 0xfd, 0x00, 0xff, 0xfe];
     let msg = crate::CanonicalMessage::new(payload.clone(), Some(7));
@@ -3733,7 +3826,7 @@ fn byte_payload_marker_is_only_honoured_when_it_is_ours() {
 /// `mq_bridge.retry.attempt`, a value a producer puts there is ours to overwrite.
 #[test]
 fn pre_existing_marker_does_not_break_a_binary_round_trip() {
-    use crate::endpoints::file::{encode_record, parse_message};
+    use crate::endpoints::file::{parse_message, tests::encode_record};
 
     let payload = vec![0x28u8, 0xb5, 0x2f, 0xfd, 0x00];
     let mut msg = crate::CanonicalMessage::new(payload.clone(), Some(9));
@@ -3792,7 +3885,7 @@ proptest::proptest! {
         delimiter in proptest::sample::select(vec!["|", ";;", "é", "---", "\u{1e}", "\n"]),
         format in proptest::sample::select(vec![FileFormat::Normal, FileFormat::Json, FileFormat::Text]),
     ) {
-        use crate::endpoints::file::encode_record;
+        use crate::endpoints::file::tests::encode_record;
         let payload = serde_json::to_vec(&json!({ text.clone(): [text.clone(), {"n": -1.5}] })).unwrap();
         let mut msg = crate::CanonicalMessage::new(payload.clone(), None);
         msg.set_metadata("k", text.clone());
@@ -3819,7 +3912,7 @@ proptest::proptest! {
 /// instead of being written as a record the reader would split.
 #[test]
 fn json_record_fails_when_the_delimiter_is_json_syntax() {
-    use crate::endpoints::file::encode_record;
+    use crate::endpoints::file::tests::encode_record;
     let msg = raw_msg(r#"{"a":1,"b":2}"#);
     let error = encode_record(&msg, &FileFormat::Json, b",").unwrap_err();
     assert!(

@@ -9,7 +9,7 @@ use mq_bridge::test_utils::{run_test_with_docker, setup_logging};
 use mq_bridge::traits::{MessageConsumer, MessagePublisher};
 use mq_bridge::{
     Handled, Route,
-    models::{Endpoint, Middleware, RetryMiddleware},
+    models::{Endpoint, EndpointType, MemoryConfig, Middleware, RetryMiddleware},
     msg,
 };
 use serde::{Deserialize, Serialize};
@@ -868,7 +868,10 @@ async fn test_retryable_handler_error_is_not_retried_by_output_middleware() {
 
     let in_topic = get_unique_topic("in_retry_handler_once");
     let out_topic = get_unique_topic("out_retry_handler_once");
-    let input = Endpoint::new_memory(&in_topic, 10);
+    // Without a redelivery, any second attempt could only come from `retry`.
+    let input = Endpoint::new(EndpointType::Memory(
+        MemoryConfig::new(&in_topic, Some(10)).with_enable_nack(false),
+    ));
     let mut output = Endpoint::new_memory(&out_topic, 10);
 
     output.middlewares.push(Middleware::Retry(RetryMiddleware {

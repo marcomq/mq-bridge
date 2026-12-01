@@ -3,6 +3,7 @@
 //  Licensed under MIT OR Apache-2.0, see LICENSE file for more details
 //  git clone https://github.com/marcomq/mq-bridge
 
+pub use crate::canonical_message::MessageView;
 use crate::errors::InvalidConfig;
 use crate::extensions::get_middleware_factory;
 use crate::models::{Endpoint, Middleware};
@@ -44,7 +45,6 @@ pub(crate) mod compression;
 mod cookie_jar;
 #[cfg(feature = "dedup")]
 pub(crate) mod deduplication;
-pub(crate) mod deferred_commit;
 mod delay;
 mod dlq;
 #[cfg(feature = "encryption")]
@@ -60,7 +60,6 @@ mod metrics;
 mod otel;
 mod pack;
 mod parallel;
-pub(crate) use parallel::{PublishTurn, send_failed, with_publish_turn};
 mod random_panic;
 mod raw_json;
 mod retry;
@@ -466,7 +465,7 @@ fn plugin_fallback(
     route_name: &str,
     side: &str,
 ) -> Result<(Arc<dyn CustomMiddlewareFactory>, serde_json::Value)> {
-    #[cfg(feature = "plugin")]
+    #[cfg(feature = "plugin-host")]
     {
         let config = serde_json::to_value(run)?;
         if runs_as_map(run) {
@@ -493,27 +492,6 @@ fn plugin_fallback(
 
 /// The middleware name under which the `full` plugin applies a list of built-in middlewares.
 pub const BUILTIN_MIDDLEWARE_PLUGIN: &str = "builtin_middleware";
-
-/// Read access to a message, owned or lent, for evaluating a filter expression.
-pub trait MessageView {
-    fn payload(&self) -> &[u8];
-    fn get_metadata(&self, key: &str) -> Option<&str>;
-    fn metadata_iter(&self) -> impl Iterator<Item = (&str, &str)>;
-}
-
-impl MessageView for crate::CanonicalMessage {
-    fn payload(&self) -> &[u8] {
-        &self.payload
-    }
-
-    fn get_metadata(&self, key: &str) -> Option<&str> {
-        crate::CanonicalMessage::get_metadata(self, key)
-    }
-
-    fn metadata_iter(&self) -> impl Iterator<Item = (&str, &str)> {
-        crate::CanonicalMessage::metadata_iter(self)
-    }
-}
 
 /// A middleware list made only of `filter`s, evaluated on messages the caller borrows.
 #[doc(hidden)]
@@ -593,16 +571,16 @@ fn custom_middleware_factory(name: &str) -> Result<Arc<dyn CustomMiddlewareFacto
     if let Some(factory) = get_middleware_factory(name) {
         return Ok(factory);
     }
-    #[cfg(feature = "plugin")]
+    #[cfg(feature = "plugin-host")]
     {
         crate::plugin::discover_middleware_plugin_or_scan(name)?;
         if let Some(factory) = get_middleware_factory(name) {
             return Ok(factory);
         }
     }
-    #[cfg(feature = "plugin")]
+    #[cfg(feature = "plugin-host")]
     let hint = format!(": {}", crate::plugin::search_path_hint(name));
-    #[cfg(not(feature = "plugin"))]
+    #[cfg(not(feature = "plugin-host"))]
     let hint = String::new();
     Err(anyhow::anyhow!(
         "Custom middleware factory '{name}' not found{hint}"

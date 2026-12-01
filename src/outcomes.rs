@@ -120,6 +120,32 @@ impl std::fmt::Debug for ReceivedBatch {
     }
 }
 
+/// Marks a reply that only carries how a request ended: `ack`, or a failure whose
+/// error text is the payload. The requester turns it back into `Sent::Ack` or an error.
+pub(crate) const REQUEST_OUTCOME: &str = "mqb.request.outcome";
+pub(crate) const OUTCOME_ACK: &str = "ack";
+pub(crate) const OUTCOME_RETRYABLE: &str = "retryable";
+pub(crate) const OUTCOME_FAILED: &str = "failed";
+
+/// The reply a route gives a waiting requester whose message failed.
+pub(crate) fn failure_reply(message_id: u128, error: &PublisherError) -> CanonicalMessage {
+    let (outcome, inner) = match error {
+        PublisherError::Retryable(e) | PublisherError::Connection(e) => (OUTCOME_RETRYABLE, e),
+        PublisherError::NonRetryable(e) => (OUTCOME_FAILED, e),
+    };
+    outcome_message(outcome, format!("{inner:#}"), Some(message_id))
+}
+
+pub(crate) fn outcome_message(
+    outcome: &str,
+    text: String,
+    message_id: Option<u128>,
+) -> CanonicalMessage {
+    let mut message = CanonicalMessage::new(text.into_bytes(), message_id);
+    message.set_metadata(REQUEST_OUTCOME, outcome);
+    message
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

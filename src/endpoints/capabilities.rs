@@ -508,7 +508,8 @@ mod tests {
 
     #[test]
     fn the_acknowledges_column_is_what_makes_a_route_at_most_once() {
-        let at_most_once = |endpoint_type| crate::route::source_is_at_most_once(&endpoint_type);
+        let at_most_once =
+            |endpoint_type| crate::endpoints::delivery::source_is_at_most_once(&endpoint_type);
         let nats = NatsConfig {
             no_jetstream: true,
             ..Default::default()

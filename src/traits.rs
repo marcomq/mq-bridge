@@ -404,6 +404,15 @@ pub trait MessageConsumer: Send + Sync {
         true
     }
 
+    /// Whether an unfinished [`receive_batch`](Self::receive_batch) can be dropped and called
+    /// again without losing or repeating a message.
+    ///
+    /// Defaults to `false` (the safe choice). The `buffer` middleware only accepts an input
+    /// that returns `true`, because it may drop a read when `max_delay_ms` is over.
+    fn receive_is_cancel_safe(&self) -> bool {
+        false
+    }
+
     async fn status(&self) -> EndpointStatus {
         EndpointStatus {
             healthy: true,

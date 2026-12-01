@@ -174,7 +174,7 @@ impl DeferredCommits {
 
     /// Hands held commits to lifecycle code that only has a shared consumer reference.
     #[cfg_attr(
-        not(any(feature = "filter", feature = "dedup", feature = "plugin")),
+        not(any(feature = "filter", feature = "dedup", feature = "plugin-host")),
         allow(dead_code)
     )]
     pub(crate) fn take_shared(&self) -> VecDeque<(BatchCommitFunc, Emptied)> {

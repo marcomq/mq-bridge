@@ -32,7 +32,7 @@ use tracing::{info, instrument, trace, warn};
 pub(crate) use crate::codec::CsvDialect;
 use crate::codec::csv::{CsvHeader, csv_append_record, parse_delimiter};
 use crate::codec::format::{
-    RecordSpan, decode_records, encode_record, parse_message, strip_leading_bom,
+    RecordSpan, append_record, decode_records, parse_message, strip_leading_bom,
 };
 use crate::codec::framing::record_quotes;
 
@@ -526,7 +526,7 @@ impl FilePublisher {
     }
 
     /// Unlike the `object_store` sink, an encode failure here fails the whole batch rather than
-    /// splitting the run around the bad record. That is deliberate: `encode_record` is fallible in
+    /// splitting the run around the bad record. That is deliberate: `append_record` is fallible in
     /// signature only for the formats this path accepts (`normal`, `json`, `text`, `raw`; CSV is
     /// rejected at open), so the split would be untestable code guarding a case that cannot occur.
     /// If a fallible format ever lands, mirror `ObjectStorePublisher::send_batch_by_source_position`.
@@ -551,10 +551,8 @@ impl FilePublisher {
                 let mut body = Vec::new();
                 for mut message in run.messages {
                     message.strip_source_metadata();
-                    let bytes = encode_record(&message, &self.format, &self.delimiter)
+                    append_record(&mut body, &message, &self.format, &self.delimiter)
                         .map_err(|error| PublisherError::NonRetryable(anyhow::anyhow!(error)))?;
-                    body.extend_from_slice(&bytes);
-                    body.extend_from_slice(&self.delimiter);
                 }
                 let body = self.encode_member(body)?;
                 if let Some(staging) = &self.part_staging {
@@ -704,10 +702,7 @@ impl FilePublisher {
                     )
                     .map(|wrote| wrote_csv_header |= wrote)
                 }
-                ref fmt => encode_record(&msg, fmt, &self.delimiter).map(|bytes| {
-                    raw.extend_from_slice(&bytes);
-                    raw.extend_from_slice(&self.delimiter);
-                }),
+                ref fmt => append_record(&mut raw, &msg, fmt, &self.delimiter),
             };
             if let Err(e) = encoded {
                 tracing::error!("Failed to serialize message for file sink member: {}", e);
@@ -811,17 +806,17 @@ impl FilePublisher {
 /// in-memory "header written" flag is cleared to make the retry rewrite it. `pre_len == None` (the
 /// pre-batch stat failed) skips the rollback and preserves the old duplicate-on-retry behaviour.
 async fn roll_back_partial_batch(
-    writer: &BufWriter<File>,
+    file: &File,
     pre_len: Option<u64>,
     wrote_csv_header: bool,
     csv_header: Option<&mut tokio::sync::MutexGuard<'_, Option<Vec<String>>>>,
 ) {
     let Some(pl) = pre_len else { return };
     // A pipe or terminal (stdout) has nothing to roll back.
-    if !matches!(writer.get_ref().metadata().await, Ok(m) if m.is_file()) {
+    if !matches!(file.metadata().await, Ok(m) if m.is_file()) {
         return;
     }
-    if let Err(te) = writer.get_ref().set_len(pl).await {
+    if let Err(te) = file.set_len(pl).await {
         tracing::error!(
             "Failed to truncate file back to {} after write error: {}",
             pl,
@@ -861,21 +856,18 @@ impl MessagePublisher for FilePublisher {
 
         // Reopen per batch so external rotation/deletion (e.g. consumer delete mode) can't leave
         // us writing to a stale handle on a deleted inode. Costs some throughput for correctness.
-        let file = OpenOptions::new()
+        let mut file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.path)
             .await
             .context("Failed to open file for writing batch")?;
 
-        // Length before the batch: the BufWriter auto-flushes mid-loop, so a mid-batch failure can
+        // Length before the batch: a large batch is written in parts, so a failure can
         // leave a partial prefix. Truncate back here on failure so the retry re-appends cleanly.
         // `None` (stat failed) means no rollback point, so a failed batch is left as-is.
         let pre_len = file.metadata().await.ok().map(|m| m.len());
         let file_is_empty = matches!(self.format, FileFormat::Csv) && pre_len == Some(0);
-        // 1 MiB, not tokio's 8 KiB default: at ~100 B/record a small buffer turns a
-        // bulk copy into ~13k write syscalls. Worth ~18% on file-to-file throughput.
-        let mut writer = BufWriter::with_capacity(1 << 20, file);
         let mut failed_messages = Vec::new();
         // Tracks whether this batch wrote the CSV header. On rollback the header is truncated off
         // disk, so its in-memory "already written" flag must be cleared or the retry would skip it.
@@ -892,96 +884,66 @@ impl MessagePublisher for FilePublisher {
         }
         // Row buffer reused for every CSV record in this batch.
         let mut csv_row_buf: Vec<u8> = Vec::new();
-        // Body + delimiter, likewise reused, so one contiguous write costs no
-        // per-message allocation.
-        let mut record_buf: Vec<u8> = Vec::new();
+        // Written in parts of about 1 MiB, because small writes cost ~18% on bulk copies.
+        const WRITE_SIZE: usize = 1 << 20;
+        let payloads = messages
+            .iter()
+            .map(|msg| msg.payload.len() + self.delimiter.len());
+        let mut buf: Vec<u8> = Vec::with_capacity(payloads.sum::<usize>().min(WRITE_SIZE));
 
-        // Iterate over messages, consuming them
-        for mut msg in messages {
-            // Strip per-hop source/provenance keys in place — they are not
-            // persisted. Done on the owned message (no payload clone); a message
-            // pushed to `failed_messages` keeps its remaining fields, and the
-            // dropped `mqb.src.*` keys are irrelevant to a retry on the next hop.
-            msg.strip_source_metadata();
-            record_buf.clear();
-            let encoded = match self.format {
-                FileFormat::Csv => {
-                    let hdr = csv_header_guard.as_mut().expect("csv header lock held");
-                    csv_append_record(
-                        &mut record_buf,
-                        &msg,
-                        hdr,
-                        &mut csv_row_buf,
-                        &self.delimiter,
-                        &self.csv,
-                        file_is_empty,
-                    )
+        let written: anyhow::Result<()> = async {
+            for mut msg in messages {
+                // Source keys aren't persisted, and a retry on the next hop doesn't need them.
+                msg.strip_source_metadata();
+                // Appends either a whole record with its delimiter or nothing.
+                let encoded = match self.format {
+                    FileFormat::Csv => {
+                        let hdr = csv_header_guard.as_mut().expect("csv header lock held");
+                        csv_append_record(
+                            &mut buf,
+                            &msg,
+                            hdr,
+                            &mut csv_row_buf,
+                            &self.delimiter,
+                            &self.csv,
+                            file_is_empty,
+                        )
+                    }
+                    ref fmt => append_record(&mut buf, &msg, fmt, &self.delimiter).map(|()| false),
+                };
+                match encoded {
+                    // Set before the write: a rollback has to clear the header even when the
+                    // write itself fails.
+                    Ok(wrote_header) => wrote_csv_header |= wrote_header,
+                    Err(e) => {
+                        tracing::error!("Failed to serialize message for file sink: {}", e);
+                        let error = PublisherError::NonRetryable(anyhow::anyhow!(e));
+                        failed_messages.push((msg, error));
+                    }
                 }
-                ref fmt => encode_record(&msg, fmt, &self.delimiter).map(|body| {
-                    record_buf.extend_from_slice(&body);
-                    record_buf.extend_from_slice(&self.delimiter);
-                    false
-                }),
-            };
-            match encoded {
-                // Set before the write: a rollback has to clear the header even when the
-                // write itself fails.
-                Ok(wrote_header) => wrote_csv_header |= wrote_header,
-                Err(e) => {
-                    tracing::error!("Failed to serialize message for file sink: {}", e);
-                    failed_messages.push((msg, PublisherError::NonRetryable(anyhow::anyhow!(e))));
-                    continue;
+                if buf.len() >= WRITE_SIZE {
+                    file.write_all(&buf)
+                        .await
+                        .context("Failed to write messages to file")?;
+                    buf.clear();
                 }
             }
-            // Header, body and delimiter go out as one contiguous write, so a concurrent
-            // tailing reader never observes a record without its delimiter.
-            if let Err(e) = writer.write_all(&record_buf).await {
-                tracing::error!("Failed to write message to file: {}", e);
-                // A buffered write failure leaves the BufWriter in an undefined state and the
-                // remaining messages in this batch are unwritten. Abort so the whole batch is
-                // retried rather than reusing the writer, flushing partial data, or acking
-                // messages that never reached the file.
-                roll_back_partial_batch(
-                    &writer,
-                    pre_len,
-                    wrote_csv_header,
-                    csv_header_guard.as_mut(),
-                )
-                .await;
-                return Err(PublisherError::Retryable(
-                    anyhow::Error::new(e).context("Failed to write message to file"),
-                ));
-            }
+            file.write_all(&buf)
+                .await
+                .context("Failed to write messages to file")?;
+            file.flush().await.context("Failed to flush file")?;
+            self.sync_written(&file, pre_len.is_none_or(|len| len == 0))
+                .await
+                .context("Failed to sync file")
         }
+        .await;
 
-        if let Err(e) = writer.flush().await {
-            // A partial flush can leave part of the batch on disk; roll back so the
-            // Retryable re-append doesn't duplicate the flushed prefix.
-            roll_back_partial_batch(
-                &writer,
-                pre_len,
-                wrote_csv_header,
-                csv_header_guard.as_mut(),
-            )
-            .await;
-            return Err(PublisherError::Retryable(
-                anyhow::Error::new(e).context("Failed to flush file writer"),
-            ));
-        }
-        if let Err(e) = self
-            .sync_written(writer.get_ref(), pre_len.is_none_or(|len| len == 0))
-            .await
-        {
-            roll_back_partial_batch(
-                &writer,
-                pre_len,
-                wrote_csv_header,
-                csv_header_guard.as_mut(),
-            )
-            .await;
-            return Err(PublisherError::Retryable(
-                anyhow::Error::new(e).context("Failed to sync file"),
-            ));
+        // The whole batch is retried, so nothing of it may stay in the file.
+        if let Err(e) = written {
+            tracing::error!("{e:#}");
+            let header = csv_header_guard.as_mut();
+            roll_back_partial_batch(&file, pre_len, wrote_csv_header, header).await;
+            return Err(PublisherError::Retryable(e));
         }
         Ok(SentBatch::from_failures(failed_messages))
     }
@@ -1466,7 +1428,8 @@ fn read_until_bytes_sync<R: std::io::BufRead>(
             return Ok(total_read);
         }
         total_read += n;
-        if buf.len() >= delimiter.len() && &buf[buf.len() - delimiter.len()..] == delimiter {
+        // Only what was read here counts: `buf` can hold earlier records.
+        if total_read >= delimiter.len() && buf.ends_with(delimiter) {
             return Ok(total_read);
         }
     }
@@ -1497,7 +1460,6 @@ fn run_file_tail_task_sync(
     // on every idle poll.
     let mut signaled_eof = false;
     const BATCH_SIZE: usize = 1024;
-    let mut buf = Vec::with_capacity(1024);
     let mut records_buf: Vec<u8> = Vec::with_capacity(128 * BATCH_SIZE);
     let mut spans: Vec<RecordSpan> = Vec::with_capacity(BATCH_SIZE);
     let mut csv_header =
@@ -1568,13 +1530,14 @@ fn run_file_tail_task_sync(
                 if stream && lines_read_in_batch > 0 && r.buffer().is_empty() {
                     break;
                 }
-                buf.clear();
+                // Read in place. Only a record that gets a span is decoded.
+                let start = records_buf.len();
                 match read_record_sync_checked(
                     r,
                     &delimiter,
                     &format,
                     &csv,
-                    &mut buf,
+                    &mut records_buf,
                     &mut open_quote,
                 ) {
                     Ok(0) => {
@@ -1594,26 +1557,8 @@ fn run_file_tail_task_sync(
                         break;
                     }
                     Ok(n) => {
-                        if !buf.ends_with(&delimiter) {
-                            if complete {
-                                // Drain mode (exit_on_empty): the file is complete, so a
-                                // final record with no trailing delimiter is a whole
-                                // record. Emit it once, advancing past it; the next read
-                                // returns 0 (EOF) and the empty marker fires normally.
-                                last_position += n as u64;
-                                strip_leading_bom(&mut buf, last_position - n as u64, &format);
-                                if delimiter.len() == 1
-                                    && delimiter[0] == b'\n'
-                                    && buf.ends_with(b"\r")
-                                {
-                                    buf.pop();
-                                }
-                                let start = records_buf.len();
-                                records_buf.extend_from_slice(&buf);
-                                spans.push((start, records_buf.len(), last_position));
-                                lines_read_in_batch += 1;
-                                break;
-                            }
+                        let delimited = records_buf[start..].ends_with(&delimiter);
+                        if !delimited && !complete {
                             // Live tail (or drain intent not yet observed): torn/partial
                             // line, the writer's content reached disk ahead of its trailing
                             // delimiter. Don't advance the position or emit a message; drop
@@ -1624,16 +1569,23 @@ fn run_file_tail_task_sync(
                             reader = None;
                             break;
                         }
-                        strip_leading_bom(&mut buf, last_position, &format);
+                        // At position 0, the record is the only one in the buffer.
+                        strip_leading_bom(&mut records_buf, last_position, &format);
                         last_position += n as u64;
-                        buf.truncate(buf.len() - delimiter.len());
-                        if delimiter.len() == 1 && delimiter[0] == b'\n' && buf.ends_with(b"\r") {
-                            buf.pop();
+                        if delimited {
+                            records_buf.truncate(records_buf.len() - delimiter.len());
                         }
-                        let start = records_buf.len();
-                        records_buf.extend_from_slice(&buf);
+                        if delimiter == b"\n" && records_buf[start..].ends_with(b"\r") {
+                            records_buf.pop();
+                        }
                         spans.push((start, records_buf.len(), last_position));
                         lines_read_in_batch += 1;
+                        if !delimited {
+                            // Drain mode (exit_on_empty): the file is complete, so its last
+                            // record is whole even without a delimiter. The next read
+                            // returns 0 (EOF) and the empty marker fires normally.
+                            break;
+                        }
                     }
                     Err(e) if stream => {
                         fatal = Some(format!("Error reading {path}: {e}"));

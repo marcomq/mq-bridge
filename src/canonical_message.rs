@@ -12,7 +12,6 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 use uuid::Uuid;
 
-pub use crate::models::IdHash;
 use crate::type_handler::KIND_KEY;
 pub use metadata::Metadata;
 
@@ -412,6 +411,39 @@ pub(crate) fn u128_from_json(val: &serde_json::Value) -> Result<u128, String> {
         return Ok(hashed_id(string_id_hash(), &[s.as_bytes()]));
     }
     Err("Invalid u128 format".to_string())
+}
+
+/// Read access to a message, owned or lent, for evaluating a filter expression.
+pub trait MessageView {
+    fn payload(&self) -> &[u8];
+    fn get_metadata(&self, key: &str) -> Option<&str>;
+    fn metadata_iter(&self) -> impl Iterator<Item = (&str, &str)>;
+}
+
+impl MessageView for CanonicalMessage {
+    fn payload(&self) -> &[u8] {
+        &self.payload
+    }
+
+    fn get_metadata(&self, key: &str) -> Option<&str> {
+        CanonicalMessage::get_metadata(self, key)
+    }
+
+    fn metadata_iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        CanonicalMessage::metadata_iter(self)
+    }
+}
+
+/// Hash that folds a key into a deterministic 128-bit `message_id`.
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum IdHash {
+    /// FNV-1a, 128-bit. Default: the ids earlier releases produced, so existing dedup state keeps matching.
+    #[default]
+    Fnv1a,
+    /// First 128 bits of SHA-256. Collision-resistant, but every id changes, so dedup state from `fnv1a` no longer matches.
+    Sha256,
 }
 
 const ID_HASH_UNSET: u8 = 0;

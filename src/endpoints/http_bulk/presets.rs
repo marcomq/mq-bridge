@@ -770,7 +770,7 @@ fn local_schema<'a>(root: &'a Value, mut node: &'a Value) -> Option<&'a Value> {
     None
 }
 
-#[cfg(all(test, feature = "plugin", feature = "test-utils"))]
+#[cfg(all(test, feature = "plugin-host", feature = "test-utils"))]
 mod tests {
     use super::*;
 

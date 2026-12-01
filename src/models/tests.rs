@@ -1253,22 +1253,16 @@ mod secret_extraction_tests {
         let error = check_config_secret_keys(&routes("my-route", "my_route")).unwrap_err();
         assert!(error.to_string().contains("route names"), "{error}");
 
-        let switch: Config = serde_yaml_ng::from_str(
-            r#"
-r:
-  input: { memory: { topic: a } }
-  output:
-    fanout:
-      - switch:
-          metadata_key: kind
-          cases:
-            a-b: { "null": null }
-            a_b: { "null": null }
-"#,
-        )
-        .expect("config parses");
-        let error = check_config_secret_keys(&switch).unwrap_err();
-        assert!(error.to_string().contains("switch case"), "{error}");
+        let switch = r#"{ switch: { metadata_key: kind, cases: { a-b: "null", a_b: "null" } } }"#;
+        for output in [
+            format!("{{ fanout: [{switch}] }}"),
+            format!("{{ http: {{ url: 'http://localhost', stream_response_to: {switch} }} }}"),
+        ] {
+            let yaml = format!("r: {{ input: {{ memory: {{ topic: a }} }}, output: {output} }}");
+            let config: Config = serde_yaml_ng::from_str(&yaml).expect("config parses");
+            let error = check_config_secret_keys(&config).unwrap_err();
+            assert!(error.to_string().contains("switch case"), "{error}");
+        }
     }
 
     #[test]

@@ -4,13 +4,14 @@
 //  git clone https://github.com/marcomq/mq-bridge
 
 use super::TRANSFORM_ERROR_KEY;
-use super::coerce::{Crumb, Ty, render_path};
-use super::error::{ErrorKind, TransformError};
 use super::path::{CompiledPath, CompiledRule, Seg, insert_at, paths_are_disjoint};
-use super::schema::CompiledSchema;
 use crate::CanonicalMessage;
 use crate::middleware::raw_json::RawPairs;
 use crate::models::{MappingRule, TransformErrorPolicy, TransformMiddleware};
+use crate::support::json_schema::Opts;
+use crate::support::json_schema::coerce::{Crumb, Ty, render_path};
+use crate::support::json_schema::error::{ErrorKind, TransformError};
+use crate::support::json_schema::schema::CompiledSchema;
 use bytes::Bytes;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
@@ -20,13 +21,6 @@ use zen_expression::compiler::{FetchFastTarget, Opcode};
 use zen_expression::variable::Symbol;
 #[cfg(feature = "zen")]
 use zen_expression::{Expression, Variable, compile_expression, expression::Standard};
-
-#[derive(Debug, Clone, Copy)]
-pub(super) struct Opts {
-    pub(super) coerce: bool,
-    pub(super) apply_defaults: bool,
-    pub(super) coerce_empty_as_null: bool,
-}
 
 // --- Compiled configuration ---
 

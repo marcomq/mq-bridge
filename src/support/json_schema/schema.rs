@@ -3,8 +3,8 @@
 //  Licensed under MIT OR Apache-2.0, see LICENSE file for more details
 //  git clone https://github.com/marcomq/mq-bridge
 
+use super::Opts;
 use super::coerce::{Crumb, Ty, coerce, parse_text, render_path, type_name};
-use super::compiled::Opts;
 use super::error::{ErrorKind, TransformError};
 use serde_json::Value;
 
@@ -12,24 +12,24 @@ use serde_json::Value;
 /// schema JSON. `properties` is a sorted `Vec` rather than a map: it is only ever
 /// iterated, and sorting keeps error reporting deterministic.
 #[derive(Debug, Default)]
-pub(super) struct CompiledSchema {
-    pub(super) ty: Option<Ty>,
+pub(crate) struct CompiledSchema {
+    pub(crate) ty: Option<Ty>,
     nullable: bool,
-    pub(super) properties: Vec<(String, CompiledSchema)>,
-    pub(super) required: Vec<String>,
-    pub(super) default: Option<Value>,
-    pub(super) items: Option<Box<CompiledSchema>>,
-    pub(super) enum_values: Option<Vec<Value>>,
+    pub(crate) properties: Vec<(String, CompiledSchema)>,
+    pub(crate) required: Vec<String>,
+    pub(crate) default: Option<Value>,
+    pub(crate) items: Option<Box<CompiledSchema>>,
+    pub(crate) enum_values: Option<Vec<Value>>,
     /// Set when `contentMediaType` names a JSON media type: the string is parsed in place.
     /// `Some(None)` parses without validating the result, `Some(Some(_))` also applies
     /// `contentSchema` to it.
-    pub(super) content: Option<Option<Box<CompiledSchema>>>,
+    pub(crate) content: Option<Option<Box<CompiledSchema>>>,
 }
 
 /// Whether `contentMediaType` names something we can parse as JSON. Covers the `+json`
 /// structured suffix (`application/vnd.acme.order+json`) alongside `application/json`.
 /// Parameters (`; charset=utf-8`) are stripped.
-pub(super) fn is_json_media_type(media_type: &str) -> bool {
+pub(crate) fn is_json_media_type(media_type: &str) -> bool {
     let base = media_type
         .split(';')
         .next()
@@ -40,7 +40,7 @@ pub(super) fn is_json_media_type(media_type: &str) -> bool {
 }
 
 impl CompiledSchema {
-    pub(super) fn compile(schema: &Value) -> anyhow::Result<Self> {
+    pub(crate) fn compile(schema: &Value) -> anyhow::Result<Self> {
         let obj = schema
             .as_object()
             .ok_or_else(|| anyhow::anyhow!("schema must be a JSON object"))?;
@@ -147,7 +147,7 @@ impl CompiledSchema {
     ///
     /// `crumbs` is a reusable breadcrumb stack borrowed from the schema, so the error
     /// path is only materialised into a `String` when something actually fails.
-    pub(super) fn apply<'s>(
+    pub(crate) fn apply<'s>(
         &'s self,
         value: &mut Value,
         crumbs: &mut Vec<Crumb<'s>>,
@@ -275,7 +275,7 @@ impl CompiledSchema {
 
     /// True when `apply` on an object or array does nothing a member-by-member walk could
     /// not reproduce: `enum` compares the whole value, so it rules the walk out.
-    pub(super) fn is_walkable(&self) -> bool {
+    pub(crate) fn is_walkable(&self) -> bool {
         matches!(self.ty, None | Some(Ty::Object) | Some(Ty::Array))
             && self.enum_values.is_none()
             && self.content.is_none()
@@ -295,7 +295,7 @@ impl CompiledSchema {
     /// become a `Value`. Deliberately conservative: anything with an obligation attached
     /// (`enum`, `contentMediaType`, sub-schemas, a default that a null could pull in)
     /// answers `false` and takes the normal path.
-    pub(super) fn is_passthrough(&self, raw: &str) -> bool {
+    pub(crate) fn is_passthrough(&self, raw: &str) -> bool {
         if !self.is_plain() || self.content.is_some() {
             return false;
         }
@@ -335,7 +335,7 @@ impl CompiledSchema {
     /// Returns `false` whenever it will not serve the field, *including* every failure,
     /// so an unconvertible value still reaches `apply` and gets its proper error. It
     /// writes nothing in that case.
-    pub(super) fn coerce_scalar_raw(&self, raw: &str, opts: Opts, out: &mut Vec<u8>) -> bool {
+    pub(crate) fn coerce_scalar_raw(&self, raw: &str, opts: Opts, out: &mut Vec<u8>) -> bool {
         // Without `coerce` a mistyped field is an error, which only `apply` can phrase.
         // The rest mirrors `is_passthrough`: anything else declared means `apply` has
         // more to do than change this value's type.
@@ -371,7 +371,7 @@ impl CompiledSchema {
     /// which for a document of any size is the bulk of the field's cost.
     ///
     /// A `contentSchema` means the document is inspected afterwards and does not qualify.
-    pub(super) fn is_plain_content_decode(&self, raw: &str) -> bool {
+    pub(crate) fn is_plain_content_decode(&self, raw: &str) -> bool {
         matches!(self.content, Some(None))
             && matches!(self.ty, None | Some(Ty::String))
             && self.is_plain()

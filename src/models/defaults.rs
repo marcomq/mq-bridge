@@ -20,55 +20,6 @@ impl Default for Route {
     }
 }
 
-impl Default for RouteOptions {
-    fn default() -> Self {
-        Self {
-            description: String::new(),
-            concurrency: default_concurrency(),
-            batch_size: default_batch_size(),
-            commit_concurrency_limit: default_commit_concurrency_limit(),
-            startup_timeout_ms: default_startup_timeout_ms(),
-            reconnect_interval_ms: default_reconnect_interval_ms(),
-            empty_batch_delay_ms: default_empty_batch_delay_ms(),
-            allow_fault_injection: false,
-            exit_on_empty: false,
-            required_delivery: None,
-        }
-    }
-}
-
-pub(crate) fn default_concurrency() -> usize {
-    1
-}
-
-pub(crate) fn default_batch_size() -> usize {
-    512
-}
-
-pub(crate) fn default_commit_concurrency_limit() -> usize {
-    4096
-}
-
-pub(crate) fn default_startup_timeout_ms() -> u64 {
-    5000
-}
-
-pub(crate) fn default_reconnect_interval_ms() -> u64 {
-    5000
-}
-
-pub(crate) fn default_empty_batch_delay_ms() -> u64 {
-    10
-}
-
-pub(crate) fn is_false(value: &bool) -> bool {
-    !*value
-}
-
-pub(crate) fn default_false() -> bool {
-    false
-}
-
 #[cfg(feature = "schema")]
 pub(crate) fn default_inline_response_fast_path_schema() -> Option<bool> {
     Some(true)

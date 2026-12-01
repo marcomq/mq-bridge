@@ -31,8 +31,8 @@ use super::endpoint::{
 };
 use super::message::{AbiMessages, read_message};
 use crate::errors::{ConsumerError, PublisherError};
-use crate::middleware::deferred_commit::{DeferredCommits, run_all};
-use crate::middleware::lookup::lookup_through;
+use crate::support::deferred_commit::{DeferredCommits, run_all};
+use crate::support::lookup_answer::lookup_through;
 use crate::support::plugin_abi::{
     MQB_END_OF_STREAM, MQB_ERR_CONNECTION, MQB_ERR_INVALID_CONFIG, MQB_ERR_PANIC,
     MQB_ERR_PERMANENT, MQB_ERR_UNSUPPORTED, MQB_MESSAGE_DROPPED, MQB_MESSAGE_KEPT,

@@ -1364,6 +1364,10 @@ async fn spawn_tls_server(
 
 #[async_trait]
 impl MessageConsumer for HttpConsumer {
+    // Reads from a channel, so a dropped read takes nothing.
+    fn receive_is_cancel_safe(&self) -> bool {
+        true
+    }
     // Each request is acked/replied independently (no shared cursor), so commits
     // can run concurrently and out of order.
     fn commit_requires_order(&self) -> bool {

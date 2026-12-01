@@ -3,7 +3,7 @@
 //  Licensed under MIT OR Apache-2.0, see LICENSE file for more details
 //  git clone https://github.com/marcomq/mq-bridge
 
-//! Process-wide state: deployed routes, named endpoints (`ref`) and display names.
+//! Process-wide state: deployed routes and named endpoints (`ref`).
 
 use super::*;
 
@@ -12,19 +12,10 @@ pub(super) static ROUTE_REGISTRY: OnceLock<RwLock<HashMap<String, ActiveRoute>>>
 pub(super) static ENDPOINT_REF_REGISTRY: OnceLock<RwLock<HashMap<String, Endpoint>>> =
     OnceLock::new();
 
-pub(super) fn recover_read_lock<'a, T>(lock: &'a RwLock<T>, name: &str) -> RwLockReadGuard<'a, T> {
-    lock.read().unwrap_or_else(|poisoned| {
-        warn!(lock = name, "Recovering from poisoned read lock");
-        poisoned.into_inner()
-    })
-}
-
 thread_local! {
     static ENDPOINT_REF_OVERLAY: std::cell::RefCell<Option<EndpointOverlay>> =
         const { std::cell::RefCell::new(None) };
 }
-
-pub(super) static ROUTE_DISPLAY_NAMES: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
 
 pub(super) type EndpointOverlay = HashMap<String, Option<Endpoint>>;
 
@@ -35,16 +26,6 @@ pub(super) struct ActiveRoute {
 }
 
 static NEXT_DEPLOYMENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-pub(super) fn recover_write_lock<'a, T>(
-    lock: &'a RwLock<T>,
-    name: &str,
-) -> RwLockWriteGuard<'a, T> {
-    lock.write().unwrap_or_else(|poisoned| {
-        warn!(lock = name, "Recovering from poisoned write lock");
-        poisoned.into_inner()
-    })
-}
 
 /// Registers a named endpoint that can be referenced by other endpoints using `ref: "name"`.
 /// This will overwrite any existing endpoint with the same name.
@@ -93,47 +74,6 @@ pub fn unregister_endpoint(name: &str) -> Option<Endpoint> {
     writer.remove(name)
 }
 
-/// Sets the name `route` is shown under in log lines, error text and DLQ metadata.
-/// `route` stays the key: the registry, metric labels and default store tables keep it.
-pub fn set_route_display_name(route: &str, display: &str) {
-    let registry = ROUTE_DISPLAY_NAMES.get_or_init(|| RwLock::new(HashMap::new()));
-    recover_write_lock(registry, "route_display_names")
-        .insert(route.to_string(), display.to_string());
-}
-
-pub(super) fn display_name_of(route: &str) -> Option<String> {
-    let reader = recover_read_lock(ROUTE_DISPLAY_NAMES.get()?, "route_display_names");
-    reader.get(route).cloned()
-}
-
-/// The name to print for `route`: its display name, or `route` itself.
-pub(crate) fn route_display_name(route: &str) -> String {
-    display_name_of(route).unwrap_or_else(|| route.to_string())
-}
-
-/// Swaps the route key for its display name where text embeds it: `[route:…]` or quoted.
-pub(super) fn show_route_name(text: String, name: &str, shown: &str) -> String {
-    if name == shown {
-        return text;
-    }
-    [("[route:", "]"), ("'", "'"), ("`", "`")]
-        .iter()
-        .fold(text, |text, (open, close)| {
-            text.replace(
-                &format!("{open}{name}{close}"),
-                &format!("{open}{shown}{close}"),
-            )
-        })
-}
-
-/// [`show_route_name`] for an error. Left as it is, type included, without a display name.
-pub(super) fn show_route_error(error: anyhow::Error, name: &str, shown: &str) -> anyhow::Error {
-    if name == shown {
-        return error;
-    }
-    anyhow::anyhow!(show_route_name(format!("{error:#}"), name, shown))
-}
-
 pub fn get_route(name: &str) -> Option<Route> {
     Route::get(name)
 }
@@ -166,6 +106,14 @@ pub fn route_status(name: &str) -> Option<EndpointStatus> {
 
 pub async fn stop_route(name: &str) -> bool {
     Route::stop(name).await
+}
+
+/// Stops every deployed route. Returns the names that were running.
+pub async fn stop_all_routes() -> Vec<String> {
+    let names = list_routes();
+    // Together, so stuck routes do not add up their stop timeouts.
+    futures::future::join_all(names.iter().map(|name| stop_route(name))).await;
+    names
 }
 
 impl Route {

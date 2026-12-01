@@ -3,9 +3,13 @@
 //  Licensed under MIT OR Apache-2.0, see LICENSE file for more details
 //  git clone https://github.com/marcomq/mq-bridge
 
-//! Where a source resumes and what the delivery guarantee is.
+//! What the configuration of an endpoint says about replay, delivery and failed sends. The
+//! route asks here, and a custom endpoint answers through its factory.
 
 use super::*;
+use crate::models::NameBy;
+use crate::route::{TransientPublishFailurePolicy, get_endpoint};
+use tracing::info;
 
 /// Inputs that forget a message once they hand it over, so a crash in the route loses it.
 pub(crate) fn source_is_at_most_once(endpoint_type: &EndpointType) -> bool {
@@ -32,7 +36,7 @@ pub(crate) fn source_is_at_most_once(endpoint_type: &EndpointType) -> bool {
 /// Whether every run of this input reads the full data set from the start. `false` unless the
 /// configuration shows it: no saved position, nothing consumed, no dedup across runs.
 /// `no_resume` ignores saved checkpoints where the consumer applies it.
-pub(super) fn source_replays_from_start(
+pub(crate) fn source_replays_from_start(
     endpoint: &Endpoint,
     no_resume: bool,
     depth: usize,
@@ -101,7 +105,7 @@ pub(super) fn source_replays_from_start(
 
 /// Whether this input durably saves how far it has read: a checkpoint or a replication slot.
 /// `sequence` children ignore `no_resume`, so they are checked without it.
-pub(super) fn input_saves_position(endpoint: &Endpoint, no_resume: bool, depth: usize) -> bool {
+pub(crate) fn input_saves_position(endpoint: &Endpoint, no_resume: bool, depth: usize) -> bool {
     const MAX_DEPTH: usize = 16;
     let no_resume =
         no_resume && crate::endpoints::backends::input_applies_no_resume(&endpoint.endpoint_type);
@@ -147,7 +151,7 @@ pub(super) fn input_saves_position(endpoint: &Endpoint, no_resume: bool, depth: 
 
 /// Applies `rewrite` to every sink a publish can reach (fanout, switch, request, ref, dlq)
 /// and collects what it reports; a ref is inlined only when one of its sinks changed.
-pub(super) fn rewrite_sinks(
+pub(crate) fn rewrite_sinks(
     endpoint: &mut Endpoint,
     depth: usize,
     rewrite: &mut dyn FnMut(&mut Endpoint) -> Option<String>,
@@ -162,27 +166,10 @@ pub(super) fn rewrite_sinks(
         }
     }
     changed.extend(match &mut endpoint.endpoint_type {
-        EndpointType::Fanout(outputs) => outputs
-            .iter_mut()
-            .flat_map(|output| rewrite_sinks(output, depth + 1, rewrite))
-            .collect(),
-        EndpointType::Switch(config) => {
-            let mut changed = Vec::new();
-            for output in config.cases.values_mut() {
-                changed.extend(rewrite_sinks(output, depth + 1, rewrite));
-            }
-            for case in &mut config.when {
-                changed.extend(rewrite_sinks(&mut case.to, depth + 1, rewrite));
-            }
-            if let Some(output) = config.default.as_deref_mut() {
-                changed.extend(rewrite_sinks(output, depth + 1, rewrite));
-            }
-            changed
-        }
-        EndpointType::Request(config) => {
-            let mut changed = rewrite_sinks(&mut config.to, depth + 1, rewrite);
-            changed.extend(rewrite_sinks(&mut config.forward_to, depth + 1, rewrite));
-            changed
+        legs @ (EndpointType::Fanout(_) | EndpointType::Switch(_) | EndpointType::Request(_)) => {
+            (legs.output_legs_mut().into_iter())
+                .flat_map(|output| rewrite_sinks(output, depth + 1, rewrite))
+                .collect()
         }
         EndpointType::Ref(name) => match get_endpoint(name) {
             // Merged as publisher creation does: the ref's middlewares wrap the target's.
@@ -204,7 +191,7 @@ pub(super) fn rewrite_sinks(
 
 /// Turns fsync off for local object-store sinks that leave it unset, name by write time and
 /// sit behind an input that replays everything each run: a rerun rewrites what a crash lost.
-pub(super) fn relax_object_store_fsync(
+pub(crate) fn relax_object_store_fsync(
     route_name: &str,
     input: &Endpoint,
     output: &Endpoint,
@@ -243,7 +230,7 @@ pub(super) fn relax_object_store_fsync(
 
 /// Moves appending `file` sinks with `fsync: off` to `periodic` when the input saves its
 /// position, so a saved position never covers data a power loss can still undo.
-pub(super) fn sync_file_sinks_behind_saved_position(
+pub(crate) fn sync_file_sinks_behind_saved_position(
     route_name: &str,
     input: &Endpoint,
     output: &Endpoint,
@@ -290,7 +277,7 @@ pub(super) fn sync_file_sinks_behind_saved_position(
 }
 
 /// The `mqb.src.*` family a positioned input stamps; see [`supports_source_metadata`].
-pub(super) fn source_position_prefix(endpoint_type: &EndpointType) -> Option<&'static str> {
+pub(crate) fn source_position_prefix(endpoint_type: &EndpointType) -> Option<&'static str> {
     match endpoint_type {
         EndpointType::Kafka(_) => Some("mqb.src.kafka_"),
         EndpointType::PostgresCdc(_) => Some("mqb.src.postgres_"),
@@ -305,7 +292,7 @@ pub(super) fn source_position_prefix(endpoint_type: &EndpointType) -> Option<&'s
 }
 
 /// Whether the input deduplicates on `message_id` although it mints a fresh one per read.
-pub(super) fn dedup_keys_on_minted_message_id(input: &Endpoint) -> bool {
+pub(crate) fn dedup_keys_on_minted_message_id(input: &Endpoint) -> bool {
     let default_key = input.middlewares.iter().any(|middleware| {
         matches!(middleware, Middleware::Deduplication(config) if config.key.is_none())
     });
@@ -325,149 +312,76 @@ pub(super) fn dedup_keys_on_minted_message_id(input: &Endpoint) -> bool {
         }
 }
 
-impl Route {
-    /// Whether this route's input can stamp a replay position, which is what `name_by: auto`
-    /// resolves against. A `ref` input that cannot be resolved counts as no position, so `auto`
-    /// falls back to `write_time` rather than failing the route on a naming choice.
-    pub(super) fn source_has_position(&self) -> bool {
-        self.resolved_input()
-            .is_some_and(|input| supports_source_metadata(&input.endpoint_type))
-    }
-
-    /// The input with any `ref` chain followed, carrying the middlewares of every hop.
-    /// `None` when a ref cannot be resolved.
-    pub(super) fn resolved_input(&self) -> Option<std::borrow::Cow<'_, Endpoint>> {
-        // A ref may name another ref, so follow the chain the way `resolve_endpoint_recursive`
-        // does. The depth bound doubles as the cycle guard: a loop simply runs out of it.
-        const MAX_DEPTH: usize = 16;
-        let EndpointType::Ref(name) = &self.input.endpoint_type else {
-            return Some(std::borrow::Cow::Borrowed(&self.input));
-        };
-        let mut middlewares = self.input.middlewares.clone();
-        let mut name = name.clone();
-        for _ in 0..MAX_DEPTH {
-            let mut referenced = get_endpoint(&name)?;
-            middlewares.append(&mut referenced.middlewares);
-            match referenced.endpoint_type {
-                EndpointType::Ref(next) => name = next,
-                _ => {
-                    referenced.middlewares = middlewares;
-                    return Some(std::borrow::Cow::Owned(referenced));
-                }
-            }
+/// The mechanism that makes a replayed write to `output` harmless, if its configuration shows one.
+pub(crate) fn idempotent_write(
+    output: &EndpointType,
+    input: Option<&EndpointType>,
+) -> Option<&'static str> {
+    let source_has_position = input.is_some_and(supports_source_metadata);
+    let position_prefix = input.and_then(source_position_prefix);
+    // A key built from `mqb.src.*` is only replay-stable when the input stamps that position.
+    let replayable = |key: &str| {
+        key.match_indices("mqb.src.")
+            .all(|(at, _)| position_prefix.is_some_and(|prefix| key[at..].starts_with(prefix)))
+    };
+    match output {
+        EndpointType::MongoDb(config) if config.id_field.as_deref().is_some_and(replayable) => {
+            Some("MongoDB unique _id")
         }
-        None
-    }
-
-    /// Whether the output carries a matching middleware, following any `ref` chain.
-    pub(super) fn output_has_middleware(&self, matches: impl Fn(&Middleware) -> bool) -> bool {
-        const MAX_DEPTH: usize = 16;
-        if self.output.middlewares.iter().any(&matches) {
-            return true;
+        EndpointType::Sqlx(config) => {
+            let raw = config.insert_query.as_deref()?;
+            if !replayable(raw) {
+                return None;
+            }
+            raw.to_ascii_uppercase()
+                .split_once("ON CONFLICT")
+                .is_some_and(|(_, conflict_action)| conflict_action.contains("DO NOTHING"))
+                .then_some("SQL unique-key conflict handling")
         }
-        let EndpointType::Ref(name) = &self.output.endpoint_type else {
-            return false;
-        };
-        let mut name = name.clone();
-        for _ in 0..MAX_DEPTH {
-            let Some(referenced) = get_endpoint(&name) else {
-                return false;
-            };
-            if referenced.middlewares.iter().any(&matches) {
-                return true;
-            }
-            match referenced.endpoint_type {
-                EndpointType::Ref(next) => name = next,
-                _ => return false,
-            }
-        }
-        false
-    }
-
-    /// Returns the sink mechanism that makes replayed writes idempotent, when it can be
-    /// established from configuration alone. This is informational: the route remains
-    /// at-least-once internally, while the observable sink result is effectively-once.
-    pub(super) fn inferred_idempotency_mechanism(&self, output: &Endpoint) -> Option<&'static str> {
-        if output.handler.is_some() {
-            return None;
-        }
-        let input = self.resolved_input();
-        let source_has_position = input
-            .as_ref()
-            .is_some_and(|input| supports_source_metadata(&input.endpoint_type));
-        let position_prefix = input
-            .as_ref()
-            .and_then(|input| source_position_prefix(&input.endpoint_type));
-        // A key built from `mqb.src.*` is only replay-stable when the input stamps that position.
-        let replayable = |key: &str| {
-            key.match_indices("mqb.src.")
-                .all(|(at, _)| position_prefix.is_some_and(|prefix| key[at..].starts_with(prefix)))
-        };
-        match &output.endpoint_type {
-            EndpointType::MongoDb(config) if config.id_field.as_deref().is_some_and(replayable) => {
-                Some("MongoDB unique _id")
-            }
-            EndpointType::Sqlx(config) => {
-                let raw = config.insert_query.as_deref()?;
-                if !replayable(raw) {
-                    return None;
-                }
-                raw.to_ascii_uppercase()
-                    .split_once("ON CONFLICT")
-                    .is_some_and(|(_, conflict_action)| conflict_action.contains("DO NOTHING"))
-                    .then_some("SQL unique-key conflict handling")
-            }
-            EndpointType::File(config)
-                if config.resolved_name_by(source_has_position) == NameBy::SourcePosition =>
-            {
-                Some("part names carrying the source range")
-            }
-            EndpointType::ObjectStore(config)
-                if config.resolved_name_by(source_has_position) == NameBy::SourcePosition =>
-            {
-                Some("object names carrying the source range")
-            }
-            EndpointType::Custom { name, config }
-                if crate::extensions::get_endpoint_factory(name)
-                    .is_some_and(|factory| factory.idempotent_sink(config)) =>
-            {
-                Some("custom endpoint's idempotent write")
-            }
-            _ => None,
-        }
-    }
-
-    /// The delivery guarantee this route's configuration supports, as logged at startup.
-    ///
-    /// Conservative: `EffectivelyOnce` only for sink writes recognisable as idempotent from
-    /// configuration alone, `AtMostOnce` only for inputs with no acknowledgement at all.
-    /// Everything else is `AtLeastOnce`.
-    pub fn delivery_guarantee(&self) -> DeliveryGuarantee {
-        if let Err(error) = self.load_named_plugins() {
-            tracing::warn!("failed to load a plugin this route names: {error:#}");
-        }
-        let relaxed =
-            relax_object_naming("", self.source_has_position(), &self.input, &self.output)
-                .ok()
-                .flatten()
-                .map(|(output, _)| output);
-        self.inferred_delivery(relaxed.as_ref().unwrap_or(&self.output))
-            .0
-    }
-
-    pub(super) fn inferred_delivery(
-        &self,
-        output: &Endpoint,
-    ) -> (DeliveryGuarantee, Option<&'static str>) {
-        if self
-            .resolved_input()
-            .is_some_and(|input| source_is_at_most_once(&input.endpoint_type))
+        EndpointType::File(config)
+            if config.resolved_name_by(source_has_position) == NameBy::SourcePosition =>
         {
-            return (DeliveryGuarantee::AtMostOnce, None);
+            Some("part names carrying the source range")
         }
-        match self.inferred_idempotency_mechanism(output) {
-            Some(mechanism) => (DeliveryGuarantee::EffectivelyOnce, Some(mechanism)),
-            None => (DeliveryGuarantee::AtLeastOnce, None),
+        EndpointType::ObjectStore(config)
+            if config.resolved_name_by(source_has_position) == NameBy::SourcePosition =>
+        {
+            Some("object names carrying the source range")
         }
+        EndpointType::Custom { name, config }
+            if crate::extensions::get_endpoint_factory(name)
+                .is_some_and(|factory| factory.idempotent_sink(config)) =>
+        {
+            Some("custom endpoint's idempotent write")
+        }
+        _ => None,
+    }
+}
+
+/// The `load_mode` of a SQL or MongoDB endpoint.
+pub(crate) fn load_mode(endpoint: &Endpoint) -> Option<crate::models::SqlLoadMode> {
+    match &endpoint.endpoint_type {
+        EndpointType::Sqlx(config) => config.load_mode,
+        EndpointType::MongoDb(config) => config.load_mode,
+        _ => None,
+    }
+}
+
+/// What a route from `input` does when a send fails and could be retried. Only these inputs can
+/// reply, because someone waits for an answer.
+pub(crate) fn transient_publish_failure_policy(
+    input: &Endpoint,
+    pass_through_status: bool,
+) -> TransientPublishFailurePolicy {
+    match resolve_endpoint(input, "").map(|input| input.endpoint_type) {
+        Ok(EndpointType::Http(cfg))
+            if !cfg.fire_and_forget && !cfg.receive_streamable && pass_through_status =>
+        {
+            TransientPublishFailurePolicy::ReplyBadGateway
+        }
+        Ok(EndpointType::Memory(cfg)) if cfg.request_reply && memory::is_in_process(&cfg) => {
+            TransientPublishFailurePolicy::ReplyError
+        }
+        _ => TransientPublishFailurePolicy::StopRoute,
     }
 }

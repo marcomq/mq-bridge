@@ -10,11 +10,12 @@
 //! batches in source order, because the order is enforced at the marker instead of the route.
 
 use super::buffer::merge_commits;
-use super::deferred_commit::{DeferredCommits, run_all, run_all_keeping_nacks};
 use super::served_by_plugin;
 use crate::CanonicalMessage;
 use crate::errors::InvalidConfig;
 use crate::models::{Middleware, ParallelMiddleware};
+use crate::route::{PublishTurn, TURN, send_in_turn};
+use crate::support::deferred_commit::{DeferredCommits, run_all, run_all_keeping_nacks};
 use crate::traits::{
     BatchCommitFunc, BoxFuture, ConsumerError, EndpointStatus, MessageConsumer, MessageDisposition,
     MessagePublisher, PublisherError, ReceivedBatch, Sent, SentBatch,
@@ -523,45 +524,6 @@ fn check_above(above: &[Middleware], route_name: &str, below_runs: &str) -> anyh
     Ok(())
 }
 
-/// The right of one batch to reach an ordered sink: `prev` resolves once the batch before it
-/// was sent; dropping `release` lets the next one in. `waiting` and `reached` signal when the
-/// marker starts and stops waiting, so the route can leave the queued time out of its stall check.
-pub(crate) struct PublishTurn {
-    pub(crate) prev: Option<tokio::sync::oneshot::Receiver<()>>,
-    pub(crate) _release: tokio::sync::oneshot::Sender<()>,
-    pub(crate) waiting: Option<tokio::sync::oneshot::Sender<()>>,
-    pub(crate) reached: Option<tokio::sync::oneshot::Sender<()>>,
-    /// Set once a batch stopped the route: the batches behind it are not sent any more.
-    pub(crate) failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
-}
-
-tokio::task_local! {
-    static TURN: Cell<Option<PublishTurn>>;
-}
-
-/// Runs `send` with `turn` handed to the output marker inside it. The turn always comes back,
-/// so the caller decides from the outer result when the next batch may go: a middleware above
-/// the marker can still fail a batch the sink accepted.
-pub(crate) async fn with_publish_turn<F: Future>(
-    turn: PublishTurn,
-    send: F,
-) -> (F::Output, Option<PublishTurn>) {
-    TURN.scope(Cell::new(Some(turn)), async {
-        let sent = send.await;
-        (sent, TURN.with(Cell::take))
-    })
-    .await
-}
-
-/// Whether a send left messages unsent.
-pub(crate) fn send_failed(sent: &Result<SentBatch, PublisherError>) -> bool {
-    match sent {
-        Ok(SentBatch::Ack) => false,
-        Ok(SentBatch::Partial { failed, .. }) => !failed.is_empty(),
-        Err(_) => true,
-    }
-}
-
 /// The `parallel` output marker: waits for the batch's turn, then hands it to the entries
 /// below the marker and the sink.
 pub(super) struct TurnPublisher {
@@ -576,7 +538,7 @@ impl TurnPublisher {
 
 async fn wait_for_turn() -> Option<PublishTurn> {
     let mut turn = TURN.try_with(Cell::take).ok().flatten()?;
-    if let Some(prev) = turn.prev.take() {
+    if let Some(prev) = turn.ticket.prev.take() {
         turn.waiting.take().map(|tx| tx.send(()));
         let _ = prev.await;
         turn.reached.take().map(|tx| tx.send(()));
@@ -596,16 +558,8 @@ impl MessagePublisher for TurnPublisher {
         messages: Vec<CanonicalMessage>,
     ) -> Result<SentBatch, PublisherError> {
         let turn = wait_for_turn().await;
-        let stopped = turn
-            .as_ref()
-            .is_some_and(|turn| turn.failed.load(std::sync::atomic::Ordering::Relaxed));
-        let sent = if stopped {
-            Err(PublisherError::Retryable(anyhow::anyhow!(
-                "An earlier batch failed; this one is not sent, to keep the output in source order"
-            )))
-        } else {
-            self.inner.send_batch(messages).await
-        };
+        let ticket = turn.as_ref().map(|turn| &turn.ticket);
+        let sent = send_in_turn(ticket, self.inner.as_ref(), messages).await;
         if turn.is_some() {
             let _ = TURN.try_with(|cell| cell.set(turn));
         }
@@ -641,7 +595,7 @@ impl MessagePublisher for TurnPublisher {
 mod tests {
     use super::*;
     use crate::CanonicalMessage;
-    use crate::models::{Endpoint, Route};
+    use crate::route::{OrderTicket, with_publish_turn};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
@@ -1032,11 +986,13 @@ mod tests {
         for seq in 0..6u64 {
             let (release, next) = tokio::sync::oneshot::channel();
             let turn = PublishTurn {
-                prev: prev.replace(next),
-                _release: release,
+                ticket: OrderTicket {
+                    prev: prev.replace(next),
+                    _release: release,
+                    failed: Default::default(),
+                },
                 waiting: None,
                 reached: None,
-                failed: Default::default(),
             };
             let chain = chain.clone();
             sends.spawn(with_publish_turn(turn, async move {
@@ -1059,8 +1015,10 @@ mod tests {
 
     /// A memory route keeps every message, with a transform in the lanes. Output workers
     /// publish concurrently, so source order is only checked at concurrency 1.
+    #[cfg(feature = "zen")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_route_keeps_every_message_in_read_order() {
+        use crate::models::{Endpoint, Route};
         const TOTAL: usize = 10_000;
         for concurrency in [1, 8] {
             let middlewares: Vec<Middleware> = serde_json::from_value(serde_json::json!([

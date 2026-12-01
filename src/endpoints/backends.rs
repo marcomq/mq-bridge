@@ -192,13 +192,26 @@ pub(crate) fn input_applies_no_resume(endpoint_type: &EndpointType) -> bool {
     }
 }
 
-/// The error quotes a peer's status, so generic wording in it (e.g. "authentication failed")
-/// may describe another hop rather than this one's credentials.
-pub(crate) fn quotes_peer_failure(error: &anyhow::Error) -> bool {
+/// Rejected credentials (or a server that can never serve the request): retrying a one-shot
+/// job against them only delays the error. A continuous route keeps retrying, since
+/// credentials can be rotated under it.
+pub(crate) fn is_authentication_failure(error: &anyhow::Error) -> bool {
+    const MARKERS: &[&str] = &[
+        "password authentication failed",
+        "access_refused",
+        "authentication failed",
+        "access denied for user",
+        "invalid username or password",
+        "wrongpass",
+        "needs a replica set",
+    ];
+    let text = format!("{error:#}").to_ascii_lowercase();
+    // A gRPC status may quote another hop, so generic wording in it doesn't count.
     #[cfg(feature = "grpc")]
-    if super::grpc::quotes_peer_failure(error) {
-        return true;
-    }
-    let _ = error;
-    false
+    let generic_marker_counts = !super::grpc::quotes_peer_failure(error);
+    #[cfg(not(feature = "grpc"))]
+    let generic_marker_counts = true;
+    MARKERS.iter().any(|marker| {
+        text.contains(marker) && (generic_marker_counts || *marker != "authentication failed")
+    })
 }

@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-mq-bridge = { path = "../../..", default-features = false }
+mq-bridge = { path = "../../..", default-features = false, features = ["config"] }
 
 [lints]
 workspace = true

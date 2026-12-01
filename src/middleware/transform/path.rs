@@ -3,8 +3,8 @@
 //  Licensed under MIT OR Apache-2.0, see LICENSE file for more details
 //  git clone https://github.com/marcomq/mq-bridge
 
-use super::coerce::{Crumb, render_path, type_name};
-use super::error::{ErrorKind, TransformError};
+use crate::support::json_schema::coerce::{Crumb, render_path, type_name};
+use crate::support::json_schema::error::{ErrorKind, TransformError};
 use serde_json::{Map, Value};
 
 #[derive(Debug, Clone, PartialEq, Eq)]

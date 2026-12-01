@@ -19,7 +19,7 @@ async fn a_rejected_source_position_file_sink_leaves_no_directory_behind() {
     };
     let (_tx, rx) = async_channel::bounded(1);
     let error = route
-        .run_sequentially("probe", rx, None, None, None, false)
+        .run_until_err("probe", Some(rx), None)
         .await
         .unwrap_err();
     assert!(
@@ -33,6 +33,7 @@ async fn a_rejected_source_position_file_sink_leaves_no_directory_behind() {
 }
 use super::checks::endpoint_tree_has_buffer;
 use super::*;
+use crate::endpoints::backends::is_authentication_failure;
 
 #[test]
 fn authentication_failures_are_told_apart_from_unreachable_hosts() {
@@ -781,6 +782,122 @@ fn test_random_panic_requires_fault_injection_opt_in() {
             .check("fault_policy", None)
             .is_ok()
     );
+
+    let agent = serde_json::from_value(serde_json::json!({ "llm_agent": {
+        "model": "m",
+        "tools": [{ "name": "t", "endpoint": {
+            "middlewares": [{ "random_panic": { "mode": "timeout", "enabled": true } }],
+            "memory": { "topic": "fault_policy_tool" }
+        } }]
+    } }));
+    let route = Route::new(Endpoint::new_memory("fault_policy_in", 10), agent.unwrap());
+    let err = route.check("fault_policy", None).unwrap_err().to_string();
+    assert!(err.contains("allow_fault_injection"), "{err}");
+}
+
+/// `retry` doesn't wait for a failed handler and `memory` redelivers at once, so without a
+/// pause the route would spin.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_handler_behind_retry_is_redelivered_with_growing_pauses() {
+    for concurrency in [1, 4] {
+        let attempts = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&attempts);
+        let name = format!("nack_pause_{concurrency}");
+        let output = Endpoint::new_memory(&format!("{name}_out"), 10)
+            .add_middleware(Middleware::Retry(Default::default()));
+        let route = Route::new(Endpoint::new_memory(&format!("{name}_in"), 10), output)
+            .with_concurrency(concurrency)
+            .with_handler(move |_: crate::CanonicalMessage| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                async { Err(HandlerError::Retryable(anyhow::anyhow!("not yet"))) }
+            });
+        let input = route.input.channel().unwrap();
+        let handle = route.run(&name).await.unwrap();
+        input.send_message("x".into()).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        handle.stop().await;
+        handle.join().await.unwrap();
+        let attempts = attempts.load(Ordering::SeqCst);
+        assert!(
+            (2..=20).contains(&attempts),
+            "{attempts} attempts at concurrency {concurrency}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn options_run_parts_made_in_code_and_connect_again_after_a_failure() {
+    use crate::endpoints::memory::{MemoryConsumer, MemoryPublisher};
+    for concurrency in [1, 4] {
+        let topic = |end| format!("finished_parts_{concurrency}_{end}");
+        let (input, output) = (topic("in"), topic("out"));
+        let (from, to) = (input.clone(), output.clone());
+        let connects = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&connects);
+        let options = RouteOptions::default()
+            .with_concurrency(concurrency)
+            .with_reconnect_interval_ms(10);
+        let handle = options
+            .run("finished_parts", move || {
+                let first = counted.fetch_add(1, Ordering::SeqCst) == 0;
+                let (from, to) = (from.clone(), to.clone());
+                async move {
+                    anyhow::ensure!(!first, "connection refused");
+                    let consumer: Box<dyn MessageConsumer> =
+                        Box::new(MemoryConsumer::new_local(&from, 10));
+                    let publisher: Arc<dyn MessagePublisher> =
+                        Arc::new(MemoryPublisher::new_local(&to, 10));
+                    Ok((consumer, publisher))
+                }
+            })
+            .await
+            .unwrap();
+        crate::get_or_create_channel(&MemoryConfig::new(input, Some(10)))
+            .send_message("x".into())
+            .await
+            .unwrap();
+        let mut sink = MemoryConsumer::new_local(&output, 10);
+        let received = sink.receive_batch(1).await.unwrap();
+        assert_eq!(received.messages[0].get_payload_str(), "x");
+        assert_eq!(connects.load(Ordering::SeqCst), 2);
+        handle.stop().await;
+        handle.join().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn options_without_a_configuration_refuse_a_required_delivery() {
+    let options = RouteOptions::default().with_required_delivery(DeliveryGuarantee::AtLeastOnce);
+    let connect = || async { Err(anyhow::anyhow!("must not connect")) };
+    let error = options.run("finished_parts", connect).await.err().unwrap();
+    assert!(error.to_string().contains("required_delivery"), "{error}");
+}
+
+#[test]
+fn random_panic_in_a_lookup_or_response_stream_needs_the_opt_in() {
+    let faulty = serde_json::json!({
+        "middlewares": [{ "random_panic": { "mode": "timeout", "enabled": true } }],
+        "memory": { "topic": "fault_policy_nested" }
+    });
+    for output in [
+        serde_json::json!({ "null": null, "middlewares": [{ "lookup": { "from": faulty } }] }),
+        serde_json::json!({ "null": null, "middlewares": [
+            { "lookup": { "entries": [{ "from": faulty, "into": "x" }] } }
+        ] }),
+        serde_json::json!({ "http": { "url": "http://localhost", "stream_response_to": faulty } }),
+    ] {
+        let endpoint: Endpoint = serde_json::from_value(output.clone()).unwrap();
+        let mut visited = HashSet::new();
+        let checked = super::checks::check_fault_middleware_allowed(
+            &endpoint,
+            "r",
+            "output",
+            0,
+            &mut visited,
+        );
+        let err = checked.expect_err(&output.to_string()).to_string();
+        assert!(err.contains("allow_fault_injection"), "{err}");
+    }
 }
 
 #[derive(Debug, Default)]

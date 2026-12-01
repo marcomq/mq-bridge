@@ -6,7 +6,7 @@
 use crate::traits::PublisherError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ErrorKind {
+pub(crate) enum ErrorKind {
     Parse,
     #[cfg(feature = "zen")]
     Expression,
@@ -18,7 +18,7 @@ pub(super) enum ErrorKind {
 }
 
 impl ErrorKind {
-    pub(super) fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             ErrorKind::Parse => "parse",
             #[cfg(feature = "zen")]
@@ -35,14 +35,14 @@ impl ErrorKind {
 /// A transformation failure, always permanent: the same bytes will fail the same way, so
 /// these surface as `NonRetryable` and are meant to be routed to a DLQ.
 #[derive(Debug)]
-pub(super) struct TransformError {
-    pub(super) path: String,
-    pub(super) kind: ErrorKind,
-    pub(super) detail: String,
+pub(crate) struct TransformError {
+    pub(crate) path: String,
+    pub(crate) kind: ErrorKind,
+    pub(crate) detail: String,
 }
 
 impl TransformError {
-    pub(super) fn new(path: String, kind: ErrorKind, detail: impl Into<String>) -> Self {
+    pub(crate) fn new(path: String, kind: ErrorKind, detail: impl Into<String>) -> Self {
         Self {
             path,
             kind,
@@ -51,17 +51,17 @@ impl TransformError {
     }
 
     /// `what` is `payload` or `field`.
-    pub(super) fn invalid_json(path: String, what: &str, error: serde_json::Error) -> Self {
+    pub(crate) fn invalid_json(path: String, what: &str, error: serde_json::Error) -> Self {
         let detail = format!("{what} is not valid JSON: {error}");
         Self::new(path, ErrorKind::Parse, detail)
     }
 
-    pub(super) fn invalid_content(path: String, error: serde_json::Error) -> Self {
+    pub(crate) fn invalid_content(path: String, error: serde_json::Error) -> Self {
         let detail = format!("contentMediaType is JSON but the string does not parse: {error}");
         Self::new(path, ErrorKind::Content, detail)
     }
 
-    pub(super) fn missing_field(path: String) -> Self {
+    pub(crate) fn missing_field(path: String) -> Self {
         let detail = "required field is missing and no default is defined";
         Self::new(path, ErrorKind::MissingRequired, detail)
     }
