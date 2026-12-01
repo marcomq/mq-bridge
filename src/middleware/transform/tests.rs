@@ -1099,8 +1099,55 @@ fn test_coerce_empty_as_null_leaves_fields_the_schema_does_not_mention() {
     assert_eq!(out, json!({"note": ""}));
 }
 
+/// Both paths share these rules, so comparing the paths can't catch a wrong one.
+#[test]
+fn text_conversion_rules_are_pinned() {
+    use super::coerce::{Ty, parse_text};
+    let cases = [
+        (Ty::Integer, "\u{a0}7 ", Some("7")),
+        (Ty::Integer, "+007", Some("7")),
+        (Ty::Integer, "-0", Some("0")),
+        (
+            Ty::Integer,
+            "-9223372036854775808",
+            Some("-9223372036854775808"),
+        ),
+        (
+            Ty::Integer,
+            "18446744073709551615",
+            Some("18446744073709551615"),
+        ),
+        (Ty::Integer, "18446744073709551616", None),
+        (Ty::Integer, "1.0", None),
+        (Ty::Integer, "1e3", None),
+        (Ty::Integer, "", None),
+        (Ty::Number, "9007199254740993", Some("9007199254740993")),
+        (
+            Ty::Number,
+            "18446744073709551616",
+            Some("18446744073709552000.0"),
+        ),
+        (Ty::Number, "-0", Some("-0.0")),
+        (Ty::Number, " 1.50", Some("1.5")),
+        (Ty::Number, "1e400", None),
+        (Ty::Number, "NaN", None),
+        (Ty::Number, "inf", None),
+        (Ty::Boolean, " true ", Some("true")),
+        (Ty::Boolean, "1", Some("true")),
+        (Ty::Boolean, "0", Some("false")),
+        (Ty::Boolean, "TRUE", None),
+        (Ty::Boolean, "yes", None),
+        (Ty::String, "text", None),
+        (Ty::Null, "", None),
+    ];
+    for (ty, text, expected) in cases {
+        let expected = expected.map(|json| serde_json::from_str::<Value>(json).unwrap());
+        assert_eq!(parse_text(text, ty), expected, "{text:?} as {}", ty.name());
+    }
+}
+
 mod fast_path_equivalence {
-    use super::super::compiled::{Compiled, map_sorts_keys};
+    use super::super::compiled::{Compiled, Strategy, map_sorts_keys};
     use crate::CanonicalMessage;
     use crate::models::{DetailedMappingRule, MappingRule, TransformMiddleware};
     use serde_json::{Map, Value, json};
@@ -1129,7 +1176,7 @@ mod fast_path_equivalence {
 
     fn both_with(config: TransformMiddleware, payload: &str) -> Outcomes {
         let mut compiled = Compiled::new(&config).unwrap();
-        let eligible = compiled.fast_eligible;
+        let eligible = matches!(compiled.strategy, Strategy::Walk | Strategy::Project(_));
         let sort_keys = compiled.sort_keys;
 
         let run = |compiled: &Compiled| {
@@ -1140,10 +1187,10 @@ mod fast_path_equivalence {
             }
         };
 
-        compiled.fast_eligible = false;
+        let strategy = std::mem::replace(&mut compiled.strategy, Strategy::General);
         let slow = run(&compiled);
 
-        compiled.fast_eligible = eligible;
+        compiled.strategy = strategy;
         let fast = run(&compiled);
 
         compiled.sort_keys = !sort_keys;

@@ -48,7 +48,6 @@ use crate::CanonicalMessage;
 use crate::models::PackFormat;
 use anyhow::{Result, anyhow, bail};
 use bytes::Bytes;
-use std::collections::HashMap;
 
 const MAGIC: &[u8; 4] = b"MQB1";
 const VERSION: u8 = 1;
@@ -249,11 +248,6 @@ pub(crate) fn unpack(
 /// into a large allocation. Beyond this the vector grows as records are read.
 const PREALLOC_RECORDS: usize = 4096;
 
-/// Metadata pairs to reserve up front, for the same reason as [`PREALLOC_RECORDS`]:
-/// a declared pair count is bounded by the bytes that follow, but two bytes on the
-/// wire buy an entry far larger than that in the map.
-const PREALLOC_PAIRS: usize = 64;
-
 /// Metadata pairs one record may carry. `max_messages` bounds how many records a
 /// batch expands into, not how large the map inside one of them grows, so without
 /// this ceiling a single record escapes that limit.
@@ -374,16 +368,15 @@ fn unpack_mqb(payload: &Bytes, limits: &UnpackLimits) -> Result<Vec<CanonicalMes
             if pairs > (body.len() - pos) / 2 {
                 bail!("packed record declares {pairs} metadata pairs but the batch is shorter");
             }
-            let mut metadata = HashMap::with_capacity(pairs.min(PREALLOC_PAIRS));
-            for _ in 0..pairs {
+            let metadata = (0..pairs).map(|_| {
                 let key_len = get_uvarint(&body, &mut pos)? as usize;
                 let key = std::str::from_utf8(take(&body, &mut pos, key_len, "metadata key")?)?;
                 let value_len = get_uvarint(&body, &mut pos)? as usize;
                 let value =
                     std::str::from_utf8(take(&body, &mut pos, value_len, "metadata value")?)?;
-                metadata.insert(key.to_string(), value.to_string());
-            }
-            message = message.with_metadata(metadata);
+                anyhow::Ok((key, value))
+            });
+            message.metadata = metadata.collect::<Result<_, _>>()?;
         }
         messages.push(message);
     }
@@ -403,7 +396,7 @@ mod tests {
     fn message(payload: &str, metadata: &[(&str, &str)]) -> CanonicalMessage {
         let mut message = CanonicalMessage::from(payload);
         for (key, value) in metadata {
-            message.set_metadata((*key).to_string(), (*value).to_string());
+            message.set_metadata(*key, *value);
         }
         message
     }
@@ -449,7 +442,7 @@ mod tests {
         let out = unpack(PackFormat::Mqb, &packed, &UnpackLimits::default()).unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].payload, input[0].payload);
-        assert_eq!(out[0].metadata_map(), input[0].metadata_map());
+        assert_eq!(&out[0].metadata, &input[0].metadata);
         assert_eq!(out[0].message_id, input[0].message_id);
     }
 
@@ -469,7 +462,7 @@ mod tests {
         assert_eq!(out.len(), input.len());
         for (i, (got, want)) in out.iter().zip(&input).enumerate() {
             assert_eq!(got.payload, want.payload, "record {i}");
-            assert_eq!(got.metadata_map(), want.metadata_map(), "record {i}");
+            assert_eq!(&got.metadata, &want.metadata, "record {i}");
             assert_eq!(got.message_id, want.message_id, "record {i}");
         }
     }
@@ -549,7 +542,7 @@ mod tests {
             assert_eq!(out.len(), input.len(), "cut at {cut}");
             for (got, want) in out.iter().zip(&input) {
                 assert_eq!(got.payload, want.payload, "cut at {cut}");
-                assert_eq!(got.metadata_map(), want.metadata_map(), "cut at {cut}");
+                assert_eq!(&got.metadata, &want.metadata, "cut at {cut}");
             }
         }
     }
@@ -723,7 +716,7 @@ mod proptests {
             prop_assert_eq!(out.len(), input.len());
             for (got, want) in out.iter().zip(&input) {
                 prop_assert_eq!(&got.payload, &want.payload);
-                prop_assert_eq!(got.metadata_map(), want.metadata_map());
+                prop_assert_eq!(&got.metadata, &want.metadata);
                 prop_assert_eq!(got.message_id, want.message_id);
             }
         }

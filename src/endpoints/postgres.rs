@@ -351,7 +351,7 @@ impl PostgresCdcConsumer {
                     if let Some(id) = dedup_id {
                         msg.message_id = id;
                     }
-                    msg.set_metadata("postgres.lsn", lsn_str.clone());
+                    msg.set_metadata("postgres.lsn", &lsn_str);
                     if self.source_metadata {
                         add_source_metadata(&mut msg, &self.slot_name, lsn, ordinal);
                     }
@@ -494,9 +494,9 @@ fn cdc_message(rel: &Relation, operation: &str, body: serde_json::Value) -> Cano
         .and_then(|obj| replica_key_string(rel, obj));
     let payload = serde_json::to_vec(&body).unwrap_or_default();
     let mut msg = CanonicalMessage::new_bytes(payload.into(), None);
-    msg.set_metadata("postgres.operation", operation.to_string());
-    msg.set_metadata("postgres.schema", rel.namespace.clone());
-    msg.set_metadata("postgres.table", rel.name.clone());
+    msg.set_metadata("postgres.operation", operation);
+    msg.set_metadata("postgres.schema", &rel.namespace);
+    msg.set_metadata("postgres.table", &rel.name);
     if let Some(key) = key {
         msg.set_metadata("postgres.key", key);
     }

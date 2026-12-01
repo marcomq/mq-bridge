@@ -8,11 +8,10 @@
 use super::csv::{
     CsvHeader, UTF8_BOM, decode_csv_row, invalid_data, pending_csv_dialect, strip_json_line_breaks,
 };
-use crate::CanonicalMessage;
 use crate::canonical_message::deserialize_u128;
 use crate::models::FileFormat;
+use crate::{CanonicalMessage, Metadata};
 use bytes::Bytes;
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::warn;
@@ -25,7 +24,7 @@ struct RecordWrapper<'a, P: serde::Serialize> {
     #[serde(serialize_with = "crate::canonical_message::print_uuidv7")]
     message_id: u128,
     payload: P,
-    metadata: &'a HashMap<String, String>,
+    metadata: &'a Metadata,
 }
 
 /// Encodes a single message body for a non-CSV [`FileFormat`] (Raw/Normal/Json/Text).
@@ -62,7 +61,7 @@ pub(crate) fn encode_record(
                 serde_json::to_vec(&RecordWrapper {
                     message_id: msg.message_id,
                     payload: one_line.as_deref().unwrap_or(raw),
-                    metadata: msg.metadata_map(),
+                    metadata: &msg.metadata,
                 })
                 .map(Bytes::from)
             } else {
@@ -74,7 +73,7 @@ pub(crate) fn encode_record(
                 serde_json::to_vec(&RecordWrapper {
                     message_id: msg.message_id,
                     payload: text,
-                    metadata: msg.metadata_map(),
+                    metadata: &msg.metadata,
                 })
                 .map(Bytes::from)
             } else {
@@ -161,8 +160,8 @@ const BYTE_PAYLOAD_MARK: &str = "1";
 /// Write a binary payload under a `json`/`text` sink as the byte-array wrapper, marked so
 /// the reader restores the bytes instead of the array's JSON text.
 fn encode_byte_payload(msg: &CanonicalMessage) -> Result<Bytes, serde_json::Error> {
-    let mut metadata = msg.metadata_map().clone();
-    metadata.insert(BYTE_PAYLOAD_KEY.to_string(), BYTE_PAYLOAD_MARK.to_string());
+    let mut metadata = msg.metadata.clone();
+    metadata.insert(BYTE_PAYLOAD_KEY, BYTE_PAYLOAD_MARK);
     serde_json::to_vec(&RecordWrapper {
         message_id: msg.message_id,
         payload: &msg.payload,
@@ -365,7 +364,7 @@ pub(crate) fn parse_message(
                 #[serde(default)]
                 payload_base64: Option<String>,
                 #[serde(default)]
-                metadata: HashMap<String, String>,
+                metadata: Metadata,
             }
 
             let msg = match serde_json::from_slice::<AnyPayloadMessage>(buffer) {
@@ -389,8 +388,7 @@ pub(crate) fn parse_message(
                         // trip. The payload must really be an array — a marked string or
                         // object is not ours.
                         (Some(payload), None)
-                            if metadata.get(BYTE_PAYLOAD_KEY).map(String::as_str)
-                                == Some(BYTE_PAYLOAD_MARK)
+                            if metadata.get(BYTE_PAYLOAD_KEY) == Some(BYTE_PAYLOAD_MARK)
                                 && payload.get().starts_with('[') =>
                         {
                             decode_byte_payload_record(buffer).unwrap_or_else(|| {
@@ -441,7 +439,7 @@ struct BytePayloadMessage {
     #[serde(default)]
     payload_base64: Option<String>,
     #[serde(default)]
-    metadata: HashMap<String, String>,
+    metadata: Metadata,
 }
 
 impl BytePayloadMessage {
@@ -513,8 +511,8 @@ fn decode_byte_payload_record(buffer: &[u8]) -> Option<CanonicalMessage> {
 
 /// Drop the marker this crate wrote — it is a storage detail, not the message's own
 /// metadata. Any other value under that key belongs to the producer and is left alone.
-fn strip_byte_marker(metadata: &mut HashMap<String, String>) {
-    if metadata.get(BYTE_PAYLOAD_KEY).map(String::as_str) == Some(BYTE_PAYLOAD_MARK) {
+fn strip_byte_marker(metadata: &mut Metadata) {
+    if metadata.get(BYTE_PAYLOAD_KEY) == Some(BYTE_PAYLOAD_MARK) {
         metadata.remove(BYTE_PAYLOAD_KEY);
     }
 }

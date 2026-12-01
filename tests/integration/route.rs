@@ -163,8 +163,8 @@ pub async fn test_kafka_request_reply() {
 
         let correlation_id = "cid-12345";
         let mut req_msg = CanonicalMessage::new(b"request".to_vec(), None);
-        req_msg.set_metadata("reply_to", reply_topic.to_string());
-        req_msg.set_metadata("correlation_id", correlation_id.to_string());
+        req_msg.set_metadata("reply_to", reply_topic);
+        req_msg.set_metadata("correlation_id", correlation_id);
 
         client_publisher.send(req_msg).await.unwrap();
 
@@ -618,8 +618,8 @@ pub async fn test_amqp_request_reply() {
 
         let correlation_id = "cid-amqp-123";
         let mut req_msg = CanonicalMessage::new(b"request".to_vec(), None);
-        req_msg.set_metadata("reply_to", reply_queue.to_string());
-        req_msg.set_metadata("correlation_id", correlation_id.to_string());
+        req_msg.set_metadata("reply_to", reply_queue);
+        req_msg.set_metadata("correlation_id", correlation_id);
 
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -682,8 +682,8 @@ pub async fn test_mqtt_request_reply() {
 
         let correlation_data = "cid-mqtt-123";
         let mut req_msg = CanonicalMessage::new(b"request".to_vec(), None);
-        req_msg.set_metadata("reply_to", reply_topic.to_string());
-        req_msg.set_metadata("correlation_id", correlation_data.to_string());
+        req_msg.set_metadata("reply_to", reply_topic);
+        req_msg.set_metadata("correlation_id", correlation_data);
 
         tokio::time::timeout(
             std::time::Duration::from_secs(5),

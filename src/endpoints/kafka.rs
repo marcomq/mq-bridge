@@ -824,12 +824,7 @@ impl MessageConsumer for KafkaConsumer {
         let tpl = offsets_to_tpl(&last_offsets)?;
         let canonical_message = item.message;
 
-        let reply_topic = canonical_message
-            .get_metadata("reply_to")
-            .map(str::to_owned);
-        let correlation_id = canonical_message
-            .get_metadata("correlation_id")
-            .map(str::to_owned);
+        let (reply_topic, correlation_id) = canonical_message.reply_address();
 
         // The commit function for Kafka needs to commit the offset of the processed message.
         // We can't move `self.consumer` into the closure, but we can commit by position.
@@ -1018,10 +1013,10 @@ fn message_headers(message: &CanonicalMessage) -> OwnedHeaders {
         key: "mq_bridge.message_id",
         value: Some(format!("{:032x}", message.message_id).as_bytes()),
     });
-    for (key, value) in message.metadata_iter() {
+    for (key, value) in message.forwarded_metadata() {
         // The tombstone flag is our own marker for a null value; it is re-expressed by
         // omitting the payload, not by shipping a header the next consumer would keep.
-        if key == KAFKA_TOMBSTONE_KEY || crate::canonical_message::is_source_metadata_key(key) {
+        if key == KAFKA_TOMBSTONE_KEY {
             continue;
         }
         headers = headers.insert(rdkafka::message::Header {
@@ -1563,21 +1558,10 @@ fn to_canonical_with_topic_id<M: Message>(
 
     // Process headers into metadata
     if let Some(headers) = message.headers() {
-        if headers.count() > 0 {
-            let mut metadata = std::collections::HashMap::new();
-            for header in headers.iter() {
-                // Never let an inbound header spoof a reserved `mqb.src.*` value;
-                // the authoritative cursor keys are injected below.
-                if crate::canonical_message::is_source_metadata_key(header.key) {
-                    continue;
-                }
-                metadata.insert(
-                    header.key.to_string(),
-                    String::from_utf8_lossy(header.value.unwrap_or_default()).to_string(),
-                );
-            }
-            canonical_message = canonical_message.with_metadata(metadata);
-        }
+        canonical_message.extend_received_metadata(headers.iter().map(|header| {
+            let value = String::from_utf8_lossy(header.value.unwrap_or_default());
+            (header.key, value)
+        }));
     }
 
     if tombstone {
@@ -1592,7 +1576,7 @@ fn to_canonical_with_source_metadata<M: Message>(
     topic_in_id: bool,
 ) -> anyhow::Result<CanonicalMessage> {
     let mut canonical_message = to_canonical_with_topic_id(message, topic_in_id)?;
-    canonical_message.set_metadata("mqb.src.kafka_topic", message.topic().to_string());
+    canonical_message.set_metadata("mqb.src.kafka_topic", message.topic());
     canonical_message.set_metadata("mqb.src.kafka_partition", message.partition().to_string());
     canonical_message.set_metadata("mqb.src.kafka_offset", message.offset().to_string());
     Ok(canonical_message)
@@ -2103,12 +2087,7 @@ fn assemble_batch(
     while let Some(item) = next.take() {
         match item {
             Ok(item) => {
-                parts.reply_infos.push((
-                    item.message.get_metadata("reply_to").map(str::to_owned),
-                    item.message
-                        .get_metadata("correlation_id")
-                        .map(str::to_owned),
-                ));
+                parts.reply_infos.push(item.message.reply_address());
                 parts.messages.push(item.message);
                 let slot =
                     record_offset(&mut parts.offsets, &item.topic, item.partition, item.offset);

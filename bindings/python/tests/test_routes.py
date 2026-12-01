@@ -172,9 +172,8 @@ def test_consumer_poll_batch_timeout_returns_none_token() -> None:
 
 def test_consumer_nack_token_redelivers_batch() -> None:
     topic = _unique("pytest.consumer.nack")
-    # enable_nack makes the in-memory endpoint requeue nacked messages (brokers
-    # redeliver natively); without it nack is a no-op on memory.
-    endpoint = {"memory": {"topic": topic, "capacity": 4096, "enable_nack": True}}
+    # Since 2.0, the in-memory endpoint redelivers nacked messages by default.
+    endpoint = {"memory": {"topic": topic, "capacity": 4096}}
 
     publisher = Publisher.from_config(endpoint)
     consumer = Consumer.from_config(endpoint)
@@ -192,7 +191,7 @@ def test_consumer_nack_token_redelivers_batch() -> None:
 
 def test_consumer_nack_all_redelivers() -> None:
     topic = _unique("pytest.consumer.nackall")
-    endpoint = {"memory": {"topic": topic, "capacity": 4096, "enable_nack": True}}
+    endpoint = {"memory": {"topic": topic, "capacity": 4096}}
 
     publisher = Publisher.from_config(endpoint)
     consumer = Consumer.from_config(endpoint)

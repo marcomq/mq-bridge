@@ -238,7 +238,8 @@ mod tests {
             )
         });
 
-        consumer.receive().await.unwrap();
+        // Kept, because dropping it without a commit would redeliver it.
+        let _first = consumer.receive().await.unwrap();
         let batch = consumer.receive_batch(10).await.unwrap();
 
         assert_eq!(batch.messages.len(), 2);

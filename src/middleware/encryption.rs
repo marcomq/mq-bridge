@@ -39,7 +39,7 @@ impl EncryptionPublisher {
     }
 
     fn seal_message(&self, message: &mut CanonicalMessage) -> Result<(), PublisherError> {
-        let aad = self.crypto.metadata_aad(message.metadata_map());
+        let aad = self.crypto.message_aad(message);
         let sealed = self
             .crypto
             .seal(&message.payload, &aad)
@@ -112,7 +112,7 @@ impl EncryptionConsumer {
         // A decrypt/authentication failure is permanent: the ciphertext will never
         // open, so it must be surfaced as non-retryable rather than triggering an
         // endless reconnect-and-re-read of the same poison message.
-        let aad = self.crypto.metadata_aad(message.metadata_map());
+        let aad = self.crypto.message_aad(message);
         let opened = self
             .crypto
             .open(&message.payload, &aad)

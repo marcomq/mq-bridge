@@ -188,6 +188,21 @@ impl Default for TransformMiddleware {
     }
 }
 
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            topic: String::new(),
+            url: None,
+            capacity: None,
+            request_reply: false,
+            request_timeout_ms: None,
+            subscribe_mode: false,
+            enable_nack: default_true(),
+            enable_nack_overridden: false,
+        }
+    }
+}
+
 pub(crate) fn default_true() -> bool {
     true
 }

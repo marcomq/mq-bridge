@@ -2390,7 +2390,7 @@ fn check_publisher_recursive(
                 "publisher",
                 &[
                     ("subscribe_mode", cfg.subscribe_mode),
-                    ("enable_nack", cfg.enable_nack),
+                    ("enable_nack", cfg.enable_nack_overridden),
                 ],
             );
             Ok(warnings)

@@ -928,12 +928,11 @@ async fn handle_direct_connection(
         let handled = match handler.handle(message).await {
             Ok(Handled::Publish(mut response_msg)) => {
                 response_msg.message_id = original_id;
-                if !response_msg.has_metadata("correlation_id") {
-                    response_msg.set_metadata(
-                        "correlation_id",
-                        inbound_correlation_id.unwrap_or_else(|| format!("{:032x}", original_id)),
-                    );
-                }
+                crate::command_handler::set_correlation_id(
+                    &mut response_msg,
+                    || inbound_correlation_id.as_deref(),
+                    original_id,
+                );
                 Handled::Publish(response_msg)
             }
             Ok(Handled::Ack) => Handled::Ack,
@@ -1090,10 +1089,10 @@ fn canonical_from_websocket_frame(
     };
 
     let mut message = CanonicalMessage::new(payload, metadata.message_id);
-    message.set_metadata("ws_message_type", message_type.to_string());
-    message.set_metadata("ws_path", metadata.path.clone());
+    message.set_metadata("ws_message_type", message_type);
+    message.set_metadata("ws_path", &metadata.path);
     message.set_metadata("ws_peer_addr", peer_addr.to_string());
-    message.extend_metadata(metadata.headers.clone());
+    message.metadata.extend(&metadata.headers);
     Some(message)
 }
 

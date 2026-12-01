@@ -34,9 +34,9 @@ fn tag_dlq_failure(message: &mut CanonicalMessage, error: &str, route_name: &str
 /// One batch is one dead-lettering event, so every message in it must carry the same
 /// timestamp — taking `now()` per message would spread them across the loop.
 fn tag_dlq_failure_at(message: &mut CanonicalMessage, error: &str, route_name: &str, now_ms: &str) {
-    message.set_metadata(DLQ_ERROR_KEY, error.to_string());
-    message.set_metadata(DLQ_ROUTE_KEY, route_name.to_string());
-    message.set_metadata(DLQ_TIMESTAMP_KEY, now_ms.to_string());
+    message.set_metadata(DLQ_ERROR_KEY, error);
+    message.set_metadata(DLQ_ROUTE_KEY, route_name);
+    message.set_metadata(DLQ_TIMESTAMP_KEY, now_ms);
 }
 
 fn now_ms() -> String {
@@ -636,16 +636,13 @@ mod tests {
         assert_eq!(dlq_msgs[0].payload, msg_payload.as_slice());
 
         // A dead-lettered record must say why it was dead-lettered.
-        let meta = dlq_msgs[0].metadata_map();
+        let meta = &dlq_msgs[0].metadata;
         assert!(
             meta.get(DLQ_ERROR_KEY)
                 .is_some_and(|e| e.contains("Always fails")),
             "DLQ record must carry the failure reason, got {meta:?}"
         );
-        assert_eq!(
-            meta.get(DLQ_ROUTE_KEY).map(String::as_str),
-            Some("test-route")
-        );
+        assert_eq!(meta.get(DLQ_ROUTE_KEY), Some("test-route"));
         assert!(
             meta.get(DLQ_TIMESTAMP_KEY)
                 .is_some_and(|t| t.parse::<u64>().is_ok_and(|ms| ms > 0)),

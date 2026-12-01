@@ -389,8 +389,7 @@ impl MongoDbConsumer {
 
                 let msg = parse_mongodb_document(doc)?;
 
-                let reply_collection_name = msg.get_metadata("reply_to").map(str::to_owned);
-                let correlation_id = msg.get_metadata("correlation_id").map(str::to_owned);
+                let (reply_collection_name, correlation_id) = msg.reply_address();
                 let db = self.db.clone();
                 let collection_clone = self.collection.clone();
 
@@ -506,10 +505,7 @@ impl MongoDbConsumer {
                 .ok_or_else(|| anyhow!("Document missing _id"))?;
 
             let msg = parse_mongodb_document(doc)?;
-            reply_infos.push((
-                msg.get_metadata("reply_to").map(str::to_owned),
-                msg.get_metadata("correlation_id").map(str::to_owned),
-            ));
+            reply_infos.push(msg.reply_address());
             messages.push(msg);
 
             ids.push(id_val);

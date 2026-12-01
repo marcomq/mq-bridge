@@ -96,6 +96,14 @@ pub(super) struct CompiledRule {
     pub(super) required: bool,
 }
 
+impl CompiledRule {
+    pub(super) fn missing_source(&self) -> TransformError {
+        let out = self.out.join(".");
+        let detail = format!("required source field is missing (mapped to '{out}')");
+        TransformError::new(self.from.spec.clone(), ErrorKind::MissingRequired, detail)
+    }
+}
+
 /// True when no rule's source path is a prefix of — or equal to — another's. That is what
 /// lets the mapping stage move picked values out of the input instead of deep-cloning
 /// them: taking one value cannot then empty out what another rule still has to read.

@@ -1980,7 +1980,7 @@ pub enum NatsDeliverPolicy {
     LastPerSubject,
 }
 
-#[derive(Debug, Serialize, Clone, Default)]
+#[derive(Debug, Serialize, Clone)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "schema", schemars(transform = memory_config_schema_transform))]
 #[serde(deny_unknown_fields)]
@@ -2008,10 +2008,10 @@ pub struct MemoryConfig {
     /// (Consumer only) If true, act as a **Subscriber** (fan-out). Defaults to false (queue).
     #[serde(default)]
     pub subscribe_mode: bool,
-    /// (Consumer only) If true, enables NACK support (re-queuing), which requires cloning messages.
-    /// Defaults to false for memory:// transports, automatically true for IPC transports (ipc://, unix://, pipe://).
-    #[serde(default)]
+    /// (Consumer only) Redelivers a nacked message unless a requester waits for its answer. Keeps a copy of each message. Defaults to true.
+    #[serde(default = "default_true")]
     pub enable_nack: bool,
+    /// Whether the config sets `enable_nack`.
     #[serde(skip)]
     pub enable_nack_overridden: bool,
 }

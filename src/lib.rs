@@ -220,7 +220,7 @@ pub mod type_handler;
 pub use anyhow;
 pub use bridge::Bridge;
 pub use caller::{CallFields, Caller, CallerBuilder};
-pub use canonical_message::{CanonicalMessage, MessageContext};
+pub use canonical_message::{CanonicalMessage, MessageContext, Metadata};
 pub use config_file::deploy_file;
 pub use errors::HandlerError;
 pub use models::Route;

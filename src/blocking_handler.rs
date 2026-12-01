@@ -47,7 +47,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use tokio::sync::oneshot;
 
-const CORRELATION_ID_KEY: &str = "correlation_id";
 /// How many cancelled correlation ids are remembered; older ones are forgotten.
 const CANCEL_MEMORY: usize = 1024;
 
@@ -175,8 +174,8 @@ impl HandlerContext {
             )));
         };
         if let Some(id) = &self.correlation_id {
-            if !msg.has_metadata(CORRELATION_ID_KEY) {
-                msg.set_metadata(CORRELATION_ID_KEY, id.clone());
+            if msg.get_correlation_id().is_none() {
+                msg.set_correlation_id(id);
             }
         }
         self.runtime.block_on(emitter.send(msg)).map(|_| ())
@@ -279,8 +278,7 @@ impl ThreadedHandler {
                     }
                     // Read before the check, so a cancel racing with it bumps the generation.
                     let generation = state.generation.load(Ordering::Acquire);
-                    let correlation_id =
-                        job.msg.get_metadata(CORRELATION_ID_KEY).map(str::to_owned);
+                    let correlation_id = job.msg.get_correlation_id().map(str::to_owned);
                     if correlation_id
                         .as_deref()
                         .is_some_and(|id| state.contains(id))
@@ -350,7 +348,7 @@ mod tests {
 
     fn with_id(payload: &str, id: &str) -> CanonicalMessage {
         let mut msg = CanonicalMessage::from(payload);
-        msg.set_metadata(CORRELATION_ID_KEY, id);
+        msg.set_correlation_id(id);
         msg
     }
 
@@ -379,8 +377,8 @@ mod tests {
         let emitted = channel.drain_messages();
         let payloads: Vec<_> = emitted.iter().map(|m| m.get_payload_str()).collect();
         assert_eq!(payloads, ["1a", "1b", "2a", "2b"]);
-        assert_eq!(emitted[0].get_metadata(CORRELATION_ID_KEY).unwrap(), "t1");
-        assert!(!emitted[2].has_metadata(CORRELATION_ID_KEY));
+        assert_eq!(emitted[0].get_correlation_id().unwrap(), "t1");
+        assert!(emitted[2].get_correlation_id().is_none());
     }
 
     #[tokio::test]
@@ -465,10 +463,10 @@ mod tests {
         handler.handle(with_id("x", "t1")).await.unwrap();
 
         let emitted = token_channel.drain_messages();
-        assert_eq!(emitted[0].get_metadata(CORRELATION_ID_KEY).unwrap(), "t1");
+        assert_eq!(emitted[0].get_correlation_id().unwrap(), "t1");
         let reported = report_channel.drain_messages();
         assert_eq!(reported[0].get_payload_str(), "report");
-        assert!(!reported[0].has_metadata(CORRELATION_ID_KEY));
+        assert!(reported[0].get_correlation_id().is_none());
     }
 
     #[tokio::test(flavor = "multi_thread")]

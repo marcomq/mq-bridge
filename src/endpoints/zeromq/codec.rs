@@ -22,7 +22,7 @@ pub(crate) fn encode_frames(
     if matches!(format, ZeroMqFormat::RawFramed) {
         // Source/provenance keys are per-hop context and must not be forwarded.
         message.strip_source_metadata();
-        let meta = serde_json::to_vec(message.metadata_map())
+        let meta = serde_json::to_vec(&message.metadata)
             .map_err(|e| PublisherError::NonRetryable(anyhow!(e)))?;
         Ok(vec![Bytes::from(meta), message.payload.clone()])
     } else {
@@ -100,10 +100,8 @@ pub(crate) fn decode_frames(
             let payload = framed.last().cloned().unwrap_or_default();
             let mut msg = CanonicalMessage::new_bytes(payload, None);
             if framed.len() > 1 {
-                match serde_json::from_slice::<std::collections::HashMap<String, String>>(
-                    framed[0].as_ref(),
-                ) {
-                    Ok(meta) => msg = msg.with_metadata(meta),
+                match serde_json::from_slice(framed[0].as_ref()) {
+                    Ok(meta) => msg.metadata = meta,
                     Err(e) => warn!(
                         is_sub,
                         frames = frames.len(),
@@ -140,7 +138,7 @@ pub(crate) fn decode_frames(
     if crate::canonical_message::source_metadata_enabled() {
         if let Some(topic) = topic {
             for message in &mut messages {
-                message.set_metadata("mqb.src.zeromq_topic", topic.clone());
+                message.set_metadata("mqb.src.zeromq_topic", &topic);
             }
         }
     }
@@ -174,7 +172,7 @@ mod proptests {
             let decoded = decode_frames(frames, false, &ZeroMqFormat::RawFramed).unwrap();
             prop_assert_eq!(decoded.len(), 1);
             prop_assert_eq!(decoded[0].payload.as_ref(), payload.as_slice());
-            prop_assert_eq!(decoded[0].metadata_map(), &meta);
+            prop_assert_eq!(&decoded[0].metadata, &meta.into());
         }
 
         /// `raw` carries bytes only; headers are dropped by design.

@@ -681,7 +681,7 @@ pub(crate) fn tag_outcome(
     outcome: &str,
 ) -> Sent {
     if report_outcome {
-        message.set_metadata(OUTCOME_KEY, outcome.to_string());
+        message.set_metadata(OUTCOME_KEY, outcome);
         Sent::Response(message)
     } else {
         Sent::Ack
@@ -1271,15 +1271,10 @@ impl MessagePublisher for MongoDbPublisher {
         }
 
         // --- Request-Reply Logic ---
-        let mut correlation_id = if let Some(cid) = message.get_metadata("correlation_id") {
-            cid.to_owned()
-        } else {
-            fast_uuid_v7::gen_id_string()
-        };
+        let mut correlation_id = message.ensure_correlation_id();
         // Convention: reply collection is named <request_collection>_replies
         let reply_collection_name = format!("{}_replies", self.collection_name);
 
-        message.set_metadata("correlation_id", correlation_id.clone());
         message.set_metadata("reply_to", reply_collection_name.clone());
 
         trace!(message_id = %format!("{:032x}", message.message_id), correlation_id = %correlation_id, collection = %self.collection_name, "Publishing request document to MongoDB");

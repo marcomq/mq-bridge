@@ -122,7 +122,7 @@ output: { memory: { topic: nim_drop_out } }
   test "a retryable error redelivers":
     var attempts = 0
     let route = Route.fromStr("""
-input: { memory: { topic: nim_retry_in, enable_nack: true } }
+input: { memory: { topic: nim_retry_in } }
 output: { memory: { topic: nim_retry_out } }
 """).withHandler(proc (m: MessageView): Option[Message] =
       inc attempts

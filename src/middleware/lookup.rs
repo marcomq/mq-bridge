@@ -112,7 +112,7 @@ impl Entry {
         };
         for (key, template) in &self.metadata {
             let value = String::from_utf8_lossy(&template.render(Some(msg))).into_owned();
-            request.set_metadata(key.clone(), value);
+            request.set_metadata(key, value);
         }
         request
     }
@@ -423,7 +423,7 @@ impl Lookup {
         let mut values = Vec::with_capacity(results.len());
         for (entry, found) in self.entries.iter().zip(results) {
             all_found &= found.is_some();
-            msg.set_metadata(entry.found_key.clone(), found.is_some().to_string());
+            msg.set_metadata(&entry.found_key, found.is_some().to_string());
             let json = found.map_or_else(|| b"null".to_vec(), |found| found.to_vec());
             values.push((entry.into.as_slice(), json));
         }

@@ -28,7 +28,7 @@ fn canonical_from_sqs(
     attributes: Option<HashMap<String, aws_sdk_sqs::types::MessageAttributeValue>>,
     sqs_message_id: Option<&str>,
 ) -> CanonicalMessage {
-    let mut metadata = HashMap::new();
+    let mut metadata = crate::Metadata::new();
     for (key, value) in attributes.unwrap_or_default() {
         // A sender must not set the reserved `mqb.src.*` keys.
         if crate::canonical_message::is_source_metadata_key(&key) {
@@ -38,9 +38,7 @@ fn canonical_from_sqs(
             metadata.insert(key, text);
         }
     }
-    let encoded = metadata
-        .get(AWS_BINARY_ENCODED_METADATA_KEY)
-        .is_some_and(|flag| flag == "true");
+    let encoded = metadata.get(AWS_BINARY_ENCODED_METADATA_KEY) == Some("true");
     let payload = match encoded.then(|| general_purpose::STANDARD.decode(&body)) {
         Some(Ok(bytes)) => {
             metadata.remove(AWS_BINARY_ENCODED_METADATA_KEY);
@@ -56,7 +54,7 @@ fn canonical_from_sqs(
     let message_id =
         sqs_message_id.and_then(|id| crate::canonical_message::message_id_from_str(id).ok());
     let mut canonical = CanonicalMessage::new(payload, message_id);
-    canonical = canonical.with_metadata(metadata);
+    canonical.metadata = metadata;
     canonical
 }
 
@@ -85,8 +83,8 @@ impl Outgoing {
     /// Metadata the services cannot carry is left out; a message they would refuse is an error.
     fn new(message: &CanonicalMessage, binary: bool, to_sqs: bool) -> anyhow::Result<Self> {
         let mut attributes = HashMap::with_capacity(message.metadata_len());
-        for (key, value) in message.metadata_iter() {
-            if crate::canonical_message::is_source_metadata_key(key) || value.is_empty() {
+        for (key, value) in message.forwarded_metadata() {
+            if value.is_empty() {
                 continue;
             }
             if !valid_attribute_name(key) {
@@ -809,7 +807,7 @@ mod tests {
     fn metadata_sqs_cannot_carry_is_left_out() {
         let mut message = CanonicalMessage::new(b"body".to_vec(), None);
         for (key, value) in [("empty", ""), ("http:header", "x"), ("AWS.reserved", "x")] {
-            message.set_metadata(key.to_string(), value.to_string());
+            message.set_metadata(key, value);
         }
         message.set_metadata("trace.id", "1");
 

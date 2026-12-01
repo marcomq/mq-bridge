@@ -566,7 +566,6 @@ impl MemoryConfig {
     }
 
     /// Check if the transport URL scheme suggests IPC (inter-process communication).
-    /// IPC transports should enable nack by default for reliability.
     pub fn is_ipc_transport(&self) -> bool {
         if let Ok(identifier) = self.get_transport_identifier() {
             identifier.starts_with("ipc://")
@@ -577,12 +576,8 @@ impl MemoryConfig {
         }
     }
 
-    /// Apply smart defaults based on the transport type.
-    /// For IPC transports, enable_nack defaults to true for reliability.
-    pub fn with_smart_defaults(mut self) -> Self {
-        if !self.enable_nack_overridden && self.is_ipc_transport() {
-            self.enable_nack = true;
-        }
+    /// Returns the config unchanged: since 2.0, the defaults are the same for every transport.
+    pub fn with_smart_defaults(self) -> Self {
         self
     }
 }
@@ -1446,26 +1441,28 @@ mod tests {
     }
 
     #[test]
-    fn a_memory_topic_becomes_a_url_and_ipc_schemes_enable_nack() {
+    fn a_memory_topic_becomes_a_url_and_nacks_are_on_for_every_transport() {
         let plain = MemoryConfig::new("orders", Some(4));
         assert_eq!(plain.get_transport_identifier().unwrap(), "memory://orders");
         assert!(!plain.is_ipc_transport());
-        assert!(!plain.with_smart_defaults().enable_nack);
+        assert!(plain.enable_nack);
 
         for url in ["ipc:///tmp/a.sock", "unix:///tmp/a.sock", "pipe://a"] {
             let config = MemoryConfig::new_with_url(url, None);
             assert_eq!(config.get_transport_identifier().unwrap(), url);
             assert!(config.is_ipc_transport(), "{url}");
-            assert!(config.with_smart_defaults().enable_nack, "{url}");
+            assert!(config.enable_nack, "{url}");
+            let off = config.with_enable_nack(false);
+            assert!(!off.with_smart_defaults().enable_nack, "{url}");
         }
+
+        let parse = |json| serde_json::from_value::<MemoryConfig>(json).unwrap();
+        assert!(parse(serde_json::json!({"topic": "a"})).enable_nack);
+        assert!(!parse(serde_json::json!({"topic": "a", "enable_nack": false})).enable_nack);
 
         let mut url_only = MemoryConfig::new_with_url("ipc://b", None);
         url_only.topic.clear();
         assert_eq!(url_only.get_transport_identifier().unwrap(), "ipc://b");
-
-        let mut overridden = MemoryConfig::new_with_url("ipc://c", None);
-        overridden.enable_nack_overridden = true;
-        assert!(!overridden.with_smart_defaults().enable_nack);
 
         let empty = MemoryConfig::new("", None);
         assert!(empty.get_transport_identifier().is_err());

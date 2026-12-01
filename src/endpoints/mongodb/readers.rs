@@ -802,7 +802,7 @@ impl MongoDbChangeStreamReader {
         };
 
         let mut msg = CanonicalMessage::new(payload, None);
-        msg.set_metadata("mongodb.operation", op.to_string());
+        msg.set_metadata("mongodb.operation", op);
         if let Some(id) = event.document_key.as_ref().and_then(|k| k.get("_id")) {
             if let Some(enc) = encode_id(id) {
                 msg.set_metadata("mongodb.document_id", enc);
@@ -999,7 +999,7 @@ fn add_source_metadata(
         );
         return;
     };
-    message.set_metadata("mqb.src.mongodb_namespace", namespace.to_string());
+    message.set_metadata("mqb.src.mongodb_namespace", namespace);
     let packed = (u64::from(ts.time) << 32) | u64::from(ts.increment);
     message.set_metadata("mqb.src.mongodb_cluster_time", packed.to_string());
     // Every change in a transaction shares a cluster time; the ordinal separates them
@@ -1018,7 +1018,7 @@ pub(super) fn add_snapshot_source_metadata(
     id: &Bson,
     index: u64,
 ) {
-    message.set_metadata("mqb.src.mongodb_namespace", namespace.to_string());
+    message.set_metadata("mqb.src.mongodb_namespace", namespace);
     if let Ok(document_id) = serde_json::to_string(id) {
         message.set_metadata("mqb.src.mongodb_document_id", document_id);
     }

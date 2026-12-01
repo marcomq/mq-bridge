@@ -452,7 +452,7 @@ mod tests {
 
     fn sqlx_message(table: &str, cursor: u64) -> CanonicalMessage {
         let mut message = CanonicalMessage::new(b"payload".to_vec(), None);
-        message.set_metadata(SQLX_TABLE_KEY, table.to_string());
+        message.set_metadata(SQLX_TABLE_KEY, table);
         message.set_metadata(SQLX_CURSOR_KEY, cursor.to_string());
         message
     }

@@ -4,7 +4,7 @@
 //  git clone https://github.com/marcomq/mq-bridge
 
 use super::error::{ErrorKind, TransformError};
-use serde_json::Value;
+use serde_json::{Number, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Ty {
@@ -74,23 +74,45 @@ pub(super) fn type_name(v: &Value) -> &'static str {
     }
 }
 
-/// The `number` coercion of already-trimmed text. Integral text becomes an exact
-/// integer, which f64 would round past 2^53; `-0` goes through f64 to keep its sign.
-pub(super) fn parse_number(text: &str) -> Option<serde_json::Number> {
+fn parse_integer(text: &str) -> Option<Number> {
+    let signed = text.parse::<i64>().map(Number::from);
+    signed
+        .or_else(|_| text.parse::<u64>().map(Number::from))
+        .ok()
+}
+
+/// Integral text becomes an exact integer, which f64 would round past 2^53; `-0` goes
+/// through f64 to keep its sign.
+fn parse_number(text: &str) -> Option<Number> {
     let negative_zero = text
         .strip_prefix('-')
         .is_some_and(|digits| digits.bytes().all(|b| b == b'0'));
-    if !negative_zero {
-        if let Ok(value) = text.parse::<i64>() {
-            return Some(value.into());
-        }
-        if let Ok(value) = text.parse::<u64>() {
-            return Some(value.into());
-        }
+    let integer = if negative_zero {
+        None
+    } else {
+        parse_integer(text)
+    };
+    integer.or_else(|| text.parse().ok().and_then(Number::from_f64))
+}
+
+fn parse_boolean(text: &str) -> Option<bool> {
+    match text {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
     }
-    text.parse::<f64>()
-        .ok()
-        .and_then(serde_json::Number::from_f64)
+}
+
+/// `transform`'s only rules for text to integer, number or boolean. Surrounding
+/// whitespace is ignored.
+pub(super) fn parse_text(text: &str, ty: Ty) -> Option<Value> {
+    let text = text.trim();
+    match ty {
+        Ty::Integer => parse_integer(text).map(Value::Number),
+        Ty::Number => parse_number(text).map(Value::Number),
+        Ty::Boolean => parse_boolean(text).map(Value::Bool),
+        _ => None,
+    }
 }
 
 /// Applies the one safe coercion for `ty`, or fails. Never best-effort: a value that
@@ -101,19 +123,7 @@ pub(super) fn coerce(
     crumbs: &[Crumb<'_>],
 ) -> Result<(), TransformError> {
     let coerced = match (ty, &*value) {
-        (Ty::Integer, Value::String(s)) => {
-            let t = s.trim();
-            t.parse::<i64>()
-                .ok()
-                .map(Value::from)
-                .or_else(|| t.parse::<u64>().ok().map(Value::from))
-        }
-        (Ty::Number, Value::String(s)) => parse_number(s.trim()).map(Value::Number),
-        (Ty::Boolean, Value::String(s)) => match s.trim() {
-            "true" | "1" => Some(Value::Bool(true)),
-            "false" | "0" => Some(Value::Bool(false)),
-            _ => None,
-        },
+        (_, Value::String(s)) => parse_text(s, ty),
         (Ty::String, Value::Number(n)) => Some(Value::String(n.to_string())),
         _ => None,
     };

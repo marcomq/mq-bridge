@@ -9,7 +9,7 @@ fn config(path: &std::path::Path) -> DirSpoolConfig {
 
 fn message(payload: &str, kind: &str) -> CanonicalMessage {
     let mut msg = CanonicalMessage::from_vec(payload.as_bytes().to_vec());
-    msg.set_metadata("kind", kind.to_string());
+    msg.set_metadata("kind", kind);
     msg
 }
 

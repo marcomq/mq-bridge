@@ -11,7 +11,7 @@
 //!
 //! Building that `Value` is the dominant cost — a seven-field object costs about fifteen
 //! allocations, most of them for fields the schema leaves exactly as they were. So when
-//! the configuration allows it (`fast_eligible`), `transform_fast` walks the payload's
+//! the configuration allows it (`Strategy::Walk`), `transform_fast` walks the payload's
 //! top-level fields as borrowed spans and copies the untouched ones straight to the
 //! output, parsing only the fields that actually need work and handing those to the very
 //! same `apply`. It decides *whether* a field is worth parsing, never *how* it is

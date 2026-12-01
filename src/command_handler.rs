@@ -14,23 +14,21 @@ use std::sync::Arc;
 
 use crate::traits::{PublisherError, Sent, SentBatch};
 
-const CORRELATION_ID_KEY: &str = "correlation_id";
-
 /// Keeps a correlation_id the response already has, else takes the inbound one, else
 /// the original message id as 32 lowercase hex digits.
-fn set_correlation_id<'a>(
+pub(crate) fn set_correlation_id<'a>(
     response: &mut CanonicalMessage,
     inbound: impl FnOnce() -> Option<&'a str>,
     original_id: u128,
 ) {
-    if !response.has_metadata(CORRELATION_ID_KEY) {
+    if response.get_correlation_id().is_none() {
         let id = match inbound() {
             Some(id) => id.to_owned(),
             None => fast_uuid_v7::format_uuid_hex(original_id)
                 .as_str()
                 .to_owned(),
         };
-        response.set_metadata(CORRELATION_ID_KEY, id);
+        response.set_correlation_id(id);
     }
 }
 
@@ -49,7 +47,7 @@ fn keep_source_metadata(response: &mut CanonicalMessage, source: Vec<(String, St
         .metadata_iter()
         .any(|(key, _)| is_source_metadata_key(key))
     {
-        response.extend_metadata(source);
+        response.metadata.extend(source);
     }
 }
 
@@ -88,7 +86,7 @@ impl MessagePublisher for CommandPublisher {
             Some(Passthrough::Ack) => return Ok(Sent::Ack),
             None => {}
         }
-        let inbound_correlation_id = message.get_metadata(CORRELATION_ID_KEY).map(str::to_owned);
+        let inbound_correlation_id = message.get_correlation_id().map(str::to_owned);
         let original_id = message.message_id;
         let source = source_metadata(&message);
         match self.handler.handle(message).await {
@@ -144,7 +142,7 @@ impl MessagePublisher for CommandPublisher {
                     keep_source_metadata(&mut response_msg, source_metadata(&message));
                     set_correlation_id(
                         &mut response_msg,
-                        || message.get_metadata(CORRELATION_ID_KEY),
+                        || message.get_correlation_id(),
                         original_id,
                     );
                     to_publish.push(response_msg);
@@ -209,16 +207,13 @@ mod tests {
         ] {
             let mut msg = CanonicalMessage::new(Vec::new(), None);
             set_correlation_id(&mut msg, || None, id);
-            assert_eq!(
-                msg.get_metadata(CORRELATION_ID_KEY).unwrap(),
-                format!("{id:032x}")
-            );
+            assert_eq!(msg.get_correlation_id().unwrap(), format!("{id:032x}"));
         }
         let mut msg = CanonicalMessage::new(Vec::new(), None);
         set_correlation_id(&mut msg, || Some("inbound"), 7);
-        assert_eq!(msg.get_metadata(CORRELATION_ID_KEY).unwrap(), "inbound");
+        assert_eq!(msg.get_correlation_id().unwrap(), "inbound");
         set_correlation_id(&mut msg, || None, 8);
-        assert_eq!(msg.get_metadata(CORRELATION_ID_KEY).unwrap(), "inbound");
+        assert_eq!(msg.get_correlation_id().unwrap(), "inbound");
     }
 
     #[tokio::test]
@@ -265,7 +260,7 @@ mod tests {
         forward.send("c".into()).await.unwrap();
         let received = forward_channel.drain_messages();
         assert_eq!(received.len(), 3);
-        assert!(received.iter().all(|m| !m.has_metadata(CORRELATION_ID_KEY)));
+        assert!(received.iter().all(|m| m.get_correlation_id().is_none()));
 
         let ack_out = MemoryPublisher::new_local("test_command_observe_ack", 10);
         let ack_channel = ack_out.channel();

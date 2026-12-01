@@ -3,7 +3,7 @@
 //  Licensed under MIT OR Apache-2.0, see LICENSE file for more details
 //  git clone https://github.com/marcomq/mq-bridge
 
-use super::coerce::{Crumb, Ty, coerce, parse_number, render_path, type_name};
+use super::coerce::{Crumb, Ty, coerce, parse_text, render_path, type_name};
 use super::compiled::Opts;
 use super::error::{ErrorKind, TransformError};
 use serde_json::Value;
@@ -217,13 +217,8 @@ impl CompiledSchema {
         // carried it, is what `contentSchema` describes.
         if let Some(content_schema) = &self.content {
             if let Value::String(raw) = value {
-                *value = serde_json::from_str(raw).map_err(|e| {
-                    TransformError::new(
-                        render_path(crumbs),
-                        ErrorKind::Content,
-                        format!("contentMediaType is JSON but the string does not parse: {e}"),
-                    )
-                })?;
+                *value = serde_json::from_str(raw)
+                    .map_err(|e| TransformError::invalid_content(render_path(crumbs), e))?;
                 if let Some(schema) = content_schema {
                     // Same crumbs, so a failure inside reads as `$.payload.qty`.
                     schema.apply(value, crumbs, opts)?;
@@ -250,11 +245,7 @@ impl CompiledSchema {
                         crumbs.push(Crumb::Key(name));
                         let path = render_path(crumbs);
                         crumbs.pop();
-                        return Err(TransformError::new(
-                            path,
-                            ErrorKind::MissingRequired,
-                            "required field is missing and no default is defined",
-                        ));
+                        return Err(TransformError::missing_field(path));
                     }
                 }
                 for (name, sub) in &self.properties {
@@ -290,19 +281,22 @@ impl CompiledSchema {
             && self.content.is_none()
     }
 
+    /// True when `apply` has nothing to do beyond `type`, `nullable` and `contentMediaType`.
+    fn is_plain(&self) -> bool {
+        self.enum_values.is_none()
+            && self.default.is_none()
+            && self.items.is_none()
+            && self.properties.is_empty()
+            && self.required.is_empty()
+    }
+
     /// True when `apply` would leave `raw` — one field's verbatim JSON span — byte for
     /// byte as it is, so the field can be copied straight to the output and never has to
     /// become a `Value`. Deliberately conservative: anything with an obligation attached
     /// (`enum`, `contentMediaType`, sub-schemas, a default that a null could pull in)
     /// answers `false` and takes the normal path.
     pub(super) fn is_passthrough(&self, raw: &str) -> bool {
-        if self.enum_values.is_some()
-            || self.content.is_some()
-            || self.default.is_some()
-            || self.items.is_some()
-            || !self.properties.is_empty()
-            || !self.required.is_empty()
-        {
+        if !self.is_plain() || self.content.is_some() {
             return false;
         }
         // Nothing declared: `apply` would only recurse, and there is nothing to recurse
@@ -345,14 +339,7 @@ impl CompiledSchema {
         // Without `coerce` a mistyped field is an error, which only `apply` can phrase.
         // The rest mirrors `is_passthrough`: anything else declared means `apply` has
         // more to do than change this value's type.
-        if !opts.coerce
-            || self.enum_values.is_some()
-            || self.content.is_some()
-            || self.default.is_some()
-            || self.items.is_some()
-            || !self.properties.is_empty()
-            || !self.required.is_empty()
-        {
+        if !opts.coerce || !self.is_plain() || self.content.is_some() {
             return false;
         }
 
@@ -365,36 +352,13 @@ impl CompiledSchema {
         else {
             return false;
         };
-        let text = text.trim();
 
-        // Each arm reproduces the matching rule in `coerce`, and writes through
-        // `serde_json` so the token is formatted exactly as the general path formats it.
+        // Written through `serde_json`, so the token looks exactly as on the general path.
         let start = out.len();
-        let written = match self.ty {
-            Some(Ty::Integer) => {
-                if let Ok(value) = text.parse::<i64>() {
-                    serde_json::to_writer(&mut *out, &value).is_ok()
-                } else if let Ok(value) = text.parse::<u64>() {
-                    serde_json::to_writer(&mut *out, &value).is_ok()
-                } else {
-                    false
-                }
-            }
-            Some(Ty::Number) => parse_number(text)
-                .is_some_and(|number| serde_json::to_writer(&mut *out, &number).is_ok()),
-            Some(Ty::Boolean) => match text {
-                "true" | "1" => {
-                    out.extend_from_slice(b"true");
-                    true
-                }
-                "false" | "0" => {
-                    out.extend_from_slice(b"false");
-                    true
-                }
-                _ => false,
-            },
-            _ => false,
-        };
+        let written = self
+            .ty
+            .and_then(|ty| parse_text(text, ty))
+            .is_some_and(|value| serde_json::to_writer(&mut *out, &value).is_ok());
         if !written {
             out.truncate(start);
         }
@@ -410,11 +374,7 @@ impl CompiledSchema {
     pub(super) fn is_plain_content_decode(&self, raw: &str) -> bool {
         matches!(self.content, Some(None))
             && matches!(self.ty, None | Some(Ty::String))
-            && self.enum_values.is_none()
-            && self.default.is_none()
-            && self.items.is_none()
-            && self.properties.is_empty()
-            && self.required.is_empty()
+            && self.is_plain()
             && raw.as_bytes().first() == Some(&b'"')
     }
 }

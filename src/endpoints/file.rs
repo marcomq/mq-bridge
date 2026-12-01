@@ -2659,7 +2659,7 @@ impl MessageConsumer for FileConsumer {
         let mut batch = self.receive_batch_inner(max_messages).await?;
         if self.source_metadata {
             for message in &mut batch.messages {
-                message.set_metadata("mqb.src.file_path", self.path.clone());
+                message.set_metadata("mqb.src.file_path", &self.path);
                 message.set_metadata("mqb.src.file_record", self.next_record.to_string());
                 if let Some(epoch) = self.run_epoch {
                     message.set_metadata("mqb.src.file_epoch", epoch.to_string());

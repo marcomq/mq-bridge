@@ -324,16 +324,16 @@ pub struct ConfigRecoveryResetResponse {
 }
 
 trait CanonicalMessageExt {
-    fn with_content_type(self, content_type: impl Into<String>) -> Self;
-    fn with_status_code(self, status_code: impl Into<String>) -> Self;
+    fn with_content_type(self, content_type: impl AsRef<str>) -> Self;
+    fn with_status_code(self, status_code: impl AsRef<str>) -> Self;
 }
 
 impl CanonicalMessageExt for CanonicalMessage {
-    fn with_content_type(self, content_type: impl Into<String>) -> Self {
+    fn with_content_type(self, content_type: impl AsRef<str>) -> Self {
         self.with_metadata_kv("Content-Type", content_type)
     }
 
-    fn with_status_code(self, status_code: impl Into<String>) -> Self {
+    fn with_status_code(self, status_code: impl AsRef<str>) -> Self {
         self.with_metadata_kv("http_status_code", status_code)
     }
 }

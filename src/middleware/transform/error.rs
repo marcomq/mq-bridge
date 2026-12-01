@@ -49,6 +49,22 @@ impl TransformError {
             detail: detail.into(),
         }
     }
+
+    /// `what` is `payload` or `field`.
+    pub(super) fn invalid_json(path: String, what: &str, error: serde_json::Error) -> Self {
+        let detail = format!("{what} is not valid JSON: {error}");
+        Self::new(path, ErrorKind::Parse, detail)
+    }
+
+    pub(super) fn invalid_content(path: String, error: serde_json::Error) -> Self {
+        let detail = format!("contentMediaType is JSON but the string does not parse: {error}");
+        Self::new(path, ErrorKind::Content, detail)
+    }
+
+    pub(super) fn missing_field(path: String) -> Self {
+        let detail = "required field is missing and no default is defined";
+        Self::new(path, ErrorKind::MissingRequired, detail)
+    }
 }
 
 impl std::fmt::Display for TransformError {

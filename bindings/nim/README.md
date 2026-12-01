@@ -93,7 +93,7 @@ route.run()               # start, then wait until it stops
 `withBatchHandler` gets a whole batch and returns one result per message;
 `addHandler(kind, handler)` handles only messages whose `kind` metadata matches. A
 handler that raises `RetryableError` has the message redelivered (on a memory input
-only with `enable_nack: true`); any other exception drops it as failed.
+unless `enable_nack: false` is set); any other exception drops it as failed.
 
 Errors raise `MqbError` or a subtype (`RetryableError`, `ConnectionError`,
 `ConfigError`, `EndOfStreamError`, `UnsupportedError`) carrying the library's text.

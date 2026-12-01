@@ -3049,9 +3049,9 @@
           "default": false
         },
         "enable_nack": {
-          "description": "(Consumer only) If true, enables NACK support (re-queuing), which requires cloning messages.\nDefaults to false for memory:// transports, automatically true for IPC transports (ipc://, unix://, pipe://).",
+          "description": "(Consumer only) Redelivers a nacked message unless a requester waits for its answer. Keeps a copy of each message. Defaults to true.",
           "type": "boolean",
-          "default": false
+          "default": true
         },
         "url": {
           "description": "Alias for `topic`. Use either `topic` or `url`.",

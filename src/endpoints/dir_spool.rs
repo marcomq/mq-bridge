@@ -38,12 +38,12 @@
 //! `drain_on_read: false` reader, and `PRINTCOMPLETE` the ack that deletes a chunk. See
 //! `docs/CONFIGURATION.md` (Directory spool → Further reading) for the sources.
 
-use crate::CanonicalMessage;
 use crate::models::{DirSpoolConfig, SpoolFsync};
 use crate::traits::{
     BoxFuture, ConsumerError, DisconnectOutcome, MessageConsumer, MessageDisposition,
     MessagePublisher, PublisherError, ReceivedBatch, SentBatch,
 };
+use crate::{CanonicalMessage, Metadata};
 use anyhow::Context;
 use async_trait::async_trait;
 use std::any::Any;
@@ -817,7 +817,7 @@ impl DirSpoolPublisher {
                 suffix.clone(),
                 serde_json::to_vec(&SidecarView {
                     message_id: crate::canonical_message::format_message_id(message.message_id),
-                    metadata: message.metadata_map(),
+                    metadata: &message.metadata,
                 })
                 .context("Failed to encode dir_spool metadata sidecar")?,
             )),
@@ -1012,7 +1012,7 @@ async fn clear_done(dir: &Path, done_file: &str) {
 #[derive(serde::Serialize)]
 struct SidecarView<'a> {
     message_id: String,
-    metadata: &'a HashMap<String, String>,
+    metadata: &'a Metadata,
 }
 
 #[derive(serde::Deserialize)]
@@ -1020,7 +1020,7 @@ struct SidecarOwned {
     #[serde(default)]
     message_id: Option<String>,
     #[serde(default)]
-    metadata: HashMap<String, String>,
+    metadata: Metadata,
 }
 
 /// How many unwritten messages a producer tracks for `emit_done: success`.
@@ -1387,15 +1387,15 @@ impl DirSpoolConsumer {
                 }),
                 metadata,
             ),
-            None => (None, HashMap::new()),
+            None => (None, Metadata::new()),
         };
         let mut message = CanonicalMessage::new(payload, message_id);
-        message = message.with_metadata(metadata);
+        message.metadata = metadata;
         // A sidecar is a file anyone can write; reserved keys come from this consumer only.
         message.strip_source_metadata();
         if self.source_metadata {
-            message.set_metadata(SRC_PATH_KEY, self.path.clone());
-            message.set_metadata(SRC_CHUNK_KEY, base.to_string());
+            message.set_metadata(SRC_PATH_KEY, &self.path);
+            message.set_metadata(SRC_CHUNK_KEY, base);
         }
         Ok(message)
     }

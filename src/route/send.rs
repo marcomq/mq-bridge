@@ -187,10 +187,7 @@ pub(super) fn transient_publish_failure_policy(
 pub(super) fn bad_gateway_reply(message_id: u128) -> MessageDisposition {
     let mut response = crate::CanonicalMessage::new(b"Bad Gateway".to_vec(), Some(message_id));
     response.set_metadata("http_status_code", "502");
-    response.set_metadata(
-        "content-type".to_string(),
-        "text/plain; charset=utf-8".to_string(),
-    );
+    response.set_metadata("content-type", "text/plain; charset=utf-8");
     MessageDisposition::Reply(response)
 }
 

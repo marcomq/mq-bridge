@@ -2,6 +2,31 @@
 
 All notable changes to `mq-bridge`. Newest first.
 
+## 2.0.0 (unreleased)
+
+See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
+
+### Added
+
+- **`CanonicalMessage` has `get_correlation_id`, `set_correlation_id`, `get_original_id` and
+  `set_original_id`.** The original id uses the new metadata key `mq_bridge.original_id`. Setting
+  it doesn't change `message_id`.
+
+### Changed
+
+- **Breaking: `enable_nack` now defaults to `true` for `memory://` too,** as it already did for IPC. A
+  nacked message, or one that was received but never committed, is redelivered instead of dropped.
+  If a requester is still waiting for the answer, it gets the error at once and the message isn't
+  redelivered; this now also applies if `enable_nack: true` is set explicitly. The queue keeps a
+  copy of each message until its batch is committed; `enable_nack: false` turns this off.
+- **Breaking: message metadata has its own type, `Metadata`, instead of `HashMap<String, String>`.**
+  It keeps all entries in one buffer, so a few small entries usually need one allocation instead
+  of two per entry plus one for the map. Common keys such as `correlation_id` and `http_path` are
+  stored as a number.
+- **Breaking: `set_metadata`, `with_metadata_kv`, `with_type_key` and `extend_metadata` take
+  `impl AsRef<str>` instead of `impl Into<String>`,** so borrowed text is no longer copied into a
+  `String` first. Calls with `&str` and `String` keep working; see the migration guide for the rest.
+
 ## 1.7.0
 
 ### Added

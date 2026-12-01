@@ -303,8 +303,8 @@ impl StreamQueryPublisher {
         let value = parsed.unwrap_or(Value::String(text));
         let mut response =
             CanonicalMessage::new(value.to_string().into_bytes(), Some(message.message_id))
-                .with_metadata_kv(CORRELATION_ID, tokens.correlation_id.clone())
-                .with_metadata_kv(STREAM_ATTEMPT, tokens.attempt.clone())
+                .with_metadata_kv(CORRELATION_ID, &tokens.correlation_id)
+                .with_metadata_kv(STREAM_ATTEMPT, &tokens.attempt)
                 .with_metadata_kv(STREAM_STATUS, end.status());
         if let Some(reason) = stop_reason {
             response = response.with_metadata_kv(STREAM_STOP_REASON, reason);
@@ -461,8 +461,8 @@ impl Tokens {
             return;
         }
         let mut message = CanonicalMessage::from_vec(content.as_bytes())
-            .with_metadata_kv(CORRELATION_ID, self.correlation_id.clone())
-            .with_metadata_kv(STREAM_ATTEMPT, self.attempt.clone())
+            .with_metadata_kv(CORRELATION_ID, &self.correlation_id)
+            .with_metadata_kv(STREAM_ATTEMPT, &self.attempt)
             .with_metadata_kv(STREAM_INDEX, self.index.to_string())
             .with_metadata_kv(STREAM_END, end.is_some().to_string());
         if let Some(request) = &self.request {
