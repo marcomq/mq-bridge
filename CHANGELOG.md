@@ -11,9 +11,21 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
 - **`CanonicalMessage` has `get_correlation_id`, `set_correlation_id`, `get_original_id` and
   `set_original_id`.** The original id uses the new metadata key `mq_bridge.original_id`. Setting
   it doesn't change `message_id`.
+- **`buffer` can now be used on `custom` inputs too.** Their consumer has to return `true` from the new
+  `MessageConsumer::receive_is_cancel_safe`. The default is `false`, so nothing changes for
+  existing consumers.
+- **The feature `plugin-host` is `plugin` without `config`,** for a light host: 67 crates instead of 101.
+- **`RouteOptions::run` runs a route without a configuration.** A function creates the consumer and the
+  publisher, and is called again when the route reconnects.
 
 ### Changed
 
+- **Breaking: `default-features = false` now leaves only the core.** Configurations, endpoints and
+  middlewares are behind the new feature `config`, which is on by default. Every endpoint and
+  middleware feature, `plugin`, `yaml`, `schema` and `test-utils` turn it on too, so applications
+  that use `plugin` don't have to change anything. Without `config`, the core has about
+  11,200 lines instead of 38,500 and 65 crates instead of 99, because `url` and four other
+  crates are only needed with `config`. `UriSchema::config_from_uri` needs the feature `url`.
 - **Breaking: `enable_nack` now defaults to `true` for `memory://` too,** as it already did for IPC. A
   nacked message, or one that was received but never committed, is redelivered instead of dropped.
   If a requester is still waiting for the answer, it gets the error at once and the message isn't
@@ -26,6 +38,23 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
 - **Breaking: `set_metadata`, `with_metadata_kv`, `with_type_key` and `extend_metadata` take
   `impl AsRef<str>` instead of `impl Into<String>`,** so borrowed text is no longer copied into a
   `String` first. Calls with `&str` and `String` keep working; see the migration guide for the rest.
+- **The `file` sink copies less.** Each batch goes straight into one buffer, which is written in parts of
+  about 1 MiB. Without CSV, records no longer get a buffer of their own first. The same applies to
+  records in `object_store`.
+
+### Fixed
+
+- **Security: `Bridge` now also covers the `tools` of an `llm_agent`.** Their endpoints skipped the
+  policy (`PolicyHook`), and their topics and `ref` names didn't get the namespace prefix. So a
+  tool could use an endpoint that the policy forbids or that is outside its namespace.
+- **`random_panic` now needs `allow_fault_injection: true` in an `llm_agent` tool, in a `lookup` and in
+  the `stream_response_to` of an `http` endpoint too,** as it does elsewhere.
+- **The check for clashing secret names now also covers the `stream_to`, `cancel_from` and
+  `stream_response_to` endpoints.** If two `switch` cases in one of them shared a name for their
+  secrets (`a-b` and `a_b`), one secret silently replaced the other. Now it's an error, as elsewhere.
+- **A route with `retry` no longer spins when a batch keeps failing and the input redelivers at once,** as
+  `memory` now does by default. If nothing in the batch succeeds, it waits after the nack: 10 ms,
+  doubled each time up to 1 s. Any success resets this.
 
 ## 1.7.0
 

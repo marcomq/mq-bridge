@@ -435,10 +435,12 @@ src/
 ├── lib.rs                 # Main library entry point
 ├── canonical_message.rs   # Unified message format
 ├── traits.rs             # Core traits (MessageConsumer, MessagePublisher, Handler)
-├── models.rs             # Configuration models (Route, Endpoint, Middleware)
+├── models.rs             # (feature `config`) Configuration models (Route, Endpoint, Middleware)
 ├── models/               # models.rs submodules: builders, defaults, secrets, serde support
 ├── config_file.rs        # Loading routes from YAML/JSON files
 ├── route.rs              # Route execution logic (sequential/concurrent)
+├── route/                # run loops, send, commit, hooks, options
+│   └── config/          # What reads a route's configuration (feature `config`): checks, connect, registry
 ├── shutdown.rs           # Graceful shutdown signalling
 ├── endpoints.rs          # Factory functions for creating consumers/publishers
 ├── endpoints/            # Endpoint implementations
@@ -482,7 +484,6 @@ src/
 │   ├── deduplication.rs # Message deduplication
 │   ├── deduplication/   # Dedup stores (sled, memory, SQL, MongoDB)
 │   ├── delay.rs         # Artificial delay
-│   ├── deferred_commit.rs # Hold commits for batches a middleware emptied
 │   ├── dlq.rs           # Dead-letter queue
 │   ├── encryption.rs    # AEAD payload encryption
 │   ├── filter.rs        # Expression predicate: keep only matching messages
@@ -496,13 +497,16 @@ src/
 │   ├── raw_json.rs      # Shared raw-JSON payload helpers
 │   ├── retry.rs         # Exponential backoff retry
 │   ├── timeout.rs       # Bound each send; fail as retryable
-│   ├── transform/       # Declarative JSON mapping + schema coercion
+│   ├── transform/       # Declarative JSON mapping and the compiled stages
 │   └── weak_join.rs     # Correlation-keyed join
 ├── support/              # Cross-cutting helpers
 │   ├── compression.rs   # gzip / lz4 / zstd
 │   ├── connection_registry.rs # Shared connection reuse
 │   ├── crypto.rs        # AEAD core (used by encryption middleware + at-rest)
+│   ├── deferred_commit.rs # Hold commits for batches a middleware emptied
 │   ├── interpolation.rs # `${namespace:selector}` templating
+│   ├── json_schema/     # JSON Schema subset: checks and type conversion
+│   ├── lookup_answer.rs # How a publisher answers a `lookup`
 │   ├── parquet.rs       # Parquet encode/decode for object_store
 │   ├── source_ranges.rs # Covered-range recovery for replay-safe file/object sinks
 │   ├── pack.rs          # Batch envelope used by pack / unpack

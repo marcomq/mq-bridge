@@ -30,10 +30,12 @@ impl RouteOptions {
             "[route:{name}] required_delivery needs a route with a configuration"
         );
         let (options, route_name) = (self.clone(), Arc::<str>::from(name));
+        let connect = Arc::new(connect);
         let attempt = move |signals| {
-            let (options, name, parts) = (options.clone(), Arc::clone(&route_name), connect());
+            let (options, name) = (options.clone(), Arc::clone(&route_name));
+            let connect = Arc::clone(&connect);
             async move {
-                let (consumer, publisher) = parts.await?;
+                let (consumer, publisher) = connect().await?;
                 let policy = OutputPolicy::default();
                 let parts = RouteParts {
                     publisher,
@@ -123,6 +125,7 @@ impl RouteOptions {
                 });
                 let mut run_task =
                     tokio::spawn(RUN_POSITIONS.scope(Arc::clone(&run_positions), run));
+                let mut connecting = StopConnecting(Some(run_task.abort_handle()));
 
                 // Inner loop: process ready + result events for this connection attempt.
                 loop {
@@ -151,14 +154,15 @@ impl RouteOptions {
                         }
                         // A pass that stays up this long has recovered: clear the flap
                         // state and the stale error. Disabled while healthy, so a route
-                        // that never fails never arms the timer.
-                        _ = tokio::time::sleep(STABLE_RUN), if consecutive_failures > 0 => {
+                        // that never fails never arms the timer. Connecting doesn't count.
+                        _ = tokio::time::sleep(STABLE_RUN), if consecutive_failures > 0 && connecting.0.is_none() => {
                             consecutive_failures = 0;
                             let mut s = recover_write_lock(&status_loop, "route_handle_status");
                             s.healthy = true;
                             s.error = None;
                         }
                         Ok(_) = iter_ready_rx.recv() => {
+                            connecting.0 = None;
                             // The route (re)connected and is ready to process messages.
                             // Connected is not the same as healthy while it is still
                             // failing on every pass: keep the last error visible until the
@@ -365,6 +369,18 @@ impl RouteOptions {
                 }
             ),
         })
+    }
+}
+
+/// Aborts an attempt that is still connecting when its route's task ends, for example after the
+/// startup timeout. Once ready, it stops by itself when its shutdown channel closes.
+struct StopConnecting(Option<tokio::task::AbortHandle>);
+
+impl Drop for StopConnecting {
+    fn drop(&mut self) {
+        if let Some(attempt) = &self.0 {
+            attempt.abort();
+        }
     }
 }
 

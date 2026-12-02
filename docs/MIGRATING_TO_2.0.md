@@ -66,6 +66,29 @@ Things to watch for:
 
 The Python and Node `Message` classes keep exposing metadata as a dict or object.
 
+## `default-features = false` leaves only the core
+
+Configurations, endpoints (including `memory`) and middlewares are now behind the feature
+`config`. It's on by default, and every endpoint and middleware feature, `plugin`, `yaml`, `schema`
+and `test-utils` turn it on too. So an application that uses `plugin` doesn't have to change
+anything. `plugin-sdk` and the TLS features (`rustls-*`) don't turn it on.
+
+**If you use `default-features = false` with none of the features that turn `config` on, and need
+`Route`, `Endpoint`, `Publisher::new`, `Bridge`, `Caller`, `StreamCaller`, `memory` or a
+middleware, add `config`.** This also applies to a plugin crate that only uses `plugin-sdk`.
+
+The new feature `plugin-host` is `plugin` without `config`, for a light host. Like `config`, it
+doesn't exist in 1.x.
+
+Without `config`, these stay available: messages, traits, handlers, `Publisher::from`,
+`CheckpointStore` and `FileCheckpointStore`, the public helpers in `support`, and with `plugin-host`
+or `plugin-sdk` the plugin host (the SDK only with `plugin-sdk`). So a plugin crate that only needs these can keep its
+features. To run a route without a configuration, pass a function that creates a consumer and
+a publisher to `mq_bridge::route::RouteOptions::run`.
+
+`UriSchema::config_from_uri` needs the feature `url`, which `config` turns on. 1.x has this feature
+too, where it does nothing, so a plugin crate can use `features = ["url"]` with both versions.
+
 ## A memory input redelivers nacked messages by default
 
 In 1.x, `enable_nack` was `false` for `memory://` and `true` for IPC (`ipc://`, `unix://` and

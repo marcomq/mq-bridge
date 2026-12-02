@@ -13,6 +13,7 @@ use super::buffer::merge_commits;
 use super::served_by_plugin;
 use crate::CanonicalMessage;
 use crate::errors::InvalidConfig;
+use crate::extensions::get_middleware_factory;
 use crate::models::{Middleware, ParallelMiddleware};
 use crate::route::{PublishTurn, TURN, send_in_turn};
 use crate::support::deferred_commit::{DeferredCommits, run_all, run_all_keeping_nacks};
@@ -62,6 +63,11 @@ fn why_serial(middleware: &Middleware) -> Option<&'static str> {
         | Middleware::Id(_)
         | Middleware::Compression(_)
         | Middleware::Encryption(_) => None,
+        Middleware::Custom { name, config } => {
+            let factory = get_middleware_factory(name);
+            let allowed = factory.is_some_and(|factory| factory.can_run_in_parallel(config));
+            (!allowed).then_some("its factory doesn't allow it (`can_run_in_parallel`)")
+        }
         Middleware::Parallel(_) => Some("an endpoint takes one `parallel` marker"),
         _ => Some("it keeps state across batches"),
     }
@@ -919,6 +925,33 @@ mod tests {
             max_in_flight: Some(4),
         };
         assert!(check_output(&sized, &[], "r").is_err());
+    }
+
+    #[derive(Debug)]
+    struct CustomFactory;
+
+    impl crate::traits::CustomMiddlewareFactory for CustomFactory {
+        fn can_run_in_parallel(&self, config: &serde_json::Value) -> bool {
+            config["stateless"] == true
+        }
+    }
+
+    #[test]
+    fn a_custom_middleware_may_sit_above_the_marker_if_its_factory_allows_it() {
+        let name = "parallel_custom";
+        crate::extensions::register_middleware_factory(name, Arc::new(CustomFactory)).unwrap();
+        let above = |stateless: bool| {
+            let config = serde_json::json!({ "stateless": stateless });
+            let name = name.into();
+            [Middleware::Custom { name, config }]
+        };
+        let config = ParallelMiddleware::default();
+        assert!(lane_count(&config, &above(true), "r").is_ok());
+        assert!(check_output(&config, &above(true), "r").is_ok());
+
+        assert!(lane_count(&config, &above(false), "r").is_err());
+        let err = check_output(&config, &above(false), "r").unwrap_err();
+        assert!(err.to_string().contains("can_run_in_parallel"), "{err}");
     }
 
     #[derive(Default)]

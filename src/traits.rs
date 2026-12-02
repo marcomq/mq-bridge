@@ -888,6 +888,16 @@ pub trait CustomMiddlewareFactory: Send + Sync + std::fmt::Debug {
     fn config_schema(&self) -> Option<serde_json::Value> {
         None
     }
+
+    /// Whether this middleware may sit above a `parallel` marker, where several batches
+    /// pass it at once. Only return `true` if it keeps no state across batches.
+    ///
+    /// On an input, each lane applies its own copy. On an output, all workers share one. Its
+    /// publisher must forward [`MessagePublisher::takes_publish_turn`] and
+    /// [`MessagePublisher::requires_ordered_publish`], or batches don't overlap or lose their order.
+    fn can_run_in_parallel(&self, _config: &serde_json::Value) -> bool {
+        false
+    }
 }
 
 /// Default number of per-message sends kept in flight concurrently by

@@ -180,8 +180,12 @@ def pg_table(shape, rows):
     table = f"source_{shape}_{rows}"
     if psql(f"SELECT to_regclass('{table}') IS NULL") == "t":
         psql(ddl(table, shape, POSTGRES))
-        with open(prefix(f"{shape}.csv", rows)) as f:
-            psql(f"COPY {table} FROM STDIN (FORMAT csv, HEADER)", stdin=f)
+        try:
+            with open(prefix(f"{shape}.csv", rows)) as f:
+                psql(f"COPY {table} FROM STDIN (FORMAT csv, HEADER)", stdin=f)
+        except BaseException:
+            psql(f"DROP TABLE {table}")  # or the next run would use the empty table
+            raise
         psql(f"VACUUM ANALYZE {table}")
     return table
 
@@ -497,6 +501,8 @@ def measure(args):
     hard_limit(args.budget)
     RESULTS.mkdir(parents=True, exist_ok=True)
     bins = dict(b.split("=", 1) for b in args.bin or [DEFAULT_BIN])
+    # The runs use another working directory. A bare name is still looked up in PATH.
+    bins = {label: os.path.abspath(path) if "/" in path else path for label, path in bins.items()}
     chosen = [c for c in cases() if c.part in args.part and re.search(args.only, f"{c.name} b{c.batch}")]
     warmup = args.mode == "time" and not args.no_warmup
     rounds = args.rounds if args.mode == "time" else 1
@@ -519,7 +525,8 @@ def measure(args):
                            concurrency=case.concurrency, rows=rows, round=round_no)
                 try:
                     row |= run_case(case, bins[label], rows, key not in checked, args.timeout)
-                    checked.add(key)
+                    if round_no:  # the warm-up row isn't saved, so its checksum would be lost
+                        checked.add(key)
                 except (RuntimeError, OSError, sqlite3.Error) as error:
                     failed.add(key)
                     row["error"] = str(error)
@@ -549,6 +556,8 @@ def load(mode):
 
 def summary(_args):
     timed, fixed = load("time"), load("fixed")
+    if not timed:
+        print(f"no timed results in {RESULTS} (trial.csv and fixed.csv alone aren't summarised)")
     for part in dict.fromkeys(key[0] for key in timed):
         print(f"\n### {part}\n\n| Case | Batch | Conc. | Build | Rows | Median s (min–max) | SD | Rows/s | CPU s "
               "| 16 rows, ms | Peak RSS MiB | Runs |\n|---|--:|--:|---|--:|---|--:|--:|--:|--:|--:|--:|")

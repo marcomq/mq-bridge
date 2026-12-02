@@ -57,4 +57,4 @@ Routes are defined via YAML files, JSON files, or environment variables (prefix:
 
 ## Dependencies
 
-Dependencies and the feature that gates each optional one are in `Cargo.toml`, with comments explaining the non-obvious choices. The only default features are `file` and `dir-spool`; an endpoint whose feature is off is served by a registered factory of the same name if there is one (see `plugins/full`).
+Dependencies and the feature that gates each optional one are in `Cargo.toml`, with comments explaining the non-obvious choices. The default features are `config` (configurations, endpoints and middlewares; every feature that adds to them turns it on), `file` and `dir-spool`. Without `config`, only the core is left, so no core file may use `models`, `endpoints` or `middleware`. Put such code in a file that is off without `config`, such as `route/config/` or `publisher/config.rs`. `scripts/ci/core-manifest.txt` lists the files and crates of the core, and CI fails if they change: if that's intended, run `scripts/ci/core_manifest.py --update`. An endpoint whose feature is off is served by a registered factory of the same name if there is one (see `plugins/full`).

@@ -56,6 +56,9 @@ fn a_grpc_status_is_an_authentication_failure_only_when_unauthenticated() {
     assert!(is_authentication_failure(&status(
         tonic::Status::unauthenticated("authentication failed")
     )));
+    assert!(is_authentication_failure(
+        &status(tonic::Status::unauthenticated("")).context("send")
+    ));
     assert!(!is_authentication_failure(
         &status(tonic::Status::unavailable("upstream authentication failed")).context("send")
     ));
@@ -157,6 +160,29 @@ fn infers_idempotent_sink_mechanisms() {
         ordinary.inferred_idempotency_mechanism(&ordinary.output),
         None
     );
+
+    let id = fast_uuid_v7::gen_id();
+    let [target, handled, looped] = ["target", "handled", "looped"].map(|n| format!("{n}_{id}"));
+    let by_ref = |name: &str| Endpoint::new(EndpointType::Ref(name.to_string()));
+    let with_handler = Route::new(mongo.input.clone(), by_ref(&target)).with_handler(
+        |_: crate::CanonicalMessage| async { Err(HandlerError::Retryable(anyhow::anyhow!("x"))) },
+    );
+    register_endpoint(&target, mongo.output.clone());
+    register_endpoint(&handled, with_handler.output);
+    register_endpoint(&looped, by_ref(&looped));
+    for (name, expected) in [
+        (target, Some("MongoDB unique _id")),
+        // A handler on a `ref` in the middle counts too.
+        (handled, None),
+        (looped, None),
+    ] {
+        let route = Route::new(mongo.input.clone(), by_ref(&name));
+        assert_eq!(
+            route.inferred_idempotency_mechanism(&route.output),
+            expected,
+            "{name}"
+        );
+    }
 }
 
 /// A key built from source-position metadata only counts when the input stamps that family.
@@ -800,27 +826,31 @@ fn test_random_panic_requires_fault_injection_opt_in() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failing_handler_behind_retry_is_redelivered_with_growing_pauses() {
     for concurrency in [1, 4] {
-        let attempts = Arc::new(AtomicU64::new(0));
-        let counted = Arc::clone(&attempts);
+        let (attempt, mut attempts) = tokio::sync::mpsc::unbounded_channel();
         let name = format!("nack_pause_{concurrency}");
         let output = Endpoint::new_memory(&format!("{name}_out"), 10)
             .add_middleware(Middleware::Retry(Default::default()));
         let route = Route::new(Endpoint::new_memory(&format!("{name}_in"), 10), output)
             .with_concurrency(concurrency)
             .with_handler(move |_: crate::CanonicalMessage| {
-                counted.fetch_add(1, Ordering::SeqCst);
+                let _ = attempt.send(std::time::Instant::now());
                 async { Err(HandlerError::Retryable(anyhow::anyhow!("not yet"))) }
             });
         let input = route.input.channel().unwrap();
         let handle = route.run(&name).await.unwrap();
         input.send_message("x".into()).await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let mut times = Vec::new();
+        for _ in 0..concurrency + 6 {
+            let next = tokio::time::timeout(Duration::from_secs(10), attempts.recv()).await;
+            times.push(next.expect("no further attempt").unwrap());
+        }
         handle.stop().await;
         handle.join().await.unwrap();
-        let attempts = attempts.load(Ordering::SeqCst);
+        // At most `concurrency` pauses overlap, so the one doubled five times is over by now.
+        let elapsed = times[concurrency + 5] - times[0];
         assert!(
-            (2..=20).contains(&attempts),
-            "{attempts} attempts at concurrency {concurrency}"
+            elapsed >= Duration::from_millis(10 << 5),
+            "{elapsed:?} at concurrency {concurrency}"
         );
     }
 }
@@ -839,10 +869,11 @@ async fn options_run_parts_made_in_code_and_connect_again_after_a_failure() {
             .with_reconnect_interval_ms(10);
         let handle = options
             .run("finished_parts", move || {
-                let first = counted.fetch_add(1, Ordering::SeqCst) == 0;
+                let attempt = counted.fetch_add(1, Ordering::SeqCst);
+                assert_ne!(attempt, 1, "a panic before the future exists");
                 let (from, to) = (from.clone(), to.clone());
                 async move {
-                    anyhow::ensure!(!first, "connection refused");
+                    anyhow::ensure!(attempt != 0, "connection refused");
                     let consumer: Box<dyn MessageConsumer> =
                         Box::new(MemoryConsumer::new_local(&from, 10));
                     let publisher: Arc<dyn MessagePublisher> =
@@ -857,12 +888,77 @@ async fn options_run_parts_made_in_code_and_connect_again_after_a_failure() {
             .await
             .unwrap();
         let mut sink = MemoryConsumer::new_local(&output, 10);
-        let received = sink.receive_batch(1).await.unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(5), sink.receive_batch(1));
+        let received = received.await.expect("nothing arrived").unwrap();
         assert_eq!(received.messages[0].get_payload_str(), "x");
-        assert_eq!(connects.load(Ordering::SeqCst), 2);
+        assert_eq!(connects.load(Ordering::SeqCst), 3);
         handle.stop().await;
         handle.join().await.unwrap();
     }
+}
+
+type Parts = (Box<dyn MessageConsumer>, Arc<dyn MessagePublisher>);
+
+#[tokio::test(start_paused = true)]
+async fn a_hanging_connection_ends_with_a_failed_start() {
+    let (running, mut stopped) = tokio::sync::mpsc::channel::<()>(1);
+    let connect = move || {
+        let running = running.clone();
+        async move {
+            let _running = running;
+            std::future::pending::<anyhow::Result<Parts>>().await
+        }
+    };
+    let options = RouteOptions::default();
+    assert!(options.run("hanging_start", connect).await.is_err());
+    let stopped = tokio::time::timeout(Duration::from_secs(1), stopped.recv()).await;
+    assert_eq!(stopped, Ok(None), "the connection is still running");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_route_is_not_healthy_while_its_reconnect_hangs() {
+    struct Broken;
+    #[async_trait::async_trait]
+    impl MessageConsumer for Broken {
+        async fn receive_batch(&mut self, _: usize) -> Result<ReceivedBatch, ConsumerError> {
+            Err(ConsumerError::Connection(anyhow::anyhow!("lost")))
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+    let connects = AtomicUsize::new(0);
+    let connect = move || {
+        let first = connects.fetch_add(1, Ordering::SeqCst) == 0;
+        async move {
+            if !first {
+                std::future::pending::<()>().await;
+            }
+            let publisher = crate::endpoints::memory::MemoryPublisher::new_local("unused", 1);
+            let parts: Parts = (Box::new(Broken), Arc::new(publisher));
+            Ok(parts)
+        }
+    };
+    let handle = (RouteOptions::default()
+        .run("hanging_reconnect", connect)
+        .await)
+        .unwrap();
+    tokio::time::sleep(STABLE_RUN * 2).await;
+    let status = handle.status();
+    assert!(!status.healthy, "{status:?}");
+    assert!(status.error.unwrap().contains("lost"));
+}
+
+#[tokio::test]
+async fn run_until_err_checks_the_options() {
+    let mut route = Route::new(
+        Endpoint::new_memory("unchecked_in", 1),
+        Endpoint::new_memory("unchecked_out", 1),
+    );
+    route.options.concurrency = 0;
+    let error = route.run_until_err("unchecked", None, None).await;
+    let error = error.unwrap_err().to_string();
+    assert!(error.contains("concurrency must be at least 1"), "{error}");
 }
 
 #[tokio::test]
@@ -2936,6 +3032,11 @@ async fn test_display_name_replaces_the_route_key_in_a_start_failure() {
             "short"
         ),
         "[route:short] Route 'short': table orders not found"
+    );
+    // A display name that contains the quoted key isn't changed again.
+    assert_eq!(
+        show_route_name("[route:orders] `orders`".into(), "orders", "Team 'orders'"),
+        "[route:Team 'orders'] `Team 'orders'`"
     );
 }
 

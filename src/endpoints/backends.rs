@@ -206,9 +206,12 @@ pub(crate) fn is_authentication_failure(error: &anyhow::Error) -> bool {
         "needs a replica set",
     ];
     let text = format!("{error:#}").to_ascii_lowercase();
-    // A gRPC status may quote another hop, so generic wording in it doesn't count.
+    // Any other gRPC status may quote another hop, so generic wording in it doesn't count.
     #[cfg(feature = "grpc")]
-    let generic_marker_counts = !super::grpc::quotes_peer_failure(error);
+    let generic_marker_counts = match super::grpc::status_code(error) {
+        Some(tonic::Code::Unauthenticated) => return true,
+        status => status.is_none(),
+    };
     #[cfg(not(feature = "grpc"))]
     let generic_marker_counts = true;
     MARKERS.iter().any(|marker| {

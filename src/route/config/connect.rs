@@ -44,9 +44,8 @@ impl Route {
     /// a timeout occurs.
     /// The name_str parameter is just used for logging and tracing.
     ///
-    /// It returns a `JoinHandle` for the main route task and a `Sender` channel
-    /// that can be used to signal a graceful shutdown. The result is typically converted into a
-    /// [`RouteHandle`] for easier management.
+    /// It returns a [`RouteHandle`]: [`RouteHandle::stop`] signals a graceful shutdown, and
+    /// [`RouteHandle::join`] waits for the route to end.
     ///
     /// # Examples
     ///
@@ -55,8 +54,8 @@ impl Route {
     /// # async fn example() -> anyhow::Result<()> {
     /// let route = Route::new(Endpoint::new_memory("in", 10), Endpoint::new_memory("out", 10));
     ///
-    /// // Start the route (blocks until initialized) and convert to RouteHandle
-    /// let handle: RouteHandle = route.run("my_route").await?.into();
+    /// // Start the route and wait until it's initialized
+    /// let handle: RouteHandle = route.run("my_route").await?;
     ///
     /// // Stop the route later
     /// handle.stop().await;
@@ -134,6 +133,7 @@ impl Route {
         shutdown_rx: Option<async_channel::Receiver<()>>,
         ready_tx: Option<Sender<()>>,
     ) -> anyhow::Result<bool> {
+        self.options.validate()?;
         self.check_load_mode(name, false)?;
         let (_internal_shutdown_tx, internal_shutdown_rx) = bounded(1);
         let signals = RunSignals {

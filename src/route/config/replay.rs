@@ -29,6 +29,11 @@ impl Route {
         if output.handler.is_some() {
             return None;
         }
+        if let EndpointType::Ref(name) = &output.endpoint_type {
+            // Each `ref` can have its own handler, so follow them one by one. Not in a cycle.
+            resolve_endpoint(output, "").ok()?;
+            return self.inferred_idempotency_mechanism(&get_endpoint(name)?);
+        }
         let input = self.resolved_input().map(|input| input.endpoint_type);
         idempotent_write(&output.endpoint_type, input.as_ref())
     }

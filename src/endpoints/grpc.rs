@@ -90,13 +90,10 @@ impl std::fmt::Debug for GrpcStatusError {
 
 impl std::error::Error for GrpcStatusError {}
 
-/// A status other than `Unauthenticated`, whose message may only quote a peer's failure.
-pub(crate) fn quotes_peer_failure(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        cause
-            .downcast_ref::<GrpcStatusError>()
-            .is_some_and(|status| status.code() != tonic::Code::Unauthenticated)
-    })
+/// The code of the gRPC status in `error`, if there is one.
+pub(crate) fn status_code(error: &anyhow::Error) -> Option<tonic::Code> {
+    let mut statuses = error.chain().filter_map(|cause| cause.downcast_ref());
+    statuses.next().map(GrpcStatusError::code)
 }
 
 pub(super) const GRPC_BATCH_POLL_MS: u64 = 15; // Increased for better batching in performance tests, and to reduce "poll timed out" warnings

@@ -157,7 +157,7 @@ impl RouteOptions {
         let in_flight = self.batch_size.saturating_mul(self.concurrency);
         (in_flight > Self::IN_FLIGHT_WARN_THRESHOLD).then(|| {
             format!(
-                "batch_size {} with concurrency {} lets up to {in_flight} messages be in memory \
+                "batch_size {} with concurrency {} lets {in_flight} messages or more be in memory \
                  at once. Lower one of them unless the host has the memory for it.",
                 self.batch_size, self.concurrency
             )
