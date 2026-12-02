@@ -81,7 +81,8 @@ The new feature `plugin-host` is `plugin` without `config`, for a light host. Li
 doesn't exist in 1.x.
 
 Without `config`, these stay available: messages, traits, handlers, `Publisher::from`,
-`CheckpointStore` and `FileCheckpointStore`, the public helpers in `support`, and with `plugin-host`
+`CheckpointStore` and `FileCheckpointStore`, the public helpers in `support` (except
+`support::crypto`, which needs `encryption` and so `config`), and with `plugin-host`
 or `plugin-sdk` the plugin host (the SDK only with `plugin-sdk`). So a plugin crate that only needs these can keep its
 features. To run a route without a configuration, pass a function that creates a consumer and
 a publisher to `mq_bridge::route::RouteOptions::run`.

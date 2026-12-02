@@ -452,6 +452,8 @@ export interface ObjectStoreConfig {
   encryption?: EncryptionConfig | null;
   fsync?: ObjectStoreFsync | null;
   fsync_interval_ms?: number | null;
+  roll_interval_ms?: number | null;
+  roll_bytes?: number | null;
 }
 
 export type DecodeErrorPolicy = "skip" | "fail";

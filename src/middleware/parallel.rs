@@ -27,6 +27,7 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use tokio::task::JoinHandle;
@@ -552,11 +553,27 @@ async fn wait_for_turn() -> Option<PublishTurn> {
     Some(turn)
 }
 
+fn keep_turn(turn: Option<PublishTurn>) {
+    if turn.is_some() {
+        let _ = TURN.try_with(|cell| cell.set(turn));
+    }
+}
+
 #[async_trait]
 impl MessagePublisher for TurnPublisher {
+    /// A wrapper above the marker may split its batch into single sends, so the turn goes
+    /// back after each one and is only released when the outer `send_batch` returns.
     async fn send(&self, message: CanonicalMessage) -> Result<Sent, PublisherError> {
-        let _turn = wait_for_turn().await;
-        self.inner.send(message).await
+        let turn = wait_for_turn().await;
+        let failed = (turn.as_ref()).is_some_and(|turn| turn.ticket.failed.load(Relaxed));
+        let sent = match failed {
+            true => Err(PublisherError::Retryable(anyhow::anyhow!(
+                "An earlier batch failed; this message is not sent, to keep the output in source order"
+            ))),
+            false => self.inner.send(message).await,
+        };
+        keep_turn(turn);
+        sent
     }
 
     async fn send_batch(
@@ -566,9 +583,7 @@ impl MessagePublisher for TurnPublisher {
         let turn = wait_for_turn().await;
         let ticket = turn.as_ref().map(|turn| &turn.ticket);
         let sent = send_in_turn(ticket, self.inner.as_ref(), messages).await;
-        if turn.is_some() {
-            let _ = TURN.try_with(|cell| cell.set(turn));
-        }
+        keep_turn(turn);
         sent
     }
 
@@ -1000,6 +1015,85 @@ mod tests {
         fn as_any(&self) -> &dyn Any {
             self
         }
+    }
+
+    /// Above the marker, sends each message of its batch on its own, slower for early batches.
+    struct Splitter(Box<dyn MessagePublisher>);
+
+    #[async_trait]
+    impl MessagePublisher for Splitter {
+        async fn send_batch(
+            &self,
+            messages: Vec<CanonicalMessage>,
+        ) -> Result<SentBatch, PublisherError> {
+            for message in messages {
+                let n: u64 = message.get_payload_str().parse().unwrap();
+                tokio::time::sleep(Duration::from_millis(12 - n)).await;
+                self.0.send(message).await?;
+            }
+            Ok(SentBatch::Ack)
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    /// An ordered sink that records every message number in arrival order.
+    struct Recorder(Arc<Stats>);
+
+    #[async_trait]
+    impl MessagePublisher for Recorder {
+        async fn send_batch(
+            &self,
+            messages: Vec<CanonicalMessage>,
+        ) -> Result<SentBatch, PublisherError> {
+            let numbers = messages
+                .iter()
+                .map(|m| m.get_payload_str().parse::<u64>().unwrap());
+            self.0.arrived.lock().unwrap().extend(numbers);
+            Ok(SentBatch::Ack)
+        }
+
+        fn requires_ordered_publish(&self) -> bool {
+            true
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    /// The turn must cover the whole outer batch, also when a wrapper splits it into sends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn single_sends_above_the_marker_keep_the_turn_for_the_whole_batch() {
+        let sink = Arc::new(Stats::default());
+        let recorder = Box::new(Recorder(sink.clone()));
+        let chain: Arc<dyn MessagePublisher> =
+            Arc::new(Splitter(Box::new(TurnPublisher::new(recorder))));
+        let mut prev = None;
+        let mut sends = tokio::task::JoinSet::new();
+        for seq in 0..6u64 {
+            let (release, next) = tokio::sync::oneshot::channel();
+            let turn = PublishTurn {
+                ticket: OrderTicket {
+                    prev: prev.replace(next),
+                    _release: release,
+                    failed: Default::default(),
+                },
+                waiting: None,
+                reached: None,
+            };
+            let chain = chain.clone();
+            let batch = [2 * seq, 2 * seq + 1].map(|n| CanonicalMessage::from(n.to_string()));
+            sends.spawn(with_publish_turn(turn, async move {
+                chain.send_batch(batch.to_vec()).await
+            }));
+        }
+        while let Some(sent) = sends.join_next().await {
+            sent.unwrap().0.unwrap();
+        }
+        assert_eq!(*sink.arrived.lock().unwrap(), (0..12).collect::<Vec<_>>());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

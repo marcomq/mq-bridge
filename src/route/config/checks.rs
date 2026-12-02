@@ -136,35 +136,17 @@ pub(super) fn endpoint_tree_full_replay_sink(
     }
 }
 
-/// Whether a sink below the route output, or in a middleware such as `dlq`, sets `load_mode`;
-/// it is only valid as the output itself.
+/// Whether any endpoint inside this one sets `load_mode`; it is only valid as the route output
+/// itself. Nowhere else does a disconnect hook commit the load, so its rows would be lost.
 fn nested_load_mode_sink(endpoint: &Endpoint, visited_refs: &mut HashSet<String>) -> bool {
     let nested = |endpoint: &Endpoint, visited: &mut HashSet<String>| {
         load_mode(endpoint).is_some() || nested_load_mode_sink(endpoint, visited)
     };
-    let in_middleware = (endpoint.middlewares.iter())
-        .flat_map(Middleware::endpoints)
-        .any(|endpoint| nested(endpoint, visited_refs));
-    let streams = crate::endpoints::streaming_endpoints(&endpoint.endpoint_type);
-    if in_middleware
-        || streams
-            .into_iter()
-            .flatten()
-            .any(|e| nested(e, visited_refs))
-    {
-        return true;
+    if let EndpointType::Ref(name) = &endpoint.endpoint_type {
+        return visited_refs.insert(name.clone())
+            && get_endpoint(name).is_some_and(|referenced| nested(&referenced, visited_refs));
     }
-    match &endpoint.endpoint_type {
-        EndpointType::Ref(name) => {
-            visited_refs.insert(name.clone())
-                && get_endpoint(name).is_some_and(|referenced| nested(&referenced, visited_refs))
-        }
-        EndpointType::Http(config) => config
-            .stream_response_to
-            .as_deref()
-            .is_some_and(|e| nested(e, visited_refs)),
-        other => (other.output_legs().into_iter()).any(|e| nested(e, visited_refs)),
-    }
+    (endpoint.nested().into_iter()).any(|e| nested(e, visited_refs))
 }
 
 impl Route {
@@ -181,7 +163,8 @@ impl Route {
         {
             return invalid(format!(
                 "Route '{name}': `load_mode` is only supported on a SQL or MongoDB endpoint that is the route \
-                 output itself, not inside ref, fanout, switch, request or a middleware such as dlq."
+                 output itself, not inside another endpoint (ref, fanout, switch, request, sequence, reader, an \
+                 llm_agent tool) or a middleware such as dlq."
             ));
         }
         if load_mode(&self.input).is_some() {

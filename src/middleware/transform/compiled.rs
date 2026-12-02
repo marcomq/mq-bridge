@@ -128,6 +128,12 @@ fn compile_projection(
         .collect()
 }
 
+thread_local! {
+    /// The layout `walk_members` remembers between root objects, one per thread so that
+    /// parallel lanes and route workers never share it.
+    static LAYOUT: std::cell::Cell<Vec<u32>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
 /// Key lookups over one object's members without allocating for the common narrow case:
 /// sorted members are binary-searched, narrow unsorted ones scanned, wide ones copied sorted.
 enum Keys<'p> {
@@ -469,13 +475,46 @@ impl Compiled {
         if self.sort_keys {
             pairs.sort_by(|a, b| a.0.cmp(b.0));
         }
-        let keys = Keys::new(&pairs, self.sort_keys);
+        let root = crumbs.is_empty();
+        let mut layout = if root { LAYOUT.take() } else { Vec::new() };
+        let result = self.walk_members(schema, &pairs, &mut layout, root, crumbs, out);
+        if root {
+            LAYOUT.set(layout);
+        }
+        result
+    }
+
+    /// `layout` holds the schema index of each member of the previous root object. When this
+    /// one has the same keys in the same order, they are known to be distinct and declared,
+    /// so the duplicate check and the per-key search are skipped. Otherwise it is rebuilt.
+    fn walk_members<'a>(
+        &self,
+        schema: &'a CompiledSchema,
+        pairs: &[(&'a str, &'a RawValue)],
+        layout: &mut Vec<u32>,
+        root: bool,
+        crumbs: &mut Vec<Crumb<'a>>,
+        out: &mut Vec<u8>,
+    ) -> Option<Result<(), TransformError>> {
+        let repeated = root
+            && layout.len() == pairs.len()
+            && pairs.iter().zip(layout.iter()).all(|((key, _), &i)| {
+                schema
+                    .properties
+                    .get(i as usize)
+                    .is_some_and(|(name, _)| name == key)
+            });
+        let all_present = repeated && pairs.len() == schema.properties.len();
+        let keys = (!all_present).then(|| Keys::new(pairs, self.sort_keys));
         // A `Value` parse collapses duplicate keys (last wins) where copying spans would
         // emit both, so those rare objects are parsed instead.
-        if keys.has_duplicates() {
-            return None;
+        if !repeated {
+            layout.clear();
+            if keys.as_ref().is_some_and(Keys::has_duplicates) {
+                return None;
+            }
         }
-        let present = |name: &str| keys.contains(name);
+        let present = |name: &str| keys.as_ref().is_none_or(|keys| keys.contains(name));
 
         let defaults: Vec<(&'a str, &'a CompiledSchema, &'a Value)> = if self.opts.apply_defaults {
             schema
@@ -503,7 +542,7 @@ impl Compiled {
         };
         // Sorted keys interleave the defaults; insertion order appends them, as `Map` does.
         let mut defaults = defaults.into_iter().peekable();
-        for (key, raw) in &pairs {
+        for (position, (key, raw)) in pairs.iter().enumerate() {
             while let Some((name, sub, default)) =
                 defaults.next_if(|(name, _, _)| self.sort_keys && name < key)
             {
@@ -516,12 +555,18 @@ impl Compiled {
             out.push(b'"');
             out.extend_from_slice(key.as_bytes());
             out.extend_from_slice(b"\":");
-            let sub = schema
-                .properties
-                .binary_search_by(|(name, _)| name.as_str().cmp(key))
-                .ok()
-                .map(|idx| &schema.properties[idx].1);
-            match sub {
+            let index = if repeated {
+                Some(layout[position] as usize)
+            } else {
+                let index = (schema.properties)
+                    .binary_search_by(|(name, _)| name.as_str().cmp(key))
+                    .ok();
+                if root {
+                    layout.push(index.map_or(u32::MAX, |index| index as u32));
+                }
+                index
+            };
+            match index.map(|index| &schema.properties[index].1) {
                 Some(sub) => {
                     if let Err(e) = self.rewrite(sub, raw.get(), Crumb::Key(key), crumbs, out) {
                         return Some(Err(e));

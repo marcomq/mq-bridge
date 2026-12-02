@@ -4983,3 +4983,33 @@ async fn test_route_exit_on_empty_file_tail() {
 async fn test_route_exit_on_empty_file_queue() {
     run_file_exit_on_empty(true).await;
 }
+
+/// Only the route output's disconnect hook commits a load, so `load_mode` inside another
+/// endpoint would lose its rows. The route refuses it at start.
+#[test]
+fn load_mode_inside_sequence_reader_or_agent_tool_is_refused() {
+    use serde_json::json;
+    let loading = json!({"sqlx": {"url": "sqlite::memory:", "table": "t", "load_mode": "replace"}});
+    let tool = json!({"name": "save", "description": "d", "schema": {}, "endpoint": loading});
+    let cases = [
+        ("input", json!({"sequence": {"endpoints": [loading]}})),
+        ("output", json!({"reader": loading})),
+        (
+            "output",
+            json!({"llm_agent": {"model": "m", "tools": [tool]}}),
+        ),
+    ];
+    for (side, nested) in cases {
+        let nested: Endpoint = serde_json::from_value(nested).unwrap();
+        let (input, output) = match side {
+            "input" => (nested, Endpoint::new_memory("load_nested_out", 1)),
+            _ => (Endpoint::new_memory("load_nested_in", 1), nested),
+        };
+        let route = Route::new(input, output).with_exit_on_empty(true);
+        let err = route.check_load_mode("nested_sink", false).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("`load_mode` is only supported"),
+            "{err:#}"
+        );
+    }
+}

@@ -119,6 +119,11 @@ impl RowBuffer {
         self.rows == 0
     }
 
+    /// The rows as NDJSON, in bytes.
+    pub(crate) fn byte_len(&self) -> usize {
+        self.ndjson.len()
+    }
+
     /// Encodes the rows into one Parquet body. `compression` picks the column codec.
     pub(crate) fn encode(&self, compression: Compression) -> anyhow::Result<Vec<u8>> {
         if let Some(batch) = self.decode_scalars() {

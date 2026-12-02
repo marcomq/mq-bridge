@@ -1799,6 +1799,12 @@ pub struct ObjectStoreConfig {
     /// (Sink only, local store) How often `fsync: periodic` syncs and publishes staged objects, in milliseconds. Defaults to 1000.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fsync_interval_ms: Option<u64>,
+    /// (Sink only) Collect batches into one object for up to this many milliseconds; commits wait for its upload. Needs `name_by: write_time`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roll_interval_ms: Option<u64>,
+    /// (Sink only) With `roll_interval_ms`, write the object early once it holds this many bytes before compression. Defaults to 64 MiB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roll_bytes: Option<u64>,
 }
 
 /// When the local object-store sink forces a written object to disk.

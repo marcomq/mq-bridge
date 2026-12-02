@@ -17,9 +17,18 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
 - **The feature `plugin-host` is `plugin` without `config`,** for a light host: 67 crates instead of 101.
 - **`RouteOptions::run` runs a route without a configuration.** A function creates the consumer and the
   publisher, and is called again when the route reconnects.
+- **A `custom` middleware can run above the `parallel` marker** if its factory returns `true` from the
+  new `CustomMiddlewareFactory::can_run_in_parallel`. The default is `false`, so existing middlewares
+  are still refused there. Middlewares from plugins can't use it yet.
+- **The `object_store` sink can collect several batches into one object** with `roll_interval_ms`
+  and `roll_bytes` (default 64 MiB). It needs `name_by: write_time`; the source is committed only
+  after the object is written. Off by default.
 
 ### Changed
 
+- **`transform` with a `schema` is faster on objects whose keys repeat the previous one's order**
+  (up to a quarter on 30 columns): it remembers where each key was found. Any order works as long
+  as it repeats; only keys in a new order in every row are about 2 % slower.
 - **Breaking: `default-features = false` now leaves only the core.** Configurations, endpoints and
   middlewares are behind the new feature `config`, which is on by default. Every endpoint and
   middleware feature, `plugin`, `yaml`, `schema` and `test-utils` turn it on too, so applications
@@ -55,6 +64,17 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
 - **A route with `retry` no longer spins when a batch keeps failing and the input redelivers at once,** as
   `memory` now does by default. If nothing in the batch succeeds, it waits after the nack: 10 ms,
   doubled each time up to 1 s. Any success resets this.
+- **A connection that hangs after a startup timeout is now stopped,** and a route whose reconnect hangs
+  isn't reported healthy again in the meantime. If `connect` panics before it returns, the route
+  reconnects instead of ending.
+- **`run_until_err` checks the route options first,** so `concurrency: 0` is an error instead of a panic.
+- **An idempotent sink behind a `ref` keeps `EffectivelyOnce`,** unless a handler sits on a `ref` on the
+  way or the `ref`s form a cycle.
+- **A gRPC `Unauthenticated` status is always an authentication failure,** also with an empty message.
+- **A display name that contains the quoted route key is no longer changed twice.**
+- **`load_mode` inside a `sequence`, a `reader` or an `llm_agent` tool is now refused at start,** as it
+  already was inside `fanout`, `switch`, `request`, `ref` and `dlq`. Only the route output commits a
+  load, so the rows an agent's tool wrote this way were never committed.
 
 ## 1.7.0
 

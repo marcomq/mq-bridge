@@ -2921,6 +2921,24 @@
           ],
           "format": "uint64",
           "minimum": 0
+        },
+        "roll_interval_ms": {
+          "description": "(Sink only) Collect batches into one object for up to this many milliseconds; commits wait for its upload. Needs `name_by: write_time`.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "roll_bytes": {
+          "description": "(Sink only) With `roll_interval_ms`, write the object early once it holds this many bytes before compression. Defaults to 64 MiB.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
         }
       },
       "additionalProperties": false,

@@ -271,6 +271,52 @@ impl ObjectBody {
         }
         self.bytes.is_empty()
     }
+
+    fn byte_len(&self) -> usize {
+        #[cfg(feature = "parquet")]
+        if !self.rows.is_empty() {
+            return self.rows.byte_len();
+        }
+        self.bytes.len()
+    }
+}
+
+/// Default for `roll_bytes`.
+const ROLL_BYTES: u64 = 64 << 20;
+
+/// Rows of several batches collected into one object (`roll_interval_ms`).
+struct Roll {
+    interval: Duration,
+    max_bytes: usize,
+    open: StdMutex<ObjectBody>,
+    /// Held while the open object is taken and written, so a flush waits for an upload in
+    /// flight. `true` once an upload failed: the batches in it were already acked.
+    upload: Mutex<bool>,
+}
+
+fn roll_settings(config: &ObjectStoreConfig, name_by: NameBy) -> anyhow::Result<Option<Roll>> {
+    let invalid =
+        |text: &str| Err(crate::errors::InvalidConfig(anyhow!("object_store {text}")).into());
+    let Some(ms) = config.roll_interval_ms else {
+        return match config.roll_bytes {
+            Some(_) => invalid("'roll_bytes' needs 'roll_interval_ms'"),
+            None => Ok(None),
+        };
+    };
+    if ms == 0 {
+        return invalid("'roll_interval_ms' must be greater than 0");
+    }
+    if name_by == NameBy::SourcePosition {
+        return invalid(
+            "'roll_interval_ms' needs 'name_by: write_time'; objects named by source range hold one batch",
+        );
+    }
+    Ok(Some(Roll {
+        interval: Duration::from_millis(ms),
+        max_bytes: usize::try_from(config.roll_bytes.unwrap_or(ROLL_BYTES)).unwrap_or(usize::MAX),
+        open: StdMutex::default(),
+        upload: Mutex::new(false),
+    }))
 }
 
 fn empty_batch() -> ReceivedBatch {
@@ -307,6 +353,7 @@ pub struct ObjectStorePublisher {
     keys: Arc<StdMutex<SequentialGenerator>>,
     /// Set for a local store that syncs objects in groups; objects then go through it.
     staging: Option<Arc<LocalStaging>>,
+    roll: Option<Arc<Roll>>,
 }
 
 impl ObjectStorePublisher {
@@ -321,6 +368,7 @@ impl ObjectStorePublisher {
         name_by: NameBy,
     ) -> anyhow::Result<Self> {
         validate_object_settings(config)?;
+        let roll = roll_settings(config, name_by)?.map(Arc::new);
         if config.fsync == Some(ObjectStoreFsync::Off) && name_by == NameBy::SourcePosition {
             warn!(url = %config.url, "object_store 'fsync: off' with 'name_by: source_position': after a power loss an empty part can count as written and its range is not replayed");
         }
@@ -392,6 +440,7 @@ impl ObjectStorePublisher {
             recovered: Arc::new(tokio::sync::OnceCell::new()),
             keys: Arc::new(StdMutex::new(SequentialGenerator::new())),
             staging,
+            roll,
         })
     }
 
@@ -624,6 +673,42 @@ impl ObjectStorePublisher {
         Ok((Some(self.encode_object_body(body)?), failed))
     }
 
+    /// Adds a batch to the open object; `true` once that has reached `roll_bytes`.
+    fn collect(&self, roll: &Roll, messages: Vec<CanonicalMessage>) -> (FailedMessages, bool) {
+        let mut open = roll.open.lock().expect("Object-store roll mutex poisoned");
+        let mut failed = Vec::new();
+        for mut msg in messages {
+            msg.strip_source_metadata();
+            if let Err(e) = open.push(&msg, &self.format, &self.delimiter, &self.csv) {
+                failed.push((msg, PublisherError::NonRetryable(e)));
+            }
+        }
+        (failed, open.byte_len() >= roll.max_bytes)
+    }
+
+    /// Writes the open object. Fails at once after an earlier failed upload, so a flush never
+    /// releases commits for rows that didn't reach the store.
+    async fn upload_open(&self, roll: &Roll) -> Result<(), PublisherError> {
+        let mut failed = roll.upload.lock().await;
+        if *failed {
+            return Err(PublisherError::Retryable(anyhow!(
+                "an earlier object of collected batches could not be written"
+            )));
+        }
+        let body =
+            std::mem::take(&mut *roll.open.lock().expect("Object-store roll mutex poisoned"));
+        if body.is_empty() {
+            return Ok(());
+        }
+        let encoded = self.off_runtime(move |p| p.encode_object_body(body)).await;
+        let written = match encoded.and_then(|body| body) {
+            Ok(body) => self.write_object(&self.next_key(), body, false).await,
+            Err(error) => Err(error),
+        };
+        *failed = written.is_err();
+        written
+    }
+
     fn encode_runs(
         &self,
         runs: Vec<SourceRun>,
@@ -718,6 +803,16 @@ impl MessagePublisher for ObjectStorePublisher {
         if self.name_by == NameBy::SourcePosition {
             return self.send_batch_by_source_position(messages).await;
         }
+        if let Some(roll) = self.roll.clone() {
+            let collecting = Arc::clone(&roll);
+            let (failed, full) = self
+                .off_runtime(move |publisher| publisher.collect(&collecting, messages))
+                .await?;
+            if full {
+                self.upload_open(&roll).await?;
+            }
+            return Ok(SentBatch::from_failures(failed));
+        }
         let (body, failed) = self
             .off_runtime(move |publisher| publisher.encode_batch(messages))
             .await??;
@@ -735,15 +830,20 @@ impl MessagePublisher for ObjectStorePublisher {
     }
 
     async fn flush(&self) -> anyhow::Result<()> {
+        if let Some(roll) = &self.roll {
+            self.upload_open(roll).await?;
+        }
         if let Some(staging) = &self.staging {
             staging.finalize().await?;
         }
         Ok(())
     }
 
-    /// Staged objects are durable only after `flush`, so the route holds commits until then.
+    /// Collected and staged objects are durable only after `flush`, so the route holds commits
+    /// until then.
     fn deferred_commit_interval(&self) -> Option<Duration> {
-        self.staging.as_ref().map(|s| s.interval())
+        let roll = self.roll.as_ref().map(|roll| roll.interval);
+        roll.or_else(|| self.staging.as_ref().map(|s| s.interval()))
     }
 
     /// Finalizes what is still staged when the route stops.
