@@ -55,6 +55,9 @@ fn a_grpc_status_is_an_authentication_failure_only_when_unauthenticated() {
     assert!(is_authentication_failure(&status(
         tonic::Status::unauthenticated("authentication failed")
     )));
+    assert!(is_authentication_failure(
+        &status(tonic::Status::unauthenticated("")).context("send")
+    ));
     assert!(!is_authentication_failure(
         &status(tonic::Status::unavailable("upstream authentication failed")).context("send")
     ));
@@ -145,6 +148,29 @@ fn infers_idempotent_sink_mechanisms() {
         assert_eq!(
             updating_sql.inferred_idempotency_mechanism(&updating_sql.output),
             None
+        );
+    }
+
+    let id = fast_uuid_v7::gen_id();
+    let [target, handled, looped] = ["target", "handled", "looped"].map(|n| format!("{n}_{id}"));
+    let by_ref = |name: &str| Endpoint::new(EndpointType::Ref(name.to_string()));
+    let with_handler = Route::new(mongo.input.clone(), by_ref(&target)).with_handler(
+        |_: crate::CanonicalMessage| async { Err(HandlerError::Retryable(anyhow::anyhow!("x"))) },
+    );
+    register_endpoint(&target, mongo.output.clone());
+    register_endpoint(&handled, with_handler.output);
+    register_endpoint(&looped, by_ref(&looped));
+    for (name, expected) in [
+        (target, Some("MongoDB unique _id")),
+        // A handler on a `ref` in the middle counts too.
+        (handled, None),
+        (looped, None),
+    ] {
+        let route = Route::new(mongo.input.clone(), by_ref(&name));
+        assert_eq!(
+            route.inferred_idempotency_mechanism(&route.output),
+            expected,
+            "{name}"
         );
     }
 
@@ -781,6 +807,70 @@ fn test_random_panic_requires_fault_injection_opt_in() {
             .check("fault_policy", None)
             .is_ok()
     );
+}
+
+#[test]
+fn random_panic_in_a_nested_endpoint_requires_fault_injection_opt_in() {
+    let faulty = serde_json::json!({
+        "memory": { "topic": "fault_nested" },
+        "middlewares": [{ "random_panic": { "enabled": true, "mode": "timeout" } }]
+    });
+    let outputs = [
+        serde_json::json!({ "memory": { "topic": "out" },
+            "middlewares": [{ "lookup": { "from": faulty } }] }),
+        serde_json::json!({ "memory": { "topic": "out" },
+            "middlewares": [{ "lookup": { "entries": [{ "from": faulty, "into": "x" }] } }] }),
+        serde_json::json!({ "llm_agent": { "model": "m",
+            "tools": [{ "name": "t", "endpoint": faulty }] } }),
+        serde_json::json!({ "http": { "url": "http://localhost:1",
+            "stream_response_to": faulty } }),
+    ];
+    for output in outputs {
+        let output: Endpoint = serde_json::from_value(output.clone()).unwrap();
+        let route = Route::new(Endpoint::new_memory("fault_nested_in", 10), output);
+        let err = route.check("fault_nested", None).unwrap_err().to_string();
+        assert!(err.contains("allow_fault_injection"), "{err}");
+    }
+}
+
+/// `retry` doesn't wait for a failed handler and a nacking `memory` input redelivers at once,
+/// so without a pause the route would spin.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_handler_behind_retry_is_redelivered_with_growing_pauses() {
+    for concurrency in [1, 4] {
+        let (attempt, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+        let name = format!("nack_pause_{concurrency}");
+        let input = Endpoint::new(EndpointType::Memory(MemoryConfig {
+            topic: format!("{name}_in"),
+            capacity: Some(10),
+            enable_nack: true,
+            ..Default::default()
+        }));
+        let output = Endpoint::new_memory(&format!("{name}_out"), 10)
+            .add_middleware(Middleware::Retry(Default::default()));
+        let route = Route::new(input, output)
+            .with_concurrency(concurrency)
+            .with_handler(move |_: crate::CanonicalMessage| {
+                let _ = attempt.send(std::time::Instant::now());
+                async { Err(HandlerError::Retryable(anyhow::anyhow!("not yet"))) }
+            });
+        let input = route.input.channel().unwrap();
+        let handle = route.run(&name).await.unwrap();
+        input.send_message("x".into()).await.unwrap();
+        let mut times = Vec::new();
+        for _ in 0..concurrency + 6 {
+            let next = tokio::time::timeout(Duration::from_secs(10), attempts.recv()).await;
+            times.push(next.expect("no further attempt").unwrap());
+        }
+        handle.stop().await;
+        handle.join().await.unwrap();
+        // At most `concurrency` pauses overlap, so the one doubled five times is over by now.
+        let elapsed = times[concurrency + 5] - times[0];
+        assert!(
+            elapsed >= Duration::from_millis(10 << 5),
+            "{elapsed:?} at concurrency {concurrency}"
+        );
+    }
 }
 
 #[derive(Debug, Default)]
@@ -2820,6 +2910,11 @@ async fn test_display_name_replaces_the_route_key_in_a_start_failure() {
         ),
         "[route:short] Route 'short': table orders not found"
     );
+    // A display name that contains the quoted key isn't changed again.
+    assert_eq!(
+        show_route_name("[route:orders] `orders`".into(), "orders", "Team 'orders'"),
+        "[route:Team 'orders'] `Team 'orders'`"
+    );
 }
 
 #[tokio::test]
@@ -3973,6 +4068,96 @@ async fn test_route_reports_healthy_again_after_it_recovers() {
     Route::stop("test_route_recovers").await;
 }
 
+/// Its first `hang_from` publishers fail every send; later connects never return.
+#[derive(Debug)]
+struct HangingConnect {
+    hang_from: usize,
+    attempts: AtomicUsize,
+    alive: std::sync::Mutex<Option<tokio::sync::mpsc::Sender<()>>>,
+}
+
+#[async_trait::async_trait]
+impl crate::traits::CustomEndpointFactory for HangingConnect {
+    async fn create_publisher(
+        &self,
+        _: &str,
+        _: &serde_json::Value,
+    ) -> anyhow::Result<Box<dyn MessagePublisher>> {
+        struct Broken;
+        #[async_trait::async_trait]
+        impl MessagePublisher for Broken {
+            async fn send_batch(
+                &self,
+                _: Vec<crate::CanonicalMessage>,
+            ) -> Result<SentBatch, PublisherError> {
+                Err(PublisherError::Connection(anyhow::anyhow!("lost")))
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+        if self.attempts.fetch_add(1, Ordering::SeqCst) < self.hang_from {
+            return Ok(Box::new(Broken));
+        }
+        let _alive = self.alive.lock().unwrap().take();
+        std::future::pending().await
+    }
+}
+
+fn hanging_route(name: &str, hang_from: usize) -> (Route, tokio::sync::mpsc::Receiver<()>) {
+    let (alive, stopped) = tokio::sync::mpsc::channel(1);
+    let factory = HangingConnect {
+        hang_from,
+        attempts: AtomicUsize::new(0),
+        alive: std::sync::Mutex::new(Some(alive)),
+    };
+    let factory_name = format!("hanging_{name}_{}", fast_uuid_v7::gen_id());
+    register_endpoint_factory(&factory_name, Arc::new(factory)).unwrap();
+    let output = Endpoint::new(EndpointType::Custom {
+        name: factory_name,
+        config: serde_json::Value::Null,
+    });
+    let input = Endpoint::new_memory(&format!("{name}_in_{}", fast_uuid_v7::gen_id()), 10);
+    (
+        Route::new(input, output).with_reconnect_interval_ms(10),
+        stopped,
+    )
+}
+
+#[tokio::test]
+async fn a_connection_that_hangs_after_the_startup_timeout_is_stopped() {
+    let (route, mut stopped) = hanging_route("hanging_start", 0);
+    let route = route.with_startup_timeout_ms(100);
+    assert!(route.run("hanging_start").await.is_err());
+    let stopped = tokio::time::timeout(Duration::from_secs(1), stopped.recv()).await;
+    assert_eq!(stopped, Ok(None), "the connection is still running");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_route_is_not_healthy_while_its_reconnect_hangs() {
+    let (route, _stopped) = hanging_route("hanging_reconnect", 1);
+    let input = route.input.channel().unwrap();
+    let handle = route.run("hanging_reconnect").await.unwrap();
+    input.send_message("one".into()).await.unwrap();
+    tokio::time::sleep(STABLE_RUN * 2).await;
+    let status = handle.status();
+    assert!(!status.healthy, "{status:?}");
+    assert!(status.error.unwrap().contains("lost"));
+    Route::stop("hanging_reconnect").await;
+}
+
+#[tokio::test]
+async fn run_until_err_checks_the_options() {
+    let mut route = Route::new(
+        Endpoint::new_memory("unchecked_in", 1),
+        Endpoint::new_memory("unchecked_out", 1),
+    );
+    route.options.concurrency = 0;
+    let error = route.run_until_err("unchecked", None, None).await;
+    let error = error.unwrap_err().to_string();
+    assert!(error.contains("concurrency must be at least 1"), "{error}");
+}
+
 #[tokio::test]
 async fn test_non_retryable_handler_error_does_not_crash_route() {
     let unique_id = fast_uuid_v7::gen_id().to_string();
@@ -4764,4 +4949,34 @@ async fn test_route_exit_on_empty_file_tail() {
 #[tokio::test]
 async fn test_route_exit_on_empty_file_queue() {
     run_file_exit_on_empty(true).await;
+}
+
+/// Only the route output's disconnect hook commits a load, so `load_mode` inside another
+/// endpoint would lose its rows. The route refuses it at start.
+#[test]
+fn load_mode_inside_sequence_reader_or_agent_tool_is_refused() {
+    use serde_json::json;
+    let loading = json!({"sqlx": {"url": "sqlite::memory:", "table": "t", "load_mode": "replace"}});
+    let tool = json!({"name": "save", "description": "d", "schema": {}, "endpoint": loading});
+    let cases = [
+        ("input", json!({"sequence": {"endpoints": [loading]}})),
+        ("output", json!({"reader": loading})),
+        (
+            "output",
+            json!({"llm_agent": {"model": "m", "tools": [tool]}}),
+        ),
+    ];
+    for (side, nested) in cases {
+        let nested: Endpoint = serde_json::from_value(nested).unwrap();
+        let (input, output) = match side {
+            "input" => (nested, Endpoint::new_memory("load_nested_out", 1)),
+            _ => (Endpoint::new_memory("load_nested_in", 1), nested),
+        };
+        let route = Route::new(input, output).with_exit_on_empty(true);
+        let err = route.check_load_mode("nested_sink", false).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("`load_mode` is only supported"),
+            "{err:#}"
+        );
+    }
 }

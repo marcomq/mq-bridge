@@ -74,6 +74,14 @@ pub(super) struct SendContext {
     pub(super) commit_semaphore: Option<Arc<tokio::sync::Semaphore>>,
     pub(super) drops: Option<Arc<RwLock<DropReport>>>,
     pub(super) sends: Option<Arc<PendingSends>>,
+    /// Batches in a row that were nacked as a whole while the route kept running.
+    pub(super) nacked_in_a_row: std::sync::atomic::AtomicU32,
+}
+
+/// How long a send waits after its whole batch was nacked, so that an input that redelivers
+/// at once can't spin: 10 ms, doubled each time up to 1 s. A stopping route waits for it.
+fn nack_pause(nacked_in_a_row: u32) -> std::time::Duration {
+    std::time::Duration::from_millis((10 << nacked_in_a_row.min(7)).min(1000))
 }
 
 /// Whether a failed drain pass ends the route. A drain copies what is there and does not
@@ -223,7 +231,14 @@ pub(super) fn is_authentication_failure(error: &anyhow::Error) -> bool {
         "needs a replica set",
     ];
     let text = format!("{error:#}").to_ascii_lowercase();
-    let generic_marker_counts = !crate::endpoints::backends::quotes_peer_failure(error);
+    // Any other gRPC status may quote another hop, so generic wording in it doesn't count.
+    #[cfg(feature = "grpc")]
+    let generic_marker_counts = match crate::endpoints::grpc::status_code(error) {
+        Some(tonic::Code::Unauthenticated) => return true,
+        status => status.is_none(),
+    };
+    #[cfg(not(feature = "grpc"))]
+    let generic_marker_counts = true;
     MARKERS.iter().any(|marker| {
         text.contains(marker) && (generic_marker_counts || *marker != "authentication failed")
     })
@@ -443,15 +458,18 @@ pub(super) async fn send_batch_and_commit(
             sent
         }
     };
-    // Read-mostly: written once per run, so workers do not contend on it.
-    if let Some((sends, _)) = send_slot.filter(|(s, _)| !s.delivered.load(Ordering::Relaxed)) {
-        let accepted = match &sent {
-            Ok(SentBatch::Ack) => true,
-            Ok(SentBatch::Partial { failed, .. }) => failed.len() < batch_len,
-            Err(_) => false,
-        };
-        if accepted {
+    let accepted = match &sent {
+        Ok(SentBatch::Ack) => true,
+        Ok(SentBatch::Partial { failed, .. }) => failed.len() < batch_len,
+        Err(_) => false,
+    };
+    // Read-mostly: written only on a change, so workers do not contend on them.
+    if accepted {
+        if let Some((sends, _)) = send_slot.filter(|(s, _)| !s.delivered.load(Ordering::Relaxed)) {
             sends.delivered.store(true, Ordering::Relaxed);
+        }
+        if context.nacked_in_a_row.load(Ordering::Relaxed) > 0 {
+            context.nacked_in_a_row.store(0, Ordering::Relaxed);
         }
     }
     match sent {
@@ -580,6 +598,10 @@ pub(super) async fn send_batch_and_commit(
                     "Transient error in batch, message(s) Nack'ed for re-delivery: {}",
                     err
                 );
+                if !accepted {
+                    let nacked = context.nacked_in_a_row.fetch_add(1, Ordering::Relaxed);
+                    tokio::time::sleep(nack_pause(nacked)).await;
+                }
                 return Ok(());
             }
 

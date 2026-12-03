@@ -2,6 +2,39 @@
 
 All notable changes to `mq-bridge`. Newest first.
 
+## 1.7.1
+
+### Changed
+
+- **The deprecation of `CanonicalMessage::metadata` and `MessageContext::metadata` now warns by
+  default.** It was announced in 1.5 but only active with `--cfg mqb_deprecate_metadata`. Use
+  `get_metadata` / `set_metadata` / `remove_metadata` / `metadata_iter`; see
+  [MIGRATING_TO_2.0.md](docs/MIGRATING_TO_2.0.md).
+
+### Fixed
+
+- **Security: `Bridge` now also covers the `tools` of an `llm_agent`.** Their endpoints skipped the
+  policy (`PolicyHook`), and their topics and `ref` names didn't get the namespace prefix. So a
+  tool could use an endpoint that the policy forbids or that is outside its namespace.
+- **`random_panic` now needs `allow_fault_injection: true` in an `llm_agent` tool, in a `lookup` and in
+  the `stream_response_to` of an `http` endpoint too,** as it does elsewhere.
+- **The check for clashing secret names now also covers the `stream_to`, `cancel_from` and
+  `stream_response_to` endpoints.** If two `switch` cases in one of them shared a name for their
+  secrets (`a-b` and `a_b`), one secret silently replaced the other. Now it's an error, as elsewhere.
+- **A route with `retry` no longer spins when a batch keeps failing and the input redelivers at once,**
+  as IPC `memory` and a `memory` input with `enable_nack: true` do. If nothing in the batch succeeds,
+  it waits after the nack: 10 ms, doubled each time up to 1 s. Any success resets this.
+- **A connection that hangs after a startup timeout is now stopped,** and a route whose reconnect hangs
+  isn't reported healthy again in the meantime.
+- **`run_until_err` checks the route options first,** so `concurrency: 0` is an error instead of a panic.
+- **An idempotent sink behind a `ref` keeps `EffectivelyOnce`,** unless a handler sits on a `ref` on the
+  way or the `ref`s form a cycle.
+- **A gRPC `Unauthenticated` status is always an authentication failure,** also with an empty message.
+- **A display name that contains the quoted route key is no longer changed twice.**
+- **`load_mode` inside a `sequence`, a `reader` or an `llm_agent` tool is now refused at start,** as it
+  already was inside `fanout`, `switch`, `request`, `ref` and `dlq`. Only the route output commits a
+  load, so the rows an agent's tool wrote this way were never committed.
+
 ## 1.7.0
 
 ### Added

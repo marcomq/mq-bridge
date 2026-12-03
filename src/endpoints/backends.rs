@@ -191,14 +191,3 @@ pub(crate) fn input_applies_no_resume(endpoint_type: &EndpointType) -> bool {
         _ => false,
     }
 }
-
-/// The error quotes a peer's status, so generic wording in it (e.g. "authentication failed")
-/// may describe another hop rather than this one's credentials.
-pub(crate) fn quotes_peer_failure(error: &anyhow::Error) -> bool {
-    #[cfg(feature = "grpc")]
-    if super::grpc::quotes_peer_failure(error) {
-        return true;
-    }
-    let _ = error;
-    false
-}

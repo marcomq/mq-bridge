@@ -10,11 +10,11 @@ In 1.x, `CanonicalMessage::metadata` and `MessageContext::metadata` are public
 entry. In 2.0 the field becomes an opaque `Metadata` type that can store keys and values
 inline or as slices of the received bytes.
 
-1.5 does not warn about the fields by default. To have the compiler list every place that
-still uses them, build with the opt-in deprecation:
+The compiler warns about every place that still uses the fields (up to 1.7.0 it
+did so only with `RUSTFLAGS="--cfg mqb_deprecate_metadata"`):
 
 ```sh
-RUSTFLAGS="--cfg mqb_deprecate_metadata" cargo check --all-targets
+cargo check --all-targets
 ```
 
 Replace each use it reports with the accessor:

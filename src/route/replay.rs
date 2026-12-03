@@ -391,6 +391,11 @@ impl Route {
         if output.handler.is_some() {
             return None;
         }
+        if let EndpointType::Ref(name) = &output.endpoint_type {
+            // Each `ref` can have its own handler, so follow them one by one. Not in a cycle.
+            crate::endpoints::resolve_endpoint(output, "").ok()?;
+            return self.inferred_idempotency_mechanism(&get_endpoint(name)?);
+        }
         let input = self.resolved_input();
         let source_has_position = input
             .as_ref()

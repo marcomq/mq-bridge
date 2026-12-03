@@ -47,7 +47,7 @@ jobs:
       
       - name: Run clippy
         # The cfg turns on the deprecation of `CanonicalMessage::metadata` for this crate only.
-        run: cargo clippy --all-targets --features lint-all -- -D warnings --cfg mqb_deprecate_metadata
+        run: cargo clippy --all-targets --features lint-all -- -D warnings
 
       # Not a workspace default member, so nothing else builds it. It pins the
       # exhaustive `GrpcConfig` literal a downstream crate would write.

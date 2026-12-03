@@ -438,6 +438,10 @@ fn for_each_endpoint(endpoint: &mut Endpoint, f: &mut dyn FnMut(&mut Endpoint)) 
             for_each_endpoint(&mut config.to, f);
             for_each_endpoint(&mut config.forward_to, f);
         }
+        EndpointType::LlmAgent(config) => config
+            .tools
+            .iter_mut()
+            .for_each(|tool| for_each_endpoint(&mut tool.endpoint, f)),
         _ => {}
     }
 }
@@ -486,6 +490,10 @@ mod tests {
                 { "request": {
                     "to": { "stream_buffer": { "topic": "buffer" } },
                     "forward_to": { "memory": { "topic": "ipc://shared" } }
+                } },
+                { "llm_agent": {
+                    "model": "m",
+                    "tools": [{ "name": "t", "endpoint": { "memory": { "topic": "tool" } } }]
                 } }
             ]
         }))
@@ -584,6 +592,7 @@ mod tests {
                 "tenant::leg",
                 "tenant::lookup-one",
                 "tenant::read",
+                "tenant::tool",
             ]
         );
         let again = bridge.scoped_endpoint(scoped.clone());
@@ -635,17 +644,19 @@ mod tests {
 
     #[tokio::test]
     async fn the_policy_rejects_a_nested_endpoint_before_anything_starts() {
-        let audit = Arc::new(Recorded::default());
-        let bridge = bridge("policy")
-            .with_policy(Arc::new(DenyTopic("dead")))
-            .with_audit(audit.clone());
-        let route = Route::new(Endpoint::new_memory("in", 10), nested());
+        for topic in ["dead", "tool"] {
+            let audit = Arc::new(Recorded::default());
+            let bridge = bridge("policy")
+                .with_policy(Arc::new(DenyTopic(topic)))
+                .with_audit(audit.clone());
+            let route = Route::new(Endpoint::new_memory("in", 10), nested());
 
-        let error = bridge.deploy("denied", &route).await.unwrap_err();
+            let error = bridge.deploy("denied", &route).await.unwrap_err();
 
-        assert!(format!("{error}").contains("dead is not allowed"));
-        assert!(bridge.routes().is_empty());
-        assert_eq!(audit.actions(), [AuditAction::Rejected]);
+            assert!(format!("{error}").contains(&format!("{topic} is not allowed")));
+            assert!(bridge.routes().is_empty());
+            assert_eq!(audit.actions(), [AuditAction::Rejected]);
+        }
     }
 
     #[tokio::test]
