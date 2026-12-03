@@ -704,7 +704,7 @@
           >
             <div class="detail-header">
               <span id="pub-response-status">
-                <span style={`color:${$publishersPanelState.responseStatusColor};font-weight:bold;padding:2px 4px;border-radius:3px;background:rgba(0,0,0,0.2);`}>
+                <span style={`color:${$publishersPanelState.responseStatusColor};font-weight:bold;padding:2px 4px;border-radius:var(--radius);background:rgba(0,0,0,0.2);`}>
                   {$publishersPanelState.responseStatusLabel}{$publishersPanelState.responseStatusText ? ` ${$publishersPanelState.responseStatusText}` : ""}
                 </span>
                 {#if $publishersPanelState.responseDurationLabel}

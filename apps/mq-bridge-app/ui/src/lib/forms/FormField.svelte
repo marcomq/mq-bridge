@@ -1,12 +1,10 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
-  import MountedNode from "./MountedNode.svelte";
 
   interface Props {
     label: string;
     description?: string;
     labelFor?: string;
-    control?: Node | null;
     wrapperClass?: string;
     required?: boolean;
     children?: Snippet;
@@ -16,7 +14,6 @@
     label,
     description = "",
     labelFor,
-    control = null,
     wrapperClass = "",
     required = false,
     children,
@@ -31,11 +28,7 @@
     {/if}
   </label>
   <div class="wa-form-col mqb-form-col">
-    {#if children}
-      {@render children()}
-    {:else}
-      <MountedNode node={control} />
-    {/if}
+    {@render children?.()}
     {#if description}
       <div class="form-description mqb-form-description">{description}</div>
     {/if}

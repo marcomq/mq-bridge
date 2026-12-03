@@ -1,14 +1,31 @@
 // @vitest-environment jsdom
 
+import { formFor } from "../../ui/src/lib/forms/schema-form.svelte";
+import { getAppState } from "../../ui/src/lib/app-shell";
 import { beforeEach, describe, expect, test, vi } from "vitest";
+vi.mock("../../ui/src/lib/dialogs", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../ui/src/lib/dialogs")>()),
+  alertDialog: vi.fn().mockResolvedValue(undefined),
+  confirmDialog: vi.fn().mockResolvedValue(true),
+  promptDialog: vi.fn().mockResolvedValue(null),
+  chooseDialog: vi.fn().mockResolvedValue(null),
+}));
+import { alertDialog, chooseDialog, confirmDialog, promptDialog } from "../../ui/src/lib/dialogs";
 import {
   buildSettingsSchema,
   extractSettingsConfig,
   formatDesktopSecretsSummary,
   initSettings,
+  mergeSettingsConfig,
 } from "../../ui/src/lib/settings";
 
 describe("settings", () => {
+  test("a setting cleared in the form is removed from the saved config", () => {
+    const config: Record<string, unknown> = { ui_addr: "127.0.0.1:1", log_level: "info", consumers: [] };
+    mergeSettingsConfig(config, { log_level: "debug" });
+    expect(config).toEqual({ log_level: "debug", consumers: [] });
+  });
+
   beforeEach(() => {
     document.body.innerHTML = `
       <div id="form-actions" style="display:none;">
@@ -23,10 +40,10 @@ describe("settings", () => {
     window.refreshDirtySection = vi.fn();
     window.markSectionSaved = vi.fn();
     window.saveConfig = vi.fn().mockResolvedValue(true);
-    window.mqbAlert = vi.fn().mockResolvedValue(undefined);
-    window.mqbConfirm = vi.fn().mockResolvedValue(true);
+    vi.mocked(alertDialog).mockResolvedValue(undefined);
+    vi.mocked(confirmDialog).mockResolvedValue(true);
     window.__MQB_DESKTOP__ = false;
-    window._mqb_storage_security = {
+    getAppState().storage_security = {
       target: "cli",
       encrypted: true,
       persistent: false,
@@ -38,22 +55,6 @@ describe("settings", () => {
       messagesEncrypted: true,
       messagesPersistent: false,
     };
-    window.VanillaSchemaForms = {
-      h: (tagName: string, attrs: Record<string, string>, label: string) => {
-        const element = document.createElement(tagName);
-        Object.entries(attrs).forEach(([key, value]) => element.setAttribute(key, value));
-        element.textContent = label;
-        return element;
-      },
-      init: vi.fn().mockImplementation(async (_container: HTMLElement, _schema: unknown, _data: unknown, onChange: (data: unknown) => void) => {
-        (window as any).__settingsChange = onChange;
-        return {
-          setData: (data: Record<string, unknown>) => {
-            (window as any).__settingsData = data;
-          },
-        };
-      }),
-    } as any;
   });
 
   test("builds a compact settings schema and config payload", () => {
@@ -105,7 +106,7 @@ describe("settings", () => {
           },
         },
       },
-      window._mqb_storage_security as any,
+      getAppState().storage_security as any,
     );
 
     expect((schema.properties.config_security as any).description).toBe("");
@@ -227,31 +228,17 @@ describe("settings", () => {
     });
     expect(window.registerBeforeWorkspaceSave).toHaveBeenCalledWith("config", expect.any(Function));
     expect(window.registerAfterWorkspaceSave).toHaveBeenCalledWith("config", expect.any(Function));
-    expect(window.VanillaSchemaForms.init).toHaveBeenCalledWith(
-      document.getElementById("form-container"),
-      {
-        properties: {
-          default_tab: { type: "string" },
-          log_level: { type: "string" },
-          env_vars: { type: "object" },
-        },
-        required: [],
-      },
-      {},
-      expect.any(Function),
-    );
-    expect((window as any).__settingsData).toEqual({
-      default_tab: "publishers",
-      log_level: "info",
-      env_vars: { BASE_URL: "https://example.test" },
-      config_security: { mode: "balanced" },
-    });
+    const container = document.getElementById("form-container");
+    expect(container?.querySelector<HTMLInputElement>('[id="root.default_tab"]')?.value).toBe("publishers");
+    expect(container?.querySelector<HTMLInputElement>('[id="root.log_level"]')?.value).toBe("info");
+    expect(container?.textContent).toContain("Environment Variables");
+    expect(container?.textContent).not.toContain("Publishers");
     expect(document.getElementById("form-actions")?.style.display).toBe("flex");
     expect(document.getElementById("storage-security-note")).toBeNull();
     expect(document.getElementById("storage-mode-note")).toBeNull();
 
-    (window as any).__settingsChange({
-      ...structuredClone((window as any).__settingsData),
+    formFor(container)?.onChange?.({
+      default_tab: "publishers",
       log_level: "debug",
       env_vars: { BASE_URL: "https://changed.test", API_TOKEN: "abc" },
       config_security: { mode: "balanced" },
@@ -276,19 +263,6 @@ describe("settings", () => {
       config_security: { mode: "balanced" },
     };
 
-    window.VanillaSchemaForms.init = vi.fn().mockImplementation(async (container: HTMLElement) => {
-      const select = document.createElement("select");
-      select.name = "config_security.mode";
-      ["unencrypted", "balanced", "env_temporary_messages", "temporary_messages", "sensitive", "durable"].forEach((value) => {
-        const option = document.createElement("option");
-        option.value = value;
-        option.textContent = value;
-        select.appendChild(option);
-      });
-      container.appendChild(select);
-      return { setData: vi.fn() };
-    });
-
     await initSettings(
       window.appConfig as Record<string, unknown>,
       {
@@ -308,7 +282,7 @@ describe("settings", () => {
 
     const select = document.querySelector('select[name="config_security.mode"]') as HTMLSelectElement | null;
     expect(select).not.toBeNull();
-    expect(Array.from(select?.options || []).map((option) => option.value)).toEqual([
+    expect(Array.from(select?.options || []).map((option) => option.value).filter(Boolean)).toEqual([
       "unencrypted",
       "balanced",
       "env_temporary_messages",

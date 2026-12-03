@@ -160,7 +160,7 @@
     width: 100%;
     box-sizing: border-box;
     padding: 8px 12px;
-    border-radius: 8px;
+    border-radius: var(--radius-panel);
     border: 1px solid var(--border);
     background: var(--bg-input);
     color: var(--text-primary);

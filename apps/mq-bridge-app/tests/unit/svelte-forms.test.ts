@@ -3,12 +3,7 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 // @ts-expect-error Svelte's client test runtime is only available from the client entrypoint path here.
 import { flushSync, mount, unmount } from "../../node_modules/svelte/src/index-client.js";
-import CollapsibleFields from "../../ui/src/lib/forms/CollapsibleFields.svelte";
-import OptionalSectionField from "../../ui/src/lib/forms/OptionalSectionField.svelte";
 import HeadersEditor from "../../ui/src/lib/forms/HeadersEditor.svelte";
-import AdditionalPropertyRow from "../../ui/src/lib/forms/AdditionalPropertyRow.svelte";
-import GenericAdditionalPropertyRow from "../../ui/src/lib/forms/GenericAdditionalPropertyRow.svelte";
-import { rendererConfig } from "vanilla-schema-forms";
 
 function mountComponent<Props extends Record<string, unknown>>(component: any, props: Props) {
   const target = document.createElement("div");
@@ -18,83 +13,11 @@ function mountComponent<Props extends Record<string, unknown>>(component: any, p
   return { target, instance };
 }
 
-function createTextNode(text: string, className = "") {
-  const element = document.createElement("div");
-  element.className = className;
-  element.textContent = text;
-  return element;
-}
-
 afterEach(() => {
   document.body.innerHTML = "";
 });
 
 describe("svelte form components", () => {
-  test("CollapsibleFields toggles advanced content without losing visible content", async () => {
-    const visible = createTextNode("Visible Fields", "visible-fields");
-    const hidden = createTextNode("Advanced Fields", "advanced-fields");
-    const { target, instance } = mountComponent(CollapsibleFields, {
-      description: "Primary publisher settings",
-      visibleContent: visible,
-      hiddenContent: hidden,
-      toggleLabel: "Show advanced",
-    });
-
-    expect(target.querySelector(".mqb-form-description-block")?.textContent).toContain("Primary publisher settings");
-    expect(target.querySelector(".visible-fields")?.textContent).toBe("Visible Fields");
-    expect(target.querySelector(".advanced-fields")).toBeNull();
-
-    const toggle = target.querySelector(".mqb-form-toggle") as HTMLButtonElement | null;
-    expect(toggle?.textContent).toContain("Show advanced");
-    expect(toggle?.getAttribute("aria-expanded")).toBe("false");
-
-    toggle?.click();
-    flushSync();
-
-    expect(target.querySelector(".advanced-fields")?.textContent).toBe("Advanced Fields");
-    expect(toggle?.getAttribute("aria-expanded")).toBe("true");
-    expect(toggle?.textContent).toContain("Hide advanced");
-
-    toggle?.click();
-    flushSync();
-
-    expect(target.querySelector(".advanced-fields")).toBeNull();
-    expect(target.querySelector(".visible-fields")?.textContent).toBe("Visible Fields");
-    unmount(instance);
-  });
-
-  test("OptionalSectionField reflects initial checked state and calls onToggle", async () => {
-    const nested = createTextNode("TLS Settings", "tls-settings");
-    const onToggle = vi.fn();
-    const { target, instance } = mountComponent(OptionalSectionField, {
-      label: "TLS",
-      description: "Enable secure transport.",
-      checked: true,
-      inputId: "tls-required",
-      onToggle,
-      content: nested,
-    });
-
-    const checkbox = target.querySelector('input[type="checkbox"]') as HTMLInputElement | null;
-    expect(checkbox?.checked).toBe(true);
-    expect(target.querySelector(".tls-settings")?.textContent).toBe("TLS Settings");
-
-    checkbox!.checked = false;
-    checkbox!.dispatchEvent(new Event("change", { bubbles: true }));
-    flushSync();
-
-    expect(onToggle).toHaveBeenCalledWith(false);
-    expect(target.querySelector(".tls-settings")).toBeNull();
-
-    checkbox!.checked = true;
-    checkbox!.dispatchEvent(new Event("change", { bubbles: true }));
-    flushSync();
-
-    expect(onToggle).toHaveBeenCalledWith(true);
-    expect(target.querySelector(".tls-settings")?.textContent).toBe("TLS Settings");
-    unmount(instance);
-  });
-
   test("HeadersEditor adds, updates, filters, and removes rows", async () => {
     const onChange = vi.fn();
     const { target, instance } = mountComponent(HeadersEditor, {
@@ -164,30 +87,6 @@ describe("svelte form components", () => {
     const inputs = target.querySelectorAll("input");
     expect((inputs[0] as HTMLInputElement).placeholder).toBe("Variable name");
     expect((inputs[1] as HTMLInputElement).placeholder).toBe("Value");
-    unmount(instance);
-  });
-
-  // The library's Delete handler is delegated: it walks up from the button to the row
-  // trigger class, so a row missing it silently ignores every click.
-  test.each([
-    ["GenericAdditionalPropertyRow", GenericAdditionalPropertyRow],
-    ["AdditionalPropertyRow", AdditionalPropertyRow],
-  ])("%s carries the form library's row hooks", (_name, component) => {
-    const { triggers } = rendererConfig as { triggers: Record<string, string> };
-    const { target, instance } = mountComponent(component, {
-      inputId: "endpoint.file.decrypt_keys.__ap_0_key",
-      value: "old-key",
-      valueContent: createTextNode("Value", "ap-value"),
-      removeClassName: `danger ${triggers.removeAdditionalProperty}`,
-    });
-
-    const row = target.querySelector(`.${triggers.additionalPropertyRow}`);
-    expect(row).not.toBeNull();
-
-    const remove = target.querySelector(`.${triggers.removeAdditionalProperty}`) as HTMLElement | null;
-    expect(remove?.closest(`.${triggers.additionalPropertyRow}`)).toBe(row);
-    expect(row?.querySelector(`.${triggers.additionalPropertyKey}`)).not.toBeNull();
-    expect(row?.querySelector(`.${triggers.apValueWrapper}`)?.querySelector(".ap-value")).not.toBeNull();
     unmount(instance);
   });
 });

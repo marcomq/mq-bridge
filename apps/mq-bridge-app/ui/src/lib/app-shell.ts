@@ -1,5 +1,5 @@
 import Split from "split.js";
-import * as VanillaSchemaForms from "vanilla-schema-forms";
+import { isDesktopShell } from "./api";
 import type { MainTab, RuntimeStatus } from "./runtime-status";
 import { EMPTY_RUNTIME_STATUS } from "./runtime-status";
 import { browserWindow } from "./browser";
@@ -112,10 +112,6 @@ const appShellBridge: AppShellBridge = {
 let hasBridgeConfig = false;
 let hasBridgeSchema = false;
 
-function getFormsLibrary(): any {
-  return browserWindow().VanillaSchemaForms || VanillaSchemaForms;
-}
-
 export function getAppState() {
   return appState;
 }
@@ -205,7 +201,7 @@ export const appShell = {
     browserWindow().appSchema = value;
   },
   isDesktop() {
-    return Boolean(appShellBridge.desktop || browserWindow().__MQB_DESKTOP__);
+    return Boolean(appShellBridge.desktop || browserWindow().__MQB_DESKTOP__ || isDesktopShell());
   },
   setDesktop(value: boolean) {
     appShellBridge.desktop = value;
@@ -233,11 +229,5 @@ export const appShell = {
     split() {
       return Split;
     },
-    forms() {
-      return getFormsLibrary();
-    },
-  },
-  forms() {
-    return getFormsLibrary();
   },
 };

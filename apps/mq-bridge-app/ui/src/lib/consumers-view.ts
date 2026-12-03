@@ -1,14 +1,17 @@
 import { tick } from "svelte";
+import { alertDialog, confirmDialog, promptDialog } from "./dialogs";
 import { get } from "svelte/store";
 import { appShell, getAppState, switchMainTab, workspaceRuntime } from "./app-shell";
-import { initSchemaForm } from "./forms/form-cache";
+import { mountSchemaForm } from "./forms/schema-form.svelte";
+import { ADVANCED_ROUTE_OPTION_FIELDS } from "./forms/schema-model";
 import { browserWindow, replaceHash } from "./browser";
-import { createLocalEntityId, getEntityDisplayLabel, normalizeConsumerNames, normalizeConsumerResponse, sanitizeConsumerName } from "./utils";
-import { CONSUMER_TYPE_OPTIONS, RESPONSE_CAPABLE_CONSUMER_TYPES, formatEndpointTypeLabel } from "./endpoint-metadata";
+import { createLocalEntityId, getEntityDisplayLabel, normalizeConsumerNames, normalizeConsumerResponse, replaceContents, sanitizeConsumerName } from "./utils";
+import { CONSUMER_TYPE_OPTIONS, RESPONSE_CAPABLE_CONSUMER_TYPES, collectPublisherIdSuggestions, formatEndpointTypeLabel } from "./endpoint-metadata";
 import { createDefaultEndpoint, createPublisherEndpointFromConsumerEndpoint, ensureEndpointDefaults, getEndpointType, normalizeScalarEndpointValue } from "./endpoint-utils";
 import { buildConsumerTree } from "./consumer-grouping";
 import { consumersPanelState } from "./stores";
 import { buildConsumerConfigDocument, buildConsumerPublisherDocument, extractImportedRequests, type ConfigJsonVariant } from "./import-export";
+import { describeImport, parseDocumentText } from "./request-import";
 import { dropAliasBranches, forceRefOnlyEndpoints, hideUnusedDeprecatedProperties, nameMappingRuleBranches, resolveRootArrayItemSchema } from "./schema-utils";
 import { applyEndpointSchemaDefaults } from "./routes";
 import { getStoredJson, setStoredJson } from "./encrypted-json-storage";
@@ -25,6 +28,7 @@ import type {
   ConsumersSchemaRoot,
   PublisherConfig,
 } from "./panel-types";
+import { apiFetch } from "./api";
 
 const MESSAGE_STORAGE_KEY = "mqb_consumer_messages";
 const DEFAULT_CAPTURE: Required<ConsumerMessageCaptureConfig> = { enabled: true, keep_last: 100 };
@@ -266,7 +270,7 @@ function setConsumerMessages(consumer: ConsumerConfig, rows: ConsumerMessage[]) 
 }
 
 function getConsumerStatus(consumer: ConsumerConfig): ConsumerStatus {
-  const runtime = (browserWindow()._mqb_runtime_status?.consumers || {}) as Record<string, ConsumerStatus>;
+  const runtime = (getAppState().runtime_status?.consumers || {}) as Record<string, ConsumerStatus>;
   return runtime[getRuntimeKey(consumer)] || EMPTY_STATUS;
 }
 
@@ -410,7 +414,7 @@ function applyResponseStateToConsumer(consumer: ConsumerConfig) {
 }
 
 function refreshConsumerDirty() {
-  browserWindow().refreshDirtySection?.("consumers");
+  workspaceRuntime.refreshDirtySection("consumers");
 }
 
 function renderMessageDetails() {
@@ -493,34 +497,27 @@ function markRememberedSelection(idx: number, tab: "definition" | "response" | "
   const appState = getAppState();
   appState.last_consumer_idx = idx;
   appState.last_consumer_tab = tab;
-  browserWindow()._mqb_last_consumer_idx = idx;
-  browserWindow()._mqb_last_consumer_tab = tab;
 }
 
 function isSavedConsumer(consumer: ConsumerConfig): boolean {
-  const saved = (browserWindow()._mqb_saved_sections?.consumers || []) as ConsumerConfig[];
+  const saved = (getAppState().saved_sections.consumers || []) as ConsumerConfig[];
   return saved.some((item) => String(item.id || "") === String(consumer.id || ""));
 }
 
 function hasUnsavedConsumers(): boolean {
-  if (!browserWindow()._mqb_saved_sections || !("consumers" in browserWindow()._mqb_saved_sections)) {
+  if (!("consumers" in getAppState().saved_sections)) {
     return false;
   }
-  const saved = JSON.stringify((browserWindow()._mqb_saved_sections?.consumers || []) as ConsumerConfig[]);
+  const saved = JSON.stringify((getAppState().saved_sections.consumers || []) as ConsumerConfig[]);
   const current = JSON.stringify(activeConfig.consumers);
   return saved !== current;
 }
 
 async function saveConsumersSection(sectionValue = activeConfig.consumers) {
-  const saved = browserWindow().saveConfigSection
-    ? await browserWindow().saveConfigSection("consumers", sectionValue, false, undefined)
-    : await workspaceRuntime.saveConfigSection("consumers", sectionValue, false, undefined);
+  const saved = await workspaceRuntime.saveConfigSection("consumers", sectionValue, false, undefined);
   if (saved && Array.isArray((saved as any).consumers)) {
     activeConfig.consumers = (saved as any).consumers.map(normalizeConsumerConfig);
-    browserWindow()._mqb_saved_sections = {
-      ...(browserWindow()._mqb_saved_sections || {}),
-      consumers: deepClone(activeConfig.consumers),
-    };
+    getAppState().saved_sections.consumers = deepClone(activeConfig.consumers);
   }
   return saved;
 }
@@ -533,6 +530,9 @@ async function flushPendingFormDraft() {
     await Promise.resolve();
   }
 }
+
+/** Kept out of the Definition form: other panels edit them after the form was mounted. */
+const CONSUMER_FORM_HIDDEN_KEYS = ["id", "presets", "output", "response", "message_capture"];
 
 function createConsumerFormSchema(consumer: ConsumerConfig): Record<string, unknown> {
   const itemSchema = resolveRootArrayItemSchema(activeSchema as Record<string, any>, "consumers");
@@ -553,26 +553,32 @@ async function renderConsumerForm() {
   const signature = JSON.stringify(consumer);
   if (container.childElementCount > 0 && renderedConsumerFormSignature === signature) return;
   renderedConsumerFormSignature = signature;
-  const forms = appShell.forms() as any;
   getAppState().form_mode = "consumer";
-  (window as any)._mqb_form_mode = "consumer";
-  await initSchemaForm(forms, container, createConsumerFormSchema(consumer), deepClone(consumer), (updated: ConsumerConfig) => {
+  mountSchemaForm(container, createConsumerFormSchema(consumer), consumer, (updated: ConsumerConfig) => {
     formDrafts.set(get(consumersPanelState).selectedIndex, updated);
     const current = currentConsumer();
     if (!current) return;
-    const normalized = normalizeConsumerConfig({ ...current, ...updated });
-    normalized.output = current.output;
-    normalized.message_capture = current.message_capture;
-    normalized.response = current.response;
-    Object.assign(current, normalized);
+    const next = structuredClone(updated) as ConsumerConfig & Record<string, unknown>;
+    for (const key of CONSUMER_FORM_HIDDEN_KEYS) {
+      const value = (current as Record<string, unknown>)[key];
+      if (value === undefined) delete next[key];
+      else next[key] = value;
+    }
+    replaceContents(current, normalizeConsumerConfig(next));
     renderedConsumerFormSignature = JSON.stringify(current);
     refreshConsumerDirty();
     renderSelectedConsumer();
+  }, {
+    mode: "consumer",
+    hiddenKeys: CONSUMER_FORM_HIDDEN_KEYS,
+    advancedKeys: ADVANCED_ROUTE_OPTION_FIELDS,
+    isDesktop: appShell.isDesktop(),
+    publisherIds: () => collectPublisherIdSuggestions(appShell.config<Record<string, any>>()?.publishers),
   });
 }
 
 async function fetchNewMessagesForRunningConsumers() {
-  const runtimeConsumers = (browserWindow()._mqb_runtime_status?.consumers || {}) as Record<string, any>;
+  const runtimeConsumers = (getAppState().runtime_status?.consumers || {}) as Record<string, any>;
   for (const consumer of activeConfig.consumers) {
     const runtimeKey = getRuntimeKey(consumer);
     const runtime = runtimeConsumers[runtimeKey];
@@ -594,7 +600,7 @@ async function fetchNewMessagesForRunningConsumers() {
     const lastSeen = Number(lastMessageSequenceByConsumer[runtimeKey] || 0);
     // A lower sequence is a restarted consumer counting from zero again.
     if (!terminal && messageSequence === lastSeen && consumerMessagesFor(consumer).length > 0) continue;
-    const response = await fetch(`/messages?consumer_id=${encodeURIComponent(runtimeKey)}`);
+    const response = await apiFetch(`/messages?consumer_id=${encodeURIComponent(runtimeKey)}`);
     if (!response.ok) continue;
     const payload = await response.json();
     const rawRows = getConsumerLookupKeys(consumer)
@@ -653,6 +659,7 @@ export async function addConsumerAction(endpointType: string) {
     message_capture: { ...DEFAULT_CAPTURE },
   } as ConsumerConfig));
   await restoreConsumerStateFromView(activeConfig.consumers.length - 1, { tab: "definition" });
+  refreshConsumerDirty();
 }
 
 export function setConsumerOutputModeAction(mode: "none" | "publisher" | "response") {
@@ -661,7 +668,7 @@ export function setConsumerOutputModeAction(mode: "none" | "publisher" | "respon
   if (mode === "publisher") {
     const options = nextPublisherOptions();
     if (options.length === 0) {
-      void browserWindow().mqbAlert?.("Create or select a publisher first.");
+      void alertDialog("Create or select a publisher first.");
       consumer.output = { mode: "none" };
       renderSelectedConsumer();
       return;
@@ -774,7 +781,7 @@ export function clearActiveConsumerHistory() {
 export async function copyCurrentConsumerAction() {
   const consumer = currentConsumer();
   if (!consumer) return;
-  const publisherName = await browserWindow().mqbPrompt?.("Choose a name for the publisher.", "Copy Consumer to Publisher");
+  const publisherName = await promptDialog("Choose a name for the publisher.", "Copy Consumer to Publisher");
   if (!publisherName) return;
   const publishers = Array.isArray(activeConfig.publishers) ? activeConfig.publishers : (activeConfig.publishers = []);
   publishers.push({
@@ -783,7 +790,7 @@ export async function copyCurrentConsumerAction() {
     endpoint: createPublisherEndpointFromConsumerEndpoint(consumer.endpoint),
     headers: [],
   } as PublisherConfig);
-  browserWindow().refreshDirtySection?.("publishers");
+  workspaceRuntime.refreshDirtySection("publishers");
   getAppState().pending_publisher_restore = { idx: publishers.length - 1, tab: "definition" };
   await switchMainTab("publishers");
 }
@@ -854,7 +861,7 @@ export async function applyCurrentConsumerRawConfig(value: Record<string, unknow
 export async function deleteCurrentConsumerAction() {
   const consumer = currentConsumer();
   if (!consumer) return;
-  const confirmed = await browserWindow().mqbConfirm?.(
+  const confirmed = await confirmDialog(
     `Delete consumer "${consumer.name || "Untitled Consumer"}"?`,
     "Delete Consumer",
   );
@@ -920,7 +927,7 @@ export async function toggleActiveConsumer() {
     // Auto-save before starting so the backend knows about the consumer. Besides
     // the general dirty check, explicitly cover newly-created consumers that have
     // never been persisted (e.g. the first consumer in a fresh workspace, where
-    // `_mqb_saved_sections.consumers` doesn't exist yet and hasUnsavedConsumers()
+    // `saved_sections.consumers` doesn't exist yet and hasUnsavedConsumers()
     // would report false).
     if (!currentlyRunning && (hasUnsavedConsumers() || !isSavedConsumer(consumer))) {
       // Flush any focused form field so its draft is merged into the consumer
@@ -935,11 +942,11 @@ export async function toggleActiveConsumer() {
         renderSelectedConsumer();
       }
     }
-    const response = await fetch(`/${currentlyRunning ? "consumer-stop" : "consumer-start"}?consumer_id=${encodeURIComponent(runtimeKey)}`, { method: "POST" });
+    const response = await apiFetch(`/${currentlyRunning ? "consumer-stop" : "consumer-start"}?consumer_id=${encodeURIComponent(runtimeKey)}`, { method: "POST" });
     if (!response.ok) {
       const message = await response.text();
       consumerErrorByKey[runtimeKey] = message;
-      void browserWindow().mqbAlert?.(message);
+      void alertDialog(message);
       consumersPanelState.update((state) => ({
         ...state,
         liveStatusText: message,
@@ -950,7 +957,7 @@ export async function toggleActiveConsumer() {
       return;
     }
     delete consumerErrorByKey[runtimeKey];
-    await browserWindow().pollRuntimeStatus?.();
+    await workspaceRuntime.pollRuntimeStatus();
     browserWindow().renderConsumersRuntimeStatus?.();
   } finally {
     consumersPanelState.update((state) => ({ ...state, toggleBusy: false }));
@@ -960,15 +967,19 @@ export async function toggleActiveConsumer() {
 
 export async function importAsyncApiToConsumerAction(jsonText: string) {
   const imported = extractImportedRequests(jsonText);
+  if (!(await confirmDialog(describeImport(imported.kind, imported.requests, "consumer"), "Import"))) return;
   const existingNames = new Set(activeConfig.consumers.map((consumer) => consumer.name));
   for (const request of imported.requests) {
-    const parsed = (() => {
-      try {
-        return new URL(String((request as any).url || "http://localhost/"));
-      } catch {
-        return new URL(`http://localhost${String((request as any).url || "/")}`);
-      }
-    })();
+    const endpointType = String(request.endpoint_type || "http");
+    const endpoint = createDefaultConsumerEndpoint(endpointType);
+    const endpointConfig = endpoint[endpointType] as Record<string, unknown>;
+    if (endpointType === "http" || endpointType === "websocket") {
+      // A listener keeps its own bind address; the channel only gives the path.
+      endpointConfig.path = urlPath(String(request.url || "/"));
+    } else {
+      Object.assign(endpointConfig, request.request_fields || {});
+    }
+    if (request.tls) endpointConfig.tls = { ...(endpointConfig.tls as object | undefined), required: true };
     const baseName = sanitizeConsumerName(String((request as any).name || "imported_consumer")).toLowerCase();
     let uniqueName = baseName;
     let index = 1;
@@ -979,10 +990,7 @@ export async function importAsyncApiToConsumerAction(jsonText: string) {
     activeConfig.consumers.push(normalizeConsumerConfig({
       id: createLocalEntityId("consumer"),
       name: uniqueName,
-      endpoint: {
-        middlewares: [],
-        http: { url: "0.0.0.0:8080", path: parsed.pathname || "/" },
-      },
+      endpoint: { middlewares: [], ...endpoint },
       response: null,
       output: { mode: "none" },
       message_capture: { ...DEFAULT_CAPTURE },
@@ -991,12 +999,25 @@ export async function importAsyncApiToConsumerAction(jsonText: string) {
   renderSelectedConsumer();
 }
 
-export async function importMqbToConsumerAction(jsonText: string) {
-  const parsed = JSON.parse(jsonText) as any;
-  const importedConsumers = Array.isArray(parsed?.config?.consumers) ? parsed.config.consumers : [];
+function urlPath(url: string): string {
+  try {
+    return new URL(url).pathname || "/";
+  } catch {
+    return url.startsWith("/") ? url : "/";
+  }
+}
+
+/** Adds the consumers of an app export, config export or mq-bridge config file (JSON or YAML). */
+export async function importMqbToConsumerAction(text: string) {
+  const parsed = parseDocumentText(text) as Record<string, any> | null;
+  const config = parsed?.type === "mqb-export" || parsed?.type === "mqb-config" ? parsed.config : parsed;
+  const importedConsumers = Array.isArray(config?.consumers) ? config.consumers : [];
+  if (importedConsumers.length === 0) {
+    throw new Error("The file has no consumers. Use an mq-bridge export or a config file with `consumers:`.");
+  }
   const existingNames = new Set(activeConfig.consumers.map((consumer) => consumer.name));
   for (const raw of importedConsumers) {
-    const next = normalizeConsumerConfig(raw as ConsumerConfig);
+    const next = normalizeConsumerConfig({ ...structuredClone(raw), id: createLocalEntityId("consumer") } as ConsumerConfig);
     const baseName = String(next.name || "consumer");
     let candidate = baseName;
     let index = 1;
@@ -1023,11 +1044,11 @@ export async function initConsumers(config: ConsumersAppConfig, schema: Consumer
   activeConfig.consumers = (activeConfig.consumers || []).map(normalizeConsumerConfig);
   activeConfig.publishers = Array.isArray(activeConfig.publishers) ? activeConfig.publishers : [];
   const initialConsumersSnapshot = deepClone(activeConfig.consumers);
-  if (!browserWindow()._mqb_saved_sections?.consumers) {
+  if (!getAppState().saved_sections.consumers) {
     await tick();
-    browserWindow().markSectionSaved?.("consumers", initialConsumersSnapshot);
+    workspaceRuntime.markSectionSaved("consumers", initialConsumersSnapshot);
   }
-  browserWindow().registerDirtySection?.("consumers", {
+  workspaceRuntime.registerDirtySection("consumers", {
     buttonId: "workspace-save-button",
     getValue: () => activeConfig.consumers,
   });

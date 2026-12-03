@@ -1,4 +1,5 @@
 import type { FeatureAvailabilityResponse } from './generated/ui-types';
+import { apiFetch } from "./api";
 
 let cachedFeatures: FeatureAvailabilityResponse | null = null;
 
@@ -12,7 +13,7 @@ export async function getAvailableFeatures(): Promise<FeatureAvailabilityRespons
   }
 
   try {
-    const response = await fetch('/features');
+    const response = await apiFetch('/features');
     if (!response.ok) {
       throw new Error(`Failed to fetch features: ${response.statusText}`);
     }

@@ -272,3 +272,11 @@ export function createLocalEntityId(prefix = "ui"): string {
   }
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 }
+
+/** Makes `target` hold exactly `source`'s keys, keeping its identity for the code that holds it. */
+export function replaceContents<T extends object>(target: T, source: T): void {
+  for (const key of Object.keys(target)) {
+    if (!(key in source)) delete (target as Record<string, unknown>)[key];
+  }
+  Object.assign(target, source);
+}

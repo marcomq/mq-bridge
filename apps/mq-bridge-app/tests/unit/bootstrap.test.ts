@@ -72,12 +72,6 @@ vi.mock("../../ui/src/lib/runtime-window", () => ({
       publishers: vi.fn(),
     },
   },
-  mqbDialogs: {
-    alert: vi.fn(),
-    confirm: vi.fn(),
-    prompt: vi.fn(),
-    choose: vi.fn(),
-  },
   onHashChange: vi.fn(),
   replaceHash: vi.fn(),
 }));
@@ -101,7 +95,7 @@ vi.mock("../../ui/src/lib/settings", () => ({
   extractSettingsConfig: vi.fn((config) => config),
   initSettings: vi.fn(),
 }));
-vi.mock("../../ui/src/lib/dialogs", () => ({ installDialogs: vi.fn() }));
+vi.mock("../../ui/src/lib/dialogs", () => ({ alertDialog: vi.fn(), chooseDialog: vi.fn() }));
 vi.mock("../../ui/src/lib/routing", () => ({
   nextHashForTab: vi.fn(() => "#publishers"),
   pickDefaultTab: vi.fn(() => "publishers"),
@@ -204,7 +198,7 @@ describe("bootstrap runtime status sync", () => {
       messagesEncrypted: true,
       messagesPersistent: false,
     });
-    expect((window as any)._mqb_storage_security).toEqual({
+    expect((await import("../../ui/src/lib/app-shell")).getAppState().storage_security).toEqual({
       target: "cli",
       encrypted: true,
       persistent: false,
@@ -218,7 +212,7 @@ describe("bootstrap runtime status sync", () => {
     });
   });
 
-  test("publishes the fresh polled status even when legacy global is stale", () => {
+  test("publishes the fresh polled status even when legacy global is stale", async () => {
     const nextStatus = {
       active_consumers: ["memory_consumer", "http222"],
       active_routes: [],
@@ -229,7 +223,7 @@ describe("bootstrap runtime status sync", () => {
 
     capturedOnStatus?.(nextStatus);
 
-    expect((window as any)._mqb_runtime_status).toEqual(nextStatus);
+    expect((await import("../../ui/src/lib/app-shell")).getAppState().runtime_status).toEqual(nextStatus);
     expect(runtimeStatusStoreSet).toHaveBeenLastCalledWith(nextStatus);
   });
 
@@ -241,7 +235,7 @@ describe("bootstrap runtime status sync", () => {
       postResetConfigRecovery,
     } = await import("../../ui/src/lib/config-api");
     const { bootstrapApp } = await import("../../ui/src/bootstrap");
-    const { mqbDialogs } = await import("../../ui/src/lib/runtime-window");
+    const { alertDialog, chooseDialog } = await import("../../ui/src/lib/dialogs");
     vi.stubGlobal(
       "fetch",
       vi.fn().mockResolvedValue({
@@ -258,8 +252,8 @@ describe("bootstrap runtime status sync", () => {
       message: "The encrypted config could not be decrypted with the available key.",
       detail: "Failed to decrypt sensitive config",
     });
-    vi.mocked((mqbDialogs as any).choose).mockResolvedValue("reset");
-    vi.mocked((mqbDialogs as any).alert).mockResolvedValue(undefined);
+    vi.mocked(chooseDialog).mockResolvedValue("reset");
+    vi.mocked(alertDialog).mockResolvedValue(undefined);
     vi.mocked(postResetConfigRecovery).mockResolvedValue({
       backup_path: "/tmp/config.yml.recovery-20260507-174500.bak",
     });
@@ -280,9 +274,9 @@ describe("bootstrap runtime status sync", () => {
 
     await bootstrapApp();
 
-    expect(mqbDialogs.choose).toHaveBeenCalled();
+    expect(chooseDialog).toHaveBeenCalled();
     expect(postResetConfigRecovery).toHaveBeenCalled();
-    expect(mqbDialogs.alert).toHaveBeenCalledWith(
+    expect(alertDialog).toHaveBeenCalledWith(
       "The unreadable config was backed up to:\n/tmp/config.yml.recovery-20260507-174500.bak",
       "Encrypted Config Reset",
     );

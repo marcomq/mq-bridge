@@ -1,4 +1,16 @@
 import { vi } from "vitest";
+import { getAppState } from "../../ui/src/lib/app-shell";
+import * as dialogs from "../../ui/src/lib/dialogs";
+
+const DIALOG_DEFAULTS = { alertDialog: undefined, confirmDialog: true, promptDialog: null, chooseDialog: null } as const;
+
+/** Restores the dialog mocks of a test file that mocks `lib/dialogs`; a no-op elsewhere. */
+export function resetDialogMocks() {
+  for (const [name, result] of Object.entries(DIALOG_DEFAULTS)) {
+    const fn = (dialogs as Record<string, unknown>)[name];
+    if (vi.isMockFunction(fn)) fn.mockReset().mockResolvedValue(result);
+  }
+}
 
 const WINDOW_STUB_KEYS = [
   "VanillaSchemaForms",
@@ -7,12 +19,7 @@ const WINDOW_STUB_KEYS = [
   "markSectionSaved",
   "saveConfigSection",
   "fetchConfigFromServer",
-  "mqbAlert",
-  "mqbConfirm",
-  "mqbPrompt",
-  "mqbChoose",
   "switchMain",
-  "_mqb_saved_sections",
   "appSchema",
   "initRoutes",
 ] as const;
@@ -50,23 +57,18 @@ export function installBaseWindowStubs() {
   window.registerDirtySection = vi.fn();
   window.refreshDirtySection = vi.fn().mockReturnValue(false);
   // Mirror the production markSectionSaved: record the snapshot in
-  // _mqb_saved_sections so saved/dirty checks (e.g. isSavedConsumer,
+  // appState.saved_sections so saved/dirty checks (e.g. isSavedConsumer,
   // hasUnsavedConsumers) behave like the real app instead of treating every
   // loaded entity as unsaved.
   window.markSectionSaved = vi.fn((sectionName?: string, savedValue?: unknown) => {
     if (typeof sectionName !== "string") return;
-    const current = (window._mqb_saved_sections || {}) as Record<string, unknown>;
-    current[sectionName] = savedValue === undefined ? undefined : JSON.parse(JSON.stringify(savedValue));
-    window._mqb_saved_sections = current;
+    getAppState().saved_sections[sectionName] = savedValue === undefined ? undefined : JSON.parse(JSON.stringify(savedValue));
   });
   window.saveConfigSection = vi.fn().mockResolvedValue({});
   window.fetchConfigFromServer = vi.fn().mockResolvedValue({});
-  window.mqbAlert = vi.fn().mockResolvedValue(undefined);
-  window.mqbConfirm = vi.fn().mockResolvedValue(true);
-  window.mqbPrompt = vi.fn().mockResolvedValue(null);
-  window.mqbChoose = vi.fn().mockResolvedValue(null);
+  resetDialogMocks();
   window.switchMain = vi.fn();
-  window._mqb_saved_sections = {};
+  getAppState().saved_sections = {};
   window.appSchema = {};
   window.initRoutes = vi.fn();
 }

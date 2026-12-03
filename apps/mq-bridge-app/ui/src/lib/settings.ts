@@ -6,7 +6,7 @@ interface DesktopSecretEntry {
 }
 import { cloneSectionState } from "./dirty-state";
 import { appShell, getAppState, workspaceRuntime } from "./app-shell";
-import { initSchemaForm } from "./forms/form-cache";
+import { mountSchemaForm } from "./forms/schema-form.svelte";
 import { availableStorageModeValues, type StorageModeValue, type StorageSecurityInfo } from "./storage-security";
 import { ensureWorkspaceCollections } from "./workspace-config";
 
@@ -111,6 +111,14 @@ function filterObjectKeys<T extends Record<string, unknown>>(value: T, keys: rea
   return result;
 }
 
+// `config_security` is an optional `$ref`; settings always edits it, as a plain section.
+function inlineConfigSecurity(properties: Record<string, unknown>, defs?: Record<string, Record<string, unknown>>) {
+  const node = properties.config_security as { $ref?: string; anyOf?: Array<{ $ref?: string }> } | undefined;
+  const ref = node?.$ref ?? node?.anyOf?.find((branch) => branch?.$ref)?.$ref;
+  const def = ref ? defs?.[ref.replace("#/$defs/", "")] : undefined;
+  if (def) properties.config_security = cloneSchema(def);
+}
+
 function applyStorageModeDescriptions(
   properties: Record<string, unknown>,
   storageInfo: StorageSecurityInfo | undefined,
@@ -123,13 +131,22 @@ function applyStorageModeDescriptions(
     return;
   }
 
+  const currentMode = typeof (currentConfig as any)?.config_security?.mode === "string"
+    ? (currentConfig as any).config_security.mode
+    : undefined;
   configSecurity.description = "";
-  modeProperty.description = formatStorageModeDescription(
-    storageInfo,
-    typeof (currentConfig as any)?.config_security?.mode === "string"
-      ? (currentConfig as any).config_security.mode
-      : undefined,
-  );
+  modeProperty.description = formatStorageModeDescription(storageInfo, currentMode);
+  const options = getStorageModeUiOptions(storageInfo);
+  const note = storageInfo.target === "desktop" && storageInfo.keyStoreAvailable !== true
+    ? " Only the modes shown here are available because no OS key store is currently usable."
+    : "";
+  const offered = options.map((option) => ({ const: option.value, title: option.title, description: option.detail + note }));
+  if (currentMode && !options.some((option) => option.value === currentMode)) {
+    offered.push({ const: currentMode, title: `${currentMode} (unsupported here)`, description: "Unavailable." });
+  }
+  delete modeProperty.$ref;
+  delete modeProperty.enum;
+  modeProperty.oneOf = offered;
 }
 
 function getStorageModeUiOptions(
@@ -165,6 +182,7 @@ export function buildSettingsSchema(
     ((cloned?.properties as Record<string, unknown> | undefined) || {}) as Record<string, unknown>,
     SETTINGS_KEYS,
   );
+  inlineConfigSecurity(properties, cloned?.$defs as Record<string, Record<string, unknown>> | undefined);
   applyStorageModeDescriptions(
     properties,
     storageInfo,
@@ -188,33 +206,8 @@ export function mergeSettingsConfig(target: Record<string, unknown>, settingsCon
   for (const key of SETTINGS_KEYS) {
     if (Object.prototype.hasOwnProperty.call(settingsConfig, key)) {
       target[key] = settingsConfig[key];
-    }
-  }
-}
-
-function pruneStorageModeOptions(
-  container: HTMLElement,
-  storageInfo: StorageSecurityInfo | undefined,
-) {
-  if (!storageInfo) {
-    return;
-  }
-
-  const allowed = new Set(availableStorageModeValues(storageInfo));
-
-  const candidates = Array.from(container.querySelectorAll("select")) as HTMLSelectElement[];
-  const select = candidates.find((candidate) => {
-    const optionValues = Array.from(candidate.options).map((option) => option.value);
-    const storageMatches = optionValues.filter((value) => STORAGE_MODE_VALUES.has(value)).length;
-    return storageMatches >= 3;
-  });
-  if (!select) {
-    return;
-  }
-
-  for (const option of Array.from(select.options)) {
-    if (STORAGE_MODE_VALUES.has(option.value) && !allowed.has(option.value as any)) {
-      option.remove();
+    } else {
+      delete target[key];
     }
   }
 }
@@ -255,7 +248,6 @@ export function formatDesktopSecretsSummary(summary: DesktopSecretSummary): stri
 }
 
 export async function initSettings(config: Record<string, unknown>, schema: Record<string, unknown>) {
-  const lib = appShell.forms();
   const container = document.getElementById("form-container");
   if (!container) {
     return;
@@ -278,14 +270,9 @@ export async function initSettings(config: Record<string, unknown>, schema: Reco
   });
 
   state.form_mode = "settings";
-  (window as any)._mqb_form_mode = "settings";
-  await initSchemaForm(lib, container, settingsSchema, settingsConfig, (updated: Record<string, unknown>) => {
+  mountSchemaForm(container, settingsSchema, settingsConfig, (updated: Record<string, unknown>) => {
     settingsConfig = updated;
-  });
-  pruneStorageModeOptions(
-    container,
-    state.storage_security,
-  );
+  }, { mode: "settings" });
 
   const formActions = document.getElementById("form-actions");
   if (formActions) {
