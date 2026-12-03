@@ -1149,7 +1149,7 @@ mod tests {
         const TOTAL: usize = 10_000;
         for concurrency in [1, 8] {
             let middlewares: Vec<Middleware> = serde_json::from_value(serde_json::json!([
-                {"transform": {"expression": "{n: n, tag: 'x'}"}},
+                {"transform": {"mapping": {"n": "$.n", "tag": {"path": "$.tag", "default": "x"}}}},
                 {"parallel": {"max_in_flight": 4}},
             ]))
             .unwrap();
