@@ -1,4 +1,7 @@
 use std::collections::BTreeMap;
+mod common;
+
+use common::TestDir;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -89,27 +92,6 @@ fn logged(output: &Output) -> String {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     )
-}
-
-struct TestDir(PathBuf);
-
-impl TestDir {
-    fn new() -> Self {
-        let path =
-            std::env::temp_dir().join(format!("mq-bridge-app-cli-test-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&path).expect("create test directory");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TestDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }
 
 fn raw_file_uri(dir: &TestDir, name: &str, payload: &[u8]) -> String {

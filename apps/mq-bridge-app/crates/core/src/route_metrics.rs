@@ -370,7 +370,7 @@ impl MessageCapture {
     /// Never blocks the route: if the buffer is full the oldest entry is dropped
     /// to preserve "last N" semantics.
     pub fn push(&self, source_key: &str, mut msg: CanonicalMessage) {
-        msg.set_metadata(CAPTURE_SOURCE_KEY, source_key.to_string());
+        msg.set_metadata(CAPTURE_SOURCE_KEY, source_key);
         msg.set_metadata(
             CAPTURE_TIME_KEY,
             chrono::Utc::now().timestamp_millis().to_string(),

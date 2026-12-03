@@ -222,23 +222,19 @@ pub fn configure_resume(
             if config.cursor_column.is_none() {
                 bail!("source `clickhouse` needs a monotonic `cursor_column` for resumable copy");
             }
-            if config.checkpoint_store.is_none() {
-                bail!(
-                    "source `clickhouse` needs an external `checkpoint_store` for resumable copy"
-                );
-            }
-            config.cursor_id.get_or_insert_with(|| state_id.clone());
-            Ok(ResumeCapability::ExternalCheckpoint)
+            external_checkpoint(
+                "clickhouse",
+                config.checkpoint_store.is_some(),
+                &mut config.cursor_id,
+                &state_id,
+            )
         }
-        EndpointType::ObjectStore(config) => {
-            if config.checkpoint_store.is_none() {
-                bail!(
-                    "source `object_store` needs an external `checkpoint_store` for resumable copy"
-                );
-            }
-            config.cursor_id.get_or_insert_with(|| state_id.clone());
-            Ok(ResumeCapability::ExternalCheckpoint)
-        }
+        EndpointType::ObjectStore(config) => external_checkpoint(
+            "object_store",
+            config.checkpoint_store.is_some(),
+            &mut config.cursor_id,
+            &state_id,
+        ),
         EndpointType::HttpBulk(config) => {
             let Some(read) = config
                 .read
@@ -262,22 +258,18 @@ pub fn configure_resume(
             "source `nats` has durable JetStream consumers, but resumable copy is not enabled because the durable identity cannot include the destination and filter"
         ),
         EndpointType::Mqtt(_) => unsupported("mqtt"),
-        EndpointType::Meilisearch(config) => {
-            if config.checkpoint_store.is_none() {
-                bail!(
-                    "source `meilisearch` needs an external `checkpoint_store` for resumable copy"
-                );
-            }
-            config.cursor_id.get_or_insert_with(|| state_id.clone());
-            Ok(ResumeCapability::ExternalCheckpoint)
-        }
-        EndpointType::Qdrant(config) => {
-            if config.checkpoint_store.is_none() {
-                bail!("source `qdrant` needs an external `checkpoint_store` for resumable copy");
-            }
-            config.cursor_id.get_or_insert_with(|| state_id.clone());
-            Ok(ResumeCapability::ExternalCheckpoint)
-        }
+        EndpointType::Meilisearch(config) => external_checkpoint(
+            "meilisearch",
+            config.checkpoint_store.is_some(),
+            &mut config.cursor_id,
+            &state_id,
+        ),
+        EndpointType::Qdrant(config) => external_checkpoint(
+            "qdrant",
+            config.checkpoint_store.is_some(),
+            &mut config.cursor_id,
+            &state_id,
+        ),
         // A plugin that stands in for `meilisearch` takes the same flat options.
         EndpointType::Custom { name, config } if name == "meilisearch" => {
             let has = |config: &serde_json::Value, key: &str| {
@@ -296,6 +288,20 @@ pub fn configure_resume(
         EndpointType::Custom { name, .. } => unsupported(name),
         endpoint_type => unsupported(endpoint_type.name()),
     }
+}
+
+/// A source whose position lives in a `checkpoint_store` under `cursor_id`.
+fn external_checkpoint(
+    source: &str,
+    has_checkpoint_store: bool,
+    cursor_id: &mut Option<String>,
+    state_id: &str,
+) -> anyhow::Result<ResumeCapability> {
+    if !has_checkpoint_store {
+        bail!("source `{source}` needs an external `checkpoint_store` for resumable copy");
+    }
+    cursor_id.get_or_insert_with(|| state_id.to_string());
+    Ok(ResumeCapability::ExternalCheckpoint)
 }
 
 fn unsupported(source: &str) -> anyhow::Result<ResumeCapability> {
