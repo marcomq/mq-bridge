@@ -3748,7 +3748,7 @@ dependencies = [
 
 [[package]]
 name = "mq-bridge"
-version = "1.7.0"
+version = "1.7.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -3857,7 +3857,7 @@ dependencies = [
 
 [[package]]
 name = "mq-bridge-bindings-common"
-version = "1.7.0"
+version = "1.7.1"
 dependencies = [
  "anyhow",
  "fast-uuid-v7",
@@ -3872,7 +3872,7 @@ dependencies = [
 
 [[package]]
 name = "mq-bridge-c"
-version = "1.7.0"
+version = "1.7.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3890,7 +3890,7 @@ dependencies = [
 
 [[package]]
 name = "mq-bridge-full"
-version = "1.7.0"
+version = "1.7.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3902,7 +3902,7 @@ dependencies = [
 
 [[package]]
 name = "mq-bridge-node"
-version = "1.7.0"
+version = "1.7.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3957,7 +3957,7 @@ dependencies = [
 
 [[package]]
 name = "mq-bridge-py"
-version = "1.7.0"
+version = "1.7.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4340,9 +4340,9 @@ dependencies = [
 
 [[package]]
 name = "omq-proto"
-version = "0.42.2"
+version = "0.42.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8de42c72d1af77214e0b5eeab072fed7cda19ffaa12a3dd0071fc54db4046de4"
+checksum = "12f4a22990bfa27e83196d1fec35fbc0817df154f1700b2ba409a2c2130fb1d1"
 dependencies = [
  "bytes",
  "concurrent-queue",
@@ -4356,9 +4356,9 @@ dependencies = [
 
 [[package]]
 name = "omq-shm"
-version = "0.10.2"
+version = "0.10.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d5348117bf44bbc63ca264cebd02fc5a1438c0f09b354784da7692ecf2c1d941"
+checksum = "3fbe7cb983b4b47dd4cbfadb221c354d4b96bdba1137335e4d50256c2a3c5874"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -4370,9 +4370,9 @@ dependencies = [
 
 [[package]]
 name = "omq-tokio"
-version = "0.39.2"
+version = "0.40.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "682d03a33f442e03bec9166b35adbb8ab28b98a633a13ac37727a4b42dbc13f1"
+checksum = "8f17084f89ffcf05d10c7a7e509e08aac554165f1da6812f5fa932bb79288f6f"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -7171,6 +7171,7 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
+ "parking_lot 0.12.5",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",

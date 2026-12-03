@@ -1257,6 +1257,7 @@ mod secret_extraction_tests {
         for output in [
             format!("{{ fanout: [{switch}] }}"),
             format!("{{ http: {{ url: 'http://localhost', stream_response_to: {switch} }} }}"),
+            format!("{{ openai_chat: {{ model: m, stream_to: {switch} }} }}"),
         ] {
             let yaml = format!("r: {{ input: {{ memory: {{ topic: a }} }}, output: {output} }}");
             let config: Config = serde_yaml_ng::from_str(&yaml).expect("config parses");

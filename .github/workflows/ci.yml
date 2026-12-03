@@ -46,8 +46,7 @@ jobs:
         run: cargo fmt --all -- --check
       
       - name: Run clippy
-        # The cfg turns on the deprecation of `CanonicalMessage::metadata` for this crate only.
-        run: cargo clippy --all-targets --features lint-all -- -D warnings --cfg mqb_deprecate_metadata
+        run: cargo clippy --all-targets --features lint-all -- -D warnings
 
       - name: Check the core
         run: |

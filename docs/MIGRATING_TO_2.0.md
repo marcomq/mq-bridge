@@ -11,9 +11,14 @@ entry. In 2.0 the fields have the type `mq_bridge::Metadata`. It keeps all keys 
 one buffer, so a few small entries usually need only one allocation. Common keys such as
 `correlation_id`, `kind` and `http_path` are stored as a number.
 
-1.x does not warn about the fields by default. To have the compiler list every place that
-still uses them, build with the opt-in deprecation **while still on 1.5 to 1.7** (it has no
-effect in 2.0):
+From 1.7.1 on, the compiler warns about every place that still uses the fields. Check
+**while still on 1.x**; 2.0 no longer warns about them:
+
+```sh
+cargo check --all-targets
+```
+
+On 1.5 to 1.7.0 the warnings appear only with the opt-in flag:
 
 ```sh
 RUSTFLAGS="--cfg mqb_deprecate_metadata" cargo check --all-targets
