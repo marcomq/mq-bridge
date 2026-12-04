@@ -2932,7 +2932,7 @@ pub struct SqlxConfig {
     /// numbers/bools stay numeric/bool). There is no fallback between the two: an
     /// absent metadata key, non-JSON payload, or missing/non-scalar field binds SQL NULL.
     /// Example: `INSERT INTO orders (customer_id, sku, qty) VALUES (%{metadata:customer_id}, %{payload:sku}, %{payload:qty})`.
-    /// A query with no `${...}` tokens behaves exactly as before (whole payload bound once).
+    /// A query with no interpolation tokens behaves exactly as before (whole payload bound once).
     /// `auto_create_table` is not supported together with a token-based query.
     ///
     /// Tokens bind as text/number/bool; Postgres won't implicitly cast text into a

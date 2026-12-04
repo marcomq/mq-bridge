@@ -941,9 +941,13 @@ export async function toggleActiveConsumer() {
       // Flush any focused form field so its draft is merged into the consumer
       // config before we persist and hand it to the runtime.
       await flushPendingFormDraft();
+      // Read before the save: the selection may change while it runs.
+      const clickedIndex = get(consumersPanelState).selectedIndex;
       const saved = await saveConsumersSection(activeConfig.consumers);
-      if (saved && Array.isArray((saved as any).consumers)) {
-        const rawSavedConsumer = (saved as any).consumers[get(consumersPanelState).selectedIndex];
+      // The failed save showed its error; starting now would run the old saved configuration.
+      if (!saved) return;
+      if (Array.isArray((saved as any).consumers)) {
+        const rawSavedConsumer = (saved as any).consumers[clickedIndex];
         runtimeKey = rawSavedConsumer?.id ? String(rawSavedConsumer.id) : String(rawSavedConsumer?.name || runtimeKey);
         consumer = currentConsumer();
         if (!consumer) return;

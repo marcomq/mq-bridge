@@ -792,6 +792,9 @@ pub struct SqlxCursorReader {
     /// no round worth starting. So a reader near the end of the table, or on a server with
     /// transactions open, doesn't count the table on every batch.
     no_round_before: Option<i64>,
+    /// Span queries in a row that found a transaction open; each doubles the keys read before
+    /// the next, so a long transaction doesn't count the table every few batches.
+    busy_spans: u32,
 }
 
 /// Range reads at once in a round.
@@ -1096,6 +1099,7 @@ impl SqlxCursorReader {
             ranges,
             round: None,
             no_round_before: None,
+            busy_spans: 0,
         })
     }
 }
@@ -1238,10 +1242,13 @@ impl SqlxCursorReader {
                 (span * range_rows as i128 / i128::from(count)).clamp(1, i64::MAX as i128);
             if busy != 0 {
                 // A transaction is open: keyset pages read about a round's worth, then ask again.
-                let skip = (width * RANGE_READS as i128).min(i64::MAX as i128) as i64;
+                let skip = (width * RANGE_READS as i128) << self.busy_spans.min(32);
+                let skip = skip.min(i64::MAX as i128) as i64;
+                self.busy_spans += 1;
                 self.no_round_before = Some(min.max(after).saturating_add(skip));
                 return Ok(None);
             }
+            self.busy_spans = 0;
             crate::support::probe::probe!("sqlx.cursor.range_round");
             self.round = Some(RangeRound {
                 epoch,

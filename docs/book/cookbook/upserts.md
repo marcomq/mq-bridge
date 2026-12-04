@@ -40,23 +40,23 @@ pre-existing `UNIQUE`/`PRIMARY KEY` on the key column, and is incompatible with 
 
 ```sql
 -- PostgreSQL — insert if absent (drop duplicates):
-INSERT INTO orders (id, body) VALUES (${payload:id}, ${payload:body}) ON CONFLICT (id) DO NOTHING
+INSERT INTO orders (id, body) VALUES (%{payload:id}, %{payload:body}) ON CONFLICT (id) DO NOTHING
 
 -- PostgreSQL — upsert (last write wins):
-INSERT INTO orders (id, body) VALUES (${payload:id}, ${payload:body})
+INSERT INTO orders (id, body) VALUES (%{payload:id}, %{payload:body})
   ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body
 
 -- MySQL / MariaDB:
-INSERT INTO orders (id, body) VALUES (${payload:id}, ${payload:body})
+INSERT INTO orders (id, body) VALUES (%{payload:id}, %{payload:body})
   ON DUPLICATE KEY UPDATE body = VALUES(body)
 
 -- SQLite:
-INSERT INTO orders (id, body) VALUES (${payload:id}, ${payload:body}) ON CONFLICT (id) DO NOTHING
+INSERT INTO orders (id, body) VALUES (%{payload:id}, %{payload:body}) ON CONFLICT (id) DO NOTHING
 ```
 
 A plain `INSERT` without a conflict clause instead fails the row as a **non-retryable** error
-(captured by a [`dlq`](dlq.md), or logged and dropped without one). `${payload:field}` binds a
-typed value from the JSON payload; `${metadata:key}` binds a metadata string.
+(captured by a [`dlq`](dlq.md), or logged and dropped without one). `%{payload:field}` binds a
+typed value from the JSON payload; `%{metadata:key}` binds a metadata string.
 
 ## ClickHouse — `ReplacingMergeTree`
 

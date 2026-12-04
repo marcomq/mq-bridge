@@ -53,8 +53,13 @@ pub(crate) async fn with_publish_turn<F: Future>(
         let sent = send.await;
         let mut turn = TURN.with(Cell::take);
         // A batch that never reached the marker hasn't waited yet; its release must not
-        // let the next batch overtake one that is still sending.
-        if let Some(prev) = turn.as_mut().and_then(|turn| turn.ticket.prev.take()) {
+        // let the next batch overtake one that is still sending. Queued, it isn't sending.
+        if let Some(turn) = turn.as_mut()
+            && let Some(prev) = turn.ticket.prev.take()
+        {
+            if let Some(waiting) = turn.waiting.take() {
+                let _ = waiting.send(());
+            }
             let _ = prev.await;
         }
         (sent, turn)
@@ -344,6 +349,16 @@ pub(super) fn warn_reply_missing(id: u128) {
     );
 }
 
+/// A message the sink refused is acked (dropped) when the refusal is final and no `dlq` takes
+/// it, and nacked for redelivery otherwise.
+pub(super) fn failure_disposition(error: &PublisherError, has_dlq: bool) -> MessageDisposition {
+    if matches!(error, PublisherError::NonRetryable(_)) && !has_dlq {
+        MessageDisposition::Ack
+    } else {
+        MessageDisposition::Nack
+    }
+}
+
 pub(super) fn map_responses_to_dispositions(
     message_ids: &[u128],
     responses: Option<Vec<crate::CanonicalMessage>>,
@@ -360,13 +375,7 @@ pub(super) fn map_responses_to_dispositions(
     if len == 1 {
         let id = message_ids[0];
         if let Some((_, error)) = failed.first() {
-            return vec![
-                if matches!(error, PublisherError::NonRetryable(_)) && !has_dlq_middleware {
-                    MessageDisposition::Ack
-                } else {
-                    MessageDisposition::Nack
-                },
-            ];
+            return vec![failure_disposition(error, has_dlq_middleware)];
         }
         if let Some(mut resps) = responses {
             if let Some(resp) = resps.pop() {
@@ -395,13 +404,7 @@ pub(super) fn map_responses_to_dispositions(
 
     for id in message_ids {
         if let Some(error) = failed_ids.get(id) {
-            dispositions.push(
-                if matches!(error, PublisherError::NonRetryable(_)) && !has_dlq_middleware {
-                    MessageDisposition::Ack
-                } else {
-                    MessageDisposition::Nack
-                },
-            );
+            dispositions.push(failure_disposition(error, has_dlq_middleware));
         } else if let Some(resp) = response_map.remove(id) {
             // If a response exists for this specific ID, use it.
             dispositions.push(MessageDisposition::Reply(resp));

@@ -110,11 +110,11 @@ input:
   middlewares:
     - lookup:
         from: { http: { url: "http://customers.internal" } }
-        metadata: { http_path: "/customers/${payload:customer_id}" }
+        metadata: { http_path: "/customers/%{payload:customer_id}" }
         into: customer
     - transform: { schema_file: "order.json" }
     - parallel: { max_in_flight: 8 }
-    - deduplication: { store: "memory://orders", ttl_seconds: 3600, key: "${payload:order_id}" }
+    - deduplication: { store: "memory://orders", ttl_seconds: 3600, key: "%{payload:order_id}" }
 ```
 
 Here `lookup` and `transform` run in parallel; `deduplication` does not. Entries below the
@@ -134,7 +134,7 @@ A SQL sink writes in one of three ways, and on Postgres they differ in speed:
 | Mode | Writes | Use it for |
 |---|---|---|
 | [`columns: auto`](../connectors/postgres.md#writing-by-column-name) | each field into the column of the same name | table → table copies; nothing to write by hand |
-| `insert_query` with `${payload:field}` tokens | the fields you name, as one multi-row `INSERT` | the fastest `INSERT`, and full control of the statement |
+| `insert_query` with `%{payload:field}` tokens | the fields you name, as one multi-row `INSERT` | the fastest `INSERT`, and full control of the statement |
 | neither | the whole message into one `payload` column | a queue table that an `mq-bridge` consumer reads back |
 
 - **Batch size.** Between about 1,000 and 8,000 rows per batch is enough. Above that a multi-row

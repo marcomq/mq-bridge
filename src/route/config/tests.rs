@@ -1416,16 +1416,25 @@ struct ReadAheadProbe {
     /// One permit per send; the send of payload `fail_on` returns a retryable error.
     gate: tokio::sync::Semaphore,
     fail_on: Option<&'static str>,
+    /// The commit of this payload fails once `commit_release` is notified.
+    fail_commit_on: Option<&'static str>,
+    commit_release: tokio::sync::Notify,
 }
 
 impl ReadAheadProbe {
     fn new(fail_on: Option<&'static str>) -> Arc<Self> {
+        Self::failing(fail_on, None)
+    }
+
+    fn failing(fail_on: Option<&'static str>, fail_commit_on: Option<&'static str>) -> Arc<Self> {
         Arc::new(Self {
             read: AtomicUsize::new(0),
             committed: Mutex::default(),
             sent: Mutex::default(),
             gate: tokio::sync::Semaphore::new(0),
             fail_on,
+            fail_commit_on,
+            commit_release: tokio::sync::Notify::new(),
         })
     }
 }
@@ -1473,10 +1482,21 @@ impl MessageConsumer for ProbedConsumer {
         let probe = Arc::clone(&self.1);
         let inner = batch.commit;
         batch.commit = Box::new(move |dispositions: Vec<MessageDisposition>| {
+            let fails = payloads
+                .iter()
+                .any(|p| probe.fail_commit_on == Some(p.as_str()));
             let mut committed = probe.committed.lock().unwrap();
             for (payload, disposition) in payloads.into_iter().zip(&dispositions) {
                 let acked = !matches!(disposition, MessageDisposition::Nack);
                 committed.push((payload, acked));
+            }
+            drop(committed);
+            if fails {
+                let probe = Arc::clone(&probe);
+                return Box::pin(async move {
+                    probe.commit_release.notified().await;
+                    Err(anyhow::anyhow!("injected commit failure"))
+                });
             }
             inner(dispositions)
         });
@@ -1508,10 +1528,11 @@ impl MessagePublisher for ProbedPublisher {
     }
 }
 
-/// Runs a sequential route over `total` single-message batches with a probe on both ends.
-fn probed_sequential_route(
+/// Runs a route over `total` single-message batches with a probe on both ends.
+fn probed_route(
     probe: &Arc<ReadAheadProbe>,
     total: usize,
+    concurrency: usize,
 ) -> (Route, tokio::task::JoinHandle<()>) {
     let unique_id = fast_uuid_v7::gen_id().to_string();
     let name = format!("read_ahead_probe_{unique_id}");
@@ -1524,7 +1545,7 @@ fn probed_sequential_route(
         Endpoint::new_memory(&format!("read_ahead_in_{unique_id}"), total).add_middleware(custom());
     let output = Endpoint::new(EndpointType::Null).add_middleware(custom());
     let route = Route::new(input.clone(), output)
-        .with_concurrency(1)
+        .with_concurrency(concurrency)
         .with_batch_size(1);
     let fill = tokio::spawn(async move {
         let channel = input.channel().unwrap();
@@ -1549,7 +1570,7 @@ async fn wait_for_reads(probe: &ReadAheadProbe, reads: usize) {
 async fn the_sequential_runner_reads_one_batch_ahead_and_sends_in_order() {
     const TOTAL: usize = 10;
     let probe = ReadAheadProbe::new(None);
-    let (route, fill) = probed_sequential_route(&probe, TOTAL);
+    let (route, fill) = probed_route(&probe, TOTAL, 1);
     fill.await.unwrap();
     let running = tokio::spawn(async move { route.run_until_err("read_ahead", None, None).await });
 
@@ -1577,7 +1598,7 @@ async fn the_sequential_runner_reads_one_batch_ahead_and_sends_in_order() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_send_returns_the_batch_read_ahead_unsent() {
     let probe = ReadAheadProbe::new(Some("0"));
-    let (route, fill) = probed_sequential_route(&probe, 4);
+    let (route, fill) = probed_route(&probe, 4, 1);
     fill.await.unwrap();
     let running =
         tokio::spawn(async move { route.run_until_err("read_ahead_fail", None, None).await });
@@ -1593,6 +1614,63 @@ async fn a_failed_send_returns_the_batch_read_ahead_unsent() {
     assert_eq!(
         *probe.committed.lock().unwrap(),
         vec![("0".to_string(), false), ("1".to_string(), false)],
+    );
+}
+
+/// A commit error that arrives while the sequential runner waits for the send ahead ends the
+/// route with it; the batch read meanwhile goes back unsent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_route_error_during_the_send_ahead_returns_the_next_batch_unsent() {
+    let probe = ReadAheadProbe::failing(None, Some("0"));
+    let (route, fill) = probed_route(&probe, 4, 1);
+    fill.await.unwrap();
+    let running =
+        tokio::spawn(async move { route.run_until_err("commit_fail_ahead", None, None).await });
+
+    // "0" is sent and its commit waits; "1" is being sent; "2" waits for it.
+    probe.gate.add_permits(1);
+    wait_for_reads(&probe, 3).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    probe.commit_release.notify_one();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    probe.gate.add_permits(4);
+    let result = tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .unwrap()
+        .unwrap();
+    let err = result.expect_err("the commit failure ends the route");
+    assert!(
+        err.to_string().contains("injected commit failure"),
+        "{err:#}"
+    );
+    assert_eq!(*probe.sent.lock().unwrap(), vec!["0", "1"]);
+    let committed = probe.committed.lock().unwrap();
+    assert!(
+        committed.contains(&("2".to_string(), false)),
+        "{committed:?}"
+    );
+    assert!(!committed.iter().any(|(p, _)| p == "3"), "{committed:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopped_workers_leave_no_batch_unanswered() {
+    const TOTAL: usize = 20;
+    let probe = ReadAheadProbe::new(Some("0"));
+    let (route, fill) = probed_route(&probe, TOTAL, 4);
+    fill.await.unwrap();
+    probe.gate.add_permits(TOTAL);
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        route.run_until_err("workers_gone", None, None),
+    )
+    .await
+    .expect("the route must end once its workers are gone");
+    assert!(result.is_err(), "a failed send ends the route");
+    let committed = probe.committed.lock().unwrap();
+    assert_eq!(
+        committed.len(),
+        probe.read.load(Ordering::SeqCst),
+        "every batch read is committed or nacked: {committed:?}"
     );
 }
 
@@ -5128,4 +5206,89 @@ async fn packed_csv_blocks_write_what_rows_write() {
             "the bad row's block fell back"
         );
     }
+}
+
+/// A shutdown during the pause after an empty read stops the route at once.
+#[tokio::test]
+async fn shutdown_does_not_wait_for_the_empty_batch_pause() {
+    use crate::endpoints::memory::MemoryPublisher;
+    struct Empty;
+    #[async_trait::async_trait]
+    impl MessageConsumer for Empty {
+        async fn receive_batch(&mut self, _: usize) -> Result<ReceivedBatch, ConsumerError> {
+            Ok(ReceivedBatch {
+                messages: Vec::new(),
+                commit: Box::new(|_| Box::pin(async { Ok(()) })),
+            })
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+    for concurrency in [1, 4] {
+        let mut options = RouteOptions::default().with_concurrency(concurrency);
+        options.empty_batch_delay_ms = 10_000;
+        let to = format!("empty_pause_{concurrency}");
+        let handle = options
+            .run("empty_pause", move || {
+                let to = to.clone();
+                async move {
+                    let consumer: Box<dyn MessageConsumer> = Box::new(Empty);
+                    let publisher: Arc<dyn MessagePublisher> =
+                        Arc::new(MemoryPublisher::new_local(&to, 10));
+                    Ok((consumer, publisher))
+                }
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let stopped = tokio::time::timeout(Duration::from_secs(1), async {
+            handle.stop().await;
+            handle.join().await.unwrap();
+        });
+        assert!(
+            stopped.await.is_ok(),
+            "concurrency {concurrency}: the shutdown waited for the pause"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_panic_during_shutdown_shows_in_the_status() {
+    use crate::endpoints::memory::MemoryPublisher;
+    struct PanicsOnDisconnect;
+    #[async_trait::async_trait]
+    impl MessageConsumer for PanicsOnDisconnect {
+        async fn receive_batch(&mut self, _: usize) -> Result<ReceivedBatch, ConsumerError> {
+            std::future::pending().await
+        }
+        fn on_disconnect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
+            Some(Box::pin(async { panic!("disconnect hook panicked") }))
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+    let handle = RouteOptions::default()
+        .run("panic_on_shutdown", || async {
+            let consumer: Box<dyn MessageConsumer> = Box::new(PanicsOnDisconnect);
+            let publisher: Arc<dyn MessagePublisher> =
+                Arc::new(MemoryPublisher::new_local("panic_on_shutdown_out", 10));
+            Ok((consumer, publisher))
+        })
+        .await
+        .unwrap();
+    handle.stop().await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while handle.outcome().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(handle.outcome(), Some(RouteOutcome::Failed));
+    let status = handle.status();
+    assert!(!status.healthy);
+    let error = status.error.unwrap_or_default();
+    assert!(error.contains("disconnect hook panicked"), "{error}");
 }

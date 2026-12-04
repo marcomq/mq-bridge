@@ -260,6 +260,22 @@ loop: "${ping}"
 }
 
 #[test]
+fn an_env_vars_cycle_with_defaults_resolves_the_same_from_either_key() {
+    let content = r#"
+env_vars:
+  ping: "${pong:-d}"
+  pong: "${ping:-e}"
+a: "${ping}"
+b: "${pong}"
+"#;
+    for _ in 0..20 {
+        let expanded = expand_variables(content, config::FileFormat::Yaml).unwrap();
+        assert!(expanded.contains(r#"a: "d""#), "{expanded}");
+        assert!(expanded.contains(r#"b: "e""#), "{expanded}");
+    }
+}
+
+#[test]
 fn variable_expansion_keeps_bare_names_and_refuses_an_unset_variable() {
     let content =
         "query: \"SELECT * FROM t WHERE owner = $user\"\nkey: \"${env:MQB_TEST_UNSET_KEY}\"\n";

@@ -8,7 +8,7 @@
 //! is repeated once per distinct key, and each returned record goes back to the requests whose
 //! key it carries.
 
-use crate::support::interpolation::{Piece, pieces};
+use crate::support::interpolation::{Piece, pieces, unescaped};
 use anyhow::{anyhow, bail};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -253,11 +253,11 @@ pub(crate) fn parse_sql(sql: &str) -> anyhow::Result<Option<ListQuery>> {
     }
     Ok(Some(ListQuery {
         key: column_before_in(&sql[..open])?,
-        before: sql[..=open].to_string(),
-        prefix: sql[open + 1..start].to_string(),
+        before: unescaped(&sql[..=open]),
+        prefix: unescaped(&sql[open + 1..start]),
         token: sql[start..end].to_string(),
-        suffix: sql[end..close].to_string(),
-        after: sql[close..].to_string(),
+        suffix: unescaped(&sql[end..close]),
+        after: unescaped(&sql[close..]),
     }))
 }
 
@@ -307,11 +307,11 @@ pub(crate) fn parse_mongodb(filter: &str) -> anyhow::Result<Option<ListQuery>> {
         .ok_or_else(|| anyhow!("`$in: [%{{…}}]` must be the whole condition of one field, e.g. {{\"_id\": {{\"$in\": [%{{payload:id}}]}}}}"))?;
     Ok(Some(ListQuery {
         key: field,
-        before: filter[..=open].to_string(),
-        prefix: filter[open + 1..start].to_string(),
+        before: unescaped(&filter[..=open]),
+        prefix: unescaped(&filter[open + 1..start]),
         token: filter[start..end].to_string(),
-        suffix: filter[end..close].to_string(),
-        after: filter[close..].to_string(),
+        suffix: unescaped(&filter[end..close]),
+        after: unescaped(&filter[close..]),
     }))
 }
 
@@ -380,6 +380,19 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn escapes_around_the_list_are_decoded_as_a_rendering_would() {
+        let q =
+            parse_sql("SELECT * FROM t WHERE id IN (%{payload:id}) AND tag = '%%{payload:tag}'")
+                .unwrap()
+                .unwrap();
+        assert_eq!(q.after, ") AND tag = '%{payload:tag}'");
+        let q = parse_mongodb(r#"{"_id": {"$in": [%{payload:id}]}, "tag": "$${x}"}"#)
+            .unwrap()
+            .unwrap();
+        assert_eq!(q.after, r#"]}, "tag": "${x}"}"#);
     }
 
     #[test]

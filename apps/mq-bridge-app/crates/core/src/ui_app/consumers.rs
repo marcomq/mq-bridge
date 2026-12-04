@@ -809,7 +809,14 @@ impl UiApp {
                     consumer.name
                 );
             }
-            let handle = route.run(&route_name).await?;
+            let handle = match route.run(&route_name).await {
+                Ok(handle) => handle,
+                Err(e) => {
+                    // Not running: the name must not point at this consumer.
+                    release_collector_route(&consumer_key);
+                    return Err(e);
+                }
+            };
             self.metrics
                 .replace(&consumer_key, sequence_counter, started_at)
                 .await;

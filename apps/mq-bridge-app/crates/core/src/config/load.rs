@@ -41,42 +41,60 @@ pub(super) fn expand_variables(
 }
 
 /// `env_vars` values with their own references expanded, against the environment
-/// and each other. A value in a cycle, or naming nothing, stays as written.
+/// and each other. Inside a cycle the other keys of the cycle count as unset, so a
+/// value gets its `:-` default or stays as written, whichever key is read first.
 fn resolve_inline_env_vars(raw: &HashMap<String, String>) -> HashMap<String, String> {
-    /// Keys being resolved (a cycle check) and finished results, so each key is expanded once.
-    #[derive(Default)]
-    struct State {
-        open: Vec<String>,
-        done: HashMap<String, Option<String>>,
-    }
+    // The inline keys each value names where the environment doesn't answer first.
+    let names = |value: &str| {
+        let found = std::cell::RefCell::new(Vec::new());
+        let _ = crate::env_refs::expand(value, |name| {
+            if env_or_process_secret(name).is_none() && raw.contains_key(name) {
+                found.borrow_mut().push(name.to_string());
+            }
+            None
+        });
+        found.into_inner()
+    };
+    let refs: HashMap<&str, Vec<String>> = (raw.iter())
+        .map(|(key, value)| (key.as_str(), names(value)))
+        .collect();
+    let reaches = |from: &str, to: &str| {
+        let (mut stack, mut seen) = (vec![from], HashSet::new());
+        while let Some(key) = stack.pop() {
+            for next in refs.get(key).into_iter().flatten() {
+                if next == to {
+                    return true;
+                }
+                if seen.insert(next.as_str()) {
+                    stack.push(next);
+                }
+            }
+        }
+        false
+    };
     fn resolve(
         key: &str,
         raw: &HashMap<String, String>,
-        state: &std::cell::RefCell<State>,
+        in_cycle: &dyn Fn(&str, &str) -> bool,
+        done: &std::cell::RefCell<HashMap<String, Option<String>>>,
     ) -> Option<String> {
         let value = raw.get(key)?;
-        if let Some(done) = state.borrow().done.get(key) {
+        if let Some(done) = done.borrow().get(key) {
             return done.clone();
         }
-        if state.borrow().open.iter().any(|open| open == key) {
-            return None;
-        }
-        state.borrow_mut().open.push(key.to_string());
         let expanded = crate::env_refs::expand(value, |name| {
-            env_or_process_secret(name).or_else(|| resolve(name, raw, state))
-        });
-        state.borrow_mut().open.pop();
-        let expanded = expanded.ok();
-        // Inside a cycle the result depends on where it was entered, so only keep it outside.
-        if state.borrow().open.is_empty() || expanded.is_some() {
-            state.borrow_mut().done.insert(key.to_string(), expanded.clone());
-        }
+            env_or_process_secret(name)
+                .or_else(|| (!in_cycle(key, name)).then(|| resolve(name, raw, in_cycle, done))?)
+        })
+        .ok();
+        done.borrow_mut().insert(key.to_string(), expanded.clone());
         expanded
     }
-    let state = std::cell::RefCell::default();
+    let in_cycle = |key: &str, name: &str| reaches(key, name) && reaches(name, key);
+    let done = std::cell::RefCell::default();
     raw.iter()
         .map(|(key, value)| {
-            let resolved = resolve(key, raw, &state).unwrap_or_else(|| value.clone());
+            let resolved = resolve(key, raw, &in_cycle, &done).unwrap_or_else(|| value.clone());
             (key.clone(), resolved)
         })
         .collect()

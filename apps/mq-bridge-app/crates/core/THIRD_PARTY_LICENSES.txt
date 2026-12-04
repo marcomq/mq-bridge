@@ -2101,7 +2101,7 @@ License: Apache-2.0
 Source: https://github.com/mongodb/mongo-rust-driver
 Copyright/attribution: Copyright 2019-2021 MongoDB, Inc.
 
-mq-bridge-pulsar@0.2.0
+mq-bridge-pulsar@0.3.0
 License: MIT
 Source: https://github.com/marcomq/mq-bridge-pulsar
 Copyright/attribution: Copyright holders/authors: mq-bridge-pulsar contributors

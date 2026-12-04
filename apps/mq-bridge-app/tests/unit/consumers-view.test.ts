@@ -1876,6 +1876,52 @@ describe("initConsumers", () => {
     await Promise.resolve();
   });
 
+  test("does not start a consumer when its save failed, and starts the one clicked", async () => {
+    const consumers = [
+      { id: "c1", name: "orders_http", endpoint: { http: {} }, response: null },
+      { id: "c2", name: "billing_http", endpoint: { http: {} }, response: null },
+    ];
+    const schema = {
+      properties: { consumers: { items: { properties: { response: {} } } } },
+      $defs: { HttpConfig: { properties: { custom_headers: {} } } },
+    };
+    globalThis.fetch = vi.fn().mockImplementation(() =>
+      Promise.resolve({ ok: true, json: async () => ({ running: false, status: { healthy: false } }) }),
+    ) as any;
+    window._mqb_active_tab = "publishers";
+    const settle = async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    };
+    const starts = () =>
+      (globalThis.fetch as any).mock.calls
+        .map(([input]: [string]) => input)
+        .filter((input: string) => input.startsWith("/consumer-start"));
+
+    // The save fails: it showed its error, and nothing starts.
+    window.saveConfigSection = vi.fn().mockResolvedValue(null);
+    getAppState().saved_sections = { consumers: [] } as any;
+    await initConsumers({ consumers: structuredClone(consumers), routes: {}, publishers: [] }, schema);
+    await toggleActiveConsumer();
+    await settle();
+    expect(window.saveConfigSection).toHaveBeenCalled();
+    expect(starts()).toEqual([]);
+
+    // Another consumer is selected while the save runs: the clicked one starts.
+    const save = createDeferred<{ consumers: typeof consumers }>();
+    window.saveConfigSection = vi.fn().mockReturnValue(save.promise);
+    getAppState().saved_sections = { consumers: [] } as any;
+    await initConsumers({ consumers: structuredClone(consumers), routes: {}, publishers: [] }, schema);
+    consumersPanelState.update((state) => ({ ...state, selectedIndex: 0 }));
+    const toggled = toggleActiveConsumer();
+    await settle();
+    consumersPanelState.update((state) => ({ ...state, selectedIndex: 1 }));
+    save.resolve({ consumers });
+    await toggled;
+    expect(starts()).toEqual(["/consumer-start?consumer_id=c1"]);
+  });
+
   test("sanitizes unsafe consumer names before saving and starting", async () => {
     const startRequest = createDeferred<{ ok: boolean }>();
     const fetchMock = vi.fn().mockImplementation((input: string) => {

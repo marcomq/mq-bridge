@@ -47,9 +47,6 @@ pub(crate) type RunPositions = Arc<std::sync::Mutex<std::collections::HashMap<St
 
 pub(super) type SendTaskOutput = (anyhow::Result<()>, JoinSet<()>, BatchScratch);
 
-/// A finished send, taken from its task.
-pub(super) type Reaped = Option<Result<SendTaskOutput, tokio::task::JoinError>>;
-
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum TransientPublishFailurePolicy {
     #[default]
@@ -116,6 +113,28 @@ pub(super) async fn forward_buffered_ready(
     if !*startup_notified && iter_ready_rx.try_recv().is_ok() {
         let _ = ready_tx.send(()).await;
         *startup_notified = true;
+    }
+}
+
+/// Yields to other tasks once every [`YIELD_EVERY_MSGS`] messages.
+#[derive(Default)]
+pub(super) struct Cooperative(usize);
+
+impl Cooperative {
+    pub(super) fn count(&mut self, messages: usize) {
+        self.0 += messages;
+    }
+
+    pub(super) async fn yield_if_due(&mut self) {
+        if self.0 >= YIELD_EVERY_MSGS {
+            self.0 = 0;
+            tokio::task::yield_now().await;
+        }
+    }
+
+    pub(super) async fn after(&mut self, messages: usize) {
+        self.count(messages);
+        self.yield_if_due().await;
     }
 }
 
@@ -255,40 +274,6 @@ impl BatchScratch {
     }
 }
 
-/// Waits for the read, moving a send that finishes meanwhile into `reaped`, where it outlives
-/// this future. Many sources' reads are not cancel-safe (a queue may have locked rows
-/// already), so only a failed send cancels the read.
-pub(super) async fn next_step(
-    receive: Option<
-        impl std::future::Future<Output = Result<crate::traits::ReceivedBatch, ConsumerError>>,
-    >,
-    sending: &mut Option<JoinHandle<SendTaskOutput>>,
-    reaped: &mut Reaped,
-) -> Option<Result<crate::traits::ReceivedBatch, ConsumerError>> {
-    let Some(receive) = receive else {
-        let joined = sending.as_mut().expect("guarded by is_some").await;
-        *sending = None;
-        *reaped = Some(joined);
-        return None;
-    };
-    tokio::pin!(receive);
-    loop {
-        select! {
-            received = &mut receive => return Some(received),
-            joined = async { sending.as_mut().expect("guarded by is_some").await },
-                if sending.is_some() =>
-            {
-                let failed = !matches!(joined, Ok((Ok(()), _, _)));
-                *sending = None;
-                *reaped = Some(joined);
-                if failed {
-                    return None;
-                }
-            }
-        }
-    }
-}
-
 /// Sends one batch in its own task and hands the commit tasks and scratch back.
 pub(super) fn spawn_send(
     context: &Arc<SendContext>,
@@ -367,60 +352,7 @@ pub(super) async fn send_batch_and_commit(
     };
     scratch.fill_from(&messages);
 
-    // An order-sensitive sink admits one send at a time, in source order. The wait wraps
-    // the whole output chain, unless a `parallel` marker in it waits in its place.
-    let sent = match ticket.take() {
-        Some(owned) if publisher.takes_publish_turn() => {
-            let (waiting, mut waiting_rx) = tokio::sync::oneshot::channel();
-            let (reached, mut reached_rx) = tokio::sync::oneshot::channel();
-            let turn = PublishTurn {
-                ticket: owned,
-                waiting: Some(waiting),
-                reached: Some(reached),
-            };
-            let send = with_publish_turn(turn, publisher.send_batch(messages));
-            tokio::pin!(send);
-            // Pending while working, not while queued for the turn.
-            let mut _pending = send_slot.and_then(|(sends, index)| sends.begin(index));
-            let (mut waited, mut reached_turn) = (false, false);
-            let (sent, kept) = loop {
-                tokio::select! {
-                    biased;
-                    sent = &mut send => break sent,
-                    signal = &mut waiting_rx, if !waited => {
-                        waited = true;
-                        if signal.is_ok() {
-                            _pending = None;
-                        }
-                    }
-                    signal = &mut reached_rx, if !reached_turn => {
-                        reached_turn = true;
-                        if signal.is_ok() {
-                            // Dropping a guard clears the slot, so drop the old one first.
-                            _pending = None;
-                            _pending = send_slot.and_then(|(sends, index)| sends.begin(index));
-                        }
-                    }
-                }
-            };
-            // As below: a failed send keeps its turn until the caller has marked the route.
-            let kept = kept.filter(|_| send_failed(&sent));
-            *ticket = kept.map(|turn| turn.ticket);
-            sent
-        }
-        mut turn => {
-            if let Some(prev) = turn.as_mut().and_then(|turn| turn.prev.take()) {
-                let _ = prev.await;
-            }
-            let _pending = send_slot.and_then(|(sends, index)| sends.begin(index));
-            let sent = send_in_turn(turn.as_ref(), publisher.as_ref(), messages).await;
-            // A failed send keeps its turn until the caller has marked the route as stopped.
-            if send_failed(&sent) {
-                *ticket = turn;
-            }
-            sent
-        }
-    };
+    let sent = send_with_turn(publisher.as_ref(), messages, ticket, send_slot).await;
     let accepted = match &sent {
         Ok(SentBatch::Ack) => true,
         // Accepted if any row got through; a block's rows may fail one by one under its id.
@@ -571,12 +503,7 @@ pub(super) async fn send_batch_and_commit(
                 e,
                 PublisherError::Retryable(_) | PublisherError::Connection(_)
             );
-            let disposition = if non_retryable && !has_dlq_middleware {
-                MessageDisposition::Ack
-            } else {
-                MessageDisposition::Nack
-            };
-            let mut dispositions = vec![disposition; batch_len];
+            let mut dispositions = vec![failure_disposition(&e, has_dlq_middleware); batch_len];
             if transient {
                 apply_server_failure_policy(
                     transient_failure_policy,
@@ -585,7 +512,9 @@ pub(super) async fn send_batch_and_commit(
                 );
             }
             let commit_result = commit(dispositions).await;
-            debug!("Failure commit result: {:?}", commit_result);
+            if let Err(commit_err) = &commit_result {
+                warn!("Commit after a failed send also failed: {}", commit_err);
+            }
             if transient && transient_failure_policy != TransientPublishFailurePolicy::StopRoute {
                 commit_result?;
                 warn!(
@@ -605,6 +534,67 @@ pub(super) async fn send_batch_and_commit(
             } else {
                 Err(e.into())
             }
+        }
+    }
+}
+
+/// Sends `messages` in the batch's turn when the sink is ordered. A failed send keeps the
+/// ticket, so the batch behind it waits until the caller has marked the route as stopped.
+async fn send_with_turn(
+    publisher: &dyn MessagePublisher,
+    messages: Vec<crate::CanonicalMessage>,
+    ticket: &mut Option<OrderTicket>,
+    send_slot: Option<(&PendingSends, usize)>,
+) -> Result<SentBatch, PublisherError> {
+    // The wait wraps the whole output chain, unless a `parallel` marker in it waits in its place.
+    match ticket.take() {
+        Some(owned) if publisher.takes_publish_turn() => {
+            let (waiting, mut waiting_rx) = tokio::sync::oneshot::channel();
+            let (reached, mut reached_rx) = tokio::sync::oneshot::channel();
+            let turn = PublishTurn {
+                ticket: owned,
+                waiting: Some(waiting),
+                reached: Some(reached),
+            };
+            let send = with_publish_turn(turn, publisher.send_batch(messages));
+            tokio::pin!(send);
+            // Pending while working, not while queued for the turn.
+            let mut _pending = send_slot.and_then(|(sends, index)| sends.begin(index));
+            let (mut waited, mut reached_turn) = (false, false);
+            let (sent, kept) = loop {
+                tokio::select! {
+                    biased;
+                    sent = &mut send => break sent,
+                    signal = &mut waiting_rx, if !waited => {
+                        waited = true;
+                        if signal.is_ok() {
+                            _pending = None;
+                        }
+                    }
+                    signal = &mut reached_rx, if !reached_turn => {
+                        reached_turn = true;
+                        if signal.is_ok() {
+                            // Dropping a guard clears the slot, so drop the old one first.
+                            _pending = None;
+                            _pending = send_slot.and_then(|(sends, index)| sends.begin(index));
+                        }
+                    }
+                }
+            };
+            let kept = kept.filter(|_| send_failed(&sent));
+            *ticket = kept.map(|turn| turn.ticket);
+            sent
+        }
+        mut turn => {
+            if let Some(prev) = turn.as_mut().and_then(|turn| turn.prev.take()) {
+                let _ = prev.await;
+            }
+            let _pending = send_slot.and_then(|(sends, index)| sends.begin(index));
+            let sent = send_in_turn(turn.as_ref(), publisher, messages).await;
+            if send_failed(&sent) {
+                *ticket = turn;
+            }
+            sent
         }
     }
 }

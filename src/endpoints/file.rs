@@ -1528,12 +1528,17 @@ fn run_file_tail_task_sync(
             stream = metadata.as_ref().is_some_and(|m| !m.file_type().is_file());
             if let Some(metadata) = metadata.filter(|_| !stream) {
                 let id = file_identity(&metadata);
-                if identity.is_some() && id != identity {
-                    warn!("File {} was replaced. Reading the new one from the start.", path);
+                let replaced = identity.is_some() && id != identity;
+                if replaced || metadata.len() < last_position {
+                    if replaced {
+                        warn!("File {} was replaced. Reading the new one from the start.", path);
+                    } else {
+                        warn!("File {} was truncated. Resetting position to 0.", path);
+                    }
                     last_position = 0;
-                } else if metadata.len() < last_position {
-                    warn!("File {} was truncated. Resetting position to 0.", path);
-                    last_position = 0;
+                    // The file's first line is its header again.
+                    csv_header = matches!(format, FileFormat::Csv)
+                        .then(|| Arc::new(CsvHeader::unread(csv.clone())));
                 }
                 identity = id;
             }
@@ -2777,7 +2782,14 @@ impl FileConsumer {
                     }
                 }
 
-                let count = if blocks > 0 { blocks } else { c.buffer.len().min(max_messages) };
+                // Rows and blocks never share a batch: the route counts a batch's rows by its first.
+                let count = if blocks > 0 {
+                    blocks
+                } else {
+                    (c.buffer.iter().take(max_messages))
+                        .take_while(|m| !crate::support::pack::is_block(m, crate::support::pack::CSV))
+                        .count()
+                };
                 let messages: Vec<_> = c.buffer.drain(0..count).collect();
 
                 let commit: crate::traits::BatchCommitFunc =

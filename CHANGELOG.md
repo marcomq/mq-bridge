@@ -108,18 +108,17 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
   parallel and hands them out in order: SQLite -> JSONL 36 to 43 % faster (1M rows: 1.29 s ->
   0.83 s), Postgres -> JSONL 21 to 78 % faster (1M rows: 2.51 s -> 1.59 s; batch 1: 5.99 s ->
   1.32 s), for more CPU and memory (about five batches of rows in flight). Postgres starts such a round only while no
-  transaction is open on the server, so no row can commit behind a range; otherwise it reads
-  keyset pages as before.
+  transaction is open on the server; otherwise it reads keyset pages as before, and asks again
+  after twice as many keys each time it finds one open. No row can commit behind a range when
+  the table's `xmin` is readable and the cursor values grow with each insert (a sequence or
+  identity column); without a readable `xmin` (a view, some Postgres-compatible servers), rows
+  that commit out of cursor order can be skipped, as with keyset pages.
 - **SQL cursor reads encode each row as it arrives**, so the driver reads ahead while a row is
   encoded and each row is freed at once: 6 to 16 % faster on SQLite and Postgres -> JSONL, with
   about a quarter less memory.
 - **`transform` with a `schema` is faster on objects whose keys repeat the previous one's order**
   (up to a quarter on 30 columns): it remembers where each key was found. Any order works as long
   as it repeats; only keys in a new order in every row are about 2 % slower.
-- **The Parquet sink decodes large batches on several cores.** From 2,048 rows on, the rows are
-  split into parts that are decoded in parallel and written in order into one row group:
-  CSV -> schema -> Parquet with batch 32768 about a third faster on wide data, for about 7 % more
-  CPU and a quarter more memory. Rows with a nested column take the full path as before.
 - **CSV -> `transform` (schema) -> Parquet in `object_store` takes blocks of rows**, as the JSONL file
   sink already does: about 15 % less CPU with the same output; less memory at batch 1024, more at 32768.
 - **The `file` sink copies less.** Each batch goes straight into one buffer, which is written in parts of

@@ -474,6 +474,20 @@ pub(crate) fn pieces(text: &str) -> impl Iterator<Item = Piece<'_>> {
     })
 }
 
+/// `text` as a rendering writes it: an escaped `%%{` or `$${` becomes `%{` or `${`.
+#[cfg_attr(
+    not(any(feature = "sqlx", feature = "clickhouse", feature = "mongodb")),
+    allow(dead_code)
+)]
+pub(crate) fn unescaped(text: &str) -> String {
+    pieces(text)
+        .map(|piece| match piece {
+            Piece::Text(text) | Piece::Unclosed(text) => text,
+            Piece::Token { span, .. } => &text[span],
+        })
+        .collect()
+}
+
 /// Whether `text` holds a token in either form.
 #[cfg_attr(
     not(any(feature = "sqlite", feature = "mongodb", feature = "http-bulk")),
@@ -495,8 +509,20 @@ fn piece_at(text: &str, i: usize) -> Option<(Piece<'_>, usize)> {
     if rest.first() != Some(&b'{') {
         return None;
     }
-    let Some(len) = text[i + 2..].find('}') else {
-        return (sigil == b'$').then(|| (Piece::Unclosed(&text[i..]), text.len()));
+    let body = text[i + 2..].as_bytes();
+    let len = if sigil == b'$' {
+        let Some(len) = body.iter().position(|b| *b == b'}') else {
+            return Some((Piece::Unclosed(&text[i..]), text.len()));
+        };
+        len
+    } else {
+        // A `%{` in plain text doesn't take the `}` of a later token, and isn't searched past it.
+        let opens = |j: usize| matches!(body[j], b'$' | b'%') && body.get(j + 1) == Some(&b'{');
+        let stop = (0..body.len()).find(|&j| body[j] == b'}' || opens(j))?;
+        if body[stop] != b'}' {
+            return None;
+        }
+        stop
     };
     let inner = &text[i + 2..i + 2 + len];
     let end = i + 3 + len;
@@ -1212,6 +1238,18 @@ mod tests {
         assert_eq!(
             render_str("LIKE '%{a}' 100%{ %{unknown:x}", None, Some(&msg)),
             "LIKE '%{a}' 100%{ %{unknown:x}"
+        );
+        assert_eq!(
+            render_str("progress %{; id=${payload:id}", None, Some(&msg)),
+            "progress %{; id=7"
+        );
+    }
+
+    #[test]
+    fn unescaped_decodes_escapes_and_keeps_tokens() {
+        assert_eq!(
+            unescaped("tag = '%%{payload:tag}' $${x} ${payload:id} 100%"),
+            "tag = '%{payload:tag}' ${x} ${payload:id} 100%"
         );
     }
 

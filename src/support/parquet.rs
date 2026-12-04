@@ -118,12 +118,8 @@ impl RowBuffer {
     /// Adds each line of an NDJSON block as a row. If one fails, none of the block stays;
     /// kinds its earlier rows added stay noted, which only costs the batch the fast path.
     pub(crate) fn push_lines(&mut self, block: &[u8]) -> anyhow::Result<()> {
-        let (bytes, rows, fields, sampled) = (
-            self.ndjson.len(),
-            self.rows,
-            self.fields.len(),
-            self.sample.is_some(),
-        );
+        let (bytes, rows, sampled) = (self.ndjson.len(), self.rows, self.sample.is_some());
+        let kinds: Vec<u8> = self.fields.iter().map(|(_, kinds)| *kinds).collect();
         let pushed = block
             .split(|b| *b == b'\n')
             .filter(|line| !line.trim_ascii().is_empty())
@@ -131,7 +127,11 @@ impl RowBuffer {
         if pushed.is_err() {
             self.ndjson.truncate(bytes);
             self.rows = rows;
-            self.fields.truncate(fields);
+            // A kind a rejected line recorded must not reach the schema.
+            self.fields.truncate(kinds.len());
+            for ((_, now), before) in self.fields.iter_mut().zip(kinds) {
+                *now = before;
+            }
             if !sampled {
                 self.sample = None;
             }
@@ -657,6 +657,19 @@ mod tests {
             packed.encode(Compression::None).unwrap(),
             buffer(&rows).encode(Compression::None).unwrap()
         );
+    }
+
+    #[test]
+    fn a_rejected_block_leaves_no_kind_behind() {
+        let mut rows = vec![serde_json::json!({"n": 1}); SAMPLE_ROWS - 1];
+        let mut packed = buffer(&rows);
+        assert!(packed.push_lines(b"{\"n\":1.5}\n[1]").is_err());
+        for row in [serde_json::json!({"n": 1}), serde_json::json!({"n": 12.5})] {
+            packed.push(&serde_json::to_vec(&row).unwrap()).unwrap();
+            rows.push(row);
+        }
+        let body = packed.encode(Compression::None).unwrap();
+        assert_eq!(decoded(body).last(), rows.last());
     }
 
     #[test]

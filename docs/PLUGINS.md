@@ -439,7 +439,7 @@ Things most endpoints need, so a plugin doesn't write them itself:
   delete_values)` maps a change record's operation name onto `Upsert`, `Delete`
   or `Truncate`, for a sink fed by a CDC source.
 - **`mq_bridge::support::interpolation::CompiledTemplate`.** Compiles a
-  `${metadata:…}` or `${payload:…}` config value once and renders it per message,
+  `%{metadata:…}` or `%{payload:…}` config value once and renders it per message,
   for a field such as a routed index name or a change operation.
 - **`mq_bridge::checkpoint`.** `parse_checkpoint_store` and `build_external_store`
   turn a `checkpoint_store` spec into a store for a source's read position. The

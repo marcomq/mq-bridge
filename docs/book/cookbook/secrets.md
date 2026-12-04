@@ -66,19 +66,19 @@ startup. Tokens use the `${namespace:selector}` form:
 
 | Token | Resolves to |
 |---|---|
-| `${payload:a.b.c}` | a field of the incoming JSON payload (dotted path; array indices allowed) |
-| `${metadata:key}` | a metadata value |
-| `${message:id}` | the message id (UUID string) |
-| `${gen:uuid}` | a fresh UUID v7 |
-| `${gen:now}` / `${gen:timestamp}` | current time (RFC3339 UTC / Unix epoch ms) |
-| `${gen:counter}` | a per-endpoint counter, starting at 0 |
-| `${gen:random(1,100)}` | a random integer in `[min, max]` |
+| `%{payload:a.b.c}` | a field of the incoming JSON payload (dotted path; array indices allowed) |
+| `%{metadata:key}` | a metadata value |
+| `%{message:id}` | the message id (UUID string) |
+| `%{gen:uuid}` | a fresh UUID v7 |
+| `%{gen:now}` / `%{gen:timestamp}` | current time (RFC3339 UTC / Unix epoch ms) |
+| `%{gen:counter}` | a per-endpoint counter, starting at 0 |
+| `%{gen:random(1,100)}` | a random integer in `[min, max]` |
 | `${env:VAR}` | not a template token: the app replaces it with the variable when it loads the config; the library leaves it as written |
 
 ```yaml
 output:
   static:
-    body: '{"error":"not found","id":"${message:id}","at":"${gen:now}"}'
+    body: '{"error":"not found","id":"%{message:id}","at":"%{gen:now}"}'
     raw: true
     metadata: { content-type: "application/json" }
 ```
@@ -89,11 +89,11 @@ output:
 - When the body's `content-type` is a JSON type, interpolated request values are **JSON-escaped
   by default** so external data can't break the structure — append `| raw` to a token to splice
   it verbatim.
-- To emit a literal `${…}`, write `$${…}`. Any `${…}` with an unknown namespace is left
-  untouched.
+- To emit a literal `%{…}`, write `%%{…}`. A token with an unknown namespace is left
+  untouched. The older spelling `${payload:id}` still works, with `$${…}` as its escape.
 
 ## SQL / query token mapping
 
 The `sqlx` `insert_query` supports the same request-binding tokens so a typed value goes into the
-statement: `${payload:field}` binds a typed JSON value, `${metadata:key}` binds a metadata
+statement: `%{payload:field}` binds a typed JSON value, `%{metadata:key}` binds a metadata
 string. See [Upserts & insert-if-absent](upserts.md).

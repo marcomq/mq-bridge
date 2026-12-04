@@ -1120,6 +1120,31 @@ mod tests {
         assert_eq!(*sink.arrived.lock().unwrap(), (0..12).collect::<Vec<_>>());
     }
 
+    /// A batch that skips the marker waits for its predecessor after its send; that wait is
+    /// reported as queued, so the stall check leaves it out.
+    #[tokio::test]
+    async fn a_batch_that_skips_the_marker_reports_its_wait_as_queued() {
+        let (_release_prev, prev) = tokio::sync::oneshot::channel();
+        let (release, _next) = tokio::sync::oneshot::channel();
+        let (waiting, waiting_rx) = tokio::sync::oneshot::channel();
+        let turn = PublishTurn {
+            ticket: OrderTicket {
+                prev: Some(prev),
+                _release: release,
+                failed: Default::default(),
+            },
+            waiting: Some(waiting),
+            reached: None,
+        };
+        let send = tokio::spawn(with_publish_turn(turn, async {}));
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiting_rx)
+            .await
+            .expect("the wait for the predecessor is reported")
+            .unwrap();
+        assert!(!send.is_finished(), "it still waits for its predecessor");
+        send.abort();
+    }
+
     /// Above the marker, answers batch 1 without sending it on, as a handler that only acks.
     struct SkipOne(Box<dyn MessagePublisher>);
 

@@ -78,7 +78,7 @@ enrich:
             sqlx:
               url: "postgres://localhost/crm"
               table: "customers"
-              lookup_query: "SELECT id, tier FROM customers WHERE id IN (${payload:customer_id}::bigint)"
+              lookup_query: "SELECT id, tier FROM customers WHERE id IN (%{payload:customer_id}::bigint)"
           into: customer
 ```
 

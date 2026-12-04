@@ -291,7 +291,8 @@ impl Lookup {
             Ok(results) => results,
             Err(e) => return Err((msg, e)),
         };
-        let mut all_found = true;
+        // A skipped entry found nothing either.
+        let mut all_found = results.len() == self.entries.len();
         let mut values = Vec::with_capacity(results.len());
         for (entry, found) in results {
             all_found &= found.is_some();
@@ -938,6 +939,48 @@ entries:
         let (_, refused) = out[1].as_ref().unwrap_err();
         assert!(format!("{refused:#}").contains("refused"), "{refused:#}");
         assert_eq!(payload(out[2].as_ref().unwrap())["user"], json!({"id": 3}));
+    }
+
+    /// Drops every request on its way to `from`, as a filter on it would.
+    struct Drops;
+
+    #[async_trait]
+    impl MessagePublisher for Drops {
+        async fn send_batch(&self, _: Vec<CanonicalMessage>) -> Result<SentBatch, PublisherError> {
+            unreachable!()
+        }
+
+        async fn lookup_each(
+            &self,
+            requests: &[CanonicalMessage],
+        ) -> Option<Vec<Result<Option<Value>, PublisherError>>> {
+            let dropped = requests.iter().map(|_| Ok(None)).collect();
+            Some(crate::support::lookup_answer::lookup_through(&Each, dropped).await)
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    #[tokio::test]
+    async fn a_skipped_entry_leaves_lookup_found_false() {
+        let entry = |from: Arc<dyn MessagePublisher>, into: &str| Entry {
+            from,
+            metadata: Vec::new(),
+            payload: None,
+            into: vec![into.into()],
+            found_key: format!("lookup.{into}.found").into(),
+        };
+        let lookup = Lookup {
+            entries: vec![entry(Arc::new(Drops), "skipped"), entry(Arc::new(Each), "user")],
+            concurrency: 16,
+        };
+        let out = lookup.enrich_batch(vec![msg(json!({"id": 1}))]).await;
+        let enriched = out[0].as_ref().unwrap();
+        assert_eq!(payload(enriched)["user"], json!({"id": 1}));
+        assert_eq!(enriched.get_metadata("lookup.user.found"), Some("true"));
+        assert_eq!(enriched.get_metadata(FOUND), Some("false"));
     }
 
     fn batched_lookup(answer: Answer) -> (Lookup, Arc<Batched>) {

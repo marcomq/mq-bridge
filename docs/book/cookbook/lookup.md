@@ -23,7 +23,7 @@ orders_enrich:
             sqlx:
               url: "postgres://localhost/crm"
               table: "customers"
-              lookup_query: "SELECT id, name, tier FROM customers WHERE id IN (${payload:customer_id}::int)"
+              lookup_query: "SELECT id, name, tier FROM customers WHERE id IN (%{payload:customer_id}::int)"
           into: customer
     switch:
       metadata_key: "lookup.found"
@@ -33,7 +33,7 @@ orders_enrich:
 ```
 
 Because the key sits inside `IN (…)`, one query answers the whole batch and rows are matched
-back to messages by `id`. Write `WHERE id = ${payload:customer_id}` instead for one query per
+back to messages by `id`. Write `WHERE id = %{payload:customer_id}` instead for one query per
 message. A failed lookup fails only its message; list `retry` / `dlq` after `lookup` to handle it.
 
 ## Several lookups, before the handler
@@ -54,7 +54,7 @@ input:
                 url: "mongodb://localhost:27017"
                 database: "features"
                 collection: "users"
-                find: '{"_id": "${payload:user_id}"}'
+                find: '{"_id": "%{payload:user_id}"}'
           - into: features.card_avg
             from:
               sqlx:
@@ -62,7 +62,7 @@ input:
                 table: "payments"
                 lookup_query: >-
                   SELECT avg(amount)::text AS avg20 FROM (SELECT amount FROM payments
-                  WHERE card_id = ${payload:card_id} ORDER BY ts DESC LIMIT 20) t
+                  WHERE card_id = %{payload:card_id} ORDER BY ts DESC LIMIT 20) t
 ```
 
 Each entry sets `lookup.<into>.found`; `lookup.found` is `true` only when all of them found
@@ -84,10 +84,10 @@ input:
   middlewares:
     - lookup:
         from: { http: { url: "http://customers.internal" } }
-        metadata: { http_path: "/customers/${payload:customer_id}" }
+        metadata: { http_path: "/customers/%{payload:customer_id}" }
         into: customer
     - parallel: { max_in_flight: 8 }
-    - deduplication: { store: "memory://orders", ttl_seconds: 3600, key: "${payload:order_id}" }
+    - deduplication: { store: "memory://orders", ttl_seconds: 3600, key: "%{payload:order_id}" }
 ```
 
 On an output, raise the route's `concurrency`. If the sink keeps source order (`file`,
@@ -96,7 +96,7 @@ at a time; see [`parallel` on an output](../engine/reference.md#on-an-output).
 
 ## Postgres gotchas
 
-- Cast placeholders to the column type: `WHERE id = ${payload:author_id}::int`. A field
+- Cast placeholders to the column type: `WHERE id = %{payload:author_id}::int`. A field
   missing from the payload, e.g. on a CDC delete, is otherwise bound as text and fails.
 - Cast `NUMERIC`, `TIMESTAMPTZ` and similar result columns to `::text`. They arrive as JSON
   strings.

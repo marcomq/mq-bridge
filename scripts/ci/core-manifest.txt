@@ -18,8 +18,10 @@ src/route/handle.rs
 src/route/hooks.rs
 src/route/names.rs
 src/route/options.rs
+src/route/reconnect.rs
 src/route/run.rs
 src/route/send.rs
+src/route/senders.rs
 src/shutdown.rs
 src/support.rs
 src/support/base64_engine.rs

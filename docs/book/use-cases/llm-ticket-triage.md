@@ -49,7 +49,7 @@ tickets_triage:
                 "technical" for bugs, crashes, errors and outages;
                 "account" for login, password, email and profile changes;
                 "other" for everything else.
-              prompt: "Subject: ${payload:subject}\n\n${payload:body}"
+              prompt: "Subject: %{payload:subject}\n\n%{payload:body}"
               options: { temperature: 0, reasoning_effort: none }
           into: triage
       - retry: { max_attempts: 5 }

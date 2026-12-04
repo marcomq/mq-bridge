@@ -123,7 +123,7 @@ welcome_mails:
         path: /v3/mail/send
         format: json_array
         envelope: '{"from": {"email": "hello@example.com"}, "template_id": "d-0123456789abcdef", "personalizations": {documents}}'
-        document: '{"to": [{"email": "${payload:email}"}], "dynamic_template_data": {document}}'
+        document: '{"to": [{"email": "%{payload:email}"}], "dynamic_template_data": {document}}'
 ```
 
 A batch of signups `{"email": "ada@example.com", "name": "Ada"}` is one request

@@ -142,11 +142,20 @@ keeps `${env:VAR}` as written. The app is unchanged for you: it expands `${env:V
 a config. If you call the library or the Python/Node bindings directly, read the variable in your
 own code and pass the value in the config. An `encryption` key still takes `${env:VAR}`.
 
+## Message templates: `%{payload:id}`
+
+The docs now write message templates as `%{payload:id}`. `${payload:id}` keeps working, so
+nothing has to change. Switch when a tool in front of mq-bridge, such as Docker Compose, would
+otherwise expand `${…}` itself. Two kinds of text that were plain before are now read as
+templates: `%{payload:…}`, `%{metadata:…}`, `%{message:…}` or `%{gen:…}`, and `%%{`, which
+becomes `%{`.
+
 ## App: config routes run under their configured name
 
 1.x ran every route of the app's config mode as `ui_collector_route_<hex id>`. 2.0 runs it under
-its configured name, which must be unique in the config. Defaults named after the route change
-with it, and nothing is migrated:
+its configured name, which must be unique in the config. Only if a route started outside the
+config (over MCP, say) already holds the name does it run as `<name>#2`, `#3`, …, and the defaults
+follow that name. Defaults named after the route change with it, and nothing is migrated:
 
 | Default | 1.x name | 2.0 name |
 |---|---|---|

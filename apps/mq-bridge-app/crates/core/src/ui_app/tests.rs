@@ -338,6 +338,19 @@ fn collector_routes_run_under_their_name_and_share_it_only_when_free() {
     assert_eq!(claim("e6-e", "pay_e6", &|key| key != "e6-d"), "pay_e6");
 }
 
+#[tokio::test]
+async fn a_failed_consumer_start_releases_its_route_name() {
+    let mut consumer = memory_consumer("e7-a", "broken_e7", "e7");
+    consumer.options.concurrency = 0;
+    let app = test_app(AppConfig {
+        consumers: vec![consumer],
+        ..Default::default()
+    });
+    assert!(app.start_consumer("e7-a").await.is_err());
+    assert_eq!(collector_route_name("e7-a"), None);
+    assert_eq!(collector_consumer_key("broken_e7"), None);
+}
+
 fn memory_consumer(id: &str, name: &str, topic: &str) -> crate::config::ConsumerConfig {
     crate::config::ConsumerConfig {
         id: id.to_string(),
