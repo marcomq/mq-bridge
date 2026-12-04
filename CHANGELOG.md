@@ -133,7 +133,20 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
   batch go at once, which could then overtake a batch that was still sending.
 - **A `file` tail notices a replaced file** (rotation by rename) on Unix, even when the new file is
   already longer than the read position, and reads it from the start. Before, only a shorter file
-  was noticed, and a longer one was read from the middle.
+  was noticed, and a longer one was read from the middle. A replaced or truncated CSV file's first
+  line is read as its header again, not as a record.
+- **A batch that doesn't reach a `parallel` marker no longer counts as sending while it waits for
+  the batch ahead,** so a slow predecessor doesn't make the route report a stalled send.
+- **`lookup.found` is `false` when an entry was skipped** because a middleware on its `from`
+  dropped the request; it is `true` only when every entry found a result.
+- **A route task that panics during shutdown shows the panic in the route's status,** not only
+  as a failed outcome. A panic on a `load_mode` route no longer logs "while draining", and a
+  commit that fails after a failed send is logged as a warning instead of at debug level.
+- **App: starting a consumer whose save failed no longer starts its old saved configuration,**
+  and Start starts the consumer it was clicked for, even if another one is selected while the
+  save runs. A consumer that fails to start no longer keeps its route name.
+- **App: `env_vars` that name each other in a cycle with `:-` defaults** resolve to the same
+  values on every load: inside the cycle the other keys count as unset.
 - **App: the config schema lists each endpoint once.** The `http_bulk` presets (`elasticsearch`,
   `llm_agent`, ...) appeared a second time in `Endpoint`, so a strict validator rejected valid
   configs. `--schema` now includes the built-in endpoints, such as Pulsar (0.3.0, with its own

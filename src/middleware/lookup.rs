@@ -970,7 +970,7 @@ entries:
             metadata: Vec::new(),
             payload: None,
             into: vec![into.into()],
-            found_key: format!("lookup.{into}.found").into(),
+            found_key: format!("lookup.{into}.found"),
         };
         let lookup = Lookup {
             entries: vec![entry(Arc::new(Drops), "skipped"), entry(Arc::new(Each), "user")],
