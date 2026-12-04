@@ -1,27 +1,16 @@
 name: Examples
 
-# Runs the use-case examples under examples/ the way their READMEs describe.
+# Runs examples/test-without-a-broker. The examples that run the app image are tested in
+# app.yml, against the app the change builds.
 on:
   push:
     branches: [main]
     paths:
-      - "examples/postgres-cdc-to-qdrant/**"
-      - "examples/transactional-outbox/**"
       - "examples/test-without-a-broker/**"
-      - "examples/mongodb-to-meilisearch/**"
-      - "examples/llm-ticket-triage/**"
-      - "examples/order-features/**"
-      - "examples/postgres-cdc-to-warehouse/**"
       - ".github/workflows/examples.yml"
   pull_request:
     paths:
-      - "examples/postgres-cdc-to-qdrant/**"
-      - "examples/transactional-outbox/**"
       - "examples/test-without-a-broker/**"
-      - "examples/mongodb-to-meilisearch/**"
-      - "examples/llm-ticket-triage/**"
-      - "examples/order-features/**"
-      - "examples/postgres-cdc-to-warehouse/**"
       - ".github/workflows/examples.yml"
   workflow_dispatch:
 
@@ -33,28 +22,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  docker:
-    name: ${{ matrix.example }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        example:
-          - postgres-cdc-to-qdrant
-          - transactional-outbox
-          - mongodb-to-meilisearch
-          - llm-ticket-triage
-          - order-features
-          - postgres-cdc-to-warehouse
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Run the example's smoke test
-        working-directory: examples/${{ matrix.example }}
-        run: ./test.sh
-
   test-without-a-broker:
     name: test-without-a-broker
     runs-on: ubuntu-latest

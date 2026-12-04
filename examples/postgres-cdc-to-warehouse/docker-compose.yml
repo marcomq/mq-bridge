@@ -20,7 +20,10 @@ services:
       retries: 30
 
   mq-bridge:
-    build: .
+    build:
+      context: .
+      args:
+        MQB_IMAGE: ${MQB_IMAGE:-ghcr.io/marcomq/mq-bridge-app:1.2.0}
     command: ["--config", "/config/routes.yaml"]
     volumes: ["./routes.yaml:/config/routes.yaml:ro", "state:/app"]
     depends_on:
