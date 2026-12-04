@@ -15,20 +15,13 @@ pub(crate) use fields::*;
 pub(crate) use middleware::*;
 pub(crate) use structural::*;
 
-/// Parses a `--from`/`--to` value into an endpoint, including any middlewares.
+/// Parses a `--from`/`--to` value: an endpoint URI, then `|`-separated
+/// middlewares in order (`postgres://host/db?table=src|retry?max_attempts=5`).
+/// A literal `|` in the URI is written `%7C`.
 ///
-/// The value is the endpoint URI optionally followed by `|`-separated middleware
-/// specs, applied in the order written:
-/// `postgres://host/db?table=src|retry?max_attempts=5|metrics`.
-/// A literal `|` inside the URI itself (e.g. in a password) must be written
-/// percent-encoded as `%7C`.
-///
-/// Structural endpoints take their nested endpoints as query params that are
-/// themselves endpoint URIs — `fanout:?mirror=<uri>&to=<uri>`,
-/// `request:?to=<uri>&forward_to=<uri>`, `switch:?metadata_key=k&case.v=<uri>`
-/// or `switch:?when=<expr>&to=<uri>`,
-/// plus the argument-free `response:` and `null:`. A nested URI only needs
-/// percent-encoding when it carries `&`, `#` or `|` of its own.
+/// Structural endpoints take nested endpoint URIs as params, e.g.
+/// `fanout:?mirror=<uri>&to=<uri>` or `switch:?when=<expr>&to=<uri>`; a nested URI
+/// needs percent-encoding only for its own `&`, `#` or `|`.
 pub fn endpoint_from_uri(uri: &str) -> anyhow::Result<mq_bridge::models::Endpoint> {
     let shown = copy_pipeline::redact_uri(uri);
     let mut parts = uri.split('|');
@@ -47,10 +40,8 @@ pub fn endpoint_from_uri(uri: &str) -> anyhow::Result<mq_bridge::models::Endpoin
     Ok(endpoint)
 }
 
-/// An `http`/`websocket` **source** is a server, so its `url` is a listen
-/// address — but a URI needs a scheme to select the endpoint at all, and the
-/// driver rejects one as part of an address. `https` and `wss` ask for a TLS
-/// listener; the certificate comes from `tls.cert_file` and `tls.key_file`.
+/// Turns the `url` of an `http`/`websocket` source into a listen address: the
+/// scheme comes off, and `https`/`wss` require TLS (`tls.cert_file`, `tls.key_file`).
 pub fn make_listen_address(endpoint: &mut mq_bridge::models::Endpoint) -> anyhow::Result<()> {
     use mq_bridge::models::EndpointType;
 
@@ -76,8 +67,7 @@ pub fn make_listen_address(endpoint: &mut mq_bridge::models::Endpoint) -> anyhow
     Ok(())
 }
 
-/// The extension endpoints this build compiled in, for the unsupported-scheme
-/// message, so it never names one this binary does not have.
+/// The extension endpoints compiled into this build, for the unsupported-scheme error.
 fn extension_schemes() -> String {
     let mut names = Vec::new();
     if cfg!(feature = "pulsar") {
@@ -97,30 +87,22 @@ fn extension_schemes() -> String {
     format!(" ({})", names.join(", "))
 }
 
-/// Builds the endpoint for a scheme that names a registered factory: a named one such as
-/// `qdrant` as its own type, any other as `custom`.
-///
-/// The factory owns its config shape, so the mapping comes from the JSON Schema
-/// it declares: which field takes the address, which takes the path, and what
-/// type each query param is read as. A factory that declares no schema keeps the
-/// mapping that predates schemas: `url` is the URI up to the query, as for a schema
-/// that positions nothing but declares `url` itself. Without a schema every
-/// query param is a string, since guessing a type there would silently turn an
-/// id like `0123` into a number.
+/// The endpoint of a registered factory, mapped by the JSON Schema it declares
+/// (address field, path field, param types). Without a schema, `url` is the URI up
+/// to the query and every param stays a string, so an id like `0123` stays text.
 fn custom_endpoint_from_uri(name: &str, uri: &str) -> anyhow::Result<mq_bridge::models::Endpoint> {
     let shown = copy_pipeline::redact_uri(uri);
     let config = mq_bridge::plugin::endpoint_uri_schema(name)
         .config_from_uri(uri)
         .with_context(|| format!("endpoint '{name}' in URI '{shown}'"))?;
 
-    // The endpoint's own key; one that is no built-in type parses as `custom`.
+    // A name that is no built-in type parses as `custom`.
     serde_json::from_value(serde_json::json!({ name: config }))
         .with_context(|| format!("endpoint '{name}' in URI '{shown}'"))
 }
 
-/// The plugin a `plugin+component` scheme names. Built-in schemes are matched
-/// before this is consulted, so none of them can be shadowed by it.
-/// The factory a scheme names when none is registered under the scheme itself.
+/// The factory a scheme names: `openai-chat` is `openai_chat` (a scheme cannot
+/// hold `_`), and `openai` is its short form.
 fn scheme_factory(scheme: &str) -> String {
     match plugin_of(scheme) {
         "openai" => "openai_chat".to_string(),
@@ -128,6 +110,7 @@ fn scheme_factory(scheme: &str) -> String {
     }
 }
 
+/// The plugin of a `plugin+component` scheme; the full URI still goes to its factory.
 fn plugin_of(scheme: &str) -> &str {
     scheme.split_once('+').map_or(scheme, |(plugin, _)| plugin)
 }
@@ -139,19 +122,16 @@ fn extension_endpoint_from_uri(
     uri: &str,
 ) -> anyhow::Result<mq_bridge::models::Endpoint> {
     let shown = copy_pipeline::redact_uri(uri);
-    // In `plugin+component://` the plugin is the part before the `+`; the full
-    // URI still goes to the factory, whose schema reads the component.
-    if mq_bridge::extensions::get_endpoint_factory(plugin_of(scheme)).is_some() {
-        return custom_endpoint_from_uri(plugin_of(scheme), uri);
-    }
-    // A scheme cannot hold `_`, so `openai-chat://` names `openai_chat`; `openai://` is its
-    // short form.
-    if mq_bridge::extensions::get_endpoint_factory(&scheme_factory(scheme)).is_some() {
-        return custom_endpoint_from_uri(&scheme_factory(scheme), uri);
-    }
-    // A URI names the endpoint before any route is built, so an
-    // installed plugin is searched for here as well as in the engine.
     let plugin = plugin_of(scheme);
+    let names = [plugin.to_string(), scheme_factory(scheme)];
+    let registered = || {
+        names
+            .iter()
+            .find(|name| mq_bridge::extensions::get_endpoint_factory(name).is_some())
+    };
+    if let Some(name) = registered() {
+        return custom_endpoint_from_uri(name, uri);
+    }
     if mq_bridge::plugin::discover_endpoint_plugin(plugin)
         .with_context(|| format!("endpoint scheme '{scheme}' in URI '{shown}'"))?
         .is_some()
@@ -160,10 +140,8 @@ fn extension_endpoint_from_uri(
     }
     // One library may provide several names, so its file need not be named for this one.
     crate::plugins::discover_installed_plugins();
-    for name in [plugin_of(scheme).to_string(), scheme_factory(scheme)] {
-        if mq_bridge::extensions::get_endpoint_factory(&name).is_some() {
-            return custom_endpoint_from_uri(&name, uri);
-        }
+    if let Some(name) = registered() {
+        return custom_endpoint_from_uri(name, uri);
     }
     let (schemes, structural) = endpoint_catalog::scheme_names();
     anyhow::bail!(
@@ -175,38 +153,19 @@ fn extension_endpoint_from_uri(
     )
 }
 
-/// Maps an endpoint URI to an mq-bridge [`Endpoint`](mq_bridge::models::Endpoint): the scheme
-/// selects the endpoint, and `?param=a&next=b` query parameters set its config.
+/// Maps a built-in scheme's URI to its endpoint.
 ///
-/// Query keys that match a *scalar* field of the target endpoint's config struct
-/// become endpoint config (e.g. `table`, `insert_query`, `subject`,
-/// `delete_after_read`), and an object-typed field like `tls` takes a JSON
-/// literal (`?tls={"required":true,...}`); any other query param stays on the
-/// connection URL, so driver options such as `sslmode`, `replicaSet` or
-/// `tls=true` pass through unchanged. `file` URIs map the path to the `path` field. For `nats`, the
-/// dominant target field `subject` may also be given as the URL path
-/// (`nats://host:4222/orders`) as an alternative to `?subject=orders` (the query
-/// form wins if both are present); redis is excluded because a redis URL path is
-/// the database number, not the stream.
-///
-/// MongoDB is pinned to a non-destructive source here: when neither `consume` nor
-/// the deprecated `change_stream` is given, `consume` is set to `capture_all`
-/// (read existing documents, then watch), which needs a replica set. Pass
-/// `?consume=snapshot` for a one-shot read of a standalone mongod, or
-/// `?consume=delete` for the destructive queue-drain mode.
-///
-/// Escaped mode: pass the full connection string percent-encoded as `?url=...`
-/// to use it verbatim (e.g. `mongodb://_/?url=<encoded>&collection=orders`); its
-/// own `?a=b` options are then never re-interpreted as config, which is the
-/// escape hatch for any driver option that collides with a config field name.
+/// A query param naming a config field sets it (an object field such as `tls`
+/// takes a JSON literal); any other stays on the connection URL as a driver
+/// option (`sslmode`, `replicaSet`), where the endpoint has one. `?url=<encoded>`
+/// gives the connection string verbatim, for driver options that collide with a
+/// field name. A MongoDB source without `consume` reads non-destructively
+/// (`capture_all`).
 fn base_endpoint_from_uri(uri: &str) -> anyhow::Result<mq_bridge::models::Endpoint> {
-    let shown = copy_pipeline::redact_uri(uri);
-    use anyhow::bail;
     use mq_bridge::models::{Endpoint, EndpointType};
-    use url::Url;
 
-    let parsed = Url::parse(uri).with_context(|| format!("not a valid URI: {shown}"))?;
-
+    let shown = copy_pipeline::redact_uri(uri);
+    let parsed = url::Url::parse(uri).with_context(|| format!("not a valid URI: {shown}"))?;
     let Some(entry) = endpoint_catalog::find_scheme(parsed.scheme()) else {
         return extension_endpoint_from_uri(parsed.scheme(), uri);
     };
@@ -216,82 +175,28 @@ fn base_endpoint_from_uri(uri: &str) -> anyhow::Result<mq_bridge::models::Endpoi
         endpoint_catalog::Target::Url(schema, form) => (schema, Some(form)),
     };
     let tag = entry.endpoint;
-    let fields = schema_fields(schema());
+    let QueryParams {
+        mut config,
+        driver,
+        escaped_url,
+    } = split_query(&parsed, &schema_fields(schema()), form, tag, &shown)?;
 
-    // Split query params: recognised scalar config fields become endpoint config,
-    // everything else is kept on the connection URL (driver params) — but only
-    // where such a param can actually take effect, see `driver_options`.
-    let mut config = serde_json::Map::new();
-    let mut driver_params: Vec<(String, String)> = Vec::new();
-    // Escaped mode: `?url=<percent-encoded connection string>` supplies the exact
-    // connection URL verbatim, so its own `?a=b` options are never re-interpreted
-    // as config fields. Use it when a driver option would otherwise collide.
-    let mut escaped_url: Option<String> = None;
-    let driver_options = form.is_some_and(|form| form.driver_options);
-    // Target is a filesystem path carried by the URI itself, so `?path=`/`?url=`
-    // would be a second source for the same field.
-    let path_target = form.is_none();
-    for (k, v) in parsed.query_pairs() {
-        let (k, v) = (k.into_owned(), v.into_owned());
-        if k == "path" && path_target {
-            continue;
-        }
-        if k == "url" && !path_target {
-            escaped_url = Some(v);
-            continue;
-        }
-        match fields.get(&k).copied() {
-            // An object/array field (e.g. `encryption`, `tls`, kafka's
-            // `producer_options`) can't be populated from a scalar, so its value is
-            // read as a JSON literal, as the middleware spec syntax already does.
-            // Where driver options exist the same name is also a plausible option
-            // (`?tls=true`), so only an actual `{`/`[` literal is taken as config.
-            Some(FieldType::Object) if !driver_options || is_json_literal(&v) => {
-                let value: serde_json::Value = serde_json::from_str(&v).with_context(|| {
-                    format!(
-                        "query param '{k}' in URI '{shown}' expects a JSON literal, got '{}'",
-                        copy_pipeline::redact_param(&k, &v, None)
-                    )
-                })?;
-                config.insert(k, value);
-            }
-            Some(FieldType::Object) | None if driver_options => driver_params.push((k, v)),
-            None => bail!(
-                "unrecognised query param '{k}' in URI '{shown}': a '{tag}' endpoint has no connection-URL driver options, so '{k}' would have no effect. Run `mqb describe {}` for its params",
-                parsed.scheme()
-            ),
-            Some(ty) => {
-                config.insert(k, coerce_scalar(v, ty));
-            }
-        }
-    }
-
-    // Non-destructive default for MongoDB sources: `capture_all` (read existing
-    // docs, then watch) so pointing at an existing collection never mutates it.
-    // This matches the library default since 0.4.0 and is pinned here so a future
-    // library change cannot make a CLI/UI source destructive. Only applied when the
-    // user gave neither `consume` nor the deprecated `change_stream`, so any
-    // explicit choice still wins.
+    // Pinned, so a library change can never make a CLI or UI source destructive.
     if tag == "mongodb" && !config.contains_key("consume") && !config.contains_key("change_stream")
     {
-        config.insert(
-            "consume".into(),
-            serde_json::Value::String("capture_all".into()),
-        );
+        config.insert("consume".into(), "capture_all".into());
     }
 
-    if path_target {
+    if form.is_none() {
         insert_path(&parsed, uri, tag, &shown, &mut config)?;
     } else if let Some(url) = escaped_url {
-        // Escaped mode: the connection string is authoritative and complete, so
-        // any leftover non-config param is ambiguous — it belongs inside `url=`.
-        if let Some((k, _)) = driver_params.first() {
-            bail!(
+        if let Some((k, _)) = driver.first() {
+            anyhow::bail!(
                 "in escaped mode (url=...), put driver options inside the encoded connection string; unexpected query param '{k}' in URI '{shown}'"
             );
         }
         config.insert("url".into(), serde_json::Value::String(url));
-    } else if let Some(url) = connection_url(&parsed, uri, form, &driver_params, &mut config) {
+    } else if let Some(url) = connection_url(&parsed, uri, form, &driver, &mut config) {
         config.insert("url".into(), serde_json::Value::String(url));
     }
 
@@ -300,6 +205,66 @@ fn base_endpoint_from_uri(uri: &str) -> anyhow::Result<mq_bridge::models::Endpoi
     let endpoint_type: EndpointType = serde_json::from_value(serde_json::Value::Object(tagged))
         .with_context(|| format!("could not build a '{tag}' endpoint from URI '{shown}'"))?;
     Ok(Endpoint::new(endpoint_type))
+}
+
+/// A URI's query params, sorted by where they go.
+struct QueryParams {
+    config: serde_json::Map<String, serde_json::Value>,
+    /// Kept on the connection URL.
+    driver: Vec<(String, String)>,
+    /// `?url=<encoded>`: the connection string, verbatim.
+    escaped_url: Option<String>,
+}
+
+/// Sorts the query params into config fields and driver options. `form` is `None`
+/// for a path target, whose URI already carries the path.
+fn split_query(
+    parsed: &url::Url,
+    fields: &std::collections::HashMap<String, FieldType>,
+    form: Option<endpoint_catalog::UrlForm>,
+    tag: &str,
+    shown: &str,
+) -> anyhow::Result<QueryParams> {
+    let driver_options = form.is_some_and(|form| form.driver_options);
+    let path_target = form.is_none();
+    let mut params = QueryParams {
+        config: serde_json::Map::new(),
+        driver: Vec::new(),
+        escaped_url: None,
+    };
+    for (k, v) in parsed.query_pairs() {
+        let (k, v) = (k.into_owned(), v.into_owned());
+        match (k.as_str(), path_target) {
+            ("path", true) => continue,
+            ("url", false) => {
+                params.escaped_url = Some(v);
+                continue;
+            }
+            _ => {}
+        }
+        match fields.get(&k).copied() {
+            // Where driver options exist, `?tls=true` is one, so only a `{`/`[`
+            // literal sets the object field.
+            Some(FieldType::Object) if !driver_options || is_json_literal(&v) => {
+                let value = serde_json::from_str(&v).with_context(|| {
+                    format!(
+                        "query param '{k}' in URI '{shown}' expects a JSON literal, got '{}'",
+                        copy_pipeline::redact_param(&k, &v, None)
+                    )
+                })?;
+                params.config.insert(k, value);
+            }
+            Some(FieldType::Object) | None if driver_options => params.driver.push((k, v)),
+            None => anyhow::bail!(
+                "unrecognised query param '{k}' in URI '{shown}': a '{tag}' endpoint has no connection-URL driver options, so '{k}' would have no effect. Run `mqb describe {}` for its params",
+                parsed.scheme()
+            ),
+            Some(ty) => {
+                params.config.insert(k, coerce_scalar(v, ty));
+            }
+        }
+    }
+    Ok(params)
 }
 
 /// Sets `path` from a path-target URI (`file:///x`, `file:x`), and for `file` the
@@ -312,8 +277,7 @@ fn insert_path(
     config: &mut serde_json::Map<String, serde_json::Value>,
 ) -> anyhow::Result<()> {
     let path = uri.split('?').next().unwrap_or(uri);
-    // `scheme://x` and the authority-less `scheme:/x` both name a path, so the
-    // slashes come off separately from the scheme.
+    // Both `scheme://x` and `scheme:/x` name a path.
     let prefix = format!("{}:", parsed.scheme());
     let path = path.strip_prefix(prefix.as_str()).unwrap_or(path);
     let path = path.strip_prefix("//").unwrap_or(path);

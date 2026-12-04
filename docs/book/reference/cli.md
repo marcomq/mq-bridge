@@ -116,9 +116,9 @@ because it embeds the whole config, these settings included.
 Config mode runs each route under its configured name. Every default that the endpoint and
 middleware pages describe as the route name uses it: the deduplication store
 (`mqb_dedup_<route>`), the aggregate store (`mqb_aggregate_<route>`), a Redis stream, IBM MQ
-queue or Meilisearch index with no name, the Pulsar subscription and the MQTT client id. If
-another route already has the name, the route runs as `<name>#2` (then `#3`, …) and the log
-says so. Renaming a route therefore starts these defaults afresh; set them explicitly to keep
+queue or Meilisearch index with no name, the Pulsar subscription and the MQTT client id. Names
+must be unique in the config. If a route started outside it, such as over MCP, already has the
+name, the route runs as `<name>#2` (then `#3`, …) and the log says so. Renaming a route therefore starts these defaults afresh; set them explicitly to keep
 them across a rename. 1.x ran config routes as `ui_collector_route_<hex>` instead.
 
 ## `copy` — ad-hoc one-route job

@@ -973,6 +973,26 @@ mod tests {
         assert!(err.to_string().contains("can_run_in_parallel"), "{err}");
     }
 
+    #[derive(Debug)]
+    struct DeclaringFactory;
+
+    impl crate::traits::CustomMiddlewareFactory for DeclaringFactory {
+        fn config_schema(&self) -> Option<serde_json::Value> {
+            Some(serde_json::json!({ "type": "object", "x-mqb-parallel": true }))
+        }
+    }
+
+    #[test]
+    fn a_middleware_declares_it_in_its_schema_as_a_plugin_would() {
+        let name = "parallel_declared";
+        crate::extensions::register_middleware_factory(name, Arc::new(DeclaringFactory)).unwrap();
+        let above = [Middleware::Custom {
+            name: name.into(),
+            config: serde_json::json!({}),
+        }];
+        assert!(lane_count(&ParallelMiddleware::default(), &above, "r").is_ok());
+    }
+
     #[derive(Default)]
     struct Stats {
         arrived: Mutex<Vec<u64>>,

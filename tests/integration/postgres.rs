@@ -414,6 +414,84 @@ pub async fn test_postgres_cursor_timestamptz_to_json() {
     .await;
 }
 
+/// A table larger than four batches is read in cursor ranges on several connections, all on
+/// one snapshot. Rows come out in cursor order, each once, and a row whose transaction is still
+/// open isn't passed: rows committed after it by newer transactions wait until it ends.
+pub async fn test_postgres_cursor_range_reads() {
+    use mq_bridge::traits::{MessageConsumer, MessageDisposition};
+    use sqlx::AnyPool;
+
+    setup_logging();
+    run_test_with_docker(DOCKER_COMPOSE_FILE, || async {
+        sqlx::any::install_default_drivers();
+        let pool = AnyPool::connect(DATABASE_URL).await.unwrap();
+        for sql in [
+            "DROP TABLE IF EXISTS ranged",
+            "CREATE TABLE ranged (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL)",
+            "CREATE INDEX ON ranged (ts)",
+            // Runs of three equal values, seven apart.
+            "INSERT INTO ranged SELECT i, i / 3 * 7 FROM generate_series(0, 299) i",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        let mut open = pool.begin().await.unwrap();
+        sqlx::query("INSERT INTO ranged VALUES (300, 1000)")
+            .execute(&mut *open)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO ranged SELECT i, i + 700 FROM generate_series(301, 399) i")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let config = mq_bridge::models::SqlxConfig {
+            url: DATABASE_URL.to_string(),
+            table: "ranged".to_string(),
+            cursor_column: Some("ts".to_string()),
+            cursor_id: Some("ranged".to_string()),
+            ..Default::default()
+        };
+        let mut reader = mq_bridge::endpoints::sqlx::SqlxCursorReader::new(&config)
+            .await
+            .unwrap();
+        let rounds = mq_bridge::support::probe::count("sqlx.cursor.range_round");
+        let mut rows: Vec<(i64, i64)> = Vec::new();
+        let read = async |reader: &mut mq_bridge::endpoints::sqlx::SqlxCursorReader| {
+            let b = reader.receive_batch(5).await.unwrap();
+            assert!(b.messages.len() <= 6);
+            let n = b.messages.len();
+            let batch: Vec<(i64, i64)> = (b.messages.iter())
+                .map(|m| {
+                    let v: serde_json::Value = serde_json::from_slice(&m.payload).unwrap();
+                    (v["ts"].as_i64().unwrap(), v["id"].as_i64().unwrap())
+                })
+                .collect();
+            (b.commit)(vec![MessageDisposition::Ack; n]).await.unwrap();
+            batch
+        };
+        while rows.len() < 300 {
+            rows.extend(read(&mut reader).await);
+        }
+        assert_eq!(rows.len(), 300, "nothing past the open transaction's row");
+        open.commit().await.unwrap();
+        while rows.len() < 400 {
+            rows.extend(read(&mut reader).await);
+        }
+        assert!(
+            mq_bridge::support::probe::count("sqlx.cursor.range_round") > rounds,
+            "read in ranges"
+        );
+        assert!(
+            rows.windows(2).all(|w| w[0].0 <= w[1].0),
+            "cursor order kept"
+        );
+        let mut ids: Vec<i64> = rows.iter().map(|r| r.1).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, (0..400).collect::<Vec<_>>(), "every row exactly once");
+    })
+    .await;
+}
+
 pub async fn test_postgres_status() {
     use mq_bridge::traits::{MessageConsumer, MessagePublisher};
     use tokio::time::{Duration, sleep};

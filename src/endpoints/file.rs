@@ -1526,11 +1526,10 @@ fn run_file_tail_task_sync(
             if !initialized {
                 ready.store(true, Ordering::SeqCst);
                 initialized = true;
-                if matches!(format, FileFormat::Csv) && group_id.is_none() {
-                    pack = packing.recv().unwrap_or(0);
-                    if pack > 0 {
-                        info!(path = %path, "CSV source hands its sink text/csv blocks instead of rows");
-                    }
+                // Answered at once when the source can't pack: the sender is gone.
+                pack = packing.recv().unwrap_or(0);
+                if pack > 0 {
+                    info!(path = %path, "CSV source hands its sink text/csv blocks instead of rows");
                 }
             }
         }
@@ -2748,10 +2747,7 @@ impl FileConsumer {
                     }
                 }
 
-                let count = match blocks {
-                    0 => std::cmp::min(c.buffer.len(), max_messages),
-                    blocks => blocks,
-                };
+                let count = if blocks > 0 { blocks } else { c.buffer.len().min(max_messages) };
                 let messages: Vec<_> = c.buffer.drain(0..count).collect();
 
                 let commit: crate::traits::BatchCommitFunc =

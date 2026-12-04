@@ -145,8 +145,8 @@ own code and pass the value in the config. An `encryption` key still takes `${en
 ## App: config routes run under their configured name
 
 1.x ran every route of the app's config mode as `ui_collector_route_<hex id>`. 2.0 runs it under
-its configured name, or `<name>#2` if another route has that name. Defaults named after the route
-change with it, and nothing is migrated:
+its configured name, which must be unique in the config. Defaults named after the route change
+with it, and nothing is migrated:
 
 | Default | 1.x name | 2.0 name |
 |---|---|---|

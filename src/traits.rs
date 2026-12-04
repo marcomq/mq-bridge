@@ -934,8 +934,11 @@ pub trait CustomMiddlewareFactory: Send + Sync + std::fmt::Debug {
     /// On an input, each lane applies its own copy. On an output, all workers share one. Its
     /// publisher must forward [`MessagePublisher::takes_publish_turn`] and
     /// [`MessagePublisher::requires_ordered_publish`], or batches don't overlap or lose their order.
+    ///
+    /// Defaults to the `x-mqb-parallel` boolean at the top of [`Self::config_schema`], else
+    /// `false`, so a middleware loaded from a plugin declares it in its schema.
     fn can_run_in_parallel(&self, _config: &serde_json::Value) -> bool {
-        false
+        schema_flag(self.config_schema(), "x-mqb-parallel").unwrap_or(false)
     }
 }
 

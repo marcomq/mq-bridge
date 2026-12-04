@@ -85,16 +85,10 @@ pub(super) fn consumer_matches_lookup(consumer: &ConsumerConfig, lookup: &str) -
 }
 
 pub(super) fn endpoint_supports_consumer_response(endpoint: &Endpoint) -> bool {
-    matches!(
-        endpoint.endpoint_type,
-        EndpointType::Http(_)
-            | EndpointType::Nats(_)
-            | EndpointType::Memory(_)
-            | EndpointType::Amqp(_)
-            | EndpointType::MongoDb(_)
-            | EndpointType::Mqtt(_)
-            | EndpointType::ZeroMq(_)
-            | EndpointType::Kafka(_)
+    use mq_bridge::endpoints::capabilities::Capability;
+    !matches!(
+        endpoint.endpoint_type.capabilities().answers,
+        Capability::No | Capability::NotApplicable
     )
 }
 

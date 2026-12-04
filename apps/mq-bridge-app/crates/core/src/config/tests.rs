@@ -193,6 +193,64 @@ sql: "AS $$ BEGIN END $$"
 }
 
 #[test]
+fn process_secrets_fill_references_the_environment_leaves_open() {
+    let _lock = env_lock();
+    let _env = EnvVarsGuard::capture(["MQB__TEST_PROCESS_SECRET".to_string()]);
+    unsafe { std::env::remove_var("MQB__TEST_PROCESS_SECRET") };
+    set_process_secret("MQB__TEST_PROCESS_SECRET".into(), "from-store".into());
+    let content = "password: \"${MQB__TEST_PROCESS_SECRET}\"\n";
+    let expanded = expand_variables(content, config::FileFormat::Yaml).unwrap();
+    assert!(expanded.contains("\"from-store\""), "{expanded}");
+
+    unsafe { std::env::set_var("MQB__TEST_PROCESS_SECRET", "from-env") };
+    let expanded = expand_variables(content, config::FileFormat::Yaml).unwrap();
+    assert!(expanded.contains("\"from-env\""), "{expanded}");
+
+    unsafe { std::env::remove_var("MQB__TEST_PROCESS_SECRET") };
+    remove_process_secret("MQB__TEST_PROCESS_SECRET");
+    assert!(expand_variables(content, config::FileFormat::Yaml).is_err());
+}
+
+#[test]
+fn two_consumers_may_not_share_a_name() {
+    let consumer = |name: &str| serde_json::json!({ "name": name, "endpoint": { "null": null } });
+    let config: AppConfig = serde_json::from_value(serde_json::json!({
+        "consumers": [consumer("orders"), consumer(" orders "), consumer("")]
+    }))
+    .unwrap();
+    let err = config
+        .check_unique_consumer_names()
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("'orders'"), "{err}");
+
+    let config: AppConfig = serde_json::from_value(serde_json::json!({
+        "consumers": [consumer("orders"), consumer(""), consumer("")]
+    }))
+    .unwrap();
+    config.check_unique_consumer_names().unwrap();
+}
+
+#[test]
+fn inline_env_vars_may_name_each_other() {
+    let content = r#"
+env_vars:
+  host: "db"
+  dbUrl: "postgres://${host}/app"
+  ping: "${pong}"
+  pong: "${ping}"
+url: "${dbUrl}"
+loop: "${ping}"
+"#;
+    let expanded = expand_variables(content, config::FileFormat::Yaml).unwrap();
+    assert!(
+        expanded.contains(r#"url: "postgres://db/app""#),
+        "{expanded}"
+    );
+    assert!(expanded.contains(r#"loop: "${pong}""#), "{expanded}");
+}
+
+#[test]
 fn variable_expansion_keeps_bare_names_and_refuses_an_unset_variable() {
     let content =
         "query: \"SELECT * FROM t WHERE owner = $user\"\nkey: \"${env:MQB_TEST_UNSET_KEY}\"\n";

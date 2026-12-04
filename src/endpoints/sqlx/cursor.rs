@@ -784,9 +784,14 @@ pub struct SqlxCursorReader {
     sql_unguarded: Option<(String, String)>,
     hidden_rows_warned: bool,
     source_metadata: bool,
-    /// SQLite with an integer cursor: `(span, range)` queries, and the round of range reads.
+    /// SQLite or Postgres with an integer cursor: `(span, range)` queries, and the round of
+    /// range reads.
     ranges: Option<(String, String)>,
     round: Option<RangeRound>,
+    /// The cursor at which the last span query found no round worth starting: asked again
+    /// only once keyset pages have moved on, so a reader held at an open transaction or at
+    /// the end of the table doesn't count the table on every poll.
+    no_round_at: Option<i64>,
 }
 
 /// Range reads at once in a round.
@@ -805,7 +810,10 @@ struct PageReader {
 /// Reads the table in cursor ranges `(lo, hi]` on several connections at once, like DuckDB's
 /// `sqlite_scan` does with rowids, and hands them out in cursor order. A round covers the rows
 /// that existed when it started; anything after them is read by the next round or by keyset
-/// pages. SQLite only: with one writer, no row commits behind a range already read.
+/// pages. SQLite has one writer, so no row commits behind a range already read. On Postgres
+/// every range reads the snapshot the round started with, exported by `snapshot`'s open
+/// transaction, and the round ends before the in-flight guard's cut: it reads what one
+/// guarded keyset page would have read at its start.
 struct RangeRound {
     epoch: u64,
     next: i64,
@@ -815,6 +823,29 @@ struct RangeRound {
     cap: usize,
     reads: std::collections::VecDeque<tokio::task::JoinHandle<Page>>,
     ready: std::collections::VecDeque<(SqlCursor, CanonicalMessage)>,
+    /// The transaction that exported the snapshot, held open for the round. The mutex only
+    /// makes it `Sync`.
+    snapshot: Option<(std::sync::Mutex<sqlx::Transaction<'static, sqlx::Any>>, String)>,
+}
+
+/// Opens a transaction on `pool` that reads `snapshot`, or the snapshot its first query takes.
+async fn repeatable_read(
+    pool: &AnyPool,
+    snapshot: Option<&str>,
+) -> Result<sqlx::Transaction<'static, sqlx::Any>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *tx)
+        .await?;
+    if let Some(snapshot) = snapshot {
+        // The server's own id, checked anyway: `SET` takes no bound parameters.
+        if !snapshot.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+            return Err(sqlx::Error::Protocol(format!("unexpected snapshot id '{snapshot}'")));
+        }
+        let set = format!("SET TRANSACTION SNAPSHOT '{snapshot}'");
+        sqlx::query(audited_sql(&set)).execute(&mut *tx).await?;
+    }
+    Ok(tx)
 }
 
 impl Drop for RangeRound {
@@ -1032,15 +1063,33 @@ impl SqlxCursorReader {
             )
         });
 
-        let ranges = (driver_name == "SQLite").then(|| {
+        let postgres = driver_name == "PostgreSQL";
+        // On Postgres the round's own transaction holds a connection while the ranges read.
+        let pg_ranges = postgres && pool.options().get_max_connections() > 1;
+        let ranges = (pg_ranges || driver_name == "SQLite").then(|| {
+            let (cut, snapshot) = match (postgres, commit_order_guard) {
+                (false, _) => ("NULL".to_string(), "NULL"),
+                (true, false) => ("NULL".to_string(), "pg_export_snapshot()"),
+                (true, true) => (
+                    format!(
+                        "MIN({cursor_column}) FILTER (WHERE age(xmin) <= {PG_OLDEST_IN_FLIGHT_AGE})"
+                    ),
+                    "pg_export_snapshot()",
+                ),
+            };
+            let p = |index| positional_placeholder(&driver_name, index);
             (
                 format!(
-                    "SELECT COUNT(*), MIN({cursor_column}), MAX({cursor_column}) FROM {} WHERE {cursor_column} > ?",
-                    config.table
+                    "SELECT COUNT(*), MIN({cursor_column}), MAX({cursor_column}), {cut}, {snapshot} FROM {} WHERE {cursor_column} > {}",
+                    config.table,
+                    p(1)
                 ),
                 format!(
-                    "SELECT {projection} FROM {} WHERE {cursor_column} > ? AND {cursor_column} <= ? ORDER BY {order_column} ASC LIMIT ?",
-                    config.table
+                    "SELECT {projection} FROM {} WHERE {cursor_column} > {} AND {cursor_column} <= {} ORDER BY {order_column} ASC LIMIT {}",
+                    config.table,
+                    p(1),
+                    p(2),
+                    p(3)
                 ),
             )
         });
@@ -1073,6 +1122,7 @@ impl SqlxCursorReader {
             source_metadata,
             ranges,
             round: None,
+            no_round_at: None,
         })
     }
 }
@@ -1148,7 +1198,7 @@ impl SqlxCursorReader {
     async fn read_page(&self, sql: &str, from: Option<&SqlCursor>, limit: i64) -> Page {
         let binds = from.cloned().into_iter().chain([SqlCursor::Int(limit)]);
         Arc::clone(&self.pages)
-            .read(sql.to_owned(), binds.collect())
+            .read(sql.to_owned(), binds.collect(), None)
             .await
     }
 
@@ -1172,18 +1222,38 @@ impl SqlxCursorReader {
         }
         if self.round.is_none() {
             // The first page is a keyset page, so a row at `i64::MIN` isn't skipped.
-            let Some(SqlCursor::Int(after)) = last else {
+            let Some(&SqlCursor::Int(after)) = last else {
                 return Ok(None);
             };
-            let row = sqlx::query(audited_sql(span_sql))
-                .bind(*after)
-                .fetch_one(&self.pool)
-                .await
-                .map_err(classify_sql_consumer_error)?;
-            let (Ok(count), Ok(Some(min)), Ok(Some(max))) = (
+            if self.no_round_at == Some(after) {
+                return Ok(None);
+            }
+            self.no_round_at = Some(after);
+            let span = sqlx::query(audited_sql(span_sql)).bind(after);
+            let (row, exporter) = if self.driver_name == "PostgreSQL" {
+                let tx = repeatable_read(&self.pool, None).await;
+                let mut tx = match tx {
+                    Ok(tx) => tx,
+                    Err(e) => return Err(classify_sql_consumer_error(e)),
+                };
+                (span.fetch_one(&mut *tx).await, Some(tx))
+            } else {
+                (span.fetch_one(&self.pool).await, None)
+            };
+            let row = match row {
+                Ok(row) => row,
+                Err(e) => {
+                    // A Postgres-compatible server may lack `pg_export_snapshot`.
+                    tracing::debug!(table = %self.table, error = %e, "SQLx cursor reader reads keyset pages only: the range query failed");
+                    self.ranges = None;
+                    return Ok(None);
+                }
+            };
+            let (Ok(count), Ok(Some(min)), Ok(Some(max)), Ok(cut)) = (
                 row.try_get::<i64, _>(0),
                 row.try_get::<Option<i64>, _>(1),
                 row.try_get::<Option<i64>, _>(2),
+                row.try_get::<Option<i64>, _>(3),
             ) else {
                 // An empty table, or a cursor that isn't an integer: keyset pages only.
                 return Ok(None);
@@ -1191,18 +1261,28 @@ impl SqlxCursorReader {
             if count <= (RANGE_READS * max_messages) as i64 {
                 return Ok(None);
             }
+            let snapshot = match exporter {
+                Some(tx) => match row.try_get::<Option<String>, _>(4) {
+                    Ok(Some(id)) => Some((std::sync::Mutex::new(tx), id)),
+                    _ => return Ok(None),
+                },
+                None => None,
+            };
             // About one batch of rows per range, if the values are spread evenly.
             let span = i128::from(max) - i128::from(min) + 1;
             let width =
                 (span * max_messages as i128 / i128::from(count)).clamp(1, i64::MAX as i128);
+            crate::support::probe::probe!("sqlx.cursor.range_round");
             self.round = Some(RangeRound {
                 epoch,
                 next: min.saturating_sub(1),
-                end: max,
+                // A row at or past the cut may have a transaction still open before it.
+                end: cut.map_or(max, |cut| max.min(cut.saturating_sub(1))),
                 width: width as i64,
                 cap: RANGE_READS * max_messages,
                 reads: Default::default(),
                 ready: Default::default(),
+                snapshot,
             });
         }
         let round = self.round.as_mut().expect("set above");
@@ -1216,6 +1296,7 @@ impl SqlxCursorReader {
                         SqlCursor::Int(hi),
                         SqlCursor::Int(round.cap as i64),
                     ],
+                    round.snapshot.as_ref().map(|(_, id)| id.clone()),
                 );
                 round.reads.push_back(tokio::spawn(read));
                 round.next = hi;
@@ -1254,7 +1335,12 @@ impl SqlxCursorReader {
 impl PageReader {
     /// Runs one page query and encodes each row as it arrives, so the driver fetches the next
     /// rows while this one is encoded, and each row is freed at once.
-    async fn read(self: Arc<Self>, sql: String, binds: Vec<SqlCursor>) -> Page {
+    async fn read(
+        self: Arc<Self>,
+        sql: String,
+        binds: Vec<SqlCursor>,
+        snapshot: Option<String>,
+    ) -> Page {
         let mut fetched = Vec::new();
         let mut query = sqlx::query(audited_sql(&sql));
         for bind in &binds {
@@ -1263,7 +1349,18 @@ impl PageReader {
                 SqlCursor::Text(s) => query.bind(s.clone()),
             };
         }
-        let mut rows = query.fetch(&self.pool);
+        let mut tx = match snapshot {
+            Some(id) => Some(
+                repeatable_read(&self.pool, Some(&id))
+                    .await
+                    .map_err(|e| self.page_error(e))?,
+            ),
+            None => None,
+        };
+        let mut rows = match tx.as_mut() {
+            Some(tx) => query.fetch(&mut **tx),
+            None => query.fetch(&self.pool),
+        };
         // Column positions and JSON keys are resolved once per page from its first row. Value
         // *kinds* are still read per row (SQLite types values, not columns).
         let mut layout: Option<(Option<usize>, JsonRowSchema)> = None;

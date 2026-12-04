@@ -5,7 +5,7 @@ mod storage;
 use anyhow::Context;
 use key_store::{
     DESKTOP_SECRET_SERVICE, DesktopKeyringSecretStore, desktop_secret_metadata_path,
-    load_desktop_secrets_into_env,
+    load_desktop_secrets,
 };
 use metrics_exporter_prometheus::PrometheusBuilder;
 use mq_bridge_app::config::{AppConfig, ConfigSecurityMode};
@@ -92,7 +92,7 @@ pub fn run() {
                 DESKTOP_SECRET_SERVICE,
                 metadata_path.clone(),
             ));
-            load_desktop_secrets_into_env(&metadata_path, DESKTOP_SECRET_SERVICE)
+            load_desktop_secrets(&metadata_path, DESKTOP_SECRET_SERVICE)
                 .context("Failed to hydrate desktop config secrets from keyring")?;
             let (config, config_file_path, config_recovery) =
                 load_desktop_config_with_recovery(&config_path, DESKTOP_SECRET_SERVICE)?;

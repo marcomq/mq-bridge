@@ -276,6 +276,15 @@ async fn test_sqlx_cursor_timestamptz_to_json() {
     }
 }
 
+#[cfg(feature = "sqlx")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires docker compose"]
+async fn test_sqlx_cursor_range_reads() {
+    if should_run("sqlx") || should_run("postgres") {
+        integration::postgres::test_postgres_cursor_range_reads().await;
+    }
+}
+
 #[cfg(feature = "clickhouse")]
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires docker compose"]

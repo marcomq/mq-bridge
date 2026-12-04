@@ -739,6 +739,19 @@ such a sink only starts behind such an input; see
 [Sinks that replace their target](DELIVERY.md#sinks-that-replace-their-target). An older
 plugin sets neither bit.
 
+### Running above a `parallel` marker
+
+A middleware may sit above a [`parallel`](REFERENCE.md#parallel) marker, where several batches
+pass it at once, only if it keeps no state across batches. It says so with a top-level schema
+annotation, which crosses the plugin boundary unchanged:
+
+```json
+{ "type": "object", "x-mqb-parallel": true, "properties": { "...": {} } }
+```
+
+A middleware linked into the program can override
+`CustomMiddlewareFactory::can_run_in_parallel` instead, which receives its `config`.
+
 ### Asking for a batch size
 
 `mqb copy` sends 1,024 messages per batch unless `--batch-size` says otherwise. A

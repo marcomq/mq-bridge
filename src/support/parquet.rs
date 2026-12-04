@@ -116,6 +116,30 @@ impl RowBuffer {
         Ok(())
     }
 
+    /// Adds each line of an NDJSON block as a row. If one fails, none of the block stays;
+    /// kinds its earlier rows added stay noted, which only costs the batch the fast path.
+    pub(crate) fn push_lines(&mut self, block: &[u8]) -> anyhow::Result<()> {
+        let (bytes, rows, fields, sampled) = (
+            self.ndjson.len(),
+            self.rows,
+            self.fields.len(),
+            self.sample.is_some(),
+        );
+        let pushed = block
+            .split(|b| *b == b'\n')
+            .filter(|line| !line.trim_ascii().is_empty())
+            .try_for_each(|line| self.push(line));
+        if pushed.is_err() {
+            self.ndjson.truncate(bytes);
+            self.rows = rows;
+            self.fields.truncate(fields);
+            if !sampled {
+                self.sample = None;
+            }
+        }
+        pushed
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.rows == 0
     }
@@ -636,6 +660,28 @@ mod tests {
             .iter()
             .map(|msg| serde_json::from_slice(&msg.payload).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn a_block_writes_what_its_rows_write_and_a_bad_line_leaves_none() {
+        let rows: Vec<_> = (0..SAMPLE_ROWS as i64 + 10)
+            .map(|i| serde_json::json!({"id": i, "name": format!("n{i}")}))
+            .collect();
+        let block: Vec<u8> = rows
+            .iter()
+            .flat_map(|row| [serde_json::to_vec(row).unwrap(), b"\n".to_vec()])
+            .flatten()
+            .collect();
+        let mut packed = RowBuffer::default();
+        packed.push_lines(&block[..block.len() - 1]).unwrap();
+        let mut bad = block.clone();
+        bad.extend_from_slice(b"[1]\n");
+        assert!(packed.push_lines(&bad).is_err());
+        assert_eq!(packed.rows, rows.len());
+        assert_eq!(
+            packed.encode(Compression::None).unwrap(),
+            buffer(&rows).encode(Compression::None).unwrap()
+        );
     }
 
     #[test]

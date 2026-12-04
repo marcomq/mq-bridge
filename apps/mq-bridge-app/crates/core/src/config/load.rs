@@ -34,12 +34,38 @@ pub(super) fn expand_variables(
     content: &str,
     format: config::FileFormat,
 ) -> Result<String, anyhow::Error> {
-    let inline_env_vars = extract_inline_env_vars(content, format);
+    let inline_env_vars = resolve_inline_env_vars(&extract_inline_env_vars(content, format));
     crate::env_refs::expand(content, |key| {
-        std::env::var(key)
-            .ok()
-            .or_else(|| inline_env_vars.get(key).cloned())
+        env_or_process_secret(key).or_else(|| inline_env_vars.get(key).cloned())
     })
+}
+
+/// `env_vars` values with their own references expanded, against the environment
+/// and each other. A value in a cycle, or naming nothing, stays as written.
+fn resolve_inline_env_vars(raw: &HashMap<String, String>) -> HashMap<String, String> {
+    fn resolve(
+        key: &str,
+        raw: &HashMap<String, String>,
+        stack: &std::cell::RefCell<Vec<String>>,
+    ) -> Option<String> {
+        let value = raw.get(key)?;
+        if stack.borrow().iter().any(|open| open == key) {
+            return None;
+        }
+        stack.borrow_mut().push(key.to_string());
+        let expanded = crate::env_refs::expand(value, |name| {
+            env_or_process_secret(name).or_else(|| resolve(name, raw, stack))
+        });
+        stack.borrow_mut().pop();
+        expanded.ok()
+    }
+    let stack = std::cell::RefCell::new(Vec::new());
+    raw.iter()
+        .map(|(key, value)| {
+            let resolved = resolve(key, raw, &stack).unwrap_or_else(|| value.clone());
+            (key.clone(), resolved)
+        })
+        .collect()
 }
 
 // New helper function to create a config source from a string.
@@ -282,9 +308,7 @@ pub(super) fn load_config_internal(
         }
     }
 
-    let env_vars: HashMap<String, String> = std::env::vars_os()
-        .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
-        .collect();
+    let env_vars = env_and_process_secrets();
     let builder = if use_env_overrides {
         // Consumers/publishers are lists, so the env source can't index into them.
         let env_source = env_vars
@@ -327,6 +351,7 @@ pub(super) fn load_config_internal(
         .collect();
     config.apply_stored_secrets(&stored_secrets, !use_env_overrides);
     config.migrate_legacy_routes();
+    config.check_unique_consumer_names()?;
     Ok((config, persistent_file))
 }
 

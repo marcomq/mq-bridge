@@ -1057,15 +1057,13 @@ pub(crate) fn csv_block(
     if rows == 0 || quotes.in_quotes() {
         return None;
     }
-    let mut media = format!("{CSV}; header=present");
-    if syntax.separator != b',' {
-        media.push_str(&format!("; separator={}", syntax.separator));
-    }
-    match syntax.quote {
-        Some(b'"') => {}
-        Some(quote) => media.push_str(&format!("; quote={quote}")),
-        None => media.push_str("; quote=none"),
-    }
+    let quote = syntax
+        .quote
+        .map_or("none".into(), |quote| quote.to_string());
+    let media = format!(
+        "{CSV}; header=present; separator={}; quote={quote}",
+        syntax.separator
+    );
     let mut block = CanonicalMessage::new(body, None);
     block.set_metadata(PACK_COUNT_KEY, rows.to_string());
     block.set_metadata(PACK_FORMAT_KEY, media);

@@ -53,9 +53,8 @@ pub fn app_config_schema() -> serde_json::Value {
 
 /// What every registered endpoint says about its own configuration.
 ///
-/// `mq-bridge-pulsar` is an external crate that predates
-/// `CustomEndpointFactory::config_schema`, so its shape is described here —
-/// `or_insert_with`, so a later version declaring its own takes over.
+/// `mq-bridge-pulsar` declares its own schema from 0.3.0 on; for 0.2.0 its shape is described
+/// here. Remove this once the app depends on 0.3.0.
 pub(super) fn registered_endpoint_schemas() -> std::collections::BTreeMap<String, serde_json::Value>
 {
     #[cfg_attr(not(feature = "pulsar"), allow(unused_mut))]

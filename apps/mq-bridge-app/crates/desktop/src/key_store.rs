@@ -2,7 +2,10 @@
 //! Credential Manager, Secret Service on Linux).
 
 use anyhow::Context;
-use mq_bridge_app::config::{SecretReferenceSummary, SecretStore};
+use mq_bridge_app::config::{
+    SecretReferenceSummary, SecretStore, remove_process_secret, set_process_secret,
+    write_private_file,
+};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -168,7 +171,7 @@ fn write_desktop_secret_metadata<'a>(
     keys.sort();
     keys.dedup();
     let content = serde_json::to_string_pretty(&keys)?;
-    std::fs::write(metadata_path, content).with_context(|| {
+    write_private_file(metadata_path, content.as_bytes()).with_context(|| {
         format!(
             "Failed to write desktop secret metadata '{}'",
             metadata_path.display()
@@ -235,10 +238,9 @@ pub(crate) fn summarize_desktop_secret_status(
     }
 }
 
-pub(crate) fn load_desktop_secrets_into_env(
-    metadata_path: &Path,
-    service: &str,
-) -> anyhow::Result<()> {
+/// Loads the stored secrets as process secrets, which config loading reads; a set
+/// environment variable of the same name still wins.
+pub(crate) fn load_desktop_secrets(metadata_path: &Path, service: &str) -> anyhow::Result<()> {
     for key in read_desktop_secret_metadata(metadata_path) {
         if std::env::var_os(&key).is_some() {
             continue;
@@ -248,13 +250,7 @@ pub(crate) fn load_desktop_secrets_into_env(
             .with_context(|| format!("Failed to open desktop keyring entry for '{key}'"))?;
 
         match entry.get_password() {
-            Ok(value) => {
-                // Desktop startup happens before worker threads spin up, which keeps
-                // this process-wide env injection aligned with the config loader.
-                unsafe {
-                    std::env::set_var(&key, value);
-                }
-            }
+            Ok(value) => set_process_secret(key, value),
             Err(keyring::Error::NoEntry) => {}
             Err(error) => {
                 warn!("failed to load secret '{key}' from desktop keyring: {error}");
@@ -285,11 +281,7 @@ pub(crate) fn delete_desktop_secrets_for_metadata(
             }
         }
 
-        // Desktop secret cleanup is triggered via user action and this app context
-        // controls subsequent config loads, so clearing env vars here is expected.
-        unsafe {
-            std::env::remove_var(&key);
-        }
+        remove_process_secret(&key);
     }
 
     write_desktop_secret_metadata(metadata_path, remaining_keys.iter())?;

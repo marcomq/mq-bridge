@@ -266,7 +266,10 @@ describe("initConsumers", () => {
           {
             name: "orders_http",
             endpoint: { middlewares: [{ metrics: {} }], http: {} },
-            response: { headers: { "content-type": "application/json" }, payload: "{\"ok\":true}" },
+            output: {
+              mode: "response",
+              response: { headers: { "content-type": "application/json" }, payload: "{\"ok\":true}" },
+            },
           },
         ],
         routes: {},
@@ -1581,7 +1584,7 @@ describe("initConsumers", () => {
       { id: expect.any(Number), key: "x-test", value: "ready", enabled: true },
     ]);
     expect(get(consumersPanelState).responsePayload).toBe("ready");
-    expect(config.consumers[0].response).toEqual({ payload: "ready", headers: { "x-test": "ready" } });
+    expect(config.consumers[0].response).toBeUndefined();
     expect(config.consumers[0].output).toEqual({
       mode: "response",
       response: { payload: "ready", headers: { "x-test": "ready" } },
@@ -1592,7 +1595,6 @@ describe("initConsumers", () => {
     expect(get(consumersPanelState).responseHeaders).toEqual([
       { id: expect.any(Number), key: "x-test", value: "ready", enabled: false },
     ]);
-    expect(config.consumers[0].response).toEqual({ payload: "ready", headers: {} });
     expect(config.consumers[0].output).toEqual({
       mode: "response",
       response: { payload: "ready", headers: {} },
@@ -1601,7 +1603,7 @@ describe("initConsumers", () => {
     removeConsumerResponseHeader(0);
 
     expect(get(consumersPanelState).responseHeaders).toEqual([]);
-    expect(config.consumers[0].response).toEqual({ payload: "ready", headers: {} });
+    expect(config.consumers[0].output).toEqual({ mode: "response", response: { payload: "ready", headers: {} } });
   });
 
   test("imports AsyncAPI requests as http consumers", async () => {
