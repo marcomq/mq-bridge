@@ -550,19 +550,30 @@ def load(mode):
     if path.exists():
         with open(path) as f:
             for r in csv.DictReader(f):
-                groups[r["part"], r["case"], int(r["batch"]), int(r["concurrency"]), r["bin"]].append(r)
+                key = r["part"], r["case"], int(r["batch"]), int(r["concurrency"]), r["bin"], int(r["rows"])
+                groups[key].append(r)
     return groups
 
 
 def summary(_args):
-    timed, fixed = load("time"), load("fixed")
-    if not timed:
-        print(f"no timed results in {RESULTS} (trial.csv and fixed.csv alone aren't summarised)")
+    """One table per part and result file, `fixed.csv` only without timed ones. A trial row count
+    gets rows of its own."""
+    fixed = {key[:5]: rows for key, rows in load("fixed").items()}
+    files = [(mode, timed) for mode in ("time", "trial") if (timed := load(mode))]
+    if not files and fixed:
+        files = [("fixed", load("fixed"))]
+    if not files:
+        print(f"no results in {RESULTS}")
+    for mode, timed in files:
+        summarise(mode, timed, fixed)
+
+
+def summarise(mode, timed, fixed):
     for part in dict.fromkeys(key[0] for key in timed):
-        print(f"\n### {part}\n\n| Case | Batch | Conc. | Build | Rows | Median s (min–max) | SD | Rows/s | CPU s "
+        print(f"\n### {part} ({mode}.csv)\n\n| Case | Batch | Conc. | Build | Rows | Median s (min–max) | SD | Rows/s | CPU s "
               "| 16 rows, ms | Peak RSS MiB | Runs |\n|---|--:|--:|---|--:|---|--:|--:|--:|--:|--:|--:|")
         for key in sorted(k for k in timed if k[0] == part):
-            _, name, batch, concurrency, label = key
+            _, name, batch, concurrency, label, _ = key
             good = [r for r in timed[key] if not r["error"]]
             if not good:
                 print(f"| {name} | {batch} | {concurrency} | {label} | failed: {timed[key][0]['error'][:80]} |")
@@ -572,7 +583,7 @@ def summary(_args):
             spread = statistics.stdev(seconds) / median if len(seconds) > 1 else 0
             cpu = statistics.median(float(r["user_s"]) + float(r["sys_s"]) for r in good)
             rss = statistics.median(int(r["max_rss"]) for r in good) / 2**20
-            start = next((f"{float(r['seconds']) * 1000:.0f}" for r in fixed.get(key, []) if not r["error"]), "–")
+            start = next((f"{float(r['seconds']) * 1000:.0f}" for r in fixed.get(key[:5], []) if not r["error"]), "–")
             rows = int(good[0]["rows"])
             noisy = " (noisy)" if spread > 0.1 else ""
             print(f"| {name} | {batch} | {concurrency} | {label} | {rows:,} | {median:.3f} "

@@ -4,6 +4,7 @@
 //  git clone https://github.com/marcomq/mq-bridge
 
 use super::*;
+use futures::TryStreamExt;
 
 /// A cursor value, tracked per column and persisted as a tagged string.
 #[derive(Clone, Debug, PartialEq)]
@@ -774,8 +775,8 @@ pub struct SqlxCursorReader {
     checkpoint: Option<Arc<dyn crate::checkpoint::CheckpointStore>>,
     position: Arc<Mutex<CursorPosition<SqlCursor>>>,
     run_position: Option<(crate::route::RunPositions, String)>,
-    /// Columns the projection renders as JSON text (Postgres `json`/`jsonb` and arrays).
-    column_renders: Vec<(String, ColumnRender)>,
+    /// What a page read needs; shared with the range reads running as tasks.
+    pages: Arc<PageReader>,
     /// Page queries, built once: only the bound cursor and limit vary between polls.
     sql_first: String,
     sql_next: String,
@@ -783,6 +784,41 @@ pub struct SqlxCursorReader {
     sql_unguarded: Option<(String, String)>,
     hidden_rows_warned: bool,
     source_metadata: bool,
+    /// SQLite with an integer cursor: `(span, range)` queries, and the round of range reads.
+    ranges: Option<(String, String)>,
+    round: Option<RangeRound>,
+}
+
+/// Range reads at once in a round.
+const RANGE_READS: usize = 4;
+
+type Page = Result<Vec<(SqlCursor, CanonicalMessage)>, ConsumerError>;
+
+struct PageReader {
+    pool: AnyPool,
+    table: String,
+    cursor_column: String,
+    /// Columns the projection renders as JSON text (Postgres `json`/`jsonb` and arrays).
+    column_renders: Vec<(String, ColumnRender)>,
+}
+
+/// Reads the table in cursor ranges `(lo, hi]` on several connections at once, like DuckDB's
+/// `sqlite_scan` does with rowids, and hands them out in cursor order. A round covers the rows
+/// that existed when it started; anything after them is read by the next round or by keyset
+/// pages. SQLite only: with one writer, no row commits behind a range already read.
+struct RangeRound {
+    epoch: u64,
+    next: i64,
+    end: i64,
+    width: i64,
+    reads: std::collections::VecDeque<tokio::task::JoinHandle<Page>>,
+    ready: std::collections::VecDeque<(SqlCursor, CanonicalMessage)>,
+}
+
+impl Drop for RangeRound {
+    fn drop(&mut self) {
+        self.reads.iter().for_each(|read| read.abort());
+    }
 }
 
 /// `age()` of the oldest transaction still in flight, as the 32-bit xid row `xmin`s compare to.
@@ -994,10 +1030,23 @@ impl SqlxCursorReader {
             )
         });
 
+        let ranges = (driver_name == "SQLite").then(|| {
+            (
+                format!(
+                    "SELECT COUNT(*), MIN({cursor_column}), MAX({cursor_column}) FROM {} WHERE {cursor_column} > ?",
+                    config.table
+                ),
+                format!(
+                    "SELECT {projection} FROM {} WHERE {cursor_column} > ? AND {cursor_column} <= ? ORDER BY {order_column} ASC",
+                    config.table
+                ),
+            )
+        });
+
         Ok(Self {
-            pool,
+            pool: pool.clone(),
             table: config.table.clone(),
-            cursor_column,
+            cursor_column: cursor_column.clone(),
             driver_name,
             sql_first,
             sql_next,
@@ -1013,8 +1062,15 @@ impl SqlxCursorReader {
                 epoch: 0,
             })),
             run_position,
-            column_renders,
+            pages: Arc::new(PageReader {
+                pool: pool.clone(),
+                table: config.table.clone(),
+                cursor_column: cursor_column.clone(),
+                column_renders,
+            }),
             source_metadata,
+            ranges,
+            round: None,
         })
     }
 }
@@ -1085,6 +1141,158 @@ impl SqlxCursorReader {
         message.set_metadata("mqb.src.sqlx_cursor", value.to_string());
         Ok(())
     }
+
+    /// Reads one keyset page.
+    async fn read_page(&self, sql: &str, from: Option<&SqlCursor>, limit: i64) -> Page {
+        let binds = from.cloned().into_iter().chain([SqlCursor::Int(limit)]);
+        Arc::clone(&self.pages)
+            .read(sql.to_owned(), binds.collect())
+            .await
+    }
+
+    /// The next rows of a round of range reads, or `None` when none runs and none is worth
+    /// starting (few rows left, a text cursor, or not SQLite): then keyset pages read on.
+    async fn ranged_rows(
+        &mut self,
+        last: Option<&SqlCursor>,
+        epoch: u64,
+        max_messages: usize,
+    ) -> Result<Option<Vec<(SqlCursor, CanonicalMessage)>>, ConsumerError> {
+        let Some((span_sql, range_sql)) = &self.ranges else {
+            return Ok(None);
+        };
+        if self
+            .round
+            .as_ref()
+            .is_some_and(|round| round.epoch != epoch)
+        {
+            self.round = None;
+        }
+        if self.round.is_none() {
+            let after = match last {
+                None => i64::MIN,
+                Some(SqlCursor::Int(n)) => *n,
+                Some(SqlCursor::Text(_)) => return Ok(None),
+            };
+            let row = sqlx::query(audited_sql(span_sql))
+                .bind(after)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(classify_sql_consumer_error)?;
+            let (Ok(count), Ok(Some(min)), Ok(Some(max))) = (
+                row.try_get::<i64, _>(0),
+                row.try_get::<Option<i64>, _>(1),
+                row.try_get::<Option<i64>, _>(2),
+            ) else {
+                // An empty table, or a cursor that isn't an integer: keyset pages only.
+                return Ok(None);
+            };
+            if count <= (RANGE_READS * max_messages) as i64 {
+                return Ok(None);
+            }
+            // About one batch of rows per range, if the values are spread evenly.
+            let span = i128::from(max) - i128::from(min) + 1;
+            let width =
+                (span * max_messages as i128 / i128::from(count)).clamp(1, i64::MAX as i128);
+            self.round = Some(RangeRound {
+                epoch,
+                next: min.saturating_sub(1),
+                end: max,
+                width: width as i64,
+                reads: Default::default(),
+                ready: Default::default(),
+            });
+        }
+        let round = self.round.as_mut().expect("set above");
+        loop {
+            while round.reads.len() < RANGE_READS && round.next < round.end {
+                let hi = round.next.saturating_add(round.width).min(round.end);
+                let read = Arc::clone(&self.pages).read(
+                    range_sql.clone(),
+                    vec![SqlCursor::Int(round.next), SqlCursor::Int(hi)],
+                );
+                round.reads.push_back(tokio::spawn(read));
+                round.next = hi;
+            }
+            if !round.ready.is_empty() {
+                // One row beyond the batch, so a run of equal values isn't cut (see the caller).
+                let take = round.ready.len().min(max_messages + 1);
+                return Ok(Some(round.ready.drain(..take).collect()));
+            }
+            let Some(read) = round.reads.front_mut() else {
+                self.round = None;
+                return Ok(None);
+            };
+            // Awaited in place, so a cancelled poll leaves the read where it was.
+            let rows = read
+                .await
+                .map_err(|e| ConsumerError::Connection(anyhow!("SQLx range read failed: {e}")))??;
+            round.reads.pop_front();
+            round.ready.extend(rows);
+        }
+    }
+}
+
+impl PageReader {
+    /// Runs one page query and encodes each row as it arrives, so the driver fetches the next
+    /// rows while this one is encoded, and each row is freed at once.
+    async fn read(self: Arc<Self>, sql: String, binds: Vec<SqlCursor>) -> Page {
+        let mut fetched = Vec::new();
+        let mut query = sqlx::query(audited_sql(&sql));
+        for bind in &binds {
+            query = match bind {
+                SqlCursor::Int(n) => query.bind(*n),
+                SqlCursor::Text(s) => query.bind(s.clone()),
+            };
+        }
+        let mut rows = query.fetch(&self.pool);
+        // Column positions and JSON keys are resolved once per page from its first row. Value
+        // *kinds* are still read per row (SQLite types values, not columns).
+        let mut layout: Option<(Option<usize>, JsonRowSchema)> = None;
+        // Rows of one table are near-uniform in size, so the previous row's length is a good
+        // capacity guess and spares the payload buffer its doubling reallocations.
+        let mut size_hint = 256usize;
+        while let Some(row) = rows.try_next().await.map_err(|e| self.page_error(e))? {
+            let (cursor_col, schema) = layout.get_or_insert_with(|| {
+                let mut schema = JsonRowSchema::from_row(&row);
+                schema.mark_renders(&row, &self.column_renders);
+                (resolve_cursor_column(&row, &self.cursor_column), schema)
+            });
+            let cursor = cursor_col
+                .and_then(|idx| extract_cursor_at(&row, idx))
+                .ok_or_else(|| {
+                    // Schema-level, so re-polling fails identically: permanent, not a reconnect.
+                    ConsumerError::Permanent(anyhow!(
+                        "cursor_column '{}' is missing or of a type the SQL `Any` driver cannot decode \
+                         (only integer and text cursors are supported). CAST it to BIGINT/TEXT in a view, \
+                         or point cursor_column at an integer or text column.",
+                        self.cursor_column
+                    ))
+                })?;
+            let mut payload = Vec::with_capacity(size_hint);
+            schema.encode_row(&row, &mut payload);
+            size_hint = payload.len() + payload.len() / 8;
+            fetched.push((cursor, CanonicalMessage::new(payload, None)));
+        }
+        Ok(fetched)
+    }
+
+    fn page_error(&self, e: sqlx::Error) -> ConsumerError {
+        // A decode/type-mapping failure is permanent: the same query will fail identically
+        // every poll. Surface it as a non-retryable error so the route stops instead of
+        // reconnecting forever, and point the user at the fix.
+        if is_permanent_decode_error(&e) {
+            return ConsumerError::Connection(anyhow::Error::new(
+                crate::errors::ProcessingError::NonRetryable(anyhow!(
+                    "SQLx cursor reader on table '{}' hit a column of a type the SQL `Any` \
+                     driver cannot decode: {e}. This is permanent; expose the column as \
+                     TEXT/BIGINT (e.g. via a view that CASTs it) and point the reader there.",
+                    self.table
+                )),
+            ));
+        }
+        classify_sql_consumer_error(e)
+    }
 }
 
 #[async_trait]
@@ -1107,26 +1315,17 @@ impl MessageConsumer for SqlxCursorReader {
             // remainder of that run (silent row loss for a non-unique cursor_column).
             let fetch_limit = (max_messages as i64).saturating_add(1);
 
-            let sql = self.page_sql(last.is_some());
-            let rows = match fetch_page(&self.pool, sql, last.as_ref(), fetch_limit).await {
-                Ok(rows) => rows,
-                // A decode/type-mapping failure is permanent: the same query will fail identically
-                // every poll. Surface it as a non-retryable error so the route stops instead of
-                // reconnecting forever, and point the user at the fix.
-                Err(e) if is_permanent_decode_error(&e) => {
-                    return Err(ConsumerError::Connection(anyhow::Error::new(
-                        crate::errors::ProcessingError::NonRetryable(anyhow!(
-                            "SQLx cursor reader on table '{}' hit a column of a type the SQL `Any` \
-                         driver cannot decode: {e}. This is permanent; expose the column as \
-                         TEXT/BIGINT (e.g. via a view that CASTs it) and point the reader there.",
-                            self.table
-                        )),
-                    )));
+            let ranged = self.ranged_rows(last.as_ref(), epoch, max_messages).await?;
+            let from_range = ranged.is_some();
+            let mut fetched = match ranged {
+                Some(rows) => rows,
+                None => {
+                    let sql = self.page_sql(last.is_some());
+                    self.read_page(sql, last.as_ref(), fetch_limit).await?
                 }
-                Err(e) => return Err(classify_sql_consumer_error(e)),
             };
 
-            if rows.is_empty() {
+            if fetched.is_empty() {
                 // Drained: preserve polling cadence (backing off if configured), then surface an empty
                 // batch so the route can pause or terminate.
                 tokio::time::sleep(self.backoff.idle_delay()).await;
@@ -1147,36 +1346,6 @@ impl MessageConsumer for SqlxCursorReader {
             // Rows arrived: return to the base polling interval.
             self.backoff.reset();
             self.hidden_rows_warned = false;
-
-            // Resolve column positions and JSON keys once; every row in this batch shares the
-            // same query/column order. Value *kinds* are still read per row (SQLite types
-            // values, not columns).
-            let cursor_col = resolve_cursor_column(&rows[0], &self.cursor_column);
-            let mut schema = JsonRowSchema::from_row(&rows[0]);
-            schema.mark_renders(&rows[0], &self.column_renders);
-
-            // Extract (cursor, message) for every fetched row.
-            let mut fetched: Vec<(SqlCursor, CanonicalMessage)> = Vec::with_capacity(rows.len());
-            // Rows of one table are near-uniform in size, so the previous row's length is a good
-            // capacity guess and spares the payload buffer its doubling reallocations.
-            let mut size_hint = 256usize;
-            for row in &rows {
-                let cursor = cursor_col
-                .and_then(|idx| extract_cursor_at(row, idx))
-                .ok_or_else(|| {
-                    // Schema-level, so re-polling fails identically: permanent, not a reconnect.
-                    ConsumerError::Permanent(anyhow!(
-                        "cursor_column '{}' is missing or of a type the SQL `Any` driver cannot decode \
-                         (only integer and text cursors are supported). CAST it to BIGINT/TEXT in a view, \
-                         or point cursor_column at an integer or text column.",
-                        self.cursor_column
-                    ))
-                })?;
-                let mut payload = Vec::with_capacity(size_hint);
-                schema.encode_row(row, &mut payload);
-                size_hint = payload.len() + payload.len() / 8;
-                fetched.push((cursor, CanonicalMessage::new(payload, None)));
-            }
 
             // If we fetched the peek row, more rows exist beyond this page. Drop the trailing
             // run whose value equals the peek row's value so a group of equal cursor values is
@@ -1201,7 +1370,12 @@ impl MessageConsumer for SqlxCursorReader {
                     )));
                 }
             }
-            fetched.truncate(emit_len);
+            let rest = fetched.split_off(emit_len);
+            if let (true, Some(round)) = (from_range, self.round.as_mut()) {
+                rest.into_iter()
+                    .rev()
+                    .for_each(|row| round.ready.push_front(row));
+            }
 
             let mut messages = Vec::with_capacity(fetched.len());
             let mut cursors: Vec<SqlCursor> = Vec::with_capacity(fetched.len());

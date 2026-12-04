@@ -16,7 +16,7 @@ output:
   nats: { subject: "secure.orders", url: "nats://localhost:4222" }
 ```
 
-The key is a base64-encoded 32-byte key; `${env:VAR}` reads it from the environment (see
+The key is a base64-encoded 32-byte key; the app puts in `${env:VAR}` when it loads the config (see
 [Secrets & interpolation](secrets.md)). Cipher defaults to `xchacha20poly1305` (`aes256gcm`
 also available).
 

@@ -410,6 +410,9 @@ impl RouteParts {
         signals: RunSignals,
     ) -> anyhow::Result<bool> {
         self.consumer.set_exit_on_empty(options.exit_on_empty);
+        let publisher = &self.publisher;
+        self.consumer
+            .offer_packed(&|format| publisher.accepts_packed(format));
         let (publisher, consumer) = (&self.publisher, self.consumer.as_ref());
         if let Err(err) = run_publisher_connect_hook(name, publisher).await {
             run_publisher_disconnect_hook(name, publisher, DisconnectOutcome::Failed).await;

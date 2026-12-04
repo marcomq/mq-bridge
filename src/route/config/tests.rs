@@ -4998,6 +4998,10 @@ fn load_mode_inside_sequence_reader_or_agent_tool_is_refused() {
             "output",
             json!({"llm_agent": {"model": "m", "tools": [tool]}}),
         ),
+        (
+            "output",
+            json!({"ref": "load_nested_target", "middlewares": [{"dlq": {"endpoint": loading}}]}),
+        ),
     ];
     for (side, nested) in cases {
         let nested: Endpoint = serde_json::from_value(nested).unwrap();

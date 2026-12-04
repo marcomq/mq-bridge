@@ -46,7 +46,6 @@ uuid = { version = "1.24", features = ["v4", "v7"] }
 
 config = { version = "0.15.25", features = ["yaml"] }
 dotenvy = "0.15.7"
-shellexpand = "3.1.2"
 serde_yaml_ng = "0.10.0"
 rdkafka = { version = "0.39.0", features = ["tokio"], optional = true }
 base64 = "0.23"

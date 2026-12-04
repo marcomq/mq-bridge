@@ -514,7 +514,13 @@ impl Compiled {
                 return None;
             }
         }
-        let present = |name: &str| keys.as_ref().is_none_or(|keys| keys.contains(name));
+        let present = |name: &str| match &keys {
+            Some(keys) => keys.contains(name),
+            None => schema
+                .properties
+                .iter()
+                .any(|(declared, _)| declared == name),
+        };
 
         let defaults: Vec<(&'a str, &'a CompiledSchema, &'a Value)> = if self.opts.apply_defaults {
             schema

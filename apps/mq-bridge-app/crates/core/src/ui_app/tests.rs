@@ -312,12 +312,25 @@ fn storage_security_for_cli_uses_config_master_key_for_sensitive_modes() {
 }
 
 #[test]
-fn collector_display_name_is_the_tail_of_the_id() {
-    let shown = |id: &str| collector_display_name(&memory_consumer(id, "orders", "t"));
-    assert_eq!(shown("b750d4a7-9f31-488b-a1c2-0d5f3e9a41c7"), "ui_3e9a41c7");
-    assert_eq!(shown("ui_1760000000000_k3j9x2ab"), "ui_k3j9x2ab");
-    assert_eq!(shown("c1"), "ui_c1");
-    assert_eq!(shown(" "), "orders");
+fn collector_routes_run_under_their_name_and_share_it_only_when_free() {
+    let claim = |key: &str, name: &str, running: &dyn Fn(&str) -> bool| {
+        claim_collector_route_name(&memory_consumer(key, name, "t"), key, running)
+    };
+    assert_eq!(claim("e6-a", "orders_e6", &|_| true), "orders_e6");
+    assert_eq!(claim("e6-b", "orders_e6", &|_| true), "orders_e6#2");
+    assert_eq!(claim("e6-a", "orders_e6", &|_| true), "orders_e6");
+    assert_eq!(
+        collector_consumer_key("orders_e6#2").as_deref(),
+        Some("e6-b")
+    );
+    // A stopped or deleted consumer leaves its name to the next one.
+    assert_eq!(
+        claim("e6-c", "orders_e6", &|key| key != "e6-a"),
+        "orders_e6"
+    );
+    // A renamed consumer runs under its new name.
+    assert_eq!(claim("e6-b", "invoices_e6", &|_| true), "invoices_e6");
+    assert_eq!(collector_route_name("e6-b").as_deref(), Some("invoices_e6"));
 }
 
 fn memory_consumer(id: &str, name: &str, topic: &str) -> crate::config::ConsumerConfig {

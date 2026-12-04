@@ -193,6 +193,21 @@ sql: "AS $$ BEGIN END $$"
 }
 
 #[test]
+fn variable_expansion_keeps_bare_names_and_refuses_an_unset_variable() {
+    let content =
+        "query: \"SELECT * FROM t WHERE owner = $user\"\nkey: \"${env:MQB_TEST_UNSET_KEY}\"\n";
+    let err = expand_variables(content, config::FileFormat::Yaml)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("`MQB_TEST_UNSET_KEY`"), "{err}");
+
+    let content =
+        "query: \"SELECT * FROM t WHERE owner = $user\"\nkey: \"${env:MQB_TEST_UNSET_KEY:-k}\"\n";
+    let expanded = expand_variables(content, config::FileFormat::Yaml).unwrap();
+    assert!(expanded.contains("owner = $user") && expanded.contains("key: \"k\""));
+}
+
+#[test]
 fn test_config_expands_placeholders_from_inline_env_vars() {
     let yaml_config = r#"
 env_vars:

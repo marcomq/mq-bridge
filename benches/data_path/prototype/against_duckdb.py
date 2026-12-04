@@ -13,8 +13,9 @@ import sys
 import time
 from pathlib import Path
 
-import compare
-import run
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import compare  # noqa: E402
+import run  # noqa: E402
 
 TYPES = {"integer": "BIGINT", "number": "DOUBLE", "boolean": "BOOLEAN", "string": "VARCHAR"}
 

@@ -744,7 +744,7 @@ output. Requires the `encryption` feature.
 |---|---|---|
 | `cipher` | `xchacha20poly1305` \| `aes256gcm` | `xchacha20poly1305` |
 | `key_id` | string | `default` |
-| `key` | string — base64-encoded 32-byte key; `${env:VAR}` reads it from the environment | required |
+| `key` | string — base64-encoded 32-byte key; the app expands `${env:VAR}` in it when it loads the config (the library reads no environment variables) | required |
 | `decrypt_keys` | map key_id → key | `{}` |
 | `authenticate_metadata` | list of metadata keys bound into the AEAD tag (middleware only) | `[]` |
 | `on_error` | `drop` \| `fail` — what an input does with a payload it cannot decrypt (middleware only) | `drop` |
@@ -2319,19 +2319,19 @@ Tokens use the `${namespace:selector}` form:
 | `${gen:now}` / `${gen:timestamp}` | current time (RFC3339 UTC / Unix epoch ms) |
 | `${gen:counter}` | a per-endpoint counter, starting at 0 |
 | `${gen:random(1,100)}` | a random integer in `[min, max]` |
-| `${env:VAR}` | an environment variable, resolved once at startup |
+| `${env:VAR}` | not a template token: the app replaces it with the variable when it loads the config; the library leaves it as written |
 
 `payload`/`metadata`/`message` read the request, so they are the useful ones on an **output**
 (e.g. an error reply that echoes the request); on an **input** (load-test source) only
-`gen`/`env` produce values. When the body's `content-type` metadata is a JSON type,
+`gen` produces values. When the body's `content-type` metadata is a JSON type,
 interpolated request values are **JSON-escaped by default** so external data cannot break the
 structure — append `| raw` to a token to splice it verbatim, or `| base64` to emit it as
 standard base64 (`${message:payload | base64}` encodes the payload bytes as they are).
 `| json_array` splices a value verbatim only if it is exactly one JSON array (for
 `${message:payload}`, also valid UTF-8), so a payload cannot add fields to a JSON body. Any
 other value fails the whole body: an `http_bulk` query (and `openai_chat`) refuses the message
-as non-retryable, other endpoints get an empty body, and `${env:VAR | json_array}` with a
-non-array value is a startup error. To emit a literal, un-interpolated
+as non-retryable, and other endpoints get an empty body. The app refuses
+`${env:VAR | json_array}` with a non-array value when it loads the config. To emit a literal, un-interpolated
 `${…}`, write `$${…}` (a bare `$$` is left as-is); any `${…}` with an unknown namespace is also
 left untouched.
 

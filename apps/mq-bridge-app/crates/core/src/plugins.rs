@@ -178,12 +178,13 @@ fn resolved_plugin_paths(
             (!path.is_empty()).then_some(path)
         })
         .map(|path| {
-            let expanded = shellexpand::env_with_context_no_errors(path, |key| {
+            let expanded = crate::env_refs::expand(path, |key| {
                 std::env::var(key)
                     .ok()
                     .or_else(|| env_vars.get(key).cloned())
-            });
-            std::fs::canonicalize(expanded.as_ref())
+            })
+            .with_context(|| format!("failed to resolve plugin `{path}`"))?;
+            std::fs::canonicalize(&expanded)
                 .with_context(|| format!("failed to resolve plugin `{path}`"))
         })
         .collect()

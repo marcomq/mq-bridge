@@ -387,6 +387,12 @@ pub trait MessageConsumer: Send + Sync {
     /// final record with no trailing delimiter is complete (drain) or torn (live tail).
     fn set_exit_on_empty(&mut self, _exit_on_empty: bool) {}
 
+    /// Called once by the route right after creation, with the publisher's
+    /// [`MessagePublisher::accepts_packed`]. A source that can read whole blocks of records
+    /// may then send packed messages in a format the publisher accepts; one that does not,
+    /// or the default, keeps sending one message per record.
+    fn offer_packed(&mut self, _accepts: &dyn Fn(&str) -> bool) {}
+
     /// Whether this consumer's commits (acks) must be applied in the order the
     /// batches were received.
     ///
@@ -598,6 +604,17 @@ pub trait MessagePublisher: Send + Sync + 'static {
         false
     }
 
+    /// `true` when this publisher takes a packed message in `format` (a media type such as
+    /// `application/x-ndjson`): one message that carries a whole block of records, with
+    /// `mqb.pack.count` naming how many. A source asks this once at route start (see
+    /// [`MessageConsumer::offer_packed`]) and then may send blocks instead of rows.
+    ///
+    /// Defaults to `false`. A wrapper says `true` only if it really handles a block: one that
+    /// counts, filters or dead-letters per message would treat a block as a single row.
+    fn accepts_packed(&self, _format: &str) -> bool {
+        false
+    }
+
     /// `Some(interval)` when this publisher's acks only become durable with its next
     /// [`flush`](Self::flush): it buffers or syncs in the background.
     ///
@@ -659,6 +676,10 @@ impl<T: MessagePublisher + ?Sized> MessagePublisher for Arc<T> {
         (**self).requires_ordered_publish()
     }
 
+    fn accepts_packed(&self, format: &str) -> bool {
+        (**self).accepts_packed(format)
+    }
+
     fn takes_publish_turn(&self) -> bool {
         (**self).takes_publish_turn()
     }
@@ -717,6 +738,10 @@ impl<T: MessagePublisher + ?Sized> MessagePublisher for Box<T> {
 
     fn requires_ordered_publish(&self) -> bool {
         (**self).requires_ordered_publish()
+    }
+
+    fn accepts_packed(&self, format: &str) -> bool {
+        (**self).accepts_packed(format)
     }
 
     fn takes_publish_turn(&self) -> bool {

@@ -13,26 +13,63 @@ pub fn consumer_runtime_key(consumer: &ConsumerConfig) -> String {
     }
 }
 
-pub(super) fn decode_collector_route_key(encoded: &str) -> Option<String> {
-    String::from_utf8(hex::decode(encoded).ok()?).ok()
-}
+/// Route name -> consumer key of every consumer started in this process.
+static COLLECTOR_ROUTES: std::sync::LazyLock<std::sync::RwLock<HashMap<String, String>>> =
+    std::sync::LazyLock::new(Default::default);
 
-/// The mq-bridge route name a consumer runs under, which is what
+/// The mq-bridge route name a started consumer runs under, which is what
 /// [`mq_bridge::list_routes`] reports — not the consumer key itself.
-pub fn collector_route_name(consumer_key: &str) -> String {
-    format!("ui_collector_route_{}", hex::encode(consumer_key))
+pub fn collector_route_name(consumer_key: &str) -> Option<String> {
+    let routes = COLLECTOR_ROUTES.read().unwrap_or_else(|e| e.into_inner());
+    routes
+        .iter()
+        .find(|(_, key)| key.as_str() == consumer_key)
+        .map(|(name, _)| name.clone())
 }
 
-/// The short name a collector route is shown under in logs and DLQ metadata. It takes
-/// the tail of the id, which is random in every id shape; the front can be a prefix or a
-/// timestamp.
-pub(super) fn collector_display_name(consumer: &ConsumerConfig) -> String {
-    let id = consumer.id.trim();
-    if id.is_empty() {
-        return consumer.name.trim().to_string();
+/// The consumer key behind a route name, if the route runs a consumer.
+pub fn collector_consumer_key(route_name: &str) -> Option<String> {
+    let routes = COLLECTOR_ROUTES.read().unwrap_or_else(|e| e.into_inner());
+    routes.get(route_name).cloned()
+}
+
+/// The route name for a consumer: its configured name, with `#2`, `#3` … added while a running
+/// consumer or another route has that name, as config ids do. Kept across restarts until the
+/// consumer is renamed; `is_running` says whether a consumer key still runs.
+pub(super) fn claim_collector_route_name(
+    consumer: &ConsumerConfig,
+    consumer_key: &str,
+    is_running: impl Fn(&str) -> bool,
+) -> String {
+    let base = match consumer.name.trim() {
+        "" => consumer_key,
+        name => name,
+    };
+    let mut routes = COLLECTOR_ROUTES.write().unwrap_or_else(|e| e.into_inner());
+    let owned = routes
+        .iter()
+        .find(|(_, key)| key.as_str() == consumer_key)
+        .map(|(name, _)| name.clone());
+    if let Some(name) = owned {
+        let suffix = name.strip_prefix(base);
+        if suffix.is_some_and(|s| s.is_empty() || s.starts_with('#')) {
+            return name;
+        }
+        routes.remove(&name);
     }
-    let skip = id.chars().count().saturating_sub(8);
-    format!("ui_{}", id.chars().skip(skip).collect::<String>())
+    let running = mq_bridge::list_routes();
+    let taken = |name: &str| match routes.get(name) {
+        Some(owner) => is_running(owner),
+        None => running.iter().any(|r| r == name),
+    };
+    let mut name = base.to_string();
+    let mut attempt = 2;
+    while taken(&name) {
+        name = format!("{base}#{attempt}");
+        attempt += 1;
+    }
+    routes.insert(name.clone(), consumer_key.to_string());
+    name
 }
 
 pub(super) fn consumer_matches_lookup(consumer: &ConsumerConfig, lookup: &str) -> bool {
@@ -717,17 +754,18 @@ impl UiApp {
             let route = Route::new(consumer.endpoint.clone(), output_for_route)
                 .with_options(consumer.options.clone())
                 .with_handler(context);
-            let internal_route_name = collector_route_name(&consumer_key);
-            let shown = collector_display_name(consumer);
-            mq_bridge::set_route_display_name(&internal_route_name, &shown);
-            tracing::info!(
-                "Route '{}' runs as '{internal_route_name}'; defaults named after the route use this name",
-                consumer.name
-            );
-            // A config error names the engine route before the engine can show `shown`.
-            let handle = route.run(&internal_route_name).await.map_err(|e| {
-                anyhow::anyhow!(format!("{e:#}").replace(&internal_route_name, &shown))
-            })?;
+            let route_name = claim_collector_route_name(consumer, &consumer_key, |key| {
+                handles
+                    .get(key)
+                    .is_some_and(|handle| handle.outcome().is_none())
+            });
+            if route_name != consumer.name.trim() {
+                tracing::info!(
+                    "Route '{}' runs as '{route_name}', because another route has its name",
+                    consumer.name
+                );
+            }
+            let handle = route.run(&route_name).await?;
             self.metrics
                 .replace(&consumer_key, sequence_counter, started_at)
                 .await;

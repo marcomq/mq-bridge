@@ -35,47 +35,11 @@ pub(super) fn expand_variables(
     format: config::FileFormat,
 ) -> Result<String, anyhow::Error> {
     let inline_env_vars = extract_inline_env_vars(content, format);
-    // `$$` reaches the engine as is (`$$NOW`, `$${…}`); shellexpand would make it `$`.
-    let expanded: Vec<String> = split_literal_double_dollars(content)
-        .into_iter()
-        .map(|part| {
-            shellexpand::env_with_context_no_errors(part, |key| {
-                std::env::var(key)
-                    .ok()
-                    .or_else(|| inline_env_vars.get(key).cloned())
-            })
-            .into_owned()
-        })
-        .collect();
-    Ok(expanded.join("$$"))
-}
-
-/// Splits at each `$$` outside a `${…}` reference, so `${NAME:-a$$b}` stays whole.
-pub(super) fn split_literal_double_dollars(content: &str) -> Vec<&str> {
-    let bytes = content.as_bytes();
-    let (mut parts, mut start, mut depth, mut i) = (Vec::new(), 0, 0usize, 0);
-    while i < bytes.len() {
-        if depth == 0 && bytes[i..].starts_with(b"$$") {
-            parts.push(&content[start..i]);
-            i += 2;
-            start = i;
-            continue;
-        }
-        if bytes[i..].starts_with(b"${") {
-            depth += 1;
-            i += 2;
-            continue;
-        }
-        match bytes[i] {
-            b'}' if depth > 0 => depth -= 1,
-            // An unclosed reference must not swallow the `$$` on later lines.
-            b'\n' => depth = 0,
-            _ => {}
-        }
-        i += 1;
-    }
-    parts.push(&content[start..]);
-    parts
+    crate::env_refs::expand(content, |key| {
+        std::env::var(key)
+            .ok()
+            .or_else(|| inline_env_vars.get(key).cloned())
+    })
 }
 
 // New helper function to create a config source from a string.

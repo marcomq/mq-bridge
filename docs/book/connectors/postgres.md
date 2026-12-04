@@ -124,6 +124,16 @@ With `cursor_column` the source pages through the table and leaves it unchanged:
 SELECT … FROM orders WHERE id > <last value> ORDER BY id LIMIT <batch size>
 ```
 
+Each page is one query, and the next one can only start after it, so for a bulk copy a larger
+`batch_size` is faster: 1M narrow rows to JSONL took 2.4 s with 1024, 1.9 s with 8192 and 1.8 s
+with 32768 (local Postgres in Docker).
+
+On SQLite with an integer cursor column and more than four batches left, the source instead
+reads four cursor ranges at once (`WHERE id > a AND id <= b`), each on its own connection, and
+hands the rows out in cursor order, as DuckDB's `sqlite_scan` does with rowids. Commits, resume
+and order are the same as with pages; a range read covers the rows that existed when it
+started, and later rows are read after it.
+
 Each row becomes one message whose payload is a JSON object with one field per column:
 
 ```json

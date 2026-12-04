@@ -39,13 +39,13 @@ use tokio::sync::Mutex;
 use tracing::info;
 
 mod agents;
+#[cfg(test)]
+mod e2e_tests;
 mod results;
 mod status;
 #[cfg(test)]
 mod tests;
 mod tool_args;
-#[cfg(test)]
-mod e2e_tests;
 
 pub(crate) use agents::*;
 use results::*;

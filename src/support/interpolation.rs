@@ -24,7 +24,9 @@
 //! | `${gen:timestamp}` | current time, Unix epoch milliseconds |
 //! | `${gen:counter}` | a per-template monotonic counter (starts at 0) |
 //! | `${gen:random(1,100)}` | a random integer in `[min, max]` |
-//! | `${env:VAR}` | an environment variable, **resolved once at compile time** |
+//!
+//! The library never reads environment variables: `${env:…}` is left as written, like any
+//! other unknown namespace. The mq-bridge app expands it when it loads a config.
 //!
 //! To emit a literal `${…}` that is not interpolated, write `$${…}` (only the
 //! `$${` sequence is special; a bare `$$` is left untouched). Any `${…}` whose
@@ -40,7 +42,7 @@
 //! verbatim instead, or `| base64` to insert its standard base64 encoding.
 //! `| json_array` splices verbatim only a value that is exactly one JSON array;
 //! any other value fails the whole render (`render` then yields an empty body).
-//! `gen`/`env` values are framework/operator-generated and are never escaped.
+//! `gen` values are framework-generated and are never escaped.
 
 use anyhow::{Context, anyhow, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -223,7 +225,6 @@ impl CompiledTemplate {
                 if let Some(close) = body[i + 2..].find('}').map(|off| i + 2 + off) {
                     let inner = &body[i + 2..close];
                     match parse_token(inner)? {
-                        Parsed::Literal(s) => lit.push_str(&s),
                         Parsed::Verbatim => lit.push_str(&body[i..=close]),
                         Parsed::Token(tok) => {
                             if matches!(tok.source, Source::Payload(_)) {
@@ -458,16 +459,13 @@ impl CompiledTemplate {
 }
 
 enum Parsed {
-    /// A resolved constant (e.g. an env var) to fold into the surrounding literal.
-    Literal(String),
     /// Not a recognized token; emit the original `${…}` text verbatim.
     Verbatim,
     /// A per-message token.
     Token(Token),
 }
 
-/// Parse the text between `${` and `}` into a token, a folded literal, or a
-/// verbatim marker.
+/// Parse the text between `${` and `}` into a token or a verbatim marker.
 fn parse_token(inner: &str) -> anyhow::Result<Parsed> {
     // Split off an optional `| filter`. Validate it only after the namespace is
     // recognized, so an unknown namespace stays verbatim even with a bogus filter.
@@ -492,18 +490,6 @@ fn parse_token(inner: &str) -> anyhow::Result<Parsed> {
             ),
         },
         "gen" => Source::Gen(parse_gen(selector)?),
-        "env" => {
-            let value = std::env::var(selector).with_context(|| {
-                format!("environment variable '{selector}' for '${{{inner}}}' is not set")
-            })?;
-            return Ok(Parsed::Literal(match validate_filter(filter, inner)? {
-                Filter::Base64 => BASE64.encode(value.as_bytes()),
-                Filter::JsonArray if !is_json_array(&value) => {
-                    bail!("environment variable '{selector}' is not a JSON array")
-                }
-                Filter::None | Filter::Raw | Filter::JsonArray => value,
-            }));
-        }
         // Unknown namespace: leave the text untouched for backward compatibility,
         // regardless of any filter.
         _ => return Ok(Parsed::Verbatim),
@@ -1145,10 +1131,7 @@ mod tests {
     }
 
     #[test]
-    fn base64_filter_encodes_an_env_value_once() {
-        let path = std::env::var("PATH").unwrap();
-        let out = render_str("Basic ${env:PATH | base64}", None, None);
-        assert_eq!(out, format!("Basic {}", BASE64.encode(path)));
+    fn an_unknown_filter_is_refused() {
         assert!(CompiledTemplate::compile("${message:payload | hex}", None).is_err());
     }
 
@@ -1230,10 +1213,14 @@ mod tests {
     }
 
     #[test]
-    fn env_is_resolved_at_compile_time() {
-        // A variable every test process has, so nothing is set here.
-        let path = std::env::var("PATH").unwrap();
-        assert_eq!(render_str("${env:PATH}", None, None), path);
+    fn env_tokens_are_left_as_written() {
+        for text in [
+            "${env:PATH}",
+            "Basic ${env:PATH | base64}",
+            "${env:PATH:-x}",
+        ] {
+            assert_eq!(render_str(text, None, None), text);
+        }
     }
 
     #[test]

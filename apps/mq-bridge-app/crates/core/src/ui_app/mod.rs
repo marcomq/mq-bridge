@@ -37,7 +37,7 @@ mod tests;
 
 pub use api::*;
 use consumers::*;
-pub use consumers::{collector_route_name, consumer_runtime_key};
+pub use consumers::{collector_consumer_key, collector_route_name, consumer_runtime_key};
 pub use http::UI_ALLOWED_HOSTS_ENV;
 use http::*;
 use storage_security::*;

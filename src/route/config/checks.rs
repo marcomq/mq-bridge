@@ -142,11 +142,16 @@ fn nested_load_mode_sink(endpoint: &Endpoint, visited_refs: &mut HashSet<String>
     let nested = |endpoint: &Endpoint, visited: &mut HashSet<String>| {
         load_mode(endpoint).is_some() || nested_load_mode_sink(endpoint, visited)
     };
-    if let EndpointType::Ref(name) = &endpoint.endpoint_type {
-        return visited_refs.insert(name.clone())
-            && get_endpoint(name).is_some_and(|referenced| nested(&referenced, visited_refs));
+    if (endpoint.nested().into_iter()).any(|e| nested(e, visited_refs)) {
+        return true;
     }
-    (endpoint.nested().into_iter()).any(|e| nested(e, visited_refs))
+    match &endpoint.endpoint_type {
+        EndpointType::Ref(name) => {
+            visited_refs.insert(name.clone())
+                && get_endpoint(name).is_some_and(|referenced| nested(&referenced, visited_refs))
+        }
+        _ => false,
+    }
 }
 
 impl Route {

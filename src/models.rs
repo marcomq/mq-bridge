@@ -197,7 +197,7 @@ impl Clone for Endpoint {
 ///
 /// The `body` supports `${…}` placeholders (compiled once at startup): request
 /// fields `${payload:a.b}` / `${metadata:key}` / `${message:id}`, generators
-/// `${gen:uuid|now|timestamp|counter|random(1,100)}`, and `${env:VAR}`. When the
+/// `${gen:uuid|now|timestamp|counter|random(1,100)}`. When the
 /// `content-type` metadata is a JSON type, interpolated request values are
 /// JSON-escaped by default; append `| raw` to splice verbatim, and write `$${…}`
 /// to emit a literal `${…}`. See [`crate::support::interpolation`] for the full reference.
@@ -338,7 +338,7 @@ pub struct EncryptionConfig {
     /// Key identifier written into each envelope; selects the key when decrypting. Defaults to `default`.
     #[serde(default = "default_encryption_key_id")]
     pub key_id: String,
-    /// Base64-encoded 32-byte key. Supports `${env:VAR}` to read it from the environment.
+    /// Base64-encoded 32-byte key; the app expands `${env:VAR}` in it.
     #[cfg_attr(feature = "schema", schemars(extend("format"="password")))]
     pub key: String,
     /// Extra `key_id -> base64 key` entries accepted when decrypting (key rotation).

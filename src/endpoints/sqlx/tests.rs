@@ -196,6 +196,80 @@ async fn test_sqlx_cursor_reader_non_unique_column_no_loss() {
     );
 }
 
+// A table larger than four batches is read in cursor ranges on several connections. Gaps and
+// runs of equal values must still come out in cursor order, every row once, and a nack must
+// rewind the reader to the nacked row.
+#[tokio::test]
+async fn test_sqlx_cursor_reader_range_reads_keep_order_and_rewind_on_nack() {
+    sqlx::any::install_default_drivers();
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("ranges.db");
+    let url = sqlite_url(&path);
+    drop(tokio::fs::File::create(&path).await.unwrap());
+    let pool = AnyPool::connect(&url).await.unwrap();
+    sqlx::query("CREATE TABLE events (id INTEGER PRIMARY KEY, ts INTEGER)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Runs of three equal values, seven apart.
+    for id in 0..200i64 {
+        sqlx::query("INSERT INTO events (id, ts) VALUES (?, ?)")
+            .bind(id)
+            .bind(id / 3 * 7)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let config = SqlxConfig {
+        url: url.clone(),
+        table: "events".to_string(),
+        cursor_column: Some("ts".to_string()),
+        ..Default::default()
+    };
+    let read = |m: &CanonicalMessage| {
+        let v: serde_json::Value = serde_json::from_slice(&m.payload).unwrap();
+        (v["ts"].as_i64().unwrap(), v["id"].as_i64().unwrap())
+    };
+
+    let mut reader = SqlxCursorReader::new(&config).await.unwrap();
+    let mut rows = Vec::new();
+    loop {
+        let b = reader.receive_batch(5).await.unwrap();
+        if b.messages.is_empty() {
+            break;
+        }
+        assert!(b.messages.len() <= 5);
+        rows.extend(b.messages.iter().map(read));
+        let n = b.messages.len();
+        (b.commit)(vec![MessageDisposition::Ack; n]).await.unwrap();
+    }
+    assert!(
+        rows.windows(2).all(|w| w[0].0 <= w[1].0),
+        "cursor order kept"
+    );
+    let mut ids: Vec<i64> = rows.iter().map(|r| r.1).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, (0..200).collect::<Vec<_>>(), "every row exactly once");
+
+    let mut reader = SqlxCursorReader::new(&config).await.unwrap();
+    for _ in 0..3 {
+        let b = reader.receive_batch(5).await.unwrap();
+        let n = b.messages.len();
+        (b.commit)(vec![MessageDisposition::Ack; n]).await.unwrap();
+    }
+    let b = reader.receive_batch(5).await.unwrap();
+    let nacked = read(&b.messages[0]).0;
+    let mut dispositions = vec![MessageDisposition::Ack; b.messages.len()];
+    dispositions[0] = MessageDisposition::Nack;
+    (b.commit)(dispositions).await.unwrap();
+    let again = reader.receive_batch(5).await.unwrap();
+    assert_eq!(
+        read(&again.messages[0]).0,
+        nacked,
+        "reads again from the nacked row"
+    );
+}
+
 // Regression: an equal-value group larger than batch_size can never be paged, so the error
 // must be Permanent. Classified as Connection it read as transient and the route re-polled
 // the same unpageable page forever, hanging `--drain` instead of exiting.

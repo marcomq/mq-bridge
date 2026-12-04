@@ -8,6 +8,9 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
 
 ### Added
 
+- **`MessagePublisher::accepts_packed` and `MessageConsumer::offer_packed`**, with defaults that
+  change nothing. The route asks the publisher once at start which packed formats it takes, so a
+  source can later send whole blocks of records as one message. Nothing uses them yet.
 - **Python: `Caller.acall()` for asyncio.** `await caller.acall(path=key)` returns the answer
   without blocking the event loop or needing one thread per call. With 1,024 concurrent
   lookups on Postgres it reached ~150k calls/s, against ~45k for 1,024 threads calling
@@ -30,6 +33,18 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
 
 ### Changed
 
+- **SQLite reads are about twice as fast.** The bundled SQLite is built with
+  `SQLITE_DEFAULT_MEMSTATUS=0`, as SQLite recommends, so allocating and freeing a value no longer
+  takes a global mutex (SQLite -> JSONL, 1M rows: 2.9 s -> 1.3 s). Builds from this repository,
+  its CI and the app's Docker image get it through `LIBSQLITE3_FLAGS`; a crate that depends on
+  `mq-bridge` sets the same variable to get it.
+- **SQLite cursor reads use several connections at once.** With an integer `cursor_column` and
+  more than four batches left, the source reads four cursor ranges in parallel and hands them out
+  in order: SQLite -> JSONL 36 to 43 % faster (1M rows: 1.29 s -> 0.83 s), for more CPU and about
+  30 MiB more memory.
+- **SQL cursor reads encode each row as it arrives**, so the driver reads ahead while a row is
+  encoded and each row is freed at once: 6 to 16 % faster on SQLite and Postgres -> JSONL, with
+  about a quarter less memory.
 - **`transform` with a `schema` is faster on objects whose keys repeat the previous one's order**
   (up to a quarter on 30 columns): it remembers where each key was found. Any order works as long
   as it repeats; only keys in a new order in every row are about 2 % slower.
@@ -51,6 +66,20 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
 - **Breaking: `set_metadata`, `with_metadata_kv`, `with_type_key` and `extend_metadata` take
   `impl AsRef<str>` instead of `impl Into<String>`,** so borrowed text is no longer copied into a
   `String` first. Calls with `&str` and `String` keep working; see the migration guide for the rest.
+- **Breaking, app: config routes run under their configured name** instead of
+  `ui_collector_route_<hex>`. Defaults named after the route (dedup and aggregate stores, Redis
+  stream, IBM MQ queue, Meilisearch index, Pulsar subscription, MQTT client id) change with it,
+  so state kept under the old name isn't found any more. See the migration guide.
+- **Breaking, app: environment references are stricter.** Config files, `mqb copy` URIs and plugin
+  paths expand `${NAME}`, `${NAME:-default}`, `${env:NAME}` and `${env:NAME:-default}`. A bare
+  `$NAME` is no longer expanded, so `$user` in a SQL query stays as written, and a variable that
+  is unset and has no default stops the start with an error that names it, instead of staying
+  in the config as text. The app now also expands `${env:NAME | base64}`, `| raw` and `| json_array`.
+- **Breaking: the library reads no environment variables for config values.** `${env:VAR}` in a
+  template (`static` body and others) stays as written, and an `encryption` key that starts with
+  `${` is refused. The app still expands `${env:VAR}` when it loads a config; library and binding
+  users pass the value themselves. A test now checks that `src/` reads only the documented
+  `MQB_`/`MQ_BRIDGE_` settings.
 - **Breaking: the MongoDB sink no longer overwrites the metadata key `type`.** It used to store
   `type: json` or `type: text` there, replacing a user's own `type`. The tag is now the
   document field `payload_format`, next to `payload`. Documents written by 1.x keep their `type` and are read as before.

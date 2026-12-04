@@ -7,8 +7,11 @@ bodies and a few endpoint fields).
 
 ## Config values from the environment
 
-Reference environment variables anywhere in JSON/YAML/UI values with
-`${ENV_VARIABLE_NAME:-default_if_not_found}`:
+Reference environment variables anywhere in JSON/YAML/UI values with `${NAME}`, or with
+`${NAME:-default}` for a default that is used when the variable is unset or empty. `${env:NAME}`
+and `${env:NAME:-default}` mean the same. A variable that is unset and has no default stops the
+start with an error that names it, also in a comment. A bare `$NAME` is not expanded, so `$user`
+in a query stays as written:
 
 ```yaml
 orders_out:
@@ -49,8 +52,9 @@ For those, reference the secret from the environment as above.
 
 ## Encryption keys from the environment
 
-The [`encryption`](encryption.md) middleware and the file endpoints read their key with the
-`${env:VAR}` form:
+The [`encryption`](encryption.md) middleware and the file endpoints take their key as text. Write
+`${env:VAR}` and the app puts the variable in when it loads the config; the library itself reads
+no environment variables:
 
 ```yaml
 - encryption: { key: "${env:MQB_ENC_KEY}" }
@@ -70,7 +74,7 @@ startup. Tokens use the `${namespace:selector}` form:
 | `${gen:now}` / `${gen:timestamp}` | current time (RFC3339 UTC / Unix epoch ms) |
 | `${gen:counter}` | a per-endpoint counter, starting at 0 |
 | `${gen:random(1,100)}` | a random integer in `[min, max]` |
-| `${env:VAR}` | an environment variable, resolved once at startup |
+| `${env:VAR}` | not a template token: the app replaces it with the variable when it loads the config; the library leaves it as written |
 
 ```yaml
 output:

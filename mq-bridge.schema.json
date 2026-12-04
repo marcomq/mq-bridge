@@ -1658,7 +1658,7 @@
           "default": "default"
         },
         "key": {
-          "description": "Base64-encoded 32-byte key. Supports `${env:VAR}` to read it from the environment.",
+          "description": "Base64-encoded 32-byte key; the app expands `${env:VAR}` in it.",
           "type": "string",
           "format": "password"
         },

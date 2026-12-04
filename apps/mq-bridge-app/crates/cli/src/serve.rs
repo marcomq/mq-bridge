@@ -351,7 +351,8 @@ pub(super) fn cli_status_lease(
                             let id = consumer_runtime_key(consumer);
                             // No handle (not started here): the route registry decides.
                             let summary = tracked.remove(&id).unwrap_or_else(|| {
-                                let running = is_running(&collector_route_name(&id));
+                                let running = collector_route_name(&id)
+                                    .is_some_and(|name| is_running(&name));
                                 StatusSummary {
                                     running,
                                     healthy: running,
@@ -381,7 +382,7 @@ pub(super) fn cli_status_lease(
                     routes: running
                         .iter()
                         // Collector routes are already listed as consumers above.
-                        .filter(|name| !name.starts_with("ui_collector_route_"))
+                        .filter(|name| collector_consumer_key(name).is_none())
                         .map(|name| route_entity(name, &config))
                         .collect(),
                 }

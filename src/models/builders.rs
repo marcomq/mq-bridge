@@ -1438,7 +1438,7 @@ mod tests {
         assert!(many_workers.in_flight_warning().is_none());
         let both = large_batch.with_concurrency(16);
         assert!(both.validate().is_ok());
-        assert!(both.in_flight_warning().unwrap().contains("160000000"));
+        assert!(both.in_flight_warning().unwrap().contains("330000000"));
     }
 
     #[test]
