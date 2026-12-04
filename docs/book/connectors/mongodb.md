@@ -69,8 +69,8 @@ For the message `{"order_id": "A-1", "total": 20}`:
 | `format` | Stored document | Use for |
 | :--- | :--- | :--- |
 | `payload` (also `raw`) | `{ _id: …, order_id: "A-1", total: 20 }` | Documents you query |
-| `json` | `{ _id: …, payload: { order_id: "A-1", total: 20 }, metadata: {…}, created_at: … }` | Queryable payload, metadata kept |
-| `text` | `{ _id: …, payload: "{\"order_id\": …}", metadata: {…}, created_at: … }` | Text payloads |
+| `json` | `{ _id: …, payload: { order_id: "A-1", total: 20 }, payload_format: "json", metadata: {…}, created_at: … }` | Queryable payload, metadata kept |
+| `text` | `{ _id: …, payload: "{\"order_id\": …}", payload_format: "text", metadata: {…}, created_at: … }` | Text payloads |
 | `normal` (default) | `{ _id: …, payload: <binary>, metadata: {…}, created_at: … }` | Queues between mq-bridge routes; any payload |
 
 With `payload`, a payload that is not a JSON object is stored like `normal`.

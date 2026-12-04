@@ -198,7 +198,7 @@ fn message_to_document(
     let mut metadata = message.metadata.clone();
     // Source/provenance keys are per-hop context, not stored document fields.
     metadata.retain(|key, _| !crate::canonical_message::is_source_metadata_key(key));
-    // A payload the format cannot represent falls back to binary, without a `type` tag.
+    // A payload the format cannot represent falls back to binary, without a format tag.
     let typed = match format {
         MongoDbFormat::Json => serde_json::from_slice::<serde_json::Value>(&message.payload)
             .ok()
@@ -209,15 +209,15 @@ fn message_to_document(
             .map(|text| (Bson::String(text.to_string()), "text")),
         MongoDbFormat::Normal | MongoDbFormat::Raw => None,
     };
-    let payload_bson = match typed {
-        Some((bson, kind)) => {
-            metadata.insert("type", kind);
-            bson
-        }
-        None => Bson::Binary(mongodb::bson::Binary {
-            subtype: mongodb::bson::spec::BinarySubtype::Generic,
-            bytes: message.payload.to_vec(),
-        }),
+    let (payload_bson, payload_format) = match typed {
+        Some((bson, kind)) => (bson, Bson::from(kind)),
+        None => (
+            Bson::Binary(mongodb::bson::Binary {
+                subtype: mongodb::bson::spec::BinarySubtype::Generic,
+                bytes: message.payload.to_vec(),
+            }),
+            Bson::Null,
+        ),
     };
 
     let metadata_doc =
@@ -228,6 +228,7 @@ fn message_to_document(
     Ok(doc! {
         "_id": id_bson,
         "payload": payload_bson,
+        "payload_format": payload_format,
         "metadata": metadata_doc,
         INSERT_ORDER_FIELD: next_insert_order(),
         "locked_until": null,

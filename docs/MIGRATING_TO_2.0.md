@@ -111,3 +111,11 @@ In 1.x, `enable_nack` was `false` for `memory://` and `true` for IPC (`ipc://`, 
 Set `enable_nack: false` to get the 1.x behaviour of `memory://` back. In Rust, use
 `MemoryConfig::new(topic, capacity).with_enable_nack(false)`. This now turns it off for IPC too.
 `with_smart_defaults` still exists, but returns the config unchanged.
+
+## The MongoDB sink keeps your metadata key `type`
+
+With `format: json` or `format: text`, 1.x stored `type: json` or `type: text` in a wrapped
+document's `metadata` and replaced a `type` set by the message. 2.0 stores this tag in the
+document field `payload_format`, next to `payload`, and keeps your `type`. Queries that filtered
+on `metadata.type` must use `payload_format` instead.
+Documents written by 1.x keep their `type` and are read as before.

@@ -8,6 +8,10 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
 
 ### Added
 
+- **Python: `Caller.acall()` for asyncio.** `await caller.acall(path=key)` returns the answer
+  without blocking the event loop or needing one thread per call. With 1,024 concurrent
+  lookups on Postgres it reached ~150k calls/s, against ~45k for 1,024 threads calling
+  `call()`.
 - **`CanonicalMessage` has `get_correlation_id`, `set_correlation_id`, `get_original_id` and
   `set_original_id`.** The original id uses the new metadata key `mq_bridge.original_id`. Setting
   it doesn't change `message_id`.
@@ -47,6 +51,9 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
 - **Breaking: `set_metadata`, `with_metadata_kv`, `with_type_key` and `extend_metadata` take
   `impl AsRef<str>` instead of `impl Into<String>`,** so borrowed text is no longer copied into a
   `String` first. Calls with `&str` and `String` keep working; see the migration guide for the rest.
+- **Breaking: the MongoDB sink no longer overwrites the metadata key `type`.** It used to store
+  `type: json` or `type: text` there, replacing a user's own `type`. The tag is now the
+  document field `payload_format`, next to `payload`. Documents written by 1.x keep their `type` and are read as before.
 - **The `file` sink copies less.** Each batch goes straight into one buffer, which is written in parts of
   about 1 MiB. Without CSV, records no longer get a buffer of their own first. The same applies to
   records in `object_store`.
