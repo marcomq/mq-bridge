@@ -389,6 +389,35 @@ fn unpack_mqb(payload: &Bytes, limits: &UnpackLimits) -> Result<Vec<CanonicalMes
     Ok(messages)
 }
 
+pub(crate) use crate::canonical_message::PACK_COUNT_KEY;
+/// Metadata key on a block a source packs for its sink (see `MessagePublisher::accepts_packed`):
+/// its media type.
+pub(crate) const PACK_FORMAT_KEY: &str = "mqb.pack.format";
+/// One JSON value per line.
+pub(crate) const NDJSON: &str = "application/x-ndjson";
+/// CSV text whose first record names the columns.
+pub(crate) const CSV: &str = "text/csv";
+
+/// Whether a message is a block of `format`, ignoring the media type's parameters.
+pub(crate) fn is_block(message: &CanonicalMessage, format: &str) -> bool {
+    message
+        .get_metadata(PACK_FORMAT_KEY)
+        .is_some_and(|media| media.split(';').next() == Some(format))
+}
+
+/// Rows the messages hold: a block counts its records, any other message one.
+pub(crate) fn rows(messages: &[CanonicalMessage]) -> usize {
+    messages
+        .iter()
+        .map(|message| {
+            message
+                .get_metadata(PACK_COUNT_KEY)
+                .and_then(|count| count.parse().ok())
+                .unwrap_or(1)
+        })
+        .sum()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

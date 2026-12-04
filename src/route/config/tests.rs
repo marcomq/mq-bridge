@@ -5017,3 +5017,115 @@ fn load_mode_inside_sequence_reader_or_agent_tool_is_refused() {
         );
     }
 }
+
+/// A CSV source packs its records into `text/csv` blocks for a schema-only `transform` and a
+/// `raw` file sink. The file must come out as the row path writes it, with quoted cells and a
+/// bad row whose block falls back to rows. `retry` and an observing handler pass blocks on; a
+/// `dlq` below `transform` keeps the last route on rows.
+#[tokio::test]
+async fn packed_csv_blocks_write_what_rows_write() {
+    use serde_json::json;
+    struct Observer;
+    #[async_trait::async_trait]
+    impl crate::traits::Handler for Observer {
+        async fn handle(
+            &self,
+            msg: CanonicalMessage,
+        ) -> Result<crate::Handled, crate::HandlerError> {
+            Ok(crate::Handled::Publish(msg))
+        }
+        fn observe(&self, _: &[CanonicalMessage]) -> Option<crate::Passthrough> {
+            Some(crate::Passthrough::Forward)
+        }
+        fn accepts_packed(&self, _: &str) -> bool {
+            true
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("in.csv");
+    let mut csv = String::from("id,name,note,doc\n");
+    for i in 0..1500 {
+        match i {
+            700 => csv.push_str("oops,bad,x,{}\n"),
+            i if i % 7 == 0 => csv.push_str(&format!(
+                "{i},\"n, \"\"{i}\"\"\",\"two\nlines\",\"{{\"\"k\"\": [{i}]}}\"\n"
+            )),
+            i if i % 5 == 0 => csv.push_str(&format!("{i},,,[]\n")),
+            _ => csv.push_str(&format!("{i},n{i},ü,{i}\n")),
+        }
+    }
+    tokio::fs::write(&source, csv).await.unwrap();
+    let typed = json!({"type": "object", "required": ["id"],
+        "properties": {"id": {"type": "integer"}, "name": {"type": "string"}}});
+    let nulls = json!({"type": "object", "properties": {"id": {"type": "integer"},
+        "name": {"type": "string", "nullable": true},
+        "doc": {"type": "string", "contentMediaType": "application/json"}}});
+    let probe = |_name: &str| {
+        #[cfg(feature = "test-utils")]
+        return crate::support::probe::count(_name);
+        #[cfg(not(feature = "test-utils"))]
+        0
+    };
+    let rows = probe("transform.csv_block.rows");
+    for (case, (batch, step)) in [
+        (64, json!({"schema": typed})),
+        (600, json!({"schema": typed})),
+        (600, json!({"schema": nulls, "coerce_empty_as_null": true})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut written = Vec::new();
+        for (name, wrapper) in [
+            ("packed", json!({"retry": {}})),
+            ("observed", json!({"timeout": {"timeout_ms": 20000}})),
+            ("rows", json!({"dlq": {"endpoint": {"null": null}}})),
+        ] {
+            let out = dir.path().join(format!("{name}{case}.jsonl"));
+            let middlewares = match name {
+                "rows" => vec![wrapper, json!({"transform": step})],
+                _ => vec![json!({"transform": step}), wrapper],
+            };
+            let input: Endpoint =
+                serde_json::from_value(json!({"file": {"path": source, "format": "csv"}})).unwrap();
+            let output: Endpoint = serde_json::from_value(
+                json!({"file": {"path": out, "format": "raw"}, "middlewares": middlewares}),
+            )
+            .unwrap();
+            let mut route = Route::new(input, output)
+                .with_batch_size(batch)
+                .with_exit_on_empty(true);
+            if name == "observed" {
+                route = route.with_handler(Observer);
+            }
+            let direct = probe("transform.csv_block.typed");
+            let handle = route
+                .run(&format!("packed_csv_{name}_{}", fast_uuid_v7::gen_id()))
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(20), handle.join())
+                .await
+                .expect("route did not drain")
+                .expect("route task panicked");
+            written.push(tokio::fs::read_to_string(&out).await.unwrap());
+            assert!(
+                !cfg!(feature = "test-utils")
+                    || name == "rows"
+                    || probe("transform.csv_block.typed") > direct,
+                "{name}: {step}"
+            );
+        }
+        assert_eq!(written[0], written[2], "batch {batch}, {step}");
+        assert_eq!(written[1], written[2], "batch {batch}, {step}");
+        assert_eq!(written[0].lines().count(), 1499, "the bad row is dropped");
+        assert!(
+            written[0].starts_with("{\"id\":0,\"name\":\"n, \\\"0\\\"\",\"note\":\"two\\nlines\",")
+        );
+    }
+    if cfg!(feature = "test-utils") {
+        assert!(
+            probe("transform.csv_block.rows") > rows,
+            "the bad row's block fell back"
+        );
+    }
+}

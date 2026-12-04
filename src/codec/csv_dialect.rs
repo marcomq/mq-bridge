@@ -158,6 +158,15 @@ impl CsvDialect {
         self.header && self.columns.is_none()
     }
 
+    /// A dialect with a known syntax whose first record is the header.
+    pub(crate) fn fixed(syntax: CsvSyntax) -> Self {
+        Self {
+            separator: Separator::Fixed(syntax.separator),
+            quote: syntax.quote,
+            ..Self::default()
+        }
+    }
+
     /// The syntax to read or write with. An `auto` separator still undecided reads as `,`.
     pub(crate) fn syntax(&self) -> CsvSyntax {
         let separator = match &self.separator {

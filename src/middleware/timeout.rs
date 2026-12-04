@@ -53,6 +53,10 @@ impl MessagePublisher for TimeoutPublisher {
 
     crate::traits::forward_publisher_meta!(inner);
 
+    fn accepts_packed(&self, format: &str) -> bool {
+        self.inner.accepts_packed(format)
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }

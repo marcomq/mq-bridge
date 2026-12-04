@@ -87,9 +87,13 @@ type Transformed = Result<CanonicalMessage, Box<(CanonicalMessage, TransformErro
 async fn apply_batch(
     compiled: &Arc<Compiled>,
     messages: Vec<CanonicalMessage>,
+    has_blocks: bool,
 ) -> Vec<Transformed> {
     let compiled = Arc::clone(compiled);
     crate::support::parallel::map_messages(messages, move |mut message| {
+        if has_blocks && crate::support::pack::is_block(&message, crate::support::pack::NDJSON) {
+            return Ok(message);
+        }
         match compiled.transform(&mut message) {
             Ok(()) => Ok(message),
             Err(error) => match compiled.handle_failure(&mut message, error) {
@@ -120,7 +124,39 @@ impl TransformPublisher {
     }
 
     async fn apply_to_batch(&self, messages: Vec<CanonicalMessage>) -> Vec<Transformed> {
-        apply_batch(&self.compiled, messages).await
+        apply_batch(&self.compiled, messages, false).await
+    }
+
+    /// Turns each `text/csv` block into an NDJSON block, or into its rows (with the block's
+    /// `message_id`) when a record needs the row path. Blocks run in parallel.
+    #[cfg(feature = "file")]
+    async fn unpack_csv_blocks(&self, messages: Vec<CanonicalMessage>) -> Vec<CanonicalMessage> {
+        use crate::support::pack::{NDJSON, PACK_COUNT_KEY, PACK_FORMAT_KEY};
+        let compiled = Arc::clone(&self.compiled);
+        let chunks = messages.len();
+        let parts = crate::support::parallel::map_messages_in(messages, chunks, move |block| {
+            let Some((header, spans)) = crate::codec::csv::csv_block_parts(&block) else {
+                return vec![block];
+            };
+            if let Some(body) = compiled.transform_csv(&header, &block.payload, &spans) {
+                crate::support::probe::probe!("transform.csv_block.typed");
+                let mut out = CanonicalMessage::new(body, Some(block.message_id));
+                out.set_metadata(PACK_COUNT_KEY, spans.len().to_string());
+                out.set_metadata(PACK_FORMAT_KEY, NDJSON);
+                return vec![out];
+            }
+            crate::support::probe::probe!("transform.csv_block.rows");
+            (spans.iter())
+                .filter_map(|&(start, end, _)| {
+                    let mut row =
+                        crate::codec::csv::decode_csv_row(&header, &block.payload[start..end])?;
+                    row.message_id = block.message_id;
+                    Some(row)
+                })
+                .collect()
+        })
+        .await;
+        parts.into_iter().flatten().collect()
     }
 }
 
@@ -134,9 +170,19 @@ impl MessagePublisher for TransformPublisher {
             return self.inner.send_batch(messages).await;
         }
 
+        #[cfg(feature = "file")]
+        let has_blocks =
+            (messages.iter()).any(|m| crate::support::pack::is_block(m, crate::support::pack::CSV));
+        #[cfg(not(feature = "file"))]
+        let has_blocks = false;
+        #[cfg(feature = "file")]
+        let messages = match has_blocks {
+            true => self.unpack_csv_blocks(messages).await,
+            false => messages,
+        };
         // Split across cores: an ordered sink serializes this whole call, so route
         // concurrency cannot overlap it and the batch itself is what has to parallelise.
-        let outcomes = self.apply_to_batch(messages).await;
+        let outcomes = apply_batch(&self.compiled, messages, has_blocks).await;
 
         let mut forwarded = Vec::with_capacity(outcomes.len());
         let mut failed: Vec<(CanonicalMessage, PublisherError)> = Vec::new();
@@ -193,6 +239,15 @@ impl MessagePublisher for TransformPublisher {
 
     fn takes_publish_turn(&self) -> bool {
         self.inner.takes_publish_turn()
+    }
+
+    /// A schema-only transform writes `text/csv` blocks as NDJSON blocks for a sink that
+    /// takes those.
+    fn accepts_packed(&self, format: &str) -> bool {
+        cfg!(feature = "file")
+            && format == crate::support::pack::CSV
+            && self.compiled.is_schema_only()
+            && self.inner.accepts_packed(crate::support::pack::NDJSON)
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -278,7 +333,7 @@ impl MessageConsumer for TransformConsumer {
 
             let ReceivedBatch { messages, commit } = batch;
             let original_len = messages.len();
-            let outcomes = apply_batch(&self.compiled, messages).await;
+            let outcomes = apply_batch(&self.compiled, messages, false).await;
             let mut kept = Vec::with_capacity(original_len);
             let mut kept_indices: Vec<usize> = Vec::with_capacity(original_len);
 

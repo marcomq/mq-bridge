@@ -184,6 +184,10 @@ impl MessagePublisher for CommandPublisher {
         self.inner.takes_publish_turn()
     }
 
+    fn accepts_packed(&self, format: &str) -> bool {
+        self.inner.accepts_packed(format) && self.handler.accepts_packed(format)
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }

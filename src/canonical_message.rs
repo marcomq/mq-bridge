@@ -19,6 +19,8 @@ pub use metadata::Metadata;
 pub const CORRELATION_ID_KEY: &str = "correlation_id";
 /// Metadata key for the id of the message that this one was made from.
 pub const ORIGINAL_ID_KEY: &str = "mq_bridge.original_id";
+/// Metadata key on a packed message: how many rows it holds.
+pub const PACK_COUNT_KEY: &str = "mqb.pack.count";
 
 /// The unified message format.
 ///

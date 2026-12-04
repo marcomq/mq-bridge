@@ -83,7 +83,7 @@ impl MessagePublisher for MetricsPublisher {
         &self,
         messages: Vec<CanonicalMessage>,
     ) -> Result<SentBatch, PublisherError> {
-        let total_count = messages.len();
+        let total_count = crate::support::pack::rows(&messages);
         let start = Instant::now();
         let result = self.inner.send_batch(messages).await?;
         let duration = start.elapsed();
@@ -106,6 +106,10 @@ impl MessagePublisher for MetricsPublisher {
     }
 
     crate::traits::forward_publisher_meta!(inner);
+
+    fn accepts_packed(&self, format: &str) -> bool {
+        self.inner.accepts_packed(format)
+    }
 
     fn as_any(&self) -> &dyn Any {
         self

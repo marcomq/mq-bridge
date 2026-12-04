@@ -535,7 +535,7 @@ impl ObjectStorePublisher {
     /// [`ObjectStoreConsumer::decode_object`] reads either without knowing which wrote it.
     /// Parquet compresses its columns itself, so it skips the outer compression.
     #[allow(unused_mut)]
-    fn encode_object_body(&self, body: ObjectBody) -> Result<Vec<u8>, PublisherError> {
+    fn encode_object_body(&self, mut body: ObjectBody) -> Result<Vec<u8>, PublisherError> {
         #[cfg(feature = "parquet")]
         let mut body = if self.format == FileFormat::Parquet {
             body.rows

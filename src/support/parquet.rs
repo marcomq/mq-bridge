@@ -9,6 +9,7 @@
 
 use crate::CanonicalMessage;
 use crate::models::Compression;
+use crate::support::parallel::{decode_chunk_count, run_parts};
 use anyhow::{Context, anyhow};
 use arrow_json::reader::{ReaderBuilder, infer_json_schema, infer_json_schema_from_iterator};
 use arrow_json::writer::{LineDelimited, WriterBuilder};
@@ -125,9 +126,9 @@ impl RowBuffer {
     }
 
     /// Encodes the rows into one Parquet body. `compression` picks the column codec.
-    pub(crate) fn encode(&self, compression: Compression) -> anyhow::Result<Vec<u8>> {
-        if let Some(batch) = self.decode_scalars() {
-            return write_batch(&batch, compression);
+    pub(crate) fn encode(&mut self, compression: Compression) -> anyhow::Result<Vec<u8>> {
+        if let Some(batches) = self.decode_scalars() {
+            return write_batches(&batches, compression);
         }
         let rows = serde_json::Deserializer::from_slice(&self.ndjson)
             .into_iter()
@@ -135,7 +136,9 @@ impl RowBuffer {
         encode_rows(&rows, compression)
     }
 
-    fn decode_scalars(&self) -> Option<arrow_array::RecordBatch> {
+    /// The rows as one batch per thread, in order. Each thread gets at least [`SAMPLE_ROWS`] rows
+    /// on average, so smaller bodies stay on this one.
+    fn decode_scalars(&mut self) -> Option<Vec<arrow_array::RecordBatch>> {
         let sampled = |i: usize| match &self.sample {
             Some((_, kinds)) => kinds.get(i).copied(),
             None => Some(self.fields[i].1),
@@ -157,16 +160,35 @@ impl RowBuffer {
             .as_ref()
             .map_or(self.ndjson.len(), |(end, _)| *end);
         let (schema, _) = infer_json_schema(&self.ndjson[..end], None).ok()?;
-        let mut decoder = ReaderBuilder::new(Arc::new(schema))
-            .with_batch_size(self.rows)
-            .with_coerce_primitive(true)
-            .with_strict_mode(true)
-            .build_decoder()
-            .ok()?;
-        if decoder.decode(&self.ndjson).ok()? != self.ndjson.len() {
-            return None;
-        }
-        decoder.flush().ok()?
+        let schema = Arc::new(schema);
+        let parts = decode_chunk_count(self.rows).min(self.rows / SAMPLE_ROWS);
+        let parts = parts.max(1);
+        let shared = Arc::new(std::mem::take(&mut self.ndjson));
+        let ndjson = Arc::clone(&shared);
+        let batches = run_parts(parts, move |part| {
+            // Every row ends with the only line break in it, so a part starts after one.
+            let start = |part: usize| match part * ndjson.len() / parts {
+                0 => 0,
+                at => (ndjson[at..].iter().position(|b| *b == b'\n'))
+                    .map_or(ndjson.len(), |end| at + end + 1),
+            };
+            let rows = &ndjson[start(part)..start(part + 1)];
+            let count = rows.iter().filter(|b| **b == b'\n').count();
+            let mut decoder = ReaderBuilder::new(Arc::clone(&schema))
+                .with_batch_size(count.max(1))
+                .with_coerce_primitive(true)
+                .with_strict_mode(true)
+                .build_decoder()
+                .ok()?;
+            if decoder.decode(rows).ok()? != rows.len() {
+                return None;
+            }
+            // A part is empty when one long row covers it.
+            decoder.flush().ok()
+        });
+        self.ndjson = Arc::unwrap_or_clone(shared);
+        let batches: Option<Vec<_>> = batches.into_iter().collect();
+        Some(batches?.into_iter().flatten().collect())
     }
 }
 
@@ -331,14 +353,15 @@ pub(crate) fn encode_rows(
         Err(first) => rows_to_batch(&stringify_conflicting_fields(rows))
             .with_context(|| format!("after stringifying conflicting fields ({first:#})"))?,
     };
-    write_batch(&batch, compression)
+    write_batches(&[batch], compression)
 }
 
-fn write_batch(
-    batch: &arrow_array::RecordBatch,
+fn write_batches(
+    batches: &[arrow_array::RecordBatch],
     compression: Compression,
 ) -> anyhow::Result<Vec<u8>> {
-    let schema = batch.schema();
+    let schema = batches.first().context("no rows to encode as parquet")?;
+    let schema = schema.schema();
     let codec = match compression {
         Compression::None => ParquetCompression::UNCOMPRESSED,
         Compression::Gzip => ParquetCompression::GZIP(GzipLevel::default()),
@@ -347,7 +370,9 @@ fn write_batch(
     };
     let props = WriterProperties::builder().set_compression(codec).build();
     let mut writer = ArrowWriter::try_new(Vec::new(), schema, Some(props))?;
-    writer.write(batch)?;
+    for batch in batches {
+        writer.write(batch)?;
+    }
     Ok(writer.into_inner()?)
 }
 
@@ -631,7 +656,7 @@ mod tests {
                 row
             })
             .collect();
-        let buffer = buffer(&rows);
+        let mut buffer = buffer(&rows);
         assert!(buffer.decode_scalars().is_some());
         assert_eq!(
             decoded(buffer.encode(Compression::Zstd).unwrap()),
@@ -640,12 +665,34 @@ mod tests {
     }
 
     #[test]
+    fn rows_decoded_in_parts_keep_their_order_and_row_group() {
+        let mut rows: Vec<_> = (0..SAMPLE_ROWS * 20)
+            .map(|i| serde_json::json!({"id": i, "text": "\n".repeat(i % 50)}))
+            .collect();
+        for long in [0, SAMPLE_ROWS * 5] {
+            // Longer than several parts, so some of them are empty.
+            rows[long]["text"] = "x".repeat(2_000_000).into();
+        }
+        let mut buffer = buffer(&rows);
+        let batches = buffer.decode_scalars().unwrap();
+        let counts: Vec<_> = batches.iter().map(|batch| batch.num_rows()).collect();
+        assert_eq!(counts.iter().sum::<usize>(), rows.len());
+        let cores = crate::support::parallel::parallelism();
+        assert!(cores < 3 || counts.len() > 1, "{counts:?}");
+
+        let body = buffer.encode(Compression::None).unwrap();
+        let file = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(body.clone()));
+        assert_eq!(file.unwrap().metadata().num_row_groups(), 1);
+        assert!(decoded(body) == rows, "the rows differ");
+    }
+
+    #[test]
     fn a_kind_the_sample_did_not_show_is_not_truncated() {
         let mut rows: Vec<_> = (0..SAMPLE_ROWS)
             .map(|i| serde_json::json!({ "n": i }))
             .collect();
         rows.push(serde_json::json!({"n": 12.5}));
-        let buffer = buffer(&rows);
+        let mut buffer = buffer(&rows);
         assert!(buffer.decode_scalars().is_none());
         let rows = decoded(buffer.encode(Compression::None).unwrap());
         assert_eq!(rows[SAMPLE_ROWS]["n"], 12.5);
@@ -656,7 +703,7 @@ mod tests {
         let big = (1u64 << 53) + 1;
         let mut rows = vec![serde_json::json!({"n": 1.5}); SAMPLE_ROWS];
         rows.push(serde_json::json!({ "n": big }));
-        let buffer = buffer(&rows);
+        let mut buffer = buffer(&rows);
         assert!(buffer.decode_scalars().is_none());
         let rows = decoded(buffer.encode(Compression::None).unwrap());
         assert_eq!(rows[SAMPLE_ROWS]["n"], big.to_string());

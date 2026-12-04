@@ -24,7 +24,7 @@
 use super::buffer::rebuild_error;
 use crate::CanonicalMessage;
 use crate::models::{InputErrorPolicy, PackMiddleware, UnpackMiddleware};
-use crate::support::pack::{Packer, UnpackLimits, unpack};
+use crate::support::pack::{PACK_COUNT_KEY, Packer, UnpackLimits, unpack};
 use crate::traits::{
     BatchCommitFunc, BoxFuture, ConsumerError, EndpointStatus, MessageConsumer, MessageDisposition,
     MessagePublisher, PublisherError, ReceivedBatch, SentBatch,
@@ -36,10 +36,6 @@ use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-
-/// Metadata key on the physical message recording how many logical messages it holds.
-/// Purely informational — `unpack` reads the count out of the envelope, not from here.
-const PACK_COUNT_KEY: &str = "mqb.pack.count";
 
 // --- publisher ---
 

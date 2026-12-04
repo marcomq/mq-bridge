@@ -75,6 +75,9 @@ impl Metadata {
     }
 
     pub fn get(&self, key: &str) -> Option<&str> {
+        if self.0.is_empty() {
+            return None;
+        }
         let id = key_id(key);
         // The number is enough to find a known key. All custom keys share one, so compare their text.
         Pairs(&self.0)

@@ -392,7 +392,12 @@ pub(super) async fn send_batch_and_commit(
     };
     let accepted = match &sent {
         Ok(SentBatch::Ack) => true,
-        Ok(SentBatch::Partial { failed, .. }) => failed.len() < batch_len,
+        // Rows of a packed block fail under the block's id, so count ids, not entries.
+        Ok(SentBatch::Partial { failed, .. }) => {
+            let ids: std::collections::HashSet<u128> =
+                failed.iter().map(|(m, _)| m.message_id).collect();
+            ids.len() < batch_len
+        }
         Err(_) => false,
     };
     // Read-mostly: written only on a change, so workers do not contend on them.

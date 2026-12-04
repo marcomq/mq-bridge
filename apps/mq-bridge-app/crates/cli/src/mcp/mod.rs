@@ -480,6 +480,7 @@ impl BridgeMcp {
         let source_key = name.clone();
 
         let route = route.with_handler(CountingObserver {
+            packed: Default::default(),
             counter,
             capture,
             source_key,

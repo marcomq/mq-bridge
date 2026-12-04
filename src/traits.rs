@@ -152,6 +152,14 @@ pub trait Handler: Send + Sync + 'static {
         None
     }
 
+    /// Returns true when `observe` forwards packed batches of `format` (see
+    /// [`MessagePublisher::accepts_packed`]); one message then holds many rows. Asked at most
+    /// once, at route start and only after the rest of the chain accepted, so a `true` here
+    /// means blocks will come.
+    fn accepts_packed(&self, _format: &str) -> bool {
+        false
+    }
+
     /// Named outputs as `(name, target)`, for the [`Topology`](crate::Topology) diagram.
     #[doc(hidden)]
     fn declared_outputs(&self) -> Vec<(String, String)> {
@@ -185,6 +193,10 @@ impl<T: Handler + ?Sized> Handler for Arc<T> {
 
     fn observe(&self, msgs: &[CanonicalMessage]) -> Option<Passthrough> {
         (**self).observe(msgs)
+    }
+
+    fn accepts_packed(&self, format: &str) -> bool {
+        (**self).accepts_packed(format)
     }
 
     fn declared_outputs(&self) -> Vec<(String, String)> {
@@ -611,6 +623,8 @@ pub trait MessagePublisher: Send + Sync + 'static {
     ///
     /// Defaults to `false`. A wrapper says `true` only if it really handles a block: one that
     /// counts, filters or dead-letters per message would treat a block as a single row.
+    /// A failed block must mean that none of its records were written, because `retry`
+    /// sends it again whole.
     fn accepts_packed(&self, _format: &str) -> bool {
         false
     }

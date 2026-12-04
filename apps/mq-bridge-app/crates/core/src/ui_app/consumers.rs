@@ -185,6 +185,8 @@ pub(super) struct CollectorContext {
     counter: Arc<AtomicU64>,
     output: ResolvedConsumerOutput,
     capture_enabled: bool,
+    /// Set once the route said packed messages will come (see `accepts_packed`).
+    packed: std::sync::atomic::AtomicBool,
 }
 
 impl CollectorContext {
@@ -235,16 +237,19 @@ impl mq_bridge::traits::Handler for CollectorContext {
     }
 
     fn observe(&self, msgs: &[CanonicalMessage]) -> Option<Passthrough> {
-        let first_deliveries = msgs
-            .iter()
-            .filter(|msg| !crate::route_metrics::is_redelivery(msg))
-            .count();
-        self.counter
-            .fetch_add(first_deliveries as u64, Ordering::Relaxed);
+        self.counter.fetch_add(
+            crate::route_metrics::first_delivery_rows(msgs, self.packed.load(Ordering::Relaxed)),
+            Ordering::Relaxed,
+        );
         if self.capture_enabled {
             msgs.iter().for_each(|msg| self.capture_one(msg));
         }
         Some(self.passthrough())
+    }
+
+    fn accepts_packed(&self, _format: &str) -> bool {
+        self.packed.store(!self.capture_enabled, Ordering::Relaxed);
+        !self.capture_enabled
     }
 }
 
@@ -757,6 +762,7 @@ impl UiApp {
                 counter: Arc::clone(&sequence_counter),
                 output: resolved_output,
                 capture_enabled,
+                packed: Default::default(),
             };
 
             let route = Route::new(consumer.endpoint.clone(), output_for_route)
