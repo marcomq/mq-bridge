@@ -708,10 +708,11 @@ Current limits, all of which the sink rejects or logs rather than silently misha
 *   No `csv` (each part would need its own header row).
 *   `date_partition` is ignored — parts are written flat under the prefix, since the name already
     carries the range. Logged at startup.
-*   **One part file per contiguous run per batch.** There is no size-based rolling yet, so a large
-    backfill produces many small files (~1000 per 1M rows at `batch_size: 1024`). For `postgres_cdc`
-    this is per-transaction, so a high-commit-rate stream produces one small file per commit. Rolling
-    would require buffering across batches the route has already acked, which is not safe today.
+*   **One part file per contiguous run per batch.** `roll_interval_ms` is not available here, so a
+    large backfill produces many small files (~1000 per 1M rows at `batch_size: 1024`). For
+    `postgres_cdc` this is per-transaction, so a high-commit-rate stream produces one small file per
+    commit. Use `name_by: write_time` with `roll_interval_ms` to collect batches into larger objects;
+    its commits wait for the upload.
 
 ---
 

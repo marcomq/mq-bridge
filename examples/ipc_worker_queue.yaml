@@ -36,8 +36,7 @@ routes:
       memory:
         url: "ipc://work-queue"
         capacity: 1000
-        # Note: enable_nack is automatically true for IPC transports
-        # (can be explicitly set to false if needed)
+        # Note: enable_nack is true by default (set it to false to turn it off)
     output:
       http:
         url: "http://localhost:9000/process"

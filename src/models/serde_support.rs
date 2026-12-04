@@ -662,7 +662,7 @@ impl<'de> Deserialize<'de> for MemoryConfig {
             request_reply: raw.request_reply,
             request_timeout_ms: raw.request_timeout_ms,
             subscribe_mode: raw.subscribe_mode,
-            enable_nack: raw.enable_nack.unwrap_or(false),
+            enable_nack: raw.enable_nack.unwrap_or(true),
             enable_nack_overridden: raw.enable_nack.is_some(),
         })
     }

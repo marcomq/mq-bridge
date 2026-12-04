@@ -5,10 +5,27 @@
   const idleLabel = "Save workspace";
   const dirtyLabel = "Save changes";
 
+  const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
+  const shortcut = isMac ? "⌘S" : "Ctrl+S";
+
+  function save() {
+    void saveWorkspace(document.getElementById("workspace-save-button"));
+  }
+
   function handleClick(event: MouseEvent) {
     void saveWorkspace(event.currentTarget as HTMLElement);
   }
+
+  function handleKeydown(event: KeyboardEvent) {
+    if (event.key?.toLowerCase() !== "s" || !(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return;
+    event.preventDefault();
+    // YAML fields and key renames commit on `change`, which a click fires by blurring; a shortcut does not.
+    (document.activeElement as HTMLElement | null)?.blur?.();
+    if (!$workspaceSavingStore) save();
+  }
 </script>
+
+<svelte:window onkeydown={handleKeydown} />
 
 <button
   id="workspace-save-button"
@@ -17,7 +34,7 @@
   class="header-save-button"
   data-icon-only="true"
   disabled={$workspaceSavingStore}
-  title={$workspaceDirtyStore ? dirtyLabel : idleLabel}
+  title={`${$workspaceDirtyStore ? dirtyLabel : idleLabel} (${shortcut})`}
   aria-label={$workspaceDirtyStore ? dirtyLabel : idleLabel}
   onclick={handleClick}
 >
@@ -42,8 +59,48 @@
     "
   />
   </svg>
-  {#if $workspaceDirtyStore}
-    <span class="dirty-dot" aria-hidden="true"></span>
-  {/if}
   <span>Save</span>
 </button>
+
+{#if $workspaceDirtyStore}
+  <div class="save-bar mqb-floating-bar" role="status">
+    <span class="save-bar__text">Unsaved changes</span>
+    <button type="button" class="wa-native-button wa-native-button--brand" disabled={$workspaceSavingStore} onclick={save}>
+      Save <kbd>{shortcut}</kbd>
+    </button>
+  </div>
+{/if}
+
+<style>
+  .save-bar {
+    position: fixed;
+    right: 20px;
+    bottom: 20px;
+    z-index: 900;
+    display: flex;
+    padding-left: 14px;
+    font-size: 12px;
+    color: var(--text-primary);
+  }
+
+  .save-bar__text::before {
+    content: "";
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    margin-right: 8px;
+    border-radius: 50%;
+    background: var(--accent-blue);
+  }
+
+  kbd {
+    margin-left: 6px;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: inherit;
+    font-family: inherit;
+    font-size: 11px;
+    opacity: 0.8;
+  }
+</style>

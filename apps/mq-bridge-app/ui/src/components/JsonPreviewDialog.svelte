@@ -273,7 +273,7 @@
     max-height: calc(100vh - 32px);
     padding: 20px 24px;
     border: 1px solid var(--border);
-    border-radius: 10px;
+    border-radius: var(--radius-panel);
     background: var(--bg-panel);
     color: var(--text-primary);
     box-shadow: 0 12px 40px var(--shadow-color);
@@ -317,7 +317,7 @@
   .json-preview-container {
     height: min(60vh, 640px);
     border: 1px solid var(--border);
-    border-radius: 6px;
+    border-radius: var(--radius);
     background: var(--bg-editor);
     overflow: hidden;
   }

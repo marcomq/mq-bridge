@@ -415,34 +415,16 @@ fn for_each_endpoint(endpoint: &mut Endpoint, f: &mut dyn FnMut(&mut Endpoint)) 
             visit_optional(&mut config.stream_to);
             visit_optional(&mut config.cancel_from);
         }
-        EndpointType::Fanout(outputs) => outputs.iter_mut().for_each(|o| for_each_endpoint(o, f)),
         EndpointType::Sequence(config) => config
             .endpoints
             .iter_mut()
             .for_each(|o| for_each_endpoint(o, f)),
-        EndpointType::Switch(config) => {
-            config
-                .cases
-                .values_mut()
-                .for_each(|o| for_each_endpoint(o, f));
-            config
-                .when
-                .iter_mut()
-                .for_each(|case| for_each_endpoint(&mut case.to, f));
-            if let Some(default) = config.default.as_deref_mut() {
-                for_each_endpoint(default, f);
-            }
-        }
         EndpointType::Reader(inner) => for_each_endpoint(inner, f),
-        EndpointType::Request(config) => {
-            for_each_endpoint(&mut config.to, f);
-            for_each_endpoint(&mut config.forward_to, f);
-        }
         EndpointType::LlmAgent(config) => config
             .tools
             .iter_mut()
             .for_each(|tool| for_each_endpoint(&mut tool.endpoint, f)),
-        _ => {}
+        other => (other.output_legs_mut().into_iter()).for_each(|o| for_each_endpoint(o, f)),
     }
 }
 

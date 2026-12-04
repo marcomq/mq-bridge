@@ -857,7 +857,7 @@ mod tests {
     fn msg_with(payload: &str, metadata: &[(&str, &str)]) -> CanonicalMessage {
         let mut m = CanonicalMessage::new(payload.as_bytes().to_vec(), None);
         for (k, v) in metadata {
-            m.set_metadata(k.to_string(), v.to_string());
+            m.set_metadata(k, v);
         }
         m
     }

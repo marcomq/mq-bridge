@@ -1,4 +1,5 @@
 import { tick } from "svelte";
+import { alertDialog, chooseDialog } from "./lib/dialogs";
 import {
   activeMainTab,
   runtimeStatusStore,
@@ -32,7 +33,6 @@ import {
 import {
   clearLegacyPendingRestoreGlobals,
   currentHash,
-  mqbDialogs,
   onHashChange,
   replaceHash,
 } from "./lib/runtime-window";
@@ -41,6 +41,7 @@ import { getStoredJson } from "./lib/encrypted-json-storage";
 import { browserWindow } from "./lib/browser";
 import { getAvailableFeatures } from "./lib/feature-detection";
 import { registerEndpointKindsFromSchema } from "./lib/endpoint-metadata";
+import { apiFetch } from "./lib/api";
 
 type ConfigRecoveryStatus = {
   mode?: string;
@@ -61,7 +62,7 @@ async function maybeHandleConfigRecovery(fetchImpl: typeof fetch): Promise<void>
   const recovery = await fetchConfigRecoveryFromServer<ConfigRecoveryStatus>(fetchImpl).catch(() => null);
   if (!recovery?.message) return;
 
-  const choice = await mqbDialogs.choose(
+  const choice = await chooseDialog(
     `${recovery.message}${recovery.detail ? `\n\n${recovery.detail}` : ""}`,
     "Encrypted Config Recovery",
     {
@@ -84,7 +85,7 @@ async function maybeHandleConfigRecovery(fetchImpl: typeof fetch): Promise<void>
 
   if (choice === "reset") {
     const result = await postResetConfigRecovery<{ backup_path?: string }>(fetchImpl);
-    await mqbDialogs.alert(
+    await alertDialog(
       result?.backup_path
         ? `The unreadable config was backed up to:\n${result.backup_path}`
         : "The unreadable config was reset.",
@@ -209,14 +210,13 @@ function renderStorageSecurity() {
 }
 
 async function replaceConfigFromSave(appConfig: Record<string, unknown>) {
-  const refreshedConfig = await saveWholeConfig(fetch, appConfig);
-  const refreshedStorageSecurity = await fetchStorageSecurityFromServer(fetch).catch(() => null);
+  const refreshedConfig = await saveWholeConfig(apiFetch, appConfig);
+  const refreshedStorageSecurity = await fetchStorageSecurityFromServer(apiFetch).catch(() => null);
   replaceLiveConfig(appConfig, refreshedConfig);
   if (refreshedStorageSecurity) {
     const normalizedStorageSecurity = normalizeStorageSecurityInfo(refreshedStorageSecurity);
     const state = getAppState();
     state.storage_security = normalizedStorageSecurity;
-    browserWindow()._mqb_storage_security = normalizedStorageSecurity;
     renderStorageSecurity();
   }
   return refreshedConfig;
@@ -232,7 +232,7 @@ async function runSaveAction<T>(
     if (options.trackWorkspaceSaving) workspaceSavingStore.set(true);
     return await action();
   } catch (error) {
-    if (!silent) await mqbDialogs.alert(`Error saving: ${(error as Error).message}`);
+    if (!silent) await alertDialog(`Error saving: ${(error as Error).message}`);
     return null;
   } finally {
     if (options.trackWorkspaceSaving) workspaceSavingStore.set(false);
@@ -247,7 +247,6 @@ async function runSaveAction<T>(
 const runtimeStatusPoller = createRuntimeStatusPoller({
   onStatus: (status) => {
     getAppState().runtime_status = status;
-    browserWindow()._mqb_runtime_status = status;
     renderRuntimeStatus(status);
     browserWindow().renderConsumersRuntimeStatus?.();
     browserWindow().renderRoutesRuntimeMetrics?.();
@@ -313,7 +312,7 @@ function initializeAppShell() {
     syncSaveButtonLabel,
     refreshDirtySection,
     pollRuntimeStatus: () => runtimeStatusPoller.poll(),
-    fetchConfigFromServer: <T>() => fetchConfigFromServer<T>(fetch),
+    fetchConfigFromServer: <T>() => fetchConfigFromServer<T>(apiFetch),
     registerDirtySection,
     registerBeforeWorkspaceSave,
     registerAfterWorkspaceSave,
@@ -371,7 +370,7 @@ function initializeAppShell() {
       return runSaveAction(button, silent, async () => {
         const appConfig = appShell.config<Record<string, unknown>>();
         const refreshedConfig = await persistConfigSection<Record<string, unknown>, string>(
-          fetch,
+          apiFetch,
           appConfig,
           sectionName,
           sectionValue,
@@ -391,11 +390,11 @@ export function saveWorkspace(button?: HTMLElement | null, silent = false) {
 export async function bootstrapApp() {
   initializeAppShell();
   const startupHash = currentHash();
-  await maybeHandleConfigRecovery(fetch);
+  await maybeHandleConfigRecovery(apiFetch);
   const [config, schema, storageSecurityRaw, features] = await Promise.all([
-    fetchConfigFromServer<Record<string, any>>(fetch),
-    fetch("/schema.json").then((response) => response.json()),
-    fetchStorageSecurityFromServer(fetch).catch(() => EMPTY_STORAGE_SECURITY),
+    fetchConfigFromServer<Record<string, any>>(apiFetch),
+    apiFetch("/schema.json").then((response) => response.json()),
+    fetchStorageSecurityFromServer(apiFetch).catch(() => EMPTY_STORAGE_SECURITY),
     getAvailableFeatures(),
   ]);
   const storageSecurity = normalizeStorageSecurityInfo(storageSecurityRaw);
@@ -407,8 +406,6 @@ export async function bootstrapApp() {
   const state = getAppState();
   state.storage_security = storageSecurity;
   state.features = features;
-  browserWindow()._mqb_storage_security = storageSecurity;
-  browserWindow()._mqb_features = features;
   renderStorageSecurity();
   state.storage_cache = {
     publisher_state: await getStoredJson("mqb_publisher_state", {}, storageSecurity),

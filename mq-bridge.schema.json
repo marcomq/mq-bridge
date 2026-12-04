@@ -2921,6 +2921,24 @@
           ],
           "format": "uint64",
           "minimum": 0
+        },
+        "roll_interval_ms": {
+          "description": "(Sink only) Collect batches into one object for up to this many milliseconds; commits wait for its upload. Needs `name_by: write_time`.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "roll_bytes": {
+          "description": "(Sink only) With `roll_interval_ms`, write the object early once it holds this many bytes before compression. Defaults to 64 MiB.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
         }
       },
       "additionalProperties": false,
@@ -3049,9 +3067,9 @@
           "default": false
         },
         "enable_nack": {
-          "description": "(Consumer only) If true, enables NACK support (re-queuing), which requires cloning messages.\nDefaults to false for memory:// transports, automatically true for IPC transports (ipc://, unix://, pipe://).",
+          "description": "(Consumer only) Redelivers a nacked message unless a requester waits for its answer. Keeps a copy of each message. Defaults to true.",
           "type": "boolean",
-          "default": false
+          "default": true
         },
         "url": {
           "description": "Alias for `topic`. Use either `topic` or `url`.",

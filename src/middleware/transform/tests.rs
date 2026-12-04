@@ -5,12 +5,12 @@
 
 use super::TRANSFORM_ERROR_KEY;
 use super::compiled::Compiled;
-use super::error::{ErrorKind, TransformError};
 use super::path::{CompiledPath, Seg};
 use super::{TransformConsumer, TransformPublisher};
 use crate::CanonicalMessage;
 use crate::endpoints::memory::{MemoryConsumer, MemoryPublisher};
 use crate::models::TransformMiddleware;
+use crate::support::json_schema::error::{ErrorKind, TransformError};
 use crate::traits::{
     ConsumerError, MessageConsumer, MessageDisposition, MessagePublisher, PublisherError, Received,
     ReceivedBatch, SentBatch,
@@ -1099,8 +1099,55 @@ fn test_coerce_empty_as_null_leaves_fields_the_schema_does_not_mention() {
     assert_eq!(out, json!({"note": ""}));
 }
 
+/// Both paths share these rules, so comparing the paths can't catch a wrong one.
+#[test]
+fn text_conversion_rules_are_pinned() {
+    use crate::support::json_schema::coerce::{Ty, parse_text};
+    let cases = [
+        (Ty::Integer, "\u{a0}7 ", Some("7")),
+        (Ty::Integer, "+007", Some("7")),
+        (Ty::Integer, "-0", Some("0")),
+        (
+            Ty::Integer,
+            "-9223372036854775808",
+            Some("-9223372036854775808"),
+        ),
+        (
+            Ty::Integer,
+            "18446744073709551615",
+            Some("18446744073709551615"),
+        ),
+        (Ty::Integer, "18446744073709551616", None),
+        (Ty::Integer, "1.0", None),
+        (Ty::Integer, "1e3", None),
+        (Ty::Integer, "", None),
+        (Ty::Number, "9007199254740993", Some("9007199254740993")),
+        (
+            Ty::Number,
+            "18446744073709551616",
+            Some("18446744073709552000.0"),
+        ),
+        (Ty::Number, "-0", Some("-0.0")),
+        (Ty::Number, " 1.50", Some("1.5")),
+        (Ty::Number, "1e400", None),
+        (Ty::Number, "NaN", None),
+        (Ty::Number, "inf", None),
+        (Ty::Boolean, " true ", Some("true")),
+        (Ty::Boolean, "1", Some("true")),
+        (Ty::Boolean, "0", Some("false")),
+        (Ty::Boolean, "TRUE", None),
+        (Ty::Boolean, "yes", None),
+        (Ty::String, "text", None),
+        (Ty::Null, "", None),
+    ];
+    for (ty, text, expected) in cases {
+        let expected = expected.map(|json| serde_json::from_str::<Value>(json).unwrap());
+        assert_eq!(parse_text(text, ty), expected, "{text:?} as {}", ty.name());
+    }
+}
+
 mod fast_path_equivalence {
-    use super::super::compiled::{Compiled, map_sorts_keys};
+    use super::super::compiled::{Compiled, Strategy, map_sorts_keys};
     use crate::CanonicalMessage;
     use crate::models::{DetailedMappingRule, MappingRule, TransformMiddleware};
     use serde_json::{Map, Value, json};
@@ -1129,7 +1176,7 @@ mod fast_path_equivalence {
 
     fn both_with(config: TransformMiddleware, payload: &str) -> Outcomes {
         let mut compiled = Compiled::new(&config).unwrap();
-        let eligible = compiled.fast_eligible;
+        let eligible = matches!(compiled.strategy, Strategy::Walk | Strategy::Project(_));
         let sort_keys = compiled.sort_keys;
 
         let run = |compiled: &Compiled| {
@@ -1140,10 +1187,10 @@ mod fast_path_equivalence {
             }
         };
 
-        compiled.fast_eligible = false;
+        let strategy = std::mem::replace(&mut compiled.strategy, Strategy::General);
         let slow = run(&compiled);
 
-        compiled.fast_eligible = eligible;
+        compiled.strategy = strategy;
         let fast = run(&compiled);
 
         compiled.sort_keys = !sort_keys;
@@ -1230,6 +1277,79 @@ mod fast_path_equivalence {
             out.slow, out.fast,
             "byte output differs for payload: {payload}"
         );
+    }
+
+    /// Root objects reuse the previous one's layout when their keys repeat it. Each payload
+    /// runs twice on the fast path, after a different one, in both key orderings, and must
+    /// match the normal path every time: the cache may only skip work, never change output.
+    #[test]
+    fn repeated_key_layouts_match_the_normal_path() {
+        for count in [3, 20] {
+            let names: Vec<String> = (0..count).rev().map(|i| format!("f{i:02}")).collect();
+            // Mixed types, so a member checked against another's schema changes the output.
+            let types = ["integer", "string"].into_iter().cycle();
+            let mut properties: Map<String, Value> = (names.iter().zip(types))
+                .map(|(name, ty)| (name.clone(), json!({ "type": ty })))
+                .collect();
+            properties.insert("dflt".into(), json!({ "type": "integer", "default": 7 }));
+            let plain = json!({ "type": "object", "properties": properties });
+            let mut required = plain.clone();
+            required["required"] = json!([names[1], "not_declared"]);
+
+            let field = |name: &str, value: &str| format!(r#""{name}":"{value}""#);
+            let declared: Vec<String> = names.iter().map(|name| field(name, "1")).collect();
+            let all = [declared.clone(), vec![field("dflt", "2")]].concat();
+            let with = |extra: &[String]| [declared.clone(), extra.to_vec()].concat();
+            let mut last_repeats_first = declared.clone();
+            *last_repeats_first.last_mut().unwrap() = field(&names[0], "2");
+            let payloads = [
+                all.clone(),
+                all.iter().rev().cloned().collect(),
+                declared.clone(),
+                declared[1..].to_vec(),
+                last_repeats_first,
+                with(&[field("unknown", "x")]),
+                with(&[field(&names[0], "bad")]),
+                [vec![field(&names[0], "bad")], all[1..].to_vec()].concat(),
+                all,
+                vec![],
+            ];
+            for schema in [plain, required] {
+                let config = TransformMiddleware {
+                    schema: Some(schema),
+                    ..Default::default()
+                };
+                let mut compiled = Compiled::new(&config).unwrap();
+                let this_build = compiled.sort_keys;
+                // Parsed when `sort_keys` differs from this build, as in `assert_same`.
+                let run = |compiled: &Compiled, payload: &str| {
+                    let mut message = CanonicalMessage::new(payload.as_bytes().to_vec(), None);
+                    let result = compiled.transform(&mut message).map_err(|e| e.to_string());
+                    result.map(|()| match compiled.sort_keys == this_build {
+                        true => Value::String(String::from_utf8(message.payload.to_vec()).unwrap()),
+                        false => serde_json::from_slice(&message.payload).unwrap(),
+                    })
+                };
+                for sort_keys in [this_build, !this_build] {
+                    for fields in &payloads {
+                        let payload = format!("{{{}}}", fields.join(","));
+                        compiled.sort_keys = this_build;
+                        let strategy = std::mem::replace(&mut compiled.strategy, Strategy::General);
+                        let mut slow = run(&compiled, &payload);
+                        compiled.strategy = strategy;
+                        compiled.sort_keys = sort_keys;
+                        if sort_keys != this_build {
+                            slow = slow
+                                .map(|out| serde_json::from_str(out.as_str().unwrap()).unwrap());
+                        }
+                        for _ in 0..2 {
+                            let fast = run(&compiled, &payload);
+                            assert_eq!(slow, fast, "{payload} (sort_keys {sort_keys})");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// A text-typed column rewritten straight from its raw span must be byte-identical to
@@ -1703,7 +1823,7 @@ mod fast_path_equivalence {
             assert_eq!(out.fast, out.slow, "key {key:?}");
         }
 
-        use super::super::coerce::{Crumb, render_path};
+        use crate::support::json_schema::coerce::{Crumb, render_path};
         assert_eq!(
             render_path(&[
                 Crumb::Key("o"),

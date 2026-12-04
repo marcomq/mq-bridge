@@ -46,22 +46,21 @@ pub(crate) unsafe fn read_message(
     if copy_metadata && !message.metadata.is_null() && message.metadata_len > 0 {
         // SAFETY: non-null and, per the caller's contract, `metadata_len` initialised entries.
         let entries = unsafe { std::slice::from_raw_parts(message.metadata, message.metadata_len) };
-        let metadata = canonical.metadata_map_mut();
-        metadata.reserve(entries.len());
-        // SAFETY (key / value below): same batch, still alive; both are copied into owned Strings.
-        for entry in entries {
-            metadata.insert(
-                String::from_utf8_lossy(unsafe { entry.key.as_bytes() }).into_owned(),
-                String::from_utf8_lossy(unsafe { entry.value.as_bytes() }).into_owned(),
-            );
-        }
+        canonical.reserve_metadata(entries.len());
+        // SAFETY (key / value): same batch, still alive; `extend` copies both.
+        canonical.metadata.extend(entries.iter().map(|entry| {
+            (
+                String::from_utf8_lossy(unsafe { entry.key.as_bytes() }),
+                String::from_utf8_lossy(unsafe { entry.value.as_bytes() }),
+            )
+        }));
     }
     canonical
 }
 
 /// Messages in ABI form, together with the storage their slices point into.
 ///
-/// The entries borrow each message's payload `Bytes` and metadata `String`s,
+/// The entries borrow each message's payload `Bytes` and metadata text,
 /// which live in their own heap allocations — so moving this struct keeps the
 /// pointers valid. Dropping it invalidates them.
 pub(crate) struct AbiMessages {

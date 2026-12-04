@@ -1081,7 +1081,7 @@ impl SqlxCursorReader {
             )));
         }
 
-        message.set_metadata("mqb.src.sqlx_table", self.table.clone());
+        message.set_metadata("mqb.src.sqlx_table", &self.table);
         message.set_metadata("mqb.src.sqlx_cursor", value.to_string());
         Ok(())
     }

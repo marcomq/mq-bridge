@@ -2,9 +2,9 @@
 //  © Copyright 2025, by Marco Mengelkoch
 //  Licensed under MIT OR Apache-2.0, see LICENSE file for more details
 //  git clone https://github.com/marcomq/mq-bridge
-use super::deferred_commit::{DeferredCommits, run_all};
 use crate::CanonicalMessage;
 use crate::models::DeduplicationMiddleware;
+use crate::support::deferred_commit::{DeferredCommits, run_all};
 use crate::support::interpolation::CompiledTemplate;
 use crate::traits::{
     BoxFuture, ConsumerError, MessageConsumer, MessageDisposition, Received, ReceivedBatch,
@@ -608,7 +608,7 @@ pub struct DeduplicationConsumer {
     /// regenerate per read — so a re-read of the same source dedupes nothing.
     key_template: Option<CompiledTemplate>,
     /// Commits for batches that were entirely duplicates. See
-    /// [`crate::middleware::deferred_commit`].
+    /// [`crate::support::deferred_commit`].
     deferred: DeferredCommits,
     /// Answer a duplicate with the reply its first delivery produced.
     replay_response: bool,

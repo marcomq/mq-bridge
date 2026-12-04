@@ -7,124 +7,69 @@
 
 use super::*;
 
-impl Route {
-    /// Creates a new Publisher configured for this route's output.
-    /// This is useful if you want to send messages to the same destination as this route.
+impl RouteOptions {
+    /// Runs a route on a consumer and a publisher made in code, without a configuration.
+    /// `connect` makes both: once at the start, and again after each failure that a reconnect
+    /// can fix. Nothing is registered under `name`, and the endpoints aren't checked.
     ///
-    /// # Examples
-    ///
-    /// ```
-    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
-    /// use mq_bridge::{Route, models::Endpoint};
-    ///
-    /// let route = Route::new(Endpoint::new_memory("in", 10), Endpoint::new_memory("out", 10));
-    /// let publisher = route.create_publisher().await;
-    /// assert!(publisher.is_ok());
-    /// # });
-    /// ```
-    pub async fn create_publisher(&self) -> anyhow::Result<crate::Publisher> {
-        crate::Publisher::new(self.output.clone()).await
-    }
-
-    /// Creates a consumer connected to the route's output.
-    /// This is primarily useful for integration tests to verify messages reaching the destination.
-    pub async fn connect_to_output(
+    /// A route that fails temporarily while sending reconnects. [`Self::required_delivery`]
+    /// is refused, because a delivery guarantee can only be derived from a configuration.
+    pub async fn run<F>(
         &self,
         name: &str,
-    ) -> anyhow::Result<Box<dyn crate::traits::MessageConsumer>> {
-        create_consumer_from_route(name, &self.output).await
-    }
-}
-
-impl Route {
-    /// Runs the message processing route with concurrency, error handling, and graceful shutdown.
-    ///
-    /// This function spawns the necessary background tasks to process messages. It waits asynchronously
-    /// until the route is successfully initialized (i.e., connections are established) or until
-    /// a timeout occurs.
-    /// The name_str parameter is just used for logging and tracing.
-    ///
-    /// It returns a `JoinHandle` for the main route task and a `Sender` channel
-    /// that can be used to signal a graceful shutdown. The result is typically converted into a
-    /// [`RouteHandle`] for easier management.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// # use mq_bridge::{Route, route::RouteHandle, models::Endpoint};
-    /// # async fn example() -> anyhow::Result<()> {
-    /// let route = Route::new(Endpoint::new_memory("in", 10), Endpoint::new_memory("out", 10));
-    ///
-    /// // Start the route (blocks until initialized) and convert to RouteHandle
-    /// let handle: RouteHandle = route.run("my_route").await?.into();
-    ///
-    /// // Stop the route later
-    /// handle.stop().await;
-    /// handle.join().await?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub async fn run(&self, name_str: &str) -> anyhow::Result<RouteHandle> {
-        self.run_with_resume_policy(name_str, false).await
+        connect: impl Fn() -> F + Send + Sync + 'static,
+    ) -> anyhow::Result<RouteHandle>
+    where
+        F: Future<Output = anyhow::Result<(Box<dyn MessageConsumer>, Arc<dyn MessagePublisher>)>>
+            + Send
+            + 'static,
+    {
+        self.validate()?;
+        anyhow::ensure!(
+            self.required_delivery.is_none(),
+            "[route:{name}] required_delivery needs a route with a configuration"
+        );
+        let (options, route_name) = (self.clone(), Arc::<str>::from(name));
+        let connect = Arc::new(connect);
+        let attempt = move |signals| {
+            let (options, name) = (options.clone(), Arc::clone(&route_name));
+            let connect = Arc::clone(&connect);
+            async move {
+                let (consumer, publisher) = connect().await?;
+                let policy = OutputPolicy::default();
+                let parts = RouteParts {
+                    publisher,
+                    consumer,
+                    policy,
+                };
+                parts.run(&name, &options, signals).await
+            }
+        };
+        self.run_with_reconnects(name, false, |_| false, attempt)
+            .await
     }
 
-    /// Runs the route without optional cursor/checkpoint resume state.
-    ///
-    /// This is intended for deliberate full copies. It suppresses resume setup,
-    /// warnings, and errors for cursor-based sources without changing native
-    /// broker offsets or other consumption semantics.
-    pub async fn run_without_resume(&self, name_str: &str) -> anyhow::Result<RouteHandle> {
-        self.run_with_resume_policy(name_str, true).await
-    }
-
-    pub(super) async fn run_with_resume_policy(
+    /// Starts a task that calls `attempt` for every connection, again after each failure that a
+    /// reconnect can fix, and waits until the first one is ready. `single_attempt` never reconnects.
+    pub(super) async fn run_with_reconnects<F>(
         &self,
         name_str: &str,
-        no_resume: bool,
-    ) -> anyhow::Result<RouteHandle> {
-        let shown = Arc::new(route_display_name(name_str));
-        // The checks take the key; only their text shows the display name.
-        let warnings = self
-            .check_with_resume(name_str, None, no_resume)
-            .map_err(|e| show_route_error(e, name_str, &shown))?;
-        for warning in warnings {
-            let warning = show_route_name(warning, name_str, &shown);
-            tracing::warn!(route = %shown, "Configuration warning: {}", warning);
-        }
-        let relaxed_output = relax_object_naming(
-            name_str,
-            self.source_has_position(),
-            &self.input,
-            &self.output,
-        )
-        .map_err(|e| show_route_error(e, name_str, &shown))?
-        .map(|(output, _)| output);
-        let inferred_output = relaxed_output.as_ref().unwrap_or(&self.output);
-        match self.inferred_delivery(inferred_output) {
-            (delivery, Some(mechanism)) => tracing::info!(
-                route = %shown,
-                delivery = %delivery,
-                mechanism,
-                "Inferred delivery guarantee from idempotent sink configuration"
-            ),
-            (delivery, None) => tracing::info!(
-                route = %shown,
-                delivery = %delivery,
-                "Inferred delivery guarantee"
-            ),
-        }
-        let startup_timeout = std::time::Duration::from_millis(self.options.startup_timeout_ms);
-        let reconnect_interval =
-            tokio::time::Duration::from_millis(self.options.reconnect_interval_ms);
+        single_attempt: bool,
+        is_authentication_failure: fn(&anyhow::Error) -> bool,
+        attempt: impl Fn(RunSignals) -> F + Send + 'static,
+    ) -> anyhow::Result<RouteHandle>
+    where
+        F: Future<Output = anyhow::Result<bool>> + Send + 'static,
+    {
+        let startup_timeout = std::time::Duration::from_millis(self.startup_timeout_ms);
+        let reconnect_interval = tokio::time::Duration::from_millis(self.reconnect_interval_ms);
         let (shutdown_tx, shutdown_rx) = bounded(1);
         let (ready_tx, ready_rx) = bounded(1);
-        // Use `Arc` so route/name clones are cheap (pointer copy) in the reconnect loop.
-        let route = Arc::new(self.clone());
-        let name = Arc::new(name_str.to_string());
+        let shown = Arc::new(route_display_name(name_str));
+        let name = name_str.to_string();
         let shown_loop = Arc::clone(&shown);
         // Errors embed the route name (`[route:…]`); print the display name there too.
         let show = {
-            let name = Arc::clone(&name);
             let shown = Arc::clone(&shown);
             move |text: String| show_route_name(text, &name, &shown)
         };
@@ -143,7 +88,7 @@ impl Route {
         let outcome = Arc::new(RwLock::new(None::<RouteOutcome>));
         // Tally of discarded messages, published alongside the terminal outcome.
         let drops = Arc::new(RwLock::new(DropReport::default()));
-        let sends = Arc::new(PendingSends::new(self.options.concurrency));
+        let sends = Arc::new(PendingSends::new(self.concurrency));
         let sends_loop = Arc::clone(&sends);
         let mut outcome_guard = OutcomeGuard {
             outcome: Arc::clone(&outcome),
@@ -152,9 +97,7 @@ impl Route {
             resolved: None,
         };
 
-        let exit_on_empty = self.options.exit_on_empty;
-        // A reconnect would open a fresh transaction while the source resumes past the rolled-back rows.
-        let single_attempt = self.output_load_mode().is_some();
+        let exit_on_empty = self.exit_on_empty;
         let handle = tokio::spawn(async move {
             // The startup `ready` channel is consumed once by `run()`; only the first
             // (re)connect needs to notify it.
@@ -166,8 +109,6 @@ impl Route {
             let mut consecutive_failures = 0usize;
             let run_positions = RunPositions::default();
             'reconnect: loop {
-                let route_arc = Arc::clone(&route);
-                let name_arc = Arc::clone(&name);
                 // Create a new, per-iteration internal shutdown channel.
                 // This avoids a race where both this loop and the inner task
                 // try to consume the same external shutdown signal.
@@ -176,22 +117,14 @@ impl Route {
                 // not just the first startup, and update the shared health cell.
                 let (iter_ready_tx, iter_ready_rx) = bounded(1);
 
-                // The actual route logic is in `run_until_err`.
-                let drops_run = Arc::clone(&drops);
-                let sends_run = Arc::clone(&sends_loop);
-                let positions = Arc::clone(&run_positions);
-                let mut run_task = tokio::spawn(RUN_POSITIONS.scope(positions, async move {
-                    route_arc
-                        .run_until_err_reporting_to(
-                            &name_arc,
-                            Some(internal_shutdown_rx),
-                            Some(iter_ready_tx),
-                            Some(&drops_run),
-                            Some(&sends_run),
-                            no_resume,
-                        )
-                        .await
-                }));
+                let run = attempt(RunSignals {
+                    shutdown_rx: internal_shutdown_rx,
+                    ready_tx: Some(iter_ready_tx),
+                    drops: Some(Arc::clone(&drops)),
+                    sends: Some(Arc::clone(&sends_loop)),
+                });
+                let mut run_task =
+                    tokio::spawn(RUN_POSITIONS.scope(Arc::clone(&run_positions), run));
                 let mut connecting = StopConnecting(Some(run_task.abort_handle()));
 
                 // Inner loop: process ready + result events for this connection attempt.
@@ -437,67 +370,71 @@ impl Route {
             ),
         })
     }
+}
 
-    /// The core logic of running the route, designed to be called within a reconnect loop.
-    pub async fn run_until_err(
-        &self,
-        name: &str,
-        shutdown_rx: Option<async_channel::Receiver<()>>,
-        ready_tx: Option<Sender<()>>,
-    ) -> anyhow::Result<bool> {
-        self.options.validate()?;
-        self.check_load_mode(name, false)?;
-        self.run_until_err_reporting_to(name, shutdown_rx, ready_tx, None, None, false)
-            .await
-    }
+/// Aborts an attempt that is still connecting when its route's task ends, for example after the
+/// startup timeout. Once ready, it stops by itself when its shutdown channel closes.
+struct StopConnecting(Option<tokio::task::AbortHandle>);
 
-    /// [`run_until_err`](Self::run_until_err) with somewhere to report dropped
-    /// messages. A deployed route passes its status cell so that a permanent
-    /// sink rejection is still visible after the route completes; a caller that
-    /// drives a `Route` directly has no such cell and passes `None`.
-    pub(crate) async fn run_until_err_reporting_to(
-        &self,
-        name: &str,
-        shutdown_rx: Option<async_channel::Receiver<()>>,
-        ready_tx: Option<Sender<()>>,
-        drops: Option<&Arc<RwLock<DropReport>>>,
-        sends: Option<&Arc<PendingSends>>,
-        no_resume: bool,
-    ) -> anyhow::Result<bool> {
-        let (_internal_shutdown_tx, internal_shutdown_rx) = bounded(1);
-        let shutdown_rx = shutdown_rx.unwrap_or(internal_shutdown_rx);
-        crate::endpoints::check_distinct_files(name, &self.input, &self.output)?;
-        if let Some(result) = crate::endpoints::try_run_fast_path_route(
-            self,
-            name,
-            shutdown_rx.clone(),
-            ready_tx.clone(),
-        )
-        .await
-        {
-            return result;
+impl Drop for StopConnecting {
+    fn drop(&mut self) {
+        if let Some(attempt) = &self.0 {
+            attempt.abort();
         }
-        if self.options.concurrency == 1 {
-            self.run_sequentially(name, shutdown_rx, ready_tx, drops, sends, no_resume)
-                .await
+    }
+}
+
+/// How a run is stopped, and where it reports to.
+pub(super) struct RunSignals {
+    pub(super) shutdown_rx: async_channel::Receiver<()>,
+    pub(super) ready_tx: Option<Sender<()>>,
+    /// `None` for a caller that drives a route directly, without a [`RouteHandle`]. With one, a
+    /// permanent sink rejection stays visible after the route completes.
+    pub(super) drops: Option<Arc<RwLock<DropReport>>>,
+    pub(super) sends: Option<Arc<PendingSends>>,
+}
+
+/// What a run needs besides its options, so the loops don't read the configuration.
+pub(super) struct RouteParts {
+    pub(super) publisher: Arc<dyn MessagePublisher>,
+    pub(super) consumer: Box<dyn MessageConsumer>,
+    pub(super) policy: OutputPolicy,
+}
+
+impl RouteParts {
+    /// Runs the connect hooks, then the loop that fits `concurrency`.
+    pub(super) async fn run(
+        mut self,
+        name: &str,
+        options: &RouteOptions,
+        signals: RunSignals,
+    ) -> anyhow::Result<bool> {
+        self.consumer.set_exit_on_empty(options.exit_on_empty);
+        let (publisher, consumer) = (&self.publisher, self.consumer.as_ref());
+        if let Err(err) = run_publisher_connect_hook(name, publisher).await {
+            run_publisher_disconnect_hook(name, publisher, DisconnectOutcome::Failed).await;
+            return Err(err);
+        }
+        if let Err(err) = run_consumer_connect_hook(name, consumer).await {
+            run_consumer_disconnect_hook(name, consumer).await;
+            run_publisher_disconnect_hook(name, publisher, DisconnectOutcome::Failed).await;
+            return Err(err);
+        }
+        if options.concurrency == 1 {
+            self.run_sequentially(name, options, signals).await
         } else {
-            self.run_concurrently(name, shutdown_rx, ready_tx, drops, sends, no_resume)
-                .await
+            self.run_concurrently(name, options, signals).await
         }
     }
 
     /// A simplified, sequential runner for when concurrency is 1.
-    pub(super) async fn run_sequentially(
-        &self,
+    async fn run_sequentially(
+        self,
         name: &str,
-        shutdown_rx: async_channel::Receiver<()>,
-        ready_tx: Option<Sender<()>>,
-        drops: Option<&Arc<RwLock<DropReport>>>,
-        sends: Option<&Arc<PendingSends>>,
-        no_resume: bool,
+        options: &RouteOptions,
+        signals: RunSignals,
     ) -> anyhow::Result<bool> {
-        let (publisher, mut consumer, transient_failure_policy) =
-            self.connect(name, no_resume).await?;
+        let (publisher, mut consumer, policy) = (self.publisher, self.consumer, self.policy);
         let (err_tx, err_rx) = bounded(1);
         let commit_tasks = JoinSet::new();
 
@@ -505,7 +442,7 @@ impl Route {
         // individual-ack consumers commit concurrently under a semaphore.
         let commit_router = CommitRouter::new(
             consumer.commit_requires_order(),
-            self.options.commit_concurrency_limit,
+            options.commit_concurrency_limit,
             // The batch being sent and the one read ahead.
             2,
         );
@@ -515,18 +452,16 @@ impl Route {
         let mut seq_counter = 0u64;
         let flush_gate = commit_router.flush_gate(&publisher, &err_tx);
 
-        if let Some(tx) = ready_tx {
+        if let Some(tx) = signals.ready_tx {
             let _ = tx.send(()).await;
         }
         let send_context = Arc::new(SendContext {
             publisher: Arc::clone(&publisher),
-            has_retry_middleware: self.output_has_middleware(|m| matches!(m, Middleware::Retry(_))),
-            has_dlq_middleware: self.output_has_middleware(|m| matches!(m, Middleware::Dlq(_))),
-            transient_failure_policy,
+            policy,
             err_tx: err_tx.clone(),
             commit_semaphore: commit_semaphore.clone(),
-            drops: drops.cloned(),
-            sends: sends.cloned(),
+            drops: signals.drops,
+            sends: signals.sends,
             nacked_in_a_row: Default::default(),
         });
         // One batch is sent in its own task while the next is read. Sends never overlap, so
@@ -534,7 +469,7 @@ impl Route {
         let mut sending: Option<JoinHandle<SendTaskOutput>> = None;
         let mut send_parts = Some((
             commit_tasks,
-            BatchScratch::with_capacity(self.options.batch_size),
+            BatchScratch::with_capacity(options.batch_size),
         ));
         let mut prefetched: Option<(Vec<crate::CanonicalMessage>, BatchCommitFunc)> = None;
         // Set once reading stops; returned when the last send has finished.
@@ -589,19 +524,19 @@ impl Route {
             select! {
                 Ok(err) = err_rx.recv(), if ending.is_none() => ending = Some(Err(err)),
 
-                _ = shutdown_rx.recv(), if ending.is_none() => {
+                _ = signals.shutdown_rx.recv(), if ending.is_none() => {
                     info!("Shutdown signal received in sequential runner for route '{}'.", route_display_name(name));
                     ending = Some(Ok(true)); // Stopped by shutdown signal
                 }
 
-                _ = pause_after_empty_batch(self.options.empty_batch_delay_ms), if idle && ending.is_none() => {
+                _ = pause_after_empty_batch(options.empty_batch_delay_ms), if idle && ending.is_none() => {
                     idle = false;
                 }
 
                 step = next_step(
                     want_receive.then(|| receive_with_permit(
                         consumer.as_mut(),
-                        self.options.batch_size,
+                        options.batch_size,
                         read_semaphore.as_ref(),
                         &mut read_permit,
                         flush_gate.as_ref(),
@@ -611,7 +546,7 @@ impl Route {
                 ), if want_receive || sending.is_some() => {
                     match step {
                         Some(Ok(batch)) if batch.messages.is_empty() => {
-                            if self.options.exit_on_empty {
+                            if options.exit_on_empty {
                                 info!("Consumer for route '{}' drained (empty batch, exit_on_empty). Shutting down.", route_display_name(name));
                                 ending = Some(Ok(false)); // Graceful drain-then-exit
                             } else {
@@ -691,22 +626,18 @@ impl Route {
         }
         commit_router.shutdown().await;
         run_consumer_disconnect_hook(name, consumer.as_ref()).await;
-        self.close_publisher(name, &publisher, run_result).await
+        policy.close_publisher(name, &publisher, run_result).await
     }
 
     /// The main concurrent runner for when concurrency > 1.
-    pub(super) async fn run_concurrently(
-        &self,
+    async fn run_concurrently(
+        self,
         name: &str,
-        shutdown_rx: async_channel::Receiver<()>,
-        ready_tx: Option<Sender<()>>,
-        drops: Option<&Arc<RwLock<DropReport>>>,
-        sends: Option<&Arc<PendingSends>>,
-        no_resume: bool,
+        options: &RouteOptions,
+        signals: RunSignals,
     ) -> anyhow::Result<bool> {
-        let (publisher, mut consumer, transient_failure_policy) =
-            self.connect(name, no_resume).await?;
-        if let Some(tx) = ready_tx {
+        let (publisher, mut consumer, policy) = (self.publisher, self.consumer, self.policy);
+        if let Some(tx) = signals.ready_tx {
             let _ = tx.send(()).await;
         }
         let (err_tx, err_rx) = bounded(1); // For critical, route-stopping errors
@@ -722,14 +653,14 @@ impl Route {
                 "Route '{}' publishes to an order-sensitive sink: sends are sequenced.",
                 name
             );
-        } else if self.output_has_middleware(|m| matches!(m, Middleware::Parallel(_))) {
+        } else if policy.has_parallel_marker {
             warn!(
                 "Route '{name}' has `parallel` on its output, but its sink accepts batches in any \
                  order, so the marker has no effect; `concurrency` already overlaps the sends."
             );
         }
         // channel capacity is measured in batches, not messages
-        let work_capacity = self.options.concurrency;
+        let work_capacity = options.concurrency;
         let (work_tx, work_rx) = bounded::<(
             Vec<crate::CanonicalMessage>,
             BatchCommitFunc,
@@ -742,9 +673,9 @@ impl Route {
         // per-batch ack round trip no longer caps throughput.
         let commit_router = CommitRouter::new(
             consumer.commit_requires_order(),
-            self.options.commit_concurrency_limit,
+            options.commit_concurrency_limit,
             // One batch per worker, a full work queue, and the one being enqueued.
-            self.options.concurrency + work_capacity + 1,
+            options.concurrency + work_capacity + 1,
         );
         // Shared across workers so the limit bounds total commits in flight, not per-worker.
         let commit_semaphore = commit_router.dispatch_semaphore();
@@ -757,20 +688,18 @@ impl Route {
         let mut join_set = JoinSet::new();
         let send_context = Arc::new(SendContext {
             publisher: Arc::clone(&publisher),
-            has_retry_middleware: self.output_has_middleware(|m| matches!(m, Middleware::Retry(_))),
-            has_dlq_middleware: self.output_has_middleware(|m| matches!(m, Middleware::Dlq(_))),
-            transient_failure_policy,
+            policy,
             err_tx: err_tx.clone(),
             commit_semaphore: commit_semaphore.clone(),
-            drops: drops.cloned(),
-            sends: sends.cloned(),
+            drops: signals.drops,
+            sends: signals.sends,
             nacked_in_a_row: Default::default(),
         });
-        for i in 0..self.options.concurrency {
+        for i in 0..options.concurrency {
             let work_rx_clone = work_rx.clone();
             let context = Arc::clone(&send_context);
             let mut commit_tasks = JoinSet::new();
-            let batch_size = self.options.batch_size;
+            let batch_size = options.batch_size;
             let order_failed = Arc::clone(&order_failed);
             join_set.spawn(async move {
                 debug!("Starting worker {}", i);
@@ -858,14 +787,14 @@ impl Route {
                     break;
                 }
 
-                _ = shutdown_rx.recv() => {
+                _ = signals.shutdown_rx.recv() => {
                     info!("Shutdown signal received in concurrent runner for route '{}'.", route_display_name(name));
                     break;
                 }
 
                 res = receive_with_permit(
                     consumer.as_mut(),
-                    self.options.batch_size,
+                    options.batch_size,
                     read_semaphore.as_ref(),
                     &mut read_permit,
                     flush_gate.as_ref(),
@@ -873,7 +802,7 @@ impl Route {
                     let (messages, commit) = match res {
                         Ok(batch) => {
                             if batch.messages.is_empty() {
-                                if self.options.exit_on_empty {
+                                if options.exit_on_empty {
                                     info!("Consumer for route '{}' drained (empty batch, exit_on_empty). Shutting down.", route_display_name(name));
                                     drained = true;
                                     break; // Graceful drain-then-exit
@@ -881,7 +810,7 @@ impl Route {
                                 if let Some(gate) = &flush_gate {
                                     gate.nudge();
                                 }
-                                pause_after_empty_batch(self.options.empty_batch_delay_ms).await;
+                                pause_after_empty_batch(options.empty_batch_delay_ms).await;
                                 continue; // No messages, loop to select! again
                             }
                             (batch.messages, batch.commit)
@@ -1014,109 +943,13 @@ impl Route {
         } else if drained {
             Ok(false)
         } else {
-            Ok(shutdown_rx.is_empty())
+            Ok(signals.shutdown_rx.is_empty())
         };
-        self.close_publisher(name, &publisher, result).await
+        policy.close_publisher(name, &publisher, result).await
     }
+}
 
-    /// Settles this run's output, then creates the publisher and consumer and runs their
-    /// connect hooks.
-    async fn connect(
-        &self,
-        name: &str,
-        no_resume: bool,
-    ) -> anyhow::Result<(
-        Arc<dyn MessagePublisher>,
-        Box<dyn MessageConsumer>,
-        TransientPublishFailurePolicy,
-    )> {
-        let source_has_position = self.source_has_position();
-        let relaxed_output;
-        let output =
-            match relax_object_naming(name, source_has_position, &self.input, &self.output)? {
-                Some((endpoint, reason)) => {
-                    warn!(route = name, "{reason}");
-                    relaxed_output = endpoint;
-                    &relaxed_output
-                }
-                None => &self.output,
-            };
-        let synced_output;
-        let output = match sync_file_sinks_behind_saved_position(
-            name,
-            &self.input,
-            output,
-            source_has_position,
-            no_resume,
-        ) {
-            Some(endpoint) => {
-                synced_output = endpoint;
-                &synced_output
-            }
-            None => output,
-        };
-        let unsynced_output;
-        let output = match relax_object_store_fsync(
-            name,
-            &self.input,
-            output,
-            source_has_position,
-            no_resume,
-        ) {
-            Some(endpoint) => {
-                unsynced_output = endpoint;
-                &unsynced_output
-            }
-            None => output,
-        };
-        let source_metadata_required =
-            output_requires_source_metadata(name, output, source_has_position)?;
-        check_source_position_available(name, &self.input, source_metadata_required)?;
-        let source_metadata_required = source_metadata_required
-            || (source_has_position && output_keys_on_source_position(name, output)?);
-        // A write-time name is minted inside the worker pool, so it is arrival order here
-        // whether or not the input could have supplied a position instead. Checked after the
-        // relaxation above, so a route it just moved onto write-time names is warned about too.
-        if self.options.concurrency > 1
-            && output_has_write_time_named_object_store(name, output, source_has_position)?
-        {
-            warn!(
-                route = name,
-                concurrency = self.options.concurrency,
-                "object_store sink names objects by write time, which this route's worker pool \
-                 makes arrival order rather than source order. Replaying a change stream through \
-                 the bucket can reorder updates to the same key. Set name_by: source_position \
-                 where the input carries a replay position; otherwise concurrency: 1 is the only \
-                 remedy."
-            );
-        }
-        let publisher =
-            create_publisher_from_route_with_source_position(name, output, source_has_position)
-                .await?;
-        let transient_failure_policy = transient_publish_failure_policy(
-            &self.input,
-            output_passes_through_http_status(name, output)?,
-        );
-        let mut consumer = create_consumer_from_route_with_policy(
-            name,
-            &self.input,
-            source_metadata_required,
-            no_resume,
-        )
-        .await?;
-        consumer.set_exit_on_empty(self.options.exit_on_empty);
-        if let Err(err) = run_publisher_connect_hook(name, &publisher).await {
-            run_publisher_disconnect_hook(name, &publisher, DisconnectOutcome::Failed).await;
-            return Err(err);
-        }
-        if let Err(err) = run_consumer_connect_hook(name, consumer.as_ref()).await {
-            run_consumer_disconnect_hook(name, consumer.as_ref()).await;
-            run_publisher_disconnect_hook(name, &publisher, DisconnectOutcome::Failed).await;
-            return Err(err);
-        }
-        Ok((publisher, consumer, transient_failure_policy))
-    }
-
+impl OutputPolicy {
     /// Runs the publisher's disconnect hook. For a `load_mode` output that hook commits the
     /// load, so its failure turns a completed run into a failed one.
     async fn close_publisher(
@@ -1128,22 +961,10 @@ impl Route {
         let closed =
             publisher_disconnect_result(name, publisher, disconnect_outcome(&result)).await;
         match (result, closed) {
-            (Ok(false), Err(err)) if self.output_load_mode().is_some() => Err(anyhow::anyhow!(
+            (Ok(false), Err(err)) if self.commits_on_close => Err(anyhow::anyhow!(
                 "Route '{name}' drained, but its `load_mode` load was not committed: {err:#}"
             )),
             (result, _) => result,
-        }
-    }
-}
-
-/// Aborts an attempt that is still connecting when its route's task ends, for example after the
-/// startup timeout. Once ready, it stops by itself when its shutdown channel closes.
-struct StopConnecting(Option<tokio::task::AbortHandle>);
-
-impl Drop for StopConnecting {
-    fn drop(&mut self) {
-        if let Some(attempt) = &self.0 {
-            attempt.abort();
         }
     }
 }

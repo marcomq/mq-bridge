@@ -1869,8 +1869,8 @@ fn test_http_client()
 async fn handler_metadata_for_request_headers(headers: &[(&str, &str)]) -> HashMap<String, String> {
     handler_message_for_request(HttpConfig::default(), headers, Bytes::from_static(b"body"))
         .await
-        .metadata_map()
-        .clone()
+        .metadata
+        .into()
 }
 
 /// Sends one request to a consumer built from `base` and returns the message the handler sees.
@@ -2012,24 +2012,18 @@ async fn test_forward_headers_keeps_only_listed_headers() {
         Bytes::from_static(b"body"),
     )
     .await
-    .metadata_map()
-    .clone();
+    .metadata;
 
+    assert_eq!(metadata.get("x-trace-id"), Some("trace-42"));
     assert_eq!(
-        metadata.get("x-trace-id").map(String::as_str),
-        Some("trace-42")
-    );
-    assert_eq!(
-        metadata
-            .get("mqb.src.http_authorization")
-            .map(String::as_str),
+        metadata.get("mqb.src.http_authorization"),
         Some("Basic dXNlcjpwYXNzd29yZA==")
     );
     assert!(!metadata.contains_key("x-other"));
     assert!(!metadata.contains_key("mqb.src.http_cookie"));
     assert!(!metadata.contains_key("content-length"));
-    assert_eq!(metadata.get(HTTP_METHOD).map(String::as_str), Some("POST"));
-    assert_eq!(metadata.get(HTTP_PATH).map(String::as_str), Some("/"));
+    assert_eq!(metadata.get(HTTP_METHOD), Some("POST"));
+    assert_eq!(metadata.get(HTTP_PATH), Some("/"));
 }
 
 #[tokio::test]
@@ -2194,11 +2188,9 @@ async fn test_basic_auth_enforcement_is_unaffected_by_header_capture() {
         .unwrap();
     assert_eq!(accepted.status(), StatusCode::ACCEPTED);
 
-    let metadata = receive_task.await.unwrap().metadata_map().clone();
+    let metadata = receive_task.await.unwrap().metadata;
     assert_eq!(
-        metadata
-            .get("mqb.src.http_authorization")
-            .map(String::as_str),
+        metadata.get("mqb.src.http_authorization"),
         Some(basic_credentials("user:password").as_str())
     );
 }
@@ -2593,12 +2585,12 @@ async fn stream_response_into_sink(
             .await
             .unwrap_or_else(|_| panic!("no end marker; sent {sent:?}, got {items:?}"))
             .unwrap();
-        let metadata = received.message.metadata_map();
+        let metadata = &received.message.metadata;
         assert_eq!(
-            metadata.get("http_stream_index").map(String::as_str),
+            metadata.get("http_stream_index"),
             Some(items.len().to_string().as_str())
         );
-        let is_end = metadata.get("http_stream_end").map(String::as_str) == Some("true");
+        let is_end = metadata.get("http_stream_end") == Some("true");
         let is_error = metadata.contains_key("http_stream_error");
         let payload = received.message.get_payload_str().to_string();
         (received.commit)(MessageDisposition::Ack).await.unwrap();
@@ -2853,7 +2845,7 @@ async fn proxied(
     .unwrap();
     let mut request = CanonicalMessage::from_vec("request");
     for (key, value) in metadata {
-        request.set_metadata(key.to_string(), value.to_string());
+        request.set_metadata(key, value);
     }
     match publisher.send(request).await? {
         Sent::Response(response) => Ok(response),
@@ -2893,7 +2885,7 @@ fn reply_metadata_that_is_no_header_does_not_fail_the_response() {
         ("not a header", "x"),
         ("x-kept", "yes"),
     ] {
-        reply.set_metadata(key.to_string(), value.to_string());
+        reply.set_metadata(key, value);
     }
     let response = make_response(
         crate::traits::MessageDisposition::Reply(reply),

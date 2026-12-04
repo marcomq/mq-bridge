@@ -404,6 +404,15 @@ pub trait MessageConsumer: Send + Sync {
         true
     }
 
+    /// Whether an unfinished [`receive_batch`](Self::receive_batch) can be dropped and called
+    /// again without losing or repeating a message.
+    ///
+    /// Defaults to `false` (the safe choice). The `buffer` middleware only accepts an input
+    /// that returns `true`, because it may drop a read when `max_delay_ms` is over.
+    fn receive_is_cancel_safe(&self) -> bool {
+        false
+    }
+
     async fn status(&self) -> EndpointStatus {
         EndpointStatus {
             healthy: true,
@@ -878,6 +887,16 @@ pub trait CustomMiddlewareFactory: Send + Sync + std::fmt::Debug {
     /// of [`CustomEndpointFactory::config_schema`] applies here.
     fn config_schema(&self) -> Option<serde_json::Value> {
         None
+    }
+
+    /// Whether this middleware may sit above a `parallel` marker, where several batches
+    /// pass it at once. Only return `true` if it keeps no state across batches.
+    ///
+    /// On an input, each lane applies its own copy. On an output, all workers share one. Its
+    /// publisher must forward [`MessagePublisher::takes_publish_turn`] and
+    /// [`MessagePublisher::requires_ordered_publish`], or batches don't overlap or lose their order.
+    fn can_run_in_parallel(&self, _config: &serde_json::Value) -> bool {
+        false
     }
 }
 

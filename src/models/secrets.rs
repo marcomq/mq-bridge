@@ -94,54 +94,10 @@ impl Route {
 impl Endpoint {
     /// Checks the `switch` cases of this endpoint tree with [`check_secret_key_names`].
     pub fn check_secret_keys(&self) -> anyhow::Result<()> {
-        for middleware in &self.middlewares {
-            match middleware {
-                Middleware::Dlq(cfg) => cfg.endpoint.check_secret_keys()?,
-                Middleware::Lookup(cfg) => {
-                    for from in cfg.from.iter().chain(cfg.entries.iter().map(|e| &e.from)) {
-                        from.check_secret_keys()?;
-                    }
-                }
-                _ => {}
-            }
+        if let EndpointType::Switch(cfg) = &self.endpoint_type {
+            check_secret_key_names("switch case", cfg.cases.keys().map(String::as_str))?;
         }
-        for nested in crate::endpoints::streaming_endpoints(&self.endpoint_type)
-            .into_iter()
-            .flatten()
-        {
-            nested.check_secret_keys()?;
-        }
-        match &self.endpoint_type {
-            EndpointType::Http(cfg) => cfg
-                .stream_response_to
-                .as_deref()
-                .map_or(Ok(()), Endpoint::check_secret_keys),
-            EndpointType::Fanout(endpoints) => {
-                endpoints.iter().try_for_each(Endpoint::check_secret_keys)
-            }
-            EndpointType::Switch(cfg) => {
-                check_secret_key_names("switch case", cfg.cases.keys().map(String::as_str))?;
-                cfg.cases
-                    .values()
-                    .chain(cfg.when.iter().map(|case| &case.to))
-                    .chain(cfg.default.as_deref())
-                    .try_for_each(Endpoint::check_secret_keys)
-            }
-            EndpointType::Sequence(cfg) => cfg
-                .endpoints
-                .iter()
-                .try_for_each(Endpoint::check_secret_keys),
-            EndpointType::Reader(endpoint) => endpoint.check_secret_keys(),
-            EndpointType::Request(cfg) => {
-                cfg.to.check_secret_keys()?;
-                cfg.forward_to.check_secret_keys()
-            }
-            EndpointType::LlmAgent(cfg) => cfg
-                .tools
-                .iter()
-                .try_for_each(|tool| tool.endpoint.check_secret_keys()),
-            _ => Ok(()),
-        }
+        (self.nested().into_iter()).try_for_each(Endpoint::check_secret_keys)
     }
 }
 

@@ -10,6 +10,7 @@ use crate::event_store::{
     EventStore, EventStoreConsumer, event_store_exists, get_or_create_event_store,
 };
 use crate::models::MemoryConfig;
+use crate::outcomes::{OUTCOME_ACK, OUTCOME_RETRYABLE, REQUEST_OUTCOME, outcome_message};
 use crate::traits::{
     BatchCommitFunc, BoxFuture, ConsumerError, EndpointStatus, MessageConsumer, MessageDisposition,
     MessagePublisher, PublisherError, Received, ReceivedBatch, Sent, SentBatch,
@@ -282,7 +283,7 @@ fn normalized_memory_config(config: &MemoryConfig) -> anyhow::Result<MemoryConfi
     let mut normalized = config.clone();
     normalized.topic = memory_namespace(config)?;
     normalized.url = None;
-    Ok(normalized.with_smart_defaults())
+    Ok(normalized)
 }
 
 /// Create a transport based on the URL scheme
@@ -456,14 +457,7 @@ impl MemoryPublisher {
         let mut cids = Vec::with_capacity(messages.len());
         let mut requests = Vec::with_capacity(messages.len());
         for message in &mut messages {
-            let cid = match message.get_metadata("correlation_id") {
-                Some(cid) => cid.to_owned(),
-                None => {
-                    let cid = fast_uuid_v7::gen_id_string();
-                    message.set_metadata("correlation_id", cid.clone());
-                    cid
-                }
-            };
+            let cid = message.ensure_correlation_id();
             let (tx, rx) = oneshot::channel();
             requests.push((
                 message.message_id,
@@ -542,14 +536,7 @@ impl MessagePublisher for MemoryPublisher {
             PublisherBackend::Queue(sender) => {
                 if self.request_reply {
                     let request_id = message.message_id;
-                    let cid = match message.get_metadata("correlation_id") {
-                        Some(cid) => cid.to_owned(),
-                        None => {
-                            let cid = fast_uuid_v7::gen_id_string();
-                            message.set_metadata("correlation_id", cid.clone());
-                            cid
-                        }
-                    };
+                    let cid = message.ensure_correlation_id();
                     let cid = cid.as_str();
 
                     let (tx, rx) = oneshot::channel();
@@ -786,7 +773,6 @@ impl MemoryConsumer {
                         "IPC memory consumers do not support subscribe_mode"
                     ));
                 }
-                let config = config.clone().with_smart_defaults();
                 let capacity = config.capacity.unwrap_or(100);
                 let transport = create_transport_from_url(&url, capacity, true).await?;
                 Ok(Self::Transport(TransportQueueConsumer {
@@ -1061,11 +1047,8 @@ impl MessageConsumer for MemoryQueueConsumer {
                             }
                         }
                         MessageDisposition::Nack => {
-                            // The guard stays armed across the awaits above.
-                            if guard.is_some() {
-                                nack_or_drop(&topic, guard.as_ref(), i, &mut to_requeue);
-                                continue;
-                            }
+                            // A waiting requester can decide whether to try again. Redelivering
+                            // could run its request after it has given up.
                             let channel = response_channel
                                 .get_or_insert_with(|| get_or_create_response_channel(&topic));
                             let rejected = || {
@@ -1073,7 +1056,8 @@ impl MessageConsumer for MemoryQueueConsumer {
                                 outcome_message(OUTCOME_RETRYABLE, text, None)
                             };
                             if !answer_waiter(i, &correlation_ids, channel, rejected).await {
-                                nack_or_drop(&topic, None, i, &mut to_requeue);
+                                // The guard stays armed across the awaits above.
+                                nack_or_drop(&topic, guard.as_ref(), i, &mut to_requeue);
                             }
                         }
                         MessageDisposition::Ack if !correlation_ids.is_empty() => {
@@ -1247,28 +1231,6 @@ impl MessageConsumer for TransportQueueConsumer {
     }
 }
 
-/// Marks a reply that only carries how a request ended: `ack`, or a failure whose
-/// error text is the payload. The requester turns it back into `Sent::Ack` or an error.
-pub(crate) const REQUEST_OUTCOME: &str = "mqb.request.outcome";
-const OUTCOME_ACK: &str = "ack";
-const OUTCOME_RETRYABLE: &str = "retryable";
-const OUTCOME_FAILED: &str = "failed";
-
-/// The reply a route gives a waiting requester whose message failed.
-pub(crate) fn failure_reply(message_id: u128, error: &PublisherError) -> CanonicalMessage {
-    let (outcome, inner) = match error {
-        PublisherError::Retryable(e) | PublisherError::Connection(e) => (OUTCOME_RETRYABLE, e),
-        PublisherError::NonRetryable(e) => (OUTCOME_FAILED, e),
-    };
-    outcome_message(outcome, format!("{inner:#}"), Some(message_id))
-}
-
-fn outcome_message(outcome: &str, text: String, message_id: Option<u128>) -> CanonicalMessage {
-    let mut message = CanonicalMessage::new(text.into_bytes(), message_id);
-    message.set_metadata(REQUEST_OUTCOME, outcome.to_string());
-    message
-}
-
 /// Turns what a requester received (or its timeout) into the result of its send.
 fn reply_result(
     cid: &str,
@@ -1335,7 +1297,7 @@ async fn handle_memory_reply(
 ) -> Option<CanonicalMessage> {
     if !resp.has_metadata("correlation_id") {
         if let Some(Some(cid)) = correlation_ids.get(index) {
-            resp.set_metadata("correlation_id", cid.clone());
+            resp.set_metadata("correlation_id", cid);
         }
     }
 
@@ -1360,6 +1322,9 @@ async fn handle_memory_reply(
 
 #[async_trait]
 impl MessageConsumer for MemoryConsumer {
+    fn receive_is_cancel_safe(&self) -> bool {
+        true
+    }
     // Delegate to the active backend: channel backends commit order-independently;
     // the Log (event-store) backend keeps the conservative default because its
     // per-subscriber cursor is position-based.
@@ -1468,6 +1433,7 @@ impl MessageConsumer for MemorySubscriber {
 mod tests {
     use super::*;
     use crate::models::{Endpoint, Route};
+    use crate::outcomes::failure_reply;
     use crate::traits::Handled;
     use crate::{CanonicalMessage, msg};
     use serde_json::json;
@@ -1917,7 +1883,6 @@ mod tests {
         let config = MemoryConfig {
             topic: topic.clone(),
             capacity: Some(10),
-            enable_nack: true,
             ..Default::default()
         };
         let mut consumer = MemoryConsumer::new(&config).unwrap();

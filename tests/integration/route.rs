@@ -9,7 +9,7 @@ use mq_bridge::test_utils::{run_test_with_docker, setup_logging};
 use mq_bridge::traits::{MessageConsumer, MessagePublisher};
 use mq_bridge::{
     Handled, Route,
-    models::{Endpoint, Middleware, RetryMiddleware},
+    models::{Endpoint, EndpointType, MemoryConfig, Middleware, RetryMiddleware},
     msg,
 };
 use serde::{Deserialize, Serialize};
@@ -163,8 +163,8 @@ pub async fn test_kafka_request_reply() {
 
         let correlation_id = "cid-12345";
         let mut req_msg = CanonicalMessage::new(b"request".to_vec(), None);
-        req_msg.set_metadata("reply_to", reply_topic.to_string());
-        req_msg.set_metadata("correlation_id", correlation_id.to_string());
+        req_msg.set_metadata("reply_to", reply_topic);
+        req_msg.set_metadata("correlation_id", correlation_id);
 
         client_publisher.send(req_msg).await.unwrap();
 
@@ -618,8 +618,8 @@ pub async fn test_amqp_request_reply() {
 
         let correlation_id = "cid-amqp-123";
         let mut req_msg = CanonicalMessage::new(b"request".to_vec(), None);
-        req_msg.set_metadata("reply_to", reply_queue.to_string());
-        req_msg.set_metadata("correlation_id", correlation_id.to_string());
+        req_msg.set_metadata("reply_to", reply_queue);
+        req_msg.set_metadata("correlation_id", correlation_id);
 
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -682,8 +682,8 @@ pub async fn test_mqtt_request_reply() {
 
         let correlation_data = "cid-mqtt-123";
         let mut req_msg = CanonicalMessage::new(b"request".to_vec(), None);
-        req_msg.set_metadata("reply_to", reply_topic.to_string());
-        req_msg.set_metadata("correlation_id", correlation_data.to_string());
+        req_msg.set_metadata("reply_to", reply_topic);
+        req_msg.set_metadata("correlation_id", correlation_data);
 
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -868,7 +868,10 @@ async fn test_retryable_handler_error_is_not_retried_by_output_middleware() {
 
     let in_topic = get_unique_topic("in_retry_handler_once");
     let out_topic = get_unique_topic("out_retry_handler_once");
-    let input = Endpoint::new_memory(&in_topic, 10);
+    // Without a redelivery, any second attempt could only come from `retry`.
+    let input = Endpoint::new(EndpointType::Memory(
+        MemoryConfig::new(&in_topic, Some(10)).with_enable_nack(false),
+    ));
     let mut output = Endpoint::new_memory(&out_topic, 10);
 
     output.middlewares.push(Middleware::Retry(RetryMiddleware {

@@ -923,8 +923,8 @@ impl MessagePublisher for PluginPublisher {
         &self,
         requests: &[CanonicalMessage],
     ) -> Option<Vec<Result<Option<serde_json::Value>, PublisherError>>> {
-        use crate::middleware::lookup::{answer_of, duplicate};
         use crate::outcomes::Sent;
+        use crate::support::lookup_answer::{answer_of, duplicate};
         // Only a 1.2 plugin answers with responses; an older one is asked one request at a time.
         self.publisher.plugin.table().request_reply_hooks()?;
         let ids: Vec<u128> = requests.iter().map(|r| r.message_id).collect();

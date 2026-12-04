@@ -1,11 +1,11 @@
 <script lang="ts">
   import '@awesome.me/webawesome/dist/components/callout/callout.js';
   import { activeMainTab, storageSecurityStore } from "../lib/stores";
-  import { exportFullBundle, importAppConfigFromJsonText, replaceAppConfig, resetAppConfigToDefaults } from "../lib/import-export";
+  import { describeConfigImport, exportConfigFile, importAppConfigFromJsonText, replaceAppConfig, resetAppConfigToDefaults } from "../lib/import-export";
   import JsonPreviewDialog from "./JsonPreviewDialog.svelte";
   import { withSelectedFileText } from "../lib/utils";
   import { appShell } from "../lib/app-shell";
-  import { browserWindow } from "../lib/browser";
+  import { apiFetch } from "../lib/api";
   import { alertDialog, confirmDialog } from "../lib/dialogs";
   import type { StorageSecurityInfo } from "../lib/storage-security";
   import { formatDesktopSecretsSummary } from "../lib/settings";
@@ -18,6 +18,14 @@
   const storageSecurity = $derived($storageSecurityStore);
   const storageNotice = $derived(getStorageNotice(storageSecurity));
 
+  async function exportConfig() {
+    try {
+      await exportConfigFile();
+    } catch (error) {
+      await alertDialog(`Export failed: ${(error as Error).message}`, "Export");
+    }
+  }
+
   function openImportPicker() {
     importInputEl?.click();
   }
@@ -25,6 +33,7 @@
   async function handleImportSelected(event: Event) {
     try {
       await withSelectedFileText(event, async (text) => {
+        if (!(await confirmDialog(describeConfigImport(text), "Import"))) return;
         const result = await importAppConfigFromJsonText(text);
         await alertDialog(
           `Imported ${result.importedPublishers} publishers and ${result.importedConsumers} consumers.`,
@@ -63,18 +72,17 @@
   }
 
   async function checkStoredSecrets() {
-    const alert = browserWindow().mqbAlert || alertDialog;
     try {
-      const response = await fetch("/desktop-secrets", { cache: "no-store" });
+      const response = await apiFetch("/desktop-secrets", { cache: "no-store" });
       if (!response.ok) {
         const text = await response.text();
         throw new Error(text || "Failed to inspect stored secrets");
       }
 
       const summary = await response.json();
-      await alert(formatDesktopSecretsSummary(summary), "Stored Secrets");
+      await alertDialog(formatDesktopSecretsSummary(summary), "Stored Secrets");
     } catch (error) {
-      await alert(`Failed to inspect stored secrets: ${(error as Error).message}`, "Stored Secrets");
+      await alertDialog(`Failed to inspect stored secrets: ${(error as Error).message}`, "Stored Secrets");
     }
   }
 
@@ -88,7 +96,7 @@
         return;
       }
 
-      const response = await fetch("/desktop-secrets", { method: "DELETE" });
+      const response = await apiFetch("/desktop-secrets", { method: "DELETE" });
       if (!response.ok) {
         const text = await response.text();
         throw new Error(text || "Failed to delete stored secrets");
@@ -140,8 +148,8 @@
             <button
               class="wa-native-button wa-native-button--neutral"
               type="button"
-              title="Export app config + env vars"
-              onclick={exportFullBundle}>Export</button
+              title="Download the saved config as config.yml, without secrets (runs with mqb --config)"
+              onclick={exportConfig}>Export</button
             >
             <button
               class="wa-native-button wa-native-button--neutral"
@@ -155,7 +163,7 @@
               title="Reset publishers and consumers"
               onclick={resetConfig}>Reset</button
             >
-            <input bind:this={importInputEl} type="file" accept=".json,application/json" class="hidden-file-input" onchange={handleImportSelected} />
+            <input bind:this={importInputEl} type="file" accept=".json,.yaml,.yml,application/json,application/yaml" class="hidden-file-input" onchange={handleImportSelected} />
             <button
               class="wa-native-button wa-native-button--neutral"
               id="js-show-json"

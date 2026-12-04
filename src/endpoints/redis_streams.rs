@@ -684,7 +684,7 @@ fn spawn_stream_reader(ctx: ReaderCtx) {
 fn parse_entry(id: String, map: HashMap<String, redis::Value>) -> StreamEntry {
     let mut payload = Vec::new();
     let mut message_id = None;
-    let mut metadata = HashMap::new();
+    let mut metadata = Vec::new();
 
     for (key, value) in map {
         if key == PAYLOAD_FIELD {
@@ -695,23 +695,16 @@ fn parse_entry(id: String, map: HashMap<String, redis::Value>) -> StreamEntry {
                     message_id = Some(n);
                 }
             }
-        } else {
-            // A stored field must never spoof a reserved `mqb.src.*` cursor key;
-            // the authoritative cursor is injected below.
-            if crate::canonical_message::is_source_metadata_key(&key) {
-                continue;
-            }
-            if let Ok(s) = redis::from_redis_value::<String>(value) {
-                metadata.insert(key, s);
-            }
+        } else if let Ok(s) = redis::from_redis_value::<String>(value) {
+            metadata.push((key, s));
         }
     }
 
     let mut msg = CanonicalMessage::new(payload, message_id);
-    msg = msg.with_metadata(metadata);
+    msg.extend_received_metadata(metadata);
     // Opt-in via the MQB_SOURCE_METADATA env var; off by default.
     if crate::canonical_message::source_metadata_enabled() {
-        msg.set_metadata("mqb.src.redis_stream_id", id.clone());
+        msg.set_metadata("mqb.src.redis_stream_id", &id);
     }
     StreamEntry { id, msg }
 }

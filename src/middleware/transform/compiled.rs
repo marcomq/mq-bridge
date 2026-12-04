@@ -4,13 +4,14 @@
 //  git clone https://github.com/marcomq/mq-bridge
 
 use super::TRANSFORM_ERROR_KEY;
-use super::coerce::{Crumb, Ty, render_path};
-use super::error::{ErrorKind, TransformError};
 use super::path::{CompiledPath, CompiledRule, Seg, insert_at, paths_are_disjoint};
-use super::schema::CompiledSchema;
 use crate::CanonicalMessage;
 use crate::middleware::raw_json::RawPairs;
 use crate::models::{MappingRule, TransformErrorPolicy, TransformMiddleware};
+use crate::support::json_schema::Opts;
+use crate::support::json_schema::coerce::{Crumb, Ty, render_path};
+use crate::support::json_schema::error::{ErrorKind, TransformError};
+use crate::support::json_schema::schema::CompiledSchema;
 use bytes::Bytes;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
@@ -20,13 +21,6 @@ use zen_expression::compiler::{FetchFastTarget, Opcode};
 use zen_expression::variable::Symbol;
 #[cfg(feature = "zen")]
 use zen_expression::{Expression, Variable, compile_expression, expression::Standard};
-
-#[derive(Debug, Clone, Copy)]
-pub(super) struct Opts {
-    pub(super) coerce: bool,
-    pub(super) apply_defaults: bool,
-    pub(super) coerce_empty_as_null: bool,
-}
 
 // --- Compiled configuration ---
 
@@ -42,20 +36,45 @@ pub(super) struct Compiled {
     pub(super) schema: Option<CompiledSchema>,
     pub(super) opts: Opts,
     pub(super) on_error: TransformErrorPolicy,
-    /// Decided once: whether a fast path may be tried at all.
-    pub(super) fast_eligible: bool,
-    /// Decided once: an expression with no mapping or schema stage beside it, which lets
-    /// the payload be read straight into the engine's own `Variable`.
-    #[cfg(feature = "zen")]
-    expression_only: bool,
-    /// `Some` when the mapping is a plain projection `project_fast` can serve; parallel
-    /// to `rules`, which stays the source of truth for everything else about a rule.
-    pub(super) fast_map: Option<Vec<FastMapRule>>,
+    pub(super) strategy: Strategy,
     /// Decided once: whether picked values can be moved out of the input, see
     /// [`paths_are_disjoint`].
     pub(super) take_inputs: bool,
     /// Decided once: see `map_sorts_keys`.
     pub(super) sort_keys: bool,
+}
+
+/// How messages are processed, decided once from the configuration. `Walk` and `Project`
+/// fall back to `General` for payloads they can't serve.
+#[derive(Debug)]
+pub(super) enum Strategy {
+    /// Schema only, see `transform_fast`.
+    Walk,
+    /// A plain projection, see `project_fast`. Parallel to `rules`, which stays the source
+    /// of truth for everything else about a rule.
+    Project(Vec<FastMapRule>),
+    /// Expression only, see `transform_expression_only`.
+    #[cfg(feature = "zen")]
+    Expression,
+    /// Parses the payload once and runs every configured stage.
+    General,
+}
+
+impl Strategy {
+    fn new(rules: &[CompiledRule], schema: Option<&CompiledSchema>, has_expression: bool) -> Self {
+        #[cfg(feature = "zen")]
+        if has_expression && rules.is_empty() && schema.is_none() {
+            return Strategy::Expression;
+        }
+        if has_expression {
+            return Strategy::General;
+        }
+        // A root that isn't walkable at runtime (a scalar, an escaped key) falls back.
+        if rules.is_empty() && schema.is_some_and(CompiledSchema::is_walkable) {
+            return Strategy::Walk;
+        }
+        compile_projection(rules, schema).map_or(Strategy::General, Strategy::Project)
+    }
 }
 
 /// A mapping rule reduced to what `project_fast` needs: the single top-level input key to
@@ -81,21 +100,11 @@ pub(super) fn map_sorts_keys() -> bool {
     probe.keys().next().is_some_and(|first| first == "a")
 }
 
-/// Whether a span walk may stand in for parsing the whole payload: a schema-only config
-/// whose root is an object or array schema. A root that is not walkable at runtime (a
-/// scalar, an escaped key) still falls back per message.
-pub(super) fn fast_eligible(rules: &[CompiledRule], schema: Option<&CompiledSchema>) -> bool {
-    if !rules.is_empty() {
-        return false;
-    }
-    schema.is_some_and(CompiledSchema::is_walkable)
-}
-
 /// The mapping-only subset `project_fast` can serve: no schema, and every rule lifts one
 /// top-level field to one output key with no default. The output is then a subset of the
 /// input's top-level fields, which a span walk can assemble without building a `Value` at
 /// all. Deeper source paths, nested output keys and defaults keep the general path.
-pub(super) fn compile_projection(
+fn compile_projection(
     rules: &[CompiledRule],
     schema: Option<&CompiledSchema>,
 ) -> Option<Vec<FastMapRule>> {
@@ -117,6 +126,12 @@ pub(super) fn compile_projection(
             })
         })
         .collect()
+}
+
+thread_local! {
+    /// The layout `walk_members` remembers between root objects, one per thread so that
+    /// parallel lanes and route workers never share it.
+    static LAYOUT: std::cell::Cell<Vec<u32>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
 /// Key lookups over one object's members without allocating for the common narrow case:
@@ -185,20 +200,10 @@ fn write_decoded_content(
 ) -> Result<(), TransformError> {
     // serde_json does the unescaping, so `😀` and friends are handled exactly as the
     // normal path handles them.
-    let text: std::borrow::Cow<'_, str> = serde_json::from_str(raw).map_err(|e| {
-        TransformError::new(
-            render_path(crumbs),
-            ErrorKind::Parse,
-            format!("field is not valid JSON: {e}"),
-        )
-    })?;
-    let document = serde_json::from_str::<&RawValue>(&text).map_err(|e| {
-        TransformError::new(
-            render_path(crumbs),
-            ErrorKind::Content,
-            format!("contentMediaType is JSON but the string does not parse: {e}"),
-        )
-    })?;
+    let text: std::borrow::Cow<'_, str> = serde_json::from_str(raw)
+        .map_err(|e| TransformError::invalid_json(render_path(crumbs), "field", e))?;
+    let document = serde_json::from_str::<&RawValue>(&text)
+        .map_err(|e| TransformError::invalid_content(render_path(crumbs), e))?;
     out.extend_from_slice(document.get().as_bytes());
     Ok(())
 }
@@ -284,14 +289,9 @@ impl Compiled {
                 _ => false,
             })
         });
-        let fast_map = compile_projection(&rules, schema.as_ref());
         Ok(Self {
-            fast_eligible: config.expression.is_none()
-                && (fast_eligible(&rules, schema.as_ref()) || fast_map.is_some()),
-            #[cfg(feature = "zen")]
-            expression_only: expression.is_some() && rules.is_empty() && schema.is_none(),
+            strategy: Strategy::new(&rules, schema.as_ref(), config.expression.is_some()),
             take_inputs: paths_are_disjoint(&rules),
-            fast_map,
             sort_keys: map_sorts_keys(),
             rules,
             #[cfg(feature = "zen")]
@@ -327,16 +327,7 @@ impl Compiled {
                 Some(found) => found,
                 None => match &rule.default {
                     Some(default) => default.clone(),
-                    None if rule.required => {
-                        return Err(TransformError::new(
-                            rule.from.spec.clone(),
-                            ErrorKind::MissingRequired,
-                            format!(
-                                "required source field is missing (mapped to '{}')",
-                                rule.out.join(".")
-                            ),
-                        ));
-                    }
+                    None if rule.required => return Err(rule.missing_source()),
                     // Optional and absent: leave the output key out entirely.
                     None => continue,
                 },
@@ -412,13 +403,8 @@ impl Compiled {
                 return result;
             }
         }
-        let mut value: Value = serde_json::from_str(raw).map_err(|e| {
-            TransformError::new(
-                render_path(crumbs),
-                ErrorKind::Parse,
-                format!("field is not valid JSON: {e}"),
-            )
-        })?;
+        let mut value: Value = serde_json::from_str(raw)
+            .map_err(|e| TransformError::invalid_json(render_path(crumbs), "field", e))?;
         schema.apply(&mut value, crumbs, self.opts)?;
         write_value(&value, crumbs, out)
     }
@@ -489,13 +475,46 @@ impl Compiled {
         if self.sort_keys {
             pairs.sort_by(|a, b| a.0.cmp(b.0));
         }
-        let keys = Keys::new(&pairs, self.sort_keys);
+        let root = crumbs.is_empty();
+        let mut layout = if root { LAYOUT.take() } else { Vec::new() };
+        let result = self.walk_members(schema, &pairs, &mut layout, root, crumbs, out);
+        if root {
+            LAYOUT.set(layout);
+        }
+        result
+    }
+
+    /// `layout` holds the schema index of each member of the previous root object. When this
+    /// one has the same keys in the same order, they are known to be distinct and declared,
+    /// so the duplicate check and the per-key search are skipped. Otherwise it is rebuilt.
+    fn walk_members<'a>(
+        &self,
+        schema: &'a CompiledSchema,
+        pairs: &[(&'a str, &'a RawValue)],
+        layout: &mut Vec<u32>,
+        root: bool,
+        crumbs: &mut Vec<Crumb<'a>>,
+        out: &mut Vec<u8>,
+    ) -> Option<Result<(), TransformError>> {
+        let repeated = root
+            && layout.len() == pairs.len()
+            && pairs.iter().zip(layout.iter()).all(|((key, _), &i)| {
+                schema
+                    .properties
+                    .get(i as usize)
+                    .is_some_and(|(name, _)| name == key)
+            });
+        let all_present = repeated && pairs.len() == schema.properties.len();
+        let keys = (!all_present).then(|| Keys::new(pairs, self.sort_keys));
         // A `Value` parse collapses duplicate keys (last wins) where copying spans would
         // emit both, so those rare objects are parsed instead.
-        if keys.has_duplicates() {
-            return None;
+        if !repeated {
+            layout.clear();
+            if keys.as_ref().is_some_and(Keys::has_duplicates) {
+                return None;
+            }
         }
-        let present = |name: &str| keys.contains(name);
+        let present = |name: &str| keys.as_ref().is_none_or(|keys| keys.contains(name));
 
         let defaults: Vec<(&'a str, &'a CompiledSchema, &'a Value)> = if self.opts.apply_defaults {
             schema
@@ -512,11 +531,7 @@ impl Compiled {
                 crumbs.push(Crumb::Key(name));
                 let path = render_path(crumbs);
                 crumbs.pop();
-                return Some(Err(TransformError::new(
-                    path,
-                    ErrorKind::MissingRequired,
-                    "required field is missing and no default is defined",
-                )));
+                return Some(Err(TransformError::missing_field(path)));
             }
         }
 
@@ -527,7 +542,7 @@ impl Compiled {
         };
         // Sorted keys interleave the defaults; insertion order appends them, as `Map` does.
         let mut defaults = defaults.into_iter().peekable();
-        for (key, raw) in &pairs {
+        for (position, (key, raw)) in pairs.iter().enumerate() {
             while let Some((name, sub, default)) =
                 defaults.next_if(|(name, _, _)| self.sort_keys && name < key)
             {
@@ -540,12 +555,18 @@ impl Compiled {
             out.push(b'"');
             out.extend_from_slice(key.as_bytes());
             out.extend_from_slice(b"\":");
-            let sub = schema
-                .properties
-                .binary_search_by(|(name, _)| name.as_str().cmp(key))
-                .ok()
-                .map(|idx| &schema.properties[idx].1);
-            match sub {
+            let index = if repeated {
+                Some(layout[position] as usize)
+            } else {
+                let index = (schema.properties)
+                    .binary_search_by(|(name, _)| name.as_str().cmp(key))
+                    .ok();
+                if root {
+                    layout.push(index.map_or(u32::MAX, |index| index as u32));
+                }
+                index
+            };
+            match index.map(|index| &schema.properties[index].1) {
                 Some(sub) => {
                     if let Err(e) = self.rewrite(sub, raw.get(), Crumb::Key(key), crumbs, out) {
                         return Some(Err(e));
@@ -621,14 +642,7 @@ impl Compiled {
                 .map(|(_, raw)| raw.get());
             let Some(raw) = picked else {
                 if rule.required {
-                    return Some(Err(TransformError::new(
-                        rule.from.spec.clone(),
-                        ErrorKind::MissingRequired,
-                        format!(
-                            "required source field is missing (mapped to '{}')",
-                            rule.out.join(".")
-                        ),
-                    )));
+                    return Some(Err(rule.missing_source()));
                 }
                 // Optional and absent: leave the output key out entirely.
                 continue;
@@ -662,15 +676,10 @@ impl Compiled {
         let expression = self
             .expression
             .as_ref()
-            .expect("expression_only implies an expression");
+            .expect("Strategy::Expression implies an expression");
 
-        let input: Variable = serde_json::from_slice(&message.payload).map_err(|e| {
-            TransformError::new(
-                "$".to_string(),
-                ErrorKind::Parse,
-                format!("payload is not valid JSON: {e}"),
-            )
-        })?;
+        let input: Variable = serde_json::from_slice(&message.payload)
+            .map_err(|e| TransformError::invalid_json("$".to_string(), "payload", e))?;
         let Some(object) = input.as_object() else {
             return Err(TransformError::new(
                 "$".to_string(),
@@ -705,47 +714,38 @@ impl Compiled {
         value: &Value,
     ) -> Result<(), TransformError> {
         let mut bytes = Vec::with_capacity(message.payload.len() + message.payload.len() / 2);
-        serde_json::to_writer(&mut bytes, value).map_err(|e| {
-            TransformError::new(
-                "$".to_string(),
-                ErrorKind::Parse,
-                format!("transformed value could not be serialized: {e}"),
-            )
-        })?;
+        write_value(value, &[], &mut bytes)?;
         message.payload = Bytes::from(bytes);
         Ok(())
     }
 
-    /// Parses once, reshapes, serialises once.
     pub(super) fn transform(&self, message: &mut CanonicalMessage) -> Result<(), TransformError> {
-        if self.fast_eligible {
-            let fast = match (&self.schema, &self.fast_map) {
-                // With several bad fields only `apply` knows which one it reports first.
-                (Some(schema), _) => self
-                    .transform_fast(schema, &message.payload)
-                    .and_then(Result::ok)
-                    .map(Ok),
-                (None, Some(fast_map)) => self.project_fast(fast_map, &message.payload),
-                (None, None) => None,
-            };
-            if let Some(result) = fast {
+        let fast = match &self.strategy {
+            // With several bad fields only `apply` knows which one it reports first.
+            Strategy::Walk => self
+                .schema
+                .as_ref()
+                .and_then(|schema| self.transform_fast(schema, &message.payload))
+                .and_then(Result::ok)
+                .map(Ok),
+            Strategy::Project(fast_map) => self.project_fast(fast_map, &message.payload),
+            #[cfg(feature = "zen")]
+            Strategy::Expression => return self.transform_expression_only(message),
+            Strategy::General => None,
+        };
+        match fast {
+            Some(result) => {
                 message.payload = Bytes::from(result?);
-                return Ok(());
+                Ok(())
             }
+            None => self.transform_general(message),
         }
+    }
 
-        #[cfg(feature = "zen")]
-        if self.expression_only {
-            return self.transform_expression_only(message);
-        }
-
-        let mut input: Value = serde_json::from_slice(&message.payload).map_err(|e| {
-            TransformError::new(
-                "$".to_string(),
-                ErrorKind::Parse,
-                format!("payload is not valid JSON: {e}"),
-            )
-        })?;
+    /// Parses once, reshapes, serialises once.
+    fn transform_general(&self, message: &mut CanonicalMessage) -> Result<(), TransformError> {
+        let mut input: Value = serde_json::from_slice(&message.payload)
+            .map_err(|e| TransformError::invalid_json("$".to_string(), "payload", e))?;
 
         let mut value = if self.rules.is_empty() {
             input
@@ -822,7 +822,7 @@ mod tests {
     fn message(payload: &str, metadata: &[(&str, &str)]) -> CanonicalMessage {
         let mut message = CanonicalMessage::new(payload.as_bytes().to_vec(), None);
         for (key, value) in metadata {
-            message.set_metadata((*key).to_string(), (*value).to_string());
+            message.set_metadata(*key, *value);
         }
         message
     }
@@ -869,11 +869,11 @@ mod tests {
             };
             let fast = Compiled::new(&config).expect("config compiles");
             assert!(
-                fast.expression_only,
+                matches!(fast.strategy, Strategy::Expression),
                 "{expression} should take the fast route"
             );
             let mut general = Compiled::new(&config).expect("config compiles");
-            general.expression_only = false;
+            general.strategy = Strategy::General;
 
             for payload in payloads {
                 let mut left = message(payload, metadata);
@@ -901,7 +901,7 @@ mod tests {
         };
         let fast = Compiled::new(&config).unwrap();
         let mut general = Compiled::new(&config).unwrap();
-        general.expression_only = false;
+        general.strategy = Strategy::General;
 
         for payload in [r#"[1,2]"#, r#""text""#, r#"7"#, r#"not json"#] {
             let mut left = message(payload, &[]);

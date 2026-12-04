@@ -86,7 +86,7 @@ impl TryFrom<MongoMessageRaw> for CanonicalMessage {
     type Error = anyhow::Error;
 
     fn try_from(raw: MongoMessageRaw) -> Result<Self, Self::Error> {
-        let metadata: HashMap<String, String> = raw
+        let metadata: crate::Metadata = raw
             .metadata
             .map(mongodb::bson::from_document)
             .transpose()
@@ -195,7 +195,7 @@ fn message_to_document(
 
     let id_uuid = mongodb::bson::Uuid::from_bytes(message.message_id.to_be_bytes());
 
-    let mut metadata = message.metadata_map().clone();
+    let mut metadata = message.metadata.clone();
     // Source/provenance keys are per-hop context, not stored document fields.
     metadata.retain(|key, _| !crate::canonical_message::is_source_metadata_key(key));
     // A payload the format cannot represent falls back to binary, without a `type` tag.
@@ -211,7 +211,7 @@ fn message_to_document(
     };
     let payload_bson = match typed {
         Some((bson, kind)) => {
-            metadata.insert("type".to_string(), kind.to_string());
+            metadata.insert("type", kind);
             bson
         }
         None => Bson::Binary(mongodb::bson::Binary {
@@ -295,7 +295,7 @@ async fn handle_reply(
     if let Some(coll_name) = reply_to {
         let mut resp = response;
         if let Some(cid) = correlation_id {
-            resp.set_metadata("correlation_id", cid.clone());
+            resp.set_metadata("correlation_id", cid);
         }
         let doc = message_to_document(&resp, &MongoDbFormat::Normal, None, None).map_err(|e| {
             tracing::error!(collection = %coll_name, error = %e, "Failed to serialize MongoDB reply");

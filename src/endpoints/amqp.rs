@@ -87,7 +87,7 @@ fn publish_properties(message: &CanonicalMessage, no_persistence: bool) -> Basic
         // Delivery mode 2 makes the message persistent
         BasicProperties::default().with_delivery_mode(2)
     };
-    let metadata = message.metadata_map();
+    let metadata = &message.metadata;
     if let Some(reply_to) = metadata
         .get("reply_to")
         .and_then(|v| short_string("reply_to", v))
@@ -105,19 +105,13 @@ fn publish_properties(message: &CanonicalMessage, no_persistence: bool) -> Basic
         .with_message_id(crate::canonical_message::format_message_id(message.message_id).into());
     if !metadata.is_empty() {
         let mut table = FieldTable::default();
-        for (key, value) in metadata {
-            // reply_to and correlation_id are native properties; source keys are not forwarded.
-            if key == "reply_to"
-                || key == "correlation_id"
-                || crate::canonical_message::is_source_metadata_key(key)
-            {
+        for (key, value) in message.forwarded_metadata() {
+            // reply_to and correlation_id are native properties.
+            if key == "reply_to" || key == "correlation_id" {
                 continue;
             }
             if let Some(name) = short_string("a header name", key) {
-                table.insert(
-                    name,
-                    lapin::types::AMQPValue::LongString(value.clone().into()),
-                );
+                table.insert(name, lapin::types::AMQPValue::LongString(value.into()));
             }
         }
         properties = properties.with_headers(table);
@@ -880,10 +874,7 @@ impl MessageConsumer for AmqpConsumer {
         let mut reply_infos = Vec::with_capacity(max_messages);
 
         let msg = delivery_to_canonical_message(&first_delivery, self.source_metadata);
-        reply_infos.push((
-            msg.get_metadata("reply_to").map(str::to_owned),
-            msg.get_metadata("correlation_id").map(str::to_owned),
-        ));
+        reply_infos.push(msg.reply_address());
         messages.push(msg);
         ackers.push(first_delivery.acker);
 
@@ -892,10 +883,7 @@ impl MessageConsumer for AmqpConsumer {
             match self.consumer.try_next().now_or_never() {
                 Some(Ok(Some(delivery))) => {
                     let msg = delivery_to_canonical_message(&delivery, self.source_metadata);
-                    reply_infos.push((
-                        msg.get_metadata("reply_to").map(str::to_owned),
-                        msg.get_metadata("correlation_id").map(str::to_owned),
-                    ));
+                    reply_infos.push(msg.reply_address());
                     messages.push(msg);
                     ackers.push(delivery.acker);
                 }

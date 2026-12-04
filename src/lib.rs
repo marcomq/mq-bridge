@@ -125,6 +125,8 @@
 //! | `avro` | Confluent-framed Avro payloads with a schema registry |
 //! | `yaml` | YAML config files; JSON works without it |
 //! | `plugin`, `plugin-sdk` | Load native endpoint plugins; author one |
+//! | `config` | Configurations, with their endpoints and middlewares (on by default) |
+//! | `plugin-host` | `plugin` without `config` |
 //! | `schema` | JSON Schema for the config models |
 //! | `rustls-ring`, `rustls-aws-lc` | The TLS crypto provider; pick one when using TLS |
 //!
@@ -179,13 +181,17 @@
 
 #![warn(rustdoc::broken_intra_doc_links)]
 #![warn(rustdoc::missing_crate_level_docs)]
+// Some helpers in the core are only used by what `config` adds.
+#![cfg_attr(not(feature = "config"), allow(dead_code, unused_imports))]
 
 #[cfg(any(doc, doctest))]
 #[doc = include_str!("../docs/HANDLERS.md")]
 pub mod handlers_guide {}
 
 pub mod blocking_handler;
+#[cfg(feature = "config")]
 pub mod bridge;
+#[cfg(feature = "config")]
 pub mod caller;
 pub mod canonical_message;
 // Not feature-gated: the trait, the file backend and the URL parser need no
@@ -195,21 +201,27 @@ pub mod checkpoint;
 #[cfg(feature = "file")]
 pub(crate) mod codec;
 pub mod command_handler;
+#[cfg(feature = "config")]
 mod config_file;
+#[cfg(feature = "config")]
 pub mod endpoints;
 pub mod errors;
 pub mod event_handler;
+#[cfg(feature = "config")]
 pub mod event_store;
 pub mod extensions;
+#[cfg(feature = "config")]
 pub mod middleware;
+#[cfg(feature = "config")]
 pub mod models;
 pub mod outcomes;
-#[cfg(feature = "plugin")]
+#[cfg(feature = "plugin-host")]
 pub mod plugin;
 pub mod publisher;
 pub mod response;
 pub mod route;
 pub mod shutdown;
+#[cfg(feature = "config")]
 pub mod stream_caller;
 pub mod support;
 #[cfg(feature = "test-utils")]
@@ -218,23 +230,30 @@ pub mod traits;
 pub mod type_handler;
 
 pub use anyhow;
+#[cfg(feature = "config")]
 pub use bridge::Bridge;
+#[cfg(feature = "config")]
 pub use caller::{CallFields, Caller, CallerBuilder};
-pub use canonical_message::{CanonicalMessage, MessageContext};
+pub use canonical_message::{CanonicalMessage, MessageContext, Metadata};
+#[cfg(feature = "config")]
 pub use config_file::deploy_file;
 pub use errors::HandlerError;
+#[cfg(feature = "config")]
 pub use models::Route;
 pub use outcomes::{Handled, Passthrough, Received, ReceivedBatch, Sent, SentBatch};
 pub use publisher::Publisher;
+#[cfg(feature = "config")]
 pub use stream_caller::{StreamCaller, StreamCancel, StreamEnd, StreamReply, StreamToken};
 
+#[cfg(feature = "config")]
 pub use endpoints::memory::get_or_create_channel;
 pub use publisher::{get_publisher, list_publishers, register_publisher, unregister_publisher};
+#[cfg(feature = "config")]
 pub use route::{
-    DeployedTopology, RouteOutcome, Topology, TopologyError, get_route, list_routes,
-    register_endpoint, route_outcome, route_status, set_route_display_name, stop_route,
-    unregister_endpoint, with_endpoint_overrides,
+    DeployedTopology, Topology, TopologyError, get_route, list_routes, register_endpoint,
+    route_outcome, route_status, stop_route, unregister_endpoint, with_endpoint_overrides,
 };
+pub use route::{RouteOutcome, set_route_display_name};
 
 // Re-export the underlying driver crate for each feature-gated endpoint, so
 // downstream code can depend on the exact same version mq-bridge builds against
@@ -274,6 +293,7 @@ pub use pgwire_replication;
 #[cfg(any(feature = "sqlite", feature = "sqlx"))]
 pub use sqlx;
 
+#[cfg(feature = "config")]
 pub mod consumer {
     pub use crate::middleware::apply_middlewares_to_consumer as apply_middlewares;
 }

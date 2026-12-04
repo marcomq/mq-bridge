@@ -196,7 +196,7 @@ impl HttpPublisher {
 
         let mut request_builder = Request::builder().method(method).uri(uri);
 
-        for (key, value) in message.metadata_iter() {
+        for (key, value) in message.forwarded_metadata() {
             if key == HTTP_METHOD
                 || key == HTTP_PATH
                 || key == HTTP_QUERY
@@ -213,7 +213,6 @@ impl HttpPublisher {
                 // Belong to the connection the message came in on, not to this one.
                 || key.eq_ignore_ascii_case("host")
                 || super::is_connection_header(key)
-                || crate::canonical_message::is_source_metadata_key(key)
             {
                 continue;
             }
@@ -284,11 +283,9 @@ impl HttpPublisher {
         let stream_response_format = self.stream_response_sink.as_ref().and_then(|_| {
             super::stream::streaming_response_format_from_headers(response.headers())
         });
-        let mut response_metadata = HashMap::with_capacity(response.headers().len() + 2);
-        response_metadata.insert(
-            HTTP_VERSION.to_string(),
-            format!("{:?}", response.version()),
-        );
+        let mut response_metadata = Metadata::new();
+        response_metadata.reserve(response.headers().len() + 2);
+        response_metadata.insert(HTTP_VERSION, format!("{:?}", response.version()));
         let mut content_encoding = None;
         for (key, value) in response.headers() {
             if let Ok(value_str) = value.to_str() {
@@ -297,21 +294,18 @@ impl HttpPublisher {
                 }
                 // One line per cookie: a response may carry several `Set-Cookie` headers.
                 if key == hyper::header::SET_COOKIE {
-                    if let Some(cookies) = response_metadata.get_mut(key.as_str()) {
-                        cookies.push('\n');
-                        cookies.push_str(value_str);
+                    if let Some(cookies) = response_metadata.get(key.as_str()) {
+                        let cookies = format!("{cookies}\n{value_str}");
+                        response_metadata.insert(key, cookies);
                         continue;
                     }
                 }
-                response_metadata.insert(key.as_str().to_string(), value_str.to_string());
+                response_metadata.insert(key, value_str);
             }
         }
         // Expose the response status alongside the headers/version — mirrors the consumer
         // side (which records http_method/http_path/…) so responses carry their status code.
-        response_metadata.insert(
-            HTTP_STATUS_CODE.to_string(),
-            response_status.as_u16().to_string(),
-        );
+        response_metadata.insert(HTTP_STATUS_CODE, response_status.as_str());
 
         if response_status.is_success() {
             if let (Some(stream_response_sink), Some(stream_response_format)) =
@@ -419,7 +413,7 @@ impl HttpPublisher {
 
         let mut response_message =
             CanonicalMessage::new_bytes(response_bytes, Some(message.message_id));
-        response_message = response_message.with_metadata(response_metadata);
+        response_message.metadata = response_metadata;
         Ok(Sent::Response(response_message))
     }
 

@@ -6,7 +6,6 @@
 use self::stream::{
     HttpReceiveStreamConfig, PublishResponseStreamError, handle_streamable_request, stream_format,
 };
-use crate::CanonicalMessage;
 use crate::canonical_message::parse_message_id;
 use crate::canonical_message::tracing_support::LazyMessageIds;
 use crate::models::{Compression, HttpConfig, HttpServerProtocol, TlsConfig};
@@ -15,6 +14,7 @@ use crate::traits::{
     BoxFuture, ConsumerError, MessageConsumer, MessagePublisher, ReceivedBatch, Sent,
 };
 use crate::traits::{CommitFunc, MessageDisposition, PublisherError, SentBatch};
+use crate::{CanonicalMessage, Metadata};
 use anyhow::{Context, anyhow};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
@@ -1364,6 +1364,10 @@ async fn spawn_tls_server(
 
 #[async_trait]
 impl MessageConsumer for HttpConsumer {
+    // Reads from a channel, so a dropped read takes nothing.
+    fn receive_is_cancel_safe(&self) -> bool {
+        true
+    }
     // Each request is acked/replied independently (no shared cursor), so commits
     // can run concurrently and out of order.
     fn commit_requires_order(&self) -> bool {
@@ -1508,28 +1512,23 @@ fn request_metadata(
     parts: &hyper::http::request::Parts,
     conn_info: &HttpConnInfo,
     state: &HttpConsumerState,
-) -> (HashMap<String, String>, Option<String>) {
-    let mut metadata = HashMap::with_capacity(parts.headers.len() + 6);
+) -> (Metadata, Option<String>) {
+    let mut metadata = Metadata::new();
+    metadata.reserve(parts.headers.len() + 6);
     let mut content_encoding = None;
 
     metadata.extend([
-        (HTTP_METHOD.to_string(), parts.method.to_string()),
-        (HTTP_PATH.to_string(), parts.uri.path().to_string()),
-        (
-            HTTP_QUERY.to_string(),
-            parts.uri.query().unwrap_or("").to_string(),
-        ),
-        (
-            HTTP_VERSION.to_string(),
-            http_version_str(parts.version).to_string(),
-        ),
+        (HTTP_METHOD, parts.method.as_str()),
+        (HTTP_PATH, parts.uri.path()),
+        (HTTP_QUERY, parts.uri.query().unwrap_or("")),
+        (HTTP_VERSION, http_version_str(parts.version)),
     ]);
 
     if let Some(cs) = conn_info.cipher_suite.as_ref() {
-        metadata.insert("tls_cipher_suite".to_string(), cs.clone());
+        metadata.insert("tls_cipher_suite", cs);
     }
     if let Some(pv) = conn_info.protocol_version.as_ref() {
-        metadata.insert("tls_protocol_version".to_string(), pv.clone());
+        metadata.insert("tls_protocol_version", pv);
     }
 
     for (key, value) in &parts.headers {
@@ -1558,13 +1557,10 @@ fn request_metadata(
             continue;
         }
         if is_sensitive_request_header(k_str) {
-            metadata.insert(
-                format!("{SENSITIVE_HEADER_METADATA_PREFIX}{k_str}"),
-                v_str.to_string(),
-            );
+            metadata.insert(format!("{SENSITIVE_HEADER_METADATA_PREFIX}{k_str}"), v_str);
             continue;
         }
-        metadata.insert(k_str.to_string(), v_str.to_string());
+        metadata.insert(k_str, v_str);
     }
     (metadata, content_encoding)
 }
@@ -1790,7 +1786,7 @@ async fn handle_request_internal(
         "Received HTTP request"
     );
 
-    message = message.with_metadata(metadata);
+    message.metadata = metadata;
 
     if let Some(inline_publisher) = state.inline_publisher.as_ref() {
         drop(permit);
@@ -2014,10 +2010,7 @@ fn make_response(
             // pass, so the body is never double-encoded.
             let mut preset_encoding: Option<String> = None;
             let mut trailers = hyper::HeaderMap::new();
-            for (key, value) in msg.metadata_iter() {
-                if crate::canonical_message::is_source_metadata_key(key) {
-                    continue; // source/provenance keys must not leak as response headers
-                }
+            for (key, value) in msg.forwarded_metadata() {
                 if let Some(name) = key.strip_prefix(HTTP_TRAILER_PREFIX) {
                     match metadata_header(name, value) {
                         Some((name, value)) => {

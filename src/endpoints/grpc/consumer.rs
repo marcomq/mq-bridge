@@ -68,17 +68,16 @@ impl GrpcConsumer {
             bound_addr,
         })
     }
-
-    /// True when `receive_batch` is cancel-safe. Server mode is mpsc-backed (a
-    /// dropped read consumes nothing); client mode reads a tonic stream directly,
-    /// where a cancelled `message()` may drop an in-flight frame.
-    pub(crate) fn is_cancel_safe(&self) -> bool {
-        matches!(self.inner, GrpcConsumerInner::Server(_))
-    }
 }
 
 #[async_trait]
 impl MessageConsumer for GrpcConsumer {
+    // Server mode reads from a channel, so a dropped read takes nothing. Client mode reads a
+    // tonic stream, where a cancelled `message()` may drop a frame.
+    fn receive_is_cancel_safe(&self) -> bool {
+        matches!(self.inner, GrpcConsumerInner::Server(_))
+    }
+
     // Client mode sends acknowledgement RPCs and server mode resolves per-message
     // completion channels. Both operations are independent across messages.
     fn commit_requires_order(&self) -> bool {

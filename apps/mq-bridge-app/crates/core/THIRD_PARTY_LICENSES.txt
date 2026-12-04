@@ -1943,6 +1943,17 @@ License: MIT OR Apache-2.0 OR Zlib
 Source: https://github.com/Ralith/lru-slab
 Copyright/attribution: Copyright (c) 2024 The lru-slab Developers
 
+lz4@1.28.1
+License: MIT
+Source: https://github.com/10xGenomics/lz4-rs
+Copyright/attribution: Copyright (c) 2015 Artem V. Navrotskiy
+
+lz4-sys@1.11.1+lz4-1.10.0
+License: MIT AND BSD-2-Clause
+Source: https://github.com/10xGenomics/lz4-rs
+Copyright/attribution: Copyright (c) 2015 Artem V. Navrotskiy
+Copyright/attribution: Copyright (c) 2011-2020, Yann Collet (bundled LZ4 library)
+
 lz4_flex@0.14.0
 License: MIT
 Source: https://github.com/pseitz/lz4_flex
@@ -2090,7 +2101,7 @@ License: Apache-2.0
 Source: https://github.com/mongodb/mongo-rust-driver
 Copyright/attribution: Copyright 2019-2021 MongoDB, Inc.
 
-mq-bridge-pulsar@0.1.6
+mq-bridge-pulsar@0.2.0
 License: MIT
 Source: https://github.com/marcomq/mq-bridge-pulsar
 Copyright/attribution: Copyright holders/authors: mq-bridge-pulsar contributors
@@ -2749,7 +2760,7 @@ License: MIT
 Source: https://github.com/djkoloski/ptr_meta
 Copyright/attribution: Copyright 2021 David Koloski
 
-pulsar@6.9.0
+pulsar@6.9.1
 License: MIT OR Apache-2.0
 Source: https://github.com/streamnative/pulsar-rs
 

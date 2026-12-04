@@ -280,10 +280,7 @@ fn warn_unsendable_header(key: &str) {
 /// The NATS headers of an outgoing message: its metadata and the message id.
 fn publish_headers(message: &CanonicalMessage, deduplicate: bool) -> HeaderMap {
     let mut headers = HeaderMap::new();
-    for (key, value) in message.metadata_iter() {
-        if crate::canonical_message::is_source_metadata_key(key) {
-            continue; // source/provenance keys must not be forwarded
-        }
+    for (key, value) in message.forwarded_metadata() {
         // async-nats asserts on a name or value the protocol cannot carry.
         match (key.parse::<HeaderName>(), value.parse::<HeaderValue>()) {
             (Ok(name), Ok(value)) if !key.is_empty() => headers.insert(name, value),
@@ -859,32 +856,21 @@ fn create_nats_canonical_message(
 
     let mut canonical_message = CanonicalMessage::new(message.payload.to_vec(), message_id);
     if let Some(headers) = &message.headers {
-        if !headers.is_empty() {
-            let mut metadata = std::collections::HashMap::new();
-            for (key, value) in headers.iter() {
-                let key = key.to_string();
-                // Never let an inbound header spoof a reserved `mqb.src.*` value;
-                // the authoritative cursor keys are injected below.
-                if crate::canonical_message::is_source_metadata_key(&key) {
-                    continue;
-                }
-                // Join multiple values with comma to avoid data loss
-                let joined_value = value
-                    .iter()
-                    .map(|v| v.to_string())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                if !joined_value.is_empty() {
-                    metadata.insert(key, joined_value);
-                }
-            }
-            canonical_message = canonical_message.with_metadata(metadata);
-        }
+        canonical_message.extend_received_metadata(headers.iter().filter_map(|(key, value)| {
+            let key = key.to_string();
+            // Join multiple values with comma to avoid data loss
+            let joined_value = value
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            (!joined_value.is_empty()).then_some((key, joined_value))
+        }));
     }
     if include_native_reply_to {
         if let Some(reply) = &message.reply {
             if !canonical_message.has_metadata("reply_to") {
-                canonical_message.set_metadata("reply_to", reply.to_string());
+                canonical_message.set_metadata("reply_to", reply);
             }
         }
     }
@@ -892,7 +878,7 @@ fn create_nats_canonical_message(
     // per-message subject is the only way to recover it under a wildcard
     // subscription). `nats_stream_sequence` is absent for core NATS.
     if source_metadata {
-        canonical_message.set_metadata("mqb.src.nats_subject", message.subject.to_string());
+        canonical_message.set_metadata("mqb.src.nats_subject", &message.subject);
         if let Some(sequence) = sequence {
             canonical_message.set_metadata("mqb.src.nats_stream_sequence", sequence.to_string());
         }
@@ -1157,7 +1143,7 @@ mod tests {
             ("multiline", "one\ntwo"),
             ("kept", "value"),
         ] {
-            message.set_metadata(key.to_string(), value.to_string());
+            message.set_metadata(key, value);
         }
 
         let headers = publish_headers(&message, false);

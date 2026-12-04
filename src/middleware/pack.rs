@@ -529,7 +529,7 @@ mod tests {
         assert_eq!(batch.messages.len(), 1000);
         for (got, want) in batch.messages.iter().zip(&input) {
             assert_eq!(got.payload, want.payload);
-            assert_eq!(got.metadata_map(), want.metadata_map());
+            assert_eq!(&got.metadata, &want.metadata);
             assert_eq!(got.message_id, want.message_id);
         }
     }
@@ -755,7 +755,7 @@ mod tests {
             assert_eq!(batch.messages.len(), 200, "{algorithm:?}");
             for (got, want) in batch.messages.iter().zip(&input) {
                 assert_eq!(got.payload, want.payload, "{algorithm:?}");
-                assert_eq!(got.metadata_map(), want.metadata_map(), "{algorithm:?}");
+                assert_eq!(&got.metadata, &want.metadata, "{algorithm:?}");
                 assert_eq!(got.message_id, want.message_id, "{algorithm:?}");
             }
         }
@@ -827,7 +827,7 @@ mod tests {
         assert_eq!(batch.messages.len(), 200);
         for (got, want) in batch.messages.iter().zip(&input) {
             assert_eq!(got.payload, want.payload);
-            assert_eq!(got.metadata_map(), want.metadata_map());
+            assert_eq!(&got.metadata, &want.metadata);
         }
     }
 

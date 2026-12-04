@@ -1672,13 +1672,14 @@ impl<'a> MessageRef<'a> {
     }
 
     /// An owned copy, e.g. to hand to [`Verdict::Replace`] after changing it.
+    #[allow(clippy::wrong_self_convention)]
     pub fn to_message(&self) -> CanonicalMessage {
         // SAFETY: the batch is valid for `'a`, which outlives this call; everything is copied.
         unsafe { read_message(&self.raw, true, true) }
     }
 }
 
-impl crate::middleware::MessageView for MessageRef<'_> {
+impl crate::canonical_message::MessageView for MessageRef<'_> {
     fn payload(&self) -> &[u8] {
         MessageRef::payload(self)
     }

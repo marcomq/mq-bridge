@@ -1154,7 +1154,7 @@ impl Aggregate {
                      metadata `{key}`. Logged once."
                 );
             }
-            msg.set_metadata(key.to_string(), names);
+            msg.set_metadata(key, names);
         }
         Ok(msg)
     }

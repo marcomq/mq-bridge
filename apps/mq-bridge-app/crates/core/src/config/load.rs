@@ -1,0 +1,395 @@
+//! Reading a config: sources, `${VAR}` expansion and the single-route shorthand.
+
+use super::*;
+use config::builder::{ConfigBuilder, DefaultState};
+
+pub(super) fn extract_inline_env_vars(
+    content: &str,
+    format: config::FileFormat,
+) -> HashMap<String, String> {
+    let parsed = match format {
+        config::FileFormat::Json => serde_json::from_str::<serde_json::Value>(content).ok(),
+        _ => serde_yaml_ng::from_str::<serde_json::Value>(content).ok(),
+    };
+
+    let Some(root) = parsed else {
+        return HashMap::new();
+    };
+
+    root.get("env_vars")
+        .or_else(|| root.get("envVars"))
+        .and_then(serde_json::Value::as_object)
+        .map(|env_vars| {
+            env_vars
+                .iter()
+                .filter_map(|(key, value)| {
+                    value.as_str().map(|value| (key.clone(), value.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(super) fn expand_variables(
+    content: &str,
+    format: config::FileFormat,
+) -> Result<String, anyhow::Error> {
+    let inline_env_vars = extract_inline_env_vars(content, format);
+    // `$$` reaches the engine as is (`$$NOW`, `$${…}`); shellexpand would make it `$`.
+    let expanded: Vec<String> = split_literal_double_dollars(content)
+        .into_iter()
+        .map(|part| {
+            shellexpand::env_with_context_no_errors(part, |key| {
+                std::env::var(key)
+                    .ok()
+                    .or_else(|| inline_env_vars.get(key).cloned())
+            })
+            .into_owned()
+        })
+        .collect();
+    Ok(expanded.join("$$"))
+}
+
+/// Splits at each `$$` outside a `${…}` reference, so `${NAME:-a$$b}` stays whole.
+pub(super) fn split_literal_double_dollars(content: &str) -> Vec<&str> {
+    let bytes = content.as_bytes();
+    let (mut parts, mut start, mut depth, mut i) = (Vec::new(), 0, 0usize, 0);
+    while i < bytes.len() {
+        if depth == 0 && bytes[i..].starts_with(b"$$") {
+            parts.push(&content[start..i]);
+            i += 2;
+            start = i;
+            continue;
+        }
+        if bytes[i..].starts_with(b"${") {
+            depth += 1;
+            i += 2;
+            continue;
+        }
+        match bytes[i] {
+            b'}' if depth > 0 => depth -= 1,
+            // An unclosed reference must not swallow the `$$` on later lines.
+            b'\n' => depth = 0,
+            _ => {}
+        }
+        i += 1;
+    }
+    parts.push(&content[start..]);
+    parts
+}
+
+// New helper function to create a config source from a string.
+// It expands environment variables and assumes a given format.
+pub(super) fn source_from_str(
+    content: &str,
+    format: config::FileFormat,
+) -> Result<config::File<config::FileSourceString, config::FileFormat>, anyhow::Error> {
+    let expanded = expand_variables(content, format)?;
+    // Using `required(false)` means an empty or whitespace-only string won't cause an error.
+    Ok(config::File::from_str(&expanded, format).required(false))
+}
+
+/// Top-level keys that belong to the application rather than to a route.
+/// Everything else in a single-route config is the route.
+pub(super) fn app_level_fields() -> &'static HashSet<String> {
+    static FIELDS: OnceLock<HashSet<String>> = OnceLock::new();
+    FIELDS.get_or_init(|| {
+        let mut fields: HashSet<String> = serde_json::to_value(AppConfig::default())
+            .expect("AppConfig default should serialize")
+            .as_object()
+            .expect("AppConfig should serialize as an object")
+            .keys()
+            .cloned()
+            .collect();
+        // Fields that `AppConfig::default()` skips when serializing, so they are
+        // absent from the set above and would otherwise be lifted into the route.
+        for field in [
+            "envVars",
+            "routes",
+            "plugins",
+            "history",
+            "config_security",
+            "extract_secrets",
+        ] {
+            fields.insert(field.to_string());
+        }
+        fields
+    })
+}
+
+/// The name a bare single-route config runs under.
+pub const SINGLE_ROUTE_NAME: &str = "route";
+
+/// Lifts routes written at the top level into the `routes:` map, so a config
+/// that is just a route needs neither the wrapper nor a name.
+///
+/// A bare `input:` becomes one route named [`SINGLE_ROUTE_NAME`] that takes every
+/// key which is not an application setting — so route options belong to it, and a
+/// misspelled one is rejected by name rather than ignored. Otherwise each
+/// top-level map holding an `input` is a route under its own key, the shape the
+/// engine's configuration guide uses. `None` when there is nothing to lift.
+pub(super) fn lift_bare_routes(mut raw: serde_json::Value) -> Option<serde_json::Value> {
+    let map = raw.as_object_mut()?;
+    if map.contains_key("routes") {
+        return None;
+    }
+
+    let is_app_field = |key: &str| app_level_fields().contains(key);
+
+    let routes = if map.contains_key("input") {
+        let keys = map
+            .keys()
+            .filter(|key| !is_app_field(key))
+            .cloned()
+            .collect();
+        serde_json::json!({ SINGLE_ROUTE_NAME: take_keys(map, keys) })
+    } else {
+        // A named route is recognised by what it holds, not by its key, so an
+        // unrelated top-level key stays where it is.
+        let keys: Vec<String> = map
+            .iter()
+            .filter(|(key, value)| {
+                !is_app_field(key)
+                    && value
+                        .as_object()
+                        .is_some_and(|route| route.contains_key("input"))
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        if keys.is_empty() {
+            return None;
+        }
+        serde_json::Value::Object(take_keys(map, keys))
+    };
+
+    map.insert("routes".to_string(), routes);
+    Some(raw)
+}
+
+/// Top-level keys that are neither an application setting nor a route, sorted.
+pub(super) fn unknown_top_level_keys(raw: &serde_json::Value) -> Vec<String> {
+    let Some(map) = raw.as_object() else {
+        return Vec::new();
+    };
+    // In a bare single-route config every other key is a route option.
+    let has_routes = map.contains_key("routes");
+    if !has_routes && map.contains_key("input") {
+        return Vec::new();
+    }
+    // With a `routes:` map nothing is lifted, so a route beside it is ignored too.
+    let mut keys: Vec<String> = map
+        .iter()
+        .filter(|(key, value)| {
+            !app_level_fields().contains(key.as_str())
+                && (has_routes
+                    || !value
+                        .as_object()
+                        .is_some_and(|route| route.contains_key("input")))
+        })
+        .map(|(key, _)| key.clone())
+        .collect();
+    keys.sort_unstable();
+    keys
+}
+
+pub(super) fn take_keys(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    keys: Vec<String>,
+) -> serde_json::Map<String, serde_json::Value> {
+    keys.into_iter()
+        .filter_map(|key| map.remove(&key).map(|value| (key, value)))
+        .collect()
+}
+
+/// The saved config file, or when there is none yet, the template that initializes it.
+fn add_main_source(
+    builder: ConfigBuilder<DefaultState>,
+    persistent_file: &str,
+    init_config_path: Option<&str>,
+    init_config_str: Option<&str>,
+) -> Result<ConfigBuilder<DefaultState>, anyhow::Error> {
+    if Path::new(persistent_file).exists() {
+        eprintln!("INFO: Loading configuration from '{}'.", persistent_file);
+        let content = std::fs::read_to_string(persistent_file)?;
+        let format = config_file_format_from_path(persistent_file);
+        let effective_content = maybe_decrypt_config_source(&content, format)?.unwrap_or(content);
+        if init_config_path.is_some() || init_config_str.is_some() {
+            eprintln!(
+                "INFO: Main config '{}' found. Ignoring initialization options.",
+                persistent_file
+            );
+        }
+        return Ok(builder.add_source(source_from_str(&effective_content, format)?));
+    }
+
+    // Precedence: init_config_path > init_config_str
+    if let Some(template_path) = init_config_path {
+        if !Path::new(template_path).exists() {
+            eprintln!(
+                "WARN: Template file '{}' not found. It will be ignored.",
+                template_path
+            );
+            return Ok(builder);
+        }
+        eprintln!(
+            "INFO: Main config '{}' not found. Initializing from template file '{}'.",
+            persistent_file, template_path
+        );
+        let content = std::fs::read_to_string(template_path)?;
+        let format = config_file_format_from_path(template_path);
+        return Ok(builder.add_source(source_from_str(&content, format)?));
+    }
+    if let Some(init_str) = init_config_str {
+        eprintln!(
+            "INFO: Main config '{}' not found. Initializing from string (assuming YAML format).",
+            persistent_file
+        );
+        return Ok(builder.add_source(source_from_str(init_str, config::FileFormat::Yaml)?));
+    }
+    eprintln!(
+        "INFO: Main config '{}' not found. Starting with default settings.",
+        persistent_file
+    );
+    Ok(builder)
+}
+
+pub(super) fn load_config_internal(
+    config_path: Option<String>,
+    init_config_path: Option<String>,
+    init_config_str: Option<String>,
+    config_str: Option<String>,
+    load_dotenv: bool,
+    use_env_overrides: bool,
+) -> Result<(AppConfig, String), anyhow::Error> {
+    if load_dotenv {
+        // Diagnostics go to stderr: `mqb mcp --transport stdio` uses
+        // stdout as the MCP protocol channel, so anything printed there corrupts
+        // the stream.
+        match dotenvy::dotenv() {
+            Ok(path) => eprintln!("INFO: Loaded .env file from {:?}", path),
+            Err(e) => eprintln!("DEBUG: No .env file loaded: {}", e),
+        }
+    }
+
+    let persistent_file = if use_env_overrides {
+        config_file_path(config_path)
+    } else {
+        config_path.unwrap_or_else(|| "config.yml".to_string())
+    };
+
+    let env_or = |value: Option<String>, var: &str| match value {
+        None if use_env_overrides => std::env::var(var).ok(),
+        value => value,
+    };
+    let init_config_path = env_or(init_config_path, "INIT_CONFIG_FILE");
+    let init_config_str = env_or(init_config_str, "INIT_CONFIG_STRING");
+    let config_str = env_or(config_str, "CONFIG_STRING");
+
+    let mut builder = Config::builder().set_default("log_level", "info")?;
+
+    // --- Configuration Loading Hierarchy ---
+    // The `config` crate merges sources, with later sources overriding earlier ones.
+    // 1. Initialization sources (if main config file doesn't exist)
+    // 2. Main config file
+    // 3. Override config string
+    // 4. Environment variables
+
+    builder = add_main_source(
+        builder,
+        &persistent_file,
+        init_config_path.as_deref(),
+        init_config_str.as_deref(),
+    )?;
+
+    // Add override string if present. This will override file/init sources.
+    if let Some(override_str) = &config_str {
+        eprintln!("INFO: Applying configuration override from string (assuming YAML format).");
+        builder = builder.add_source(source_from_str(override_str, config::FileFormat::Yaml)?);
+    }
+
+    // Checked before the environment is merged in, so only what the user wrote is reported.
+    if let Ok(written) = builder
+        .clone()
+        .build()
+        .and_then(|settings| settings.try_deserialize::<serde_json::Value>())
+    {
+        for key in unknown_top_level_keys(&written) {
+            eprintln!("WARN: Unknown top-level config key '{key}' is ignored.");
+        }
+    }
+
+    let env_vars: HashMap<String, String> = std::env::vars_os()
+        .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+        .collect();
+    let builder = if use_env_overrides {
+        // Consumers/publishers are lists, so the env source can't index into them.
+        let env_source = env_vars
+            .iter()
+            .filter(|(key, _)| !is_entity_secret_key(key, false))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        builder.add_source(
+            config::Environment::default()
+                .prefix("MQB")
+                .separator("__")
+                .ignore_empty(true)
+                .try_parsing(true)
+                .source(Some(env_source)),
+        )
+    } else {
+        builder
+    };
+
+    let settings = builder.build()?;
+
+    let raw = settings.clone().try_deserialize::<serde_json::Value>()?;
+
+    let lifted = lift_bare_routes(raw.clone());
+    let mut config: AppConfig = match &lifted {
+        Some(lifted) => Config::builder()
+            .add_source(config::File::from_str(
+                &serde_json::to_string(lifted)?,
+                config::FileFormat::Json,
+            ))
+            .build()?
+            .try_deserialize()?,
+        None => settings.try_deserialize()?,
+    };
+    config.apply_app_route_defaults(lifted.as_ref().unwrap_or(&raw));
+    // Without env overrides (desktop) route secrets need re-applying as well.
+    let stored_secrets: HashMap<String, String> = env_vars
+        .into_iter()
+        .filter(|(key, _)| is_entity_secret_key(key, !use_env_overrides))
+        .collect();
+    config.apply_stored_secrets(&stored_secrets, !use_env_overrides);
+    config.migrate_legacy_routes();
+    Ok((config, persistent_file))
+}
+
+pub fn load_config(
+    config_path: Option<String>,
+    init_config_path: Option<String>,
+    init_config_str: Option<String>,
+    config_str: Option<String>,
+) -> Result<(AppConfig, String), anyhow::Error> {
+    load_config_internal(
+        config_path,
+        init_config_path,
+        init_config_str,
+        config_str,
+        true,
+        true,
+    )
+}
+
+pub fn config_file_path(config_path: Option<String>) -> String {
+    config_path.unwrap_or_else(|| {
+        std::env::var("CONFIG_FILE").unwrap_or_else(|_| "config.yml".to_string())
+    })
+}
+
+pub fn load_config_at_path(
+    config_path: impl Into<String>,
+) -> Result<(AppConfig, String), anyhow::Error> {
+    load_config_internal(Some(config_path.into()), None, None, None, false, false)
+}

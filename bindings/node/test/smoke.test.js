@@ -196,8 +196,8 @@ test("Consumer.pollBatch returns a token and ack advances by batch", async () =>
 
 test("Consumer.nack redelivers a batch by token", async () => {
   const topic = `node.consumer.nack.${Date.now()}`;
-  // enable_nack makes the in-memory endpoint requeue nacked messages.
-  const endpoint = { memory: { topic, capacity: 4096, enable_nack: true } };
+  // Since 2.0, the in-memory endpoint redelivers nacked messages by default.
+  const endpoint = { memory: { topic, capacity: 4096 } };
 
   const publisher = Publisher.fromConfig(endpoint);
   const consumer = Consumer.fromConfig(endpoint);

@@ -2,6 +2,59 @@
 
 All notable changes to `mq-bridge`. Newest first.
 
+## 2.0.0 (unreleased)
+
+See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
+
+### Added
+
+- **`CanonicalMessage` has `get_correlation_id`, `set_correlation_id`, `get_original_id` and
+  `set_original_id`.** The original id uses the new metadata key `mq_bridge.original_id`. Setting
+  it doesn't change `message_id`.
+- **`buffer` can now be used on `custom` inputs too.** Their consumer has to return `true` from the new
+  `MessageConsumer::receive_is_cancel_safe`. The default is `false`, so nothing changes for
+  existing consumers.
+- **The feature `plugin-host` is `plugin` without `config`,** for a light host: 67 crates instead of 101.
+- **`RouteOptions::run` runs a route without a configuration.** A function creates the consumer and the
+  publisher, and is called again when the route reconnects.
+- **A `custom` middleware can run above the `parallel` marker** if its factory returns `true` from the
+  new `CustomMiddlewareFactory::can_run_in_parallel`. The default is `false`, so existing middlewares
+  are still refused there. Middlewares from plugins can't use it yet.
+- **The `object_store` sink can collect several batches into one object** with `roll_interval_ms`
+  and `roll_bytes` (default 64 MiB). It needs `name_by: write_time`; the source is committed only
+  after the object is written. Off by default.
+
+### Changed
+
+- **`transform` with a `schema` is faster on objects whose keys repeat the previous one's order**
+  (up to a quarter on 30 columns): it remembers where each key was found. Any order works as long
+  as it repeats; only keys in a new order in every row are about 2 % slower.
+- **Breaking: `default-features = false` now leaves only the core.** Configurations, endpoints and
+  middlewares are behind the new feature `config`, which is on by default. Every endpoint and
+  middleware feature, `plugin`, `yaml`, `schema` and `test-utils` turn it on too, so applications
+  that use `plugin` don't have to change anything. Without `config`, the core has about
+  11,200 lines instead of 38,500 and 65 crates instead of 99, because `url` and four other
+  crates are only needed with `config`. `UriSchema::config_from_uri` needs the feature `url`.
+- **Breaking: `enable_nack` now defaults to `true` for `memory://` too,** as it already did for IPC. A
+  nacked message, or one that was received but never committed, is redelivered instead of dropped.
+  If a requester is still waiting for the answer, it gets the error at once and the message isn't
+  redelivered; this now also applies if `enable_nack: true` is set explicitly. The queue keeps a
+  copy of each message until its batch is committed; `enable_nack: false` turns this off.
+- **Breaking: message metadata has its own type, `Metadata`, instead of `HashMap<String, String>`.**
+  It keeps all entries in one buffer, so a few small entries usually need one allocation instead
+  of two per entry plus one for the map. Common keys such as `correlation_id` and `http_path` are
+  stored as a number.
+- **Breaking: `set_metadata`, `with_metadata_kv`, `with_type_key` and `extend_metadata` take
+  `impl AsRef<str>` instead of `impl Into<String>`,** so borrowed text is no longer copied into a
+  `String` first. Calls with `&str` and `String` keep working; see the migration guide for the rest.
+- **The `file` sink copies less.** Each batch goes straight into one buffer, which is written in parts of
+  about 1 MiB. Without CSV, records no longer get a buffer of their own first. The same applies to
+  records in `object_store`.
+
+### Fixed
+
+- **If `connect` panics before it returns, the route reconnects instead of ending.**
+
 ## 1.7.1
 
 ### Changed

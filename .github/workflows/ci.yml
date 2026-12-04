@@ -46,8 +46,14 @@ jobs:
         run: cargo fmt --all -- --check
       
       - name: Run clippy
-        # The cfg turns on the deprecation of `CanonicalMessage::metadata` for this crate only.
         run: cargo clippy --all-targets --features lint-all -- -D warnings
+
+      - name: Check the core
+        run: |
+          for f in "" plugin-host plugin-sdk; do
+            cargo clippy --lib --no-default-features --features "$f" -- -D warnings
+          done
+          python3 scripts/ci/core_manifest.py
 
       # Not a workspace default member, so nothing else builds it. It pins the
       # exhaustive `GrpcConfig` literal a downstream crate would write.

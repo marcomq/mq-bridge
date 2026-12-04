@@ -1,16 +1,18 @@
 # Migrating to 2.0
 
-This page lists what 2.0 changes and how to prepare for it while still on 1.x. Every item
-here already works in 1.5, so you can migrate before upgrading.
+This page lists what 2.0 changes and how to prepare for it while still on 1.x. The accessors
+below already work in 1.5 and later, so you can migrate before upgrading.
 
 ## Message metadata is no longer a `HashMap`
 
 In 1.x, `CanonicalMessage::metadata` and `MessageContext::metadata` are public
 `HashMap<String, String>` fields. Each message costs one allocation for the map and two per
-entry. In 2.0 the field becomes an opaque `Metadata` type that can store keys and values
-inline or as slices of the received bytes.
+entry. In 2.0 the fields have the type `mq_bridge::Metadata`. It keeps all keys and values in
+one buffer, so a few small entries usually need only one allocation. Common keys such as
+`correlation_id`, `kind` and `http_path` are stored as a number.
 
-From 1.7.1 on, the compiler warns about every place that still uses the fields:
+From 1.7.1 on, the compiler warns about every place that still uses the fields. Check
+**while still on 1.x**; 2.0 no longer warns about them:
 
 ```sh
 cargo check --all-targets
@@ -30,7 +32,7 @@ Replace each use it reports with the accessor:
 | `msg.metadata.insert(k, v)`              | `msg.set_metadata(k, v)`                       |
 | `msg.metadata.remove("k")`               | `msg.remove_metadata("k")`                     |
 | `msg.metadata.contains_key("k")`         | `msg.has_metadata("k")`                        |
-| `msg.metadata.iter()` / `&msg.metadata`  | `msg.metadata_iter()`                          |
+| `msg.metadata.iter()` / `&msg.metadata`  | `msg.metadata_iter()`, or keep it              |
 | `msg.metadata.keys()`                    | `msg.metadata_iter().map(\|(k, _)\| k)`        |
 | `msg.metadata.len()` / `.is_empty()`     | `msg.metadata_len()` / `msg.metadata_is_empty()` |
 | `msg.metadata.extend(pairs)`             | `msg.extend_metadata(pairs)`                   |
@@ -48,12 +50,64 @@ Things to watch for:
   `.map(str::to_owned)` and drop `.map(|s| s.as_str())`.
 - `metadata_iter` yields `(&str, &str)`. Use `.to_owned()` where you used `.clone()`.
 - Pass literals and `&str` straight to `set_metadata` and `with_metadata_kv`:
-  `set_metadata("kind", "order")`, not `set_metadata("kind".to_string(), ...)`. Calls written
-  this way keep compiling in 2.0 and avoid allocations once the store can hold short strings
-  inline.
+  `set_metadata("kind", "order")`, not `set_metadata("kind".to_string(), ...)`.
+- `set_metadata`, `with_metadata_kv`, `with_type_key` and `extend_metadata` take `impl AsRef<str>`
+  in 2.0 instead of `impl Into<String>`, and copy the text straight into the buffer:
+  - `&str` and `String` keep working. Passing `&str` avoids creating a `String` first.
+  - Remove `.into()` from arguments, because its target type can no longer be inferred.
+  - Pass a `char` as `c.to_string()`.
+  - If your own function passes on an `impl Into<String>`, change it to `impl AsRef<str>`, or call
+    `.into()` there and store the result in a `String` first.
+- Don't rely on the order of the entries. It isn't defined, as in 1.x.
+- To set many entries, especially from outside, use `extend_metadata` once instead of calling
+  `set_metadata` in a loop. Each call searches all entries, so a loop gets slow with thousands.
 - `with_metadata(HashMap<String, String>)` stays in 2.0, so code that builds a whole map
   keeps working.
-- For an owned `HashMap` copy, collect it:
-  `msg.metadata_iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect()`.
+- To get a `HashMap` or assign one, use `.into()`. This works on both 1.x and 2.0, so a crate can
+  support both. On 1.x, Clippy may report `useless_conversion`:
+  - `let map: HashMap<String, String> = msg.metadata.clone().into();`
+  - `msg.metadata = map.into();`
+- Loops such as `for (key, value) in &msg.metadata` still work, but yield `&str`.
 
 The Python and Node `Message` classes keep exposing metadata as a dict or object.
+
+## `default-features = false` leaves only the core
+
+Configurations, endpoints (including `memory`) and middlewares are now behind the feature
+`config`. It's on by default, and every endpoint and middleware feature, `plugin`, `yaml`, `schema`
+and `test-utils` turn it on too. So an application that uses `plugin` doesn't have to change
+anything. `plugin-sdk` and the TLS features (`rustls-*`) don't turn it on.
+
+**If you use `default-features = false` with none of the features that turn `config` on, and need
+`Route`, `Endpoint`, `Publisher::new`, `Bridge`, `Caller`, `StreamCaller`, `memory` or a
+middleware, add `config`.** This also applies to a plugin crate that only uses `plugin-sdk`.
+
+The new feature `plugin-host` is `plugin` without `config`, for a light host. Like `config`, it
+doesn't exist in 1.x.
+
+Without `config`, these stay available: messages, traits, handlers, `Publisher::from`,
+`CheckpointStore` and `FileCheckpointStore`, the public helpers in `support` (except
+`support::crypto`, which needs `encryption` and so `config`), and with `plugin-host`
+or `plugin-sdk` the plugin host (the SDK only with `plugin-sdk`). So a plugin crate that only needs these can keep its
+features. To run a route without a configuration, pass a function that creates a consumer and
+a publisher to `mq_bridge::route::RouteOptions::run`.
+
+`UriSchema::config_from_uri` needs the feature `url`, which `config` turns on. 1.x has this feature
+too, where it does nothing, so a plugin crate can use `features = ["url"]` with both versions.
+
+## A memory input redelivers nacked messages by default
+
+In 1.x, `enable_nack` was `false` for `memory://` and `true` for IPC (`ipc://`, `unix://` and
+`pipe://`). In 2.0, it is `true` for all of them, also for a `MemoryConfig` created in Rust:
+
+- A nacked message, for example after a retryable handler error, is redelivered instead of dropped.
+  The same applies to messages from a batch that is dropped without a commit. Make sure that your
+  handler can process a message more than once.
+- If a requester is still waiting for the answer, it gets the error at once, and the message isn't
+  redelivered. With `enable_nack: true`, 1.x redelivered the message instead.
+- The queue keeps a copy of each message until its batch is committed. The payload isn't copied, but
+  routes with large batches and almost no other work can become noticeably slower.
+
+Set `enable_nack: false` to get the 1.x behaviour of `memory://` back. In Rust, use
+`MemoryConfig::new(topic, capacity).with_enable_nack(false)`. This now turns it off for IPC too.
+`with_smart_defaults` still exists, but returns the config unchanged.

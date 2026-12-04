@@ -1,6 +1,14 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+vi.mock("../../ui/src/lib/dialogs", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../ui/src/lib/dialogs")>()),
+  alertDialog: vi.fn().mockResolvedValue(undefined),
+  confirmDialog: vi.fn().mockResolvedValue(true),
+  promptDialog: vi.fn().mockResolvedValue(null),
+  chooseDialog: vi.fn().mockResolvedValue(null),
+}));
+import { alertDialog, chooseDialog, confirmDialog, promptDialog } from "../../ui/src/lib/dialogs";
 // @ts-expect-error Svelte's client test runtime is only available from the client entrypoint path here.
 import { flushSync, mount, unmount } from "../../node_modules/svelte/src/index-client.js";
 import SettingsPanel from "../../ui/src/components/SettingsPanel.svelte";
@@ -28,8 +36,8 @@ describe("SettingsPanel", () => {
       messagesPersistent: false,
     });
     (window as any).__MQB_DESKTOP__ = false;
-    (window as any).mqbAlert = vi.fn().mockResolvedValue(undefined);
-    (window as any).mqbConfirm = vi.fn().mockResolvedValue(true);
+    vi.mocked(alertDialog).mockResolvedValue(undefined);
+    vi.mocked(confirmDialog).mockResolvedValue(true);
   });
 
   afterEach(() => {
@@ -82,7 +90,7 @@ describe("SettingsPanel", () => {
     await new Promise((resolve) => window.setTimeout(resolve, 0));
 
     expect(fetch).toHaveBeenCalledWith("/desktop-secrets", { cache: "no-store" });
-    expect((window as any).mqbAlert).toHaveBeenCalledWith(
+    expect(alertDialog).toHaveBeenCalledWith(
       "Routes:\n- route_a: 1/1 extracted, 1/1 stored",
       "Stored Secrets",
     );

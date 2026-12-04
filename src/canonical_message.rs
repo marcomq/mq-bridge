@@ -3,9 +3,7 @@
 //  Licensed under MIT OR Apache-2.0, see LICENSE file for more details
 //  git clone https://github.com/marcomq/mq-bridge
 
-// This module owns the deprecated `metadata` fields
-// and implements their accessors.
-#![allow(deprecated)]
+mod metadata;
 
 use bytes::Bytes;
 use serde::de::DeserializeOwned;
@@ -14,8 +12,13 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 use uuid::Uuid;
 
-pub use crate::models::IdHash;
 use crate::type_handler::KIND_KEY;
+pub use metadata::Metadata;
+
+/// Metadata key that links a reply to its request.
+pub const CORRELATION_ID_KEY: &str = "correlation_id";
+/// Metadata key for the id of the message that this one was made from.
+pub const ORIGINAL_ID_KEY: &str = "mq_bridge.original_id";
 
 /// The unified message format.
 ///
@@ -26,14 +29,9 @@ use crate::type_handler::KIND_KEY;
 pub struct CanonicalMessage {
     pub message_id: u128,
     pub payload: Bytes,
-    /// String key/value pairs next to the payload. Use [`Self::get_metadata`],
-    /// [`Self::set_metadata`], [`Self::remove_metadata`] and [`Self::metadata_iter`];
-    /// in 2.0 this field becomes an opaque `Metadata` type.
-    #[deprecated(
-        since = "1.5.0",
-        note = "becomes an opaque Metadata type in 2.0; use get_metadata / set_metadata / remove_metadata / metadata_iter"
-    )]
-    pub metadata: HashMap<String, String>,
+    /// String key/value pairs next to the payload. See also [`Self::get_metadata`],
+    /// [`Self::set_metadata`], [`Self::remove_metadata`] and [`Self::metadata_iter`].
+    pub metadata: Metadata,
 }
 
 /// JSON field holding a base64-encoded binary payload, mutually exclusive with
@@ -196,7 +194,7 @@ impl<'de> serde::de::Visitor<'de> for CanonicalMessageVisitor {
         let mut message_id: Option<u128> = None;
         let mut payload: Option<Bytes> = None;
         let mut payload_base64: Option<String> = None;
-        let mut metadata: Option<HashMap<String, String>> = None;
+        let mut metadata: Option<Metadata> = None;
 
         while let Some(key) = map.next_key::<Field>()? {
             match key {
@@ -415,6 +413,39 @@ pub(crate) fn u128_from_json(val: &serde_json::Value) -> Result<u128, String> {
     Err("Invalid u128 format".to_string())
 }
 
+/// Read access to a message, owned or lent, for evaluating a filter expression.
+pub trait MessageView {
+    fn payload(&self) -> &[u8];
+    fn get_metadata(&self, key: &str) -> Option<&str>;
+    fn metadata_iter(&self) -> impl Iterator<Item = (&str, &str)>;
+}
+
+impl MessageView for CanonicalMessage {
+    fn payload(&self) -> &[u8] {
+        &self.payload
+    }
+
+    fn get_metadata(&self, key: &str) -> Option<&str> {
+        CanonicalMessage::get_metadata(self, key)
+    }
+
+    fn metadata_iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        CanonicalMessage::metadata_iter(self)
+    }
+}
+
+/// Hash that folds a key into a deterministic 128-bit `message_id`.
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum IdHash {
+    /// FNV-1a, 128-bit. Default: the ids earlier releases produced, so existing dedup state keeps matching.
+    #[default]
+    Fnv1a,
+    /// First 128 bits of SHA-256. Collision-resistant, but every id changes, so dedup state from `fnv1a` no longer matches.
+    Sha256,
+}
+
 const ID_HASH_UNSET: u8 = 0;
 const ID_HASH_FNV1A: u8 = 1;
 const ID_HASH_SHA256: u8 = 2;
@@ -515,7 +546,7 @@ impl CanonicalMessage {
         Self {
             message_id: message_id.unwrap_or_else(fast_uuid_v7::gen_id_with_sub_ms_4),
             payload: Bytes::from(payload),
-            metadata: HashMap::new(),
+            metadata: Metadata::new(),
         }
     }
 
@@ -523,7 +554,7 @@ impl CanonicalMessage {
         Self {
             message_id: message_id.unwrap_or_else(fast_uuid_v7::gen_id_with_sub_ms_4),
             payload,
-            metadata: HashMap::new(),
+            metadata: Metadata::new(),
         }
     }
 
@@ -588,22 +619,18 @@ impl CanonicalMessage {
     }
 
     pub fn with_metadata(mut self, metadata: HashMap<String, String>) -> Self {
-        self.metadata = metadata;
+        self.metadata = metadata.into();
         self
     }
 
     /// The metadata value of `key`.
     pub fn get_metadata(&self, key: &str) -> Option<&str> {
-        self.metadata.get(key).map(String::as_str)
+        self.metadata.get(key)
     }
 
     /// Sets the metadata value of `key`, returning the value it had.
-    pub fn set_metadata(
-        &mut self,
-        key: impl Into<String>,
-        value: impl Into<String>,
-    ) -> Option<String> {
-        self.metadata.insert(key.into(), value.into())
+    pub fn set_metadata(&mut self, key: impl AsRef<str>, value: impl AsRef<str>) -> Option<String> {
+        self.metadata.insert(key, value)
     }
 
     /// Removes `key` from the metadata, returning its value.
@@ -613,9 +640,7 @@ impl CanonicalMessage {
 
     /// The metadata pairs, in no particular order.
     pub fn metadata_iter(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.metadata
-            .iter()
-            .map(|(key, value)| (key.as_str(), value.as_str()))
+        self.metadata.iter()
     }
 
     /// True if the metadata holds `key`.
@@ -630,25 +655,12 @@ impl CanonicalMessage {
 
     /// Builds a message from its parts without generating an id.
     #[cfg_attr(not(any(feature = "file", feature = "mongodb")), allow(dead_code))]
-    pub(crate) fn from_parts(
-        message_id: u128,
-        payload: Bytes,
-        metadata: HashMap<String, String>,
-    ) -> Self {
+    pub(crate) fn from_parts(message_id: u128, payload: Bytes, metadata: Metadata) -> Self {
         Self {
             message_id,
             payload,
             metadata,
         }
-    }
-
-    /// The whole map, for crate code that serializes or hands it on as one value.
-    pub(crate) fn metadata_map(&self) -> &HashMap<String, String> {
-        &self.metadata
-    }
-
-    pub(crate) fn metadata_map_mut(&mut self) -> &mut HashMap<String, String> {
-        &mut self.metadata
     }
 
     /// Reserves room for `additional` more metadata pairs.
@@ -664,19 +676,71 @@ impl CanonicalMessage {
     /// Sets every pair, replacing existing keys.
     pub fn extend_metadata<K, V>(&mut self, pairs: impl IntoIterator<Item = (K, V)>)
     where
-        K: Into<String>,
-        V: Into<String>,
+        K: AsRef<str>,
+        V: AsRef<str>,
     {
-        self.metadata.extend(
-            pairs
-                .into_iter()
-                .map(|(key, value)| (key.into(), value.into())),
-        );
+        self.metadata.extend(pairs);
+    }
+
+    /// Like [`extend_metadata`](Self::extend_metadata), for pairs from outside. Senders must not
+    /// set the reserved `mqb.src.*` keys, so those are left out.
+    #[allow(dead_code)] // Every caller is behind an endpoint feature.
+    pub(crate) fn extend_received_metadata<K, V>(&mut self, pairs: impl IntoIterator<Item = (K, V)>)
+    where
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        let pairs = pairs.into_iter();
+        self.extend_metadata(pairs.filter(|(key, _)| !is_source_metadata_key(key.as_ref())));
+    }
+
+    /// The metadata to send on. The reserved `mqb.src.*` keys only describe this hop.
+    #[allow(dead_code)] // Every caller is behind an endpoint feature.
+    pub(crate) fn forwarded_metadata(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.metadata_iter()
+            .filter(|(key, _)| !is_source_metadata_key(key))
+    }
+
+    /// Where a reply goes, and the correlation id it needs.
+    #[allow(dead_code)] // Every caller is behind an endpoint feature.
+    pub(crate) fn reply_address(&self) -> (Option<String>, Option<String>) {
+        (
+            self.get_metadata("reply_to").map(str::to_owned),
+            self.get_correlation_id().map(str::to_owned),
+        )
+    }
+
+    /// Returns the correlation id, and sets a new one first if there is none.
+    pub(crate) fn ensure_correlation_id(&mut self) -> String {
+        if let Some(id) = self.get_correlation_id() {
+            return id.to_owned();
+        }
+        let id = fast_uuid_v7::gen_id_string();
+        self.set_correlation_id(&id);
+        id
     }
 
     /// Keeps only the pairs for which `keep` returns true.
-    pub fn retain_metadata(&mut self, mut keep: impl FnMut(&str, &str) -> bool) {
-        self.metadata.retain(|key, value| keep(key, value));
+    pub fn retain_metadata(&mut self, keep: impl FnMut(&str, &str) -> bool) {
+        self.metadata.retain(keep);
+    }
+
+    pub fn get_correlation_id(&self) -> Option<&str> {
+        self.get_metadata(CORRELATION_ID_KEY)
+    }
+
+    pub fn set_correlation_id(&mut self, id: impl AsRef<str>) {
+        self.set_metadata(CORRELATION_ID_KEY, id);
+    }
+
+    /// The id of the message that this one was made from, if it was set. This isn't
+    /// [`Self::message_id`], and setting it doesn't change that id.
+    pub fn get_original_id(&self) -> Option<&str> {
+        self.get_metadata(ORIGINAL_ID_KEY)
+    }
+
+    pub fn set_original_id(&mut self, id: impl AsRef<str>) {
+        self.set_metadata(ORIGINAL_ID_KEY, id);
     }
 
     /// Removes all metadata.
@@ -684,19 +748,18 @@ impl CanonicalMessage {
         self.metadata.clear();
     }
 
-    pub fn with_metadata_kv(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
-        self.metadata.insert(key.into(), value.into());
+    pub fn with_metadata_kv(mut self, key: impl AsRef<str>, value: impl AsRef<str>) -> Self {
+        self.metadata.insert(key, value);
         self
     }
 
-    pub fn with_type_key(mut self, kind: impl Into<String>) -> Self {
-        self.metadata.insert(KIND_KEY.into(), kind.into());
+    pub fn with_type_key(mut self, kind: impl AsRef<str>) -> Self {
+        self.metadata.insert(KIND_KEY, kind);
         self
     }
 
     pub fn with_raw_format(mut self) -> Self {
-        self.metadata
-            .insert("mq_bridge.original_format".to_string(), "raw".to_string());
+        self.metadata.insert("mq_bridge.original_format", "raw");
         self
     }
 }
@@ -735,28 +798,19 @@ impl From<serde_json::Value> for CanonicalMessage {
 #[derive(Debug, Clone)]
 pub struct MessageContext {
     pub message_id: u128,
-    /// Use [`Self::get_metadata`] and [`Self::metadata_iter`]; in 2.0 this field
-    /// becomes an opaque `Metadata` type.
-    #[deprecated(
-        since = "1.5.0",
-        note = "becomes an opaque Metadata type in 2.0; use get_metadata / set_metadata / remove_metadata / metadata_iter"
-    )]
-    pub metadata: HashMap<String, String>,
+    /// See also [`Self::get_metadata`] and [`Self::metadata_iter`].
+    pub metadata: Metadata,
 }
 
 impl MessageContext {
     /// The metadata value of `key`.
     pub fn get_metadata(&self, key: &str) -> Option<&str> {
-        self.metadata.get(key).map(String::as_str)
+        self.metadata.get(key)
     }
 
     /// Sets the metadata value of `key`, returning the value it had.
-    pub fn set_metadata(
-        &mut self,
-        key: impl Into<String>,
-        value: impl Into<String>,
-    ) -> Option<String> {
-        self.metadata.insert(key.into(), value.into())
+    pub fn set_metadata(&mut self, key: impl AsRef<str>, value: impl AsRef<str>) -> Option<String> {
+        self.metadata.insert(key, value)
     }
 
     /// Removes `key` from the metadata, returning its value.
@@ -766,9 +820,7 @@ impl MessageContext {
 
     /// The metadata pairs, in no particular order.
     pub fn metadata_iter(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.metadata
-            .iter()
-            .map(|(key, value)| (key.as_str(), value.as_str()))
+        self.metadata.iter()
     }
 }
 
@@ -943,10 +995,10 @@ mod tests {
                 .contains("metadata")
         );
 
-        msg.metadata.insert("kind".into(), "Order".into());
+        msg.metadata.insert("kind", "Order");
         let back: CanonicalMessage =
             serde_json::from_slice(&serde_json::to_vec(&msg).unwrap()).unwrap();
-        assert_eq!(back.metadata.get("kind").map(String::as_str), Some("Order"));
+        assert_eq!(back.metadata.get("kind"), Some("Order"));
     }
 
     /// The legacy verbose byte-array form is still read.
@@ -1088,10 +1140,7 @@ mod tests {
             .with_metadata_kv("key1", "val1")
             .with_type_key("my_type");
 
-        assert_eq!(msg.metadata.get("key1").map(|s| s.as_str()), Some("val1"));
-        assert_eq!(
-            msg.metadata.get("kind").map(|s| s.as_str()),
-            Some("my_type")
-        );
+        assert_eq!(msg.metadata.get("key1"), Some("val1"));
+        assert_eq!(msg.metadata.get("kind"), Some("my_type"));
     }
 }

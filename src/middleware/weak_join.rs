@@ -230,9 +230,9 @@ impl WeakJoinConsumer {
         let mut new_msg =
             CanonicalMessage::new(payload, Some(fast_uuid_v7::gen_id_with_sub_ms_4()));
         if let Some(first) = first {
-            new_msg.extend_metadata(first.metadata_iter());
+            new_msg.metadata.extend(first.metadata_iter());
         }
-        new_msg.set_metadata(self.config.group_by.clone(), key.to_string());
+        new_msg.set_metadata(&self.config.group_by, key);
         new_msg
     }
 

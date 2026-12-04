@@ -3,6 +3,7 @@ import type {
   PeerStatusResponse,
   RuntimeStatusResponse,
 } from "./generated/ui-types";
+import { apiFetch } from "./api";
 
 export type MainTab = "publishers" | "consumers" | "config" | "status";
 
@@ -61,7 +62,7 @@ interface RuntimeStatusPollerOptions {
 }
 
 export function createRuntimeStatusPoller({
-  fetchImpl = fetch,
+  fetchImpl = apiFetch,
   endpoint = "/runtime-status",
   intervalMs = 1000,
   onStatus,

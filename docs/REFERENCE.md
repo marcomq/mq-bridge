@@ -618,8 +618,9 @@ Accumulates single sends and forwards them as one batch. Input and output.
 Flushes when either bound is hit. Useful in front of an endpoint whose per-call overhead
 dominates. Adds up to `max_delay_ms` of latency.
 
-On an input, `buffer` works on `memory`, `http`, `websocket` and `grpc` in server mode, and
-must be the last entry in the input's `middlewares`. It only collects with `max_delay_ms` above 0: the input
+On an input, `buffer` works on `memory`, `http`, `websocket` and `grpc` in server mode, and on a
+`custom` Rust endpoint whose consumer returns `true` from `receive_is_cancel_safe`. It must be the
+last entry in the input's `middlewares`. It only collects with `max_delay_ms` above 0: the input
 already hands over everything that is waiting, up to the route's `batch_size`.
 
 On an output, each caller of a single send gets its own result back: its response, its
@@ -1754,10 +1755,11 @@ without the marker. Input and output; on an output it works differently, see
 Here `deduplication` drops repeats one batch at a time, then up to eight batches are
 validated and enriched at once.
 
-- Only `transform`, `lookup`, `id`, `compression` and `encryption` may sit above it. Anything
-  that keeps state across batches (`filter`, `deduplication`, `aggregate`, `buffer`, `unpack`,
-  `custom`, ...) is a startup error there; list it below instead. So are the middlewares a
-  lean host takes from the full plugin.
+- Only `transform`, `lookup`, `id`, `compression` and `encryption` may sit above it, and a
+  [`custom`](#custom-middleware) middleware whose factory returns `true` from
+  `can_run_in_parallel`. Anything else (`filter`, `deduplication`, `aggregate`, `buffer`,
+  `unpack`, ...) is a startup error there; list it below instead. So are middlewares from a
+  plugin, including those a lean host takes from the full plugin.
 - Each lane builds its own copy, so a `lookup` above it opens its `from` endpoint once per lane.
 - While a lane is busy, a read smaller than a quarter of the route's `batch_size` is not
   started on its own: it waits for more messages or a free lane, then goes as one batch.

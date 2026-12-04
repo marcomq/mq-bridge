@@ -65,7 +65,8 @@ loader alone: registering the same name twice in-process (via
 [EXTENDING.md](EXTENDING.md)) returns an error and preserves the first factory. Rust users who link
 the endpoint crate directly can skip loading entirely and call its `register()`.
 
-The `plugin` feature (in `full` and `portable`) provides the loader.
+The `plugin` feature (in `full` and `portable`) provides the loader. `plugin-host` provides it
+without configurations, built-in endpoints and middlewares.
 
 **A plugin is native code in your process.** It can crash it or do anything the
 process may do. Treat plugin packages like other native dependencies, not like
@@ -274,16 +275,21 @@ middleware that has a feature. It is for an application that embeds mq-bridge
 without those features and wants them in some deployments only:
 
 ```toml
-mq-bridge = { version = "1", default-features = false, features = ["plugin"] }
+mq-bridge = { version = "2", default-features = false, features = ["plugin"] }
 ```
 
 ```rust,ignore
 mq_bridge::plugin::load_endpoint_plugins("/opt/app/libmq_bridge_full.so")?;
 ```
 
+If the application doesn't need routes from a configuration, `plugin-host` (2.0 and later) makes
+it lighter. It can still load a plugin, create consumers and publishers through its factory,
+and run them with `RouteOptions::run`.
+
 For an even smaller tree, pin `idna_adapter = "=1.0.0"` in the application's own
 `[dependencies]`. `url` then skips the ICU Unicode tables: 81 crates instead of 99
-for mq-bridge 1.5 without default features. Host names in URLs must then be ASCII
+for mq-bridge 1.5 without default features. In 2.0, this only matters with `config` (part of `plugin`) or `url`;
+without both, `url` isn't compiled in. Host names in URLs must then be ASCII
 (or already punycode), and a Punycode label is no longer checked against UTS 46: an
 application that relies on URL parsing to reject an invalid internationalized host name
 accepts it after the pin. mq-bridge does not pin this itself, because it would apply to

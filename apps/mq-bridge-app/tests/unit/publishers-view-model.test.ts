@@ -14,6 +14,15 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { getAppState } from "../../ui/src/lib/app-shell";
+vi.mock("../../ui/src/lib/dialogs", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../ui/src/lib/dialogs")>()),
+  alertDialog: vi.fn().mockResolvedValue(undefined),
+  confirmDialog: vi.fn().mockResolvedValue(true),
+  promptDialog: vi.fn().mockResolvedValue(null),
+  chooseDialog: vi.fn().mockResolvedValue(null),
+}));
+import { alertDialog, chooseDialog, confirmDialog, promptDialog } from "../../ui/src/lib/dialogs";
 import { get } from "svelte/store";
 
 const dialogMocks = vi.hoisted(() => ({ open: vi.fn(), save: vi.fn() }));
@@ -202,8 +211,8 @@ function installStubs() {
   window.Split = vi.fn().mockReturnValue({});
   // The panel asks before destructive actions; the model always says yes so the
   // delete path is actually exercised.
-  window.mqbConfirm = vi.fn().mockResolvedValue(true);
-  window.mqbPrompt = vi.fn().mockResolvedValue("modelled_copy");
+  vi.mocked(confirmDialog).mockResolvedValue(true);
+  vi.mocked(promptDialog).mockResolvedValue("modelled_copy");
 
   Object.defineProperty(window, "localStorage", {
     value: {
@@ -236,8 +245,8 @@ function installStubs() {
 describe("publishers panel state machine", () => {
   beforeEach(() => {
     delete (window as any).__mqb_state;
-    (window as any)._mqb_last_publisher_idx = undefined;
-    (window as any)._mqb_last_publisher_tab = undefined;
+    getAppState().last_publisher_idx = undefined;
+    getAppState().last_publisher_tab = undefined;
     delete (window as any).__MQB_DESKTOP__;
     dialogMocks.open.mockReset();
     dialogMocks.save.mockReset();

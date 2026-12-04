@@ -1109,7 +1109,7 @@ mod tests {
     fn msg(payload: &serde_json::Value, meta: &[(&str, &str)]) -> CanonicalMessage {
         let mut m = CanonicalMessage::new(serde_json::to_vec(payload).unwrap(), None);
         for (k, v) in meta {
-            m.set_metadata(k.to_string(), v.to_string());
+            m.set_metadata(k, v);
         }
         m
     }

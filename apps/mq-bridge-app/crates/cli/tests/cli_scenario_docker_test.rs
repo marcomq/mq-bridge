@@ -100,17 +100,6 @@ fn signal(child: &Child, name: &str) {
     assert!(status.success(), "kill -{name} failed");
 }
 
-fn exit_within(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if let Some(status) = child.try_wait().expect("poll CLI") {
-            return Some(status);
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    None
-}
-
 fn tail(path: &Path) -> String {
     let body = std::fs::read_to_string(path).unwrap_or_default();
     let lines: Vec<&str> = body.lines().collect();

@@ -3,11 +3,11 @@
 #![allow(clippy::incompatible_msrv)]
 
 use super::{BoxBody, HttpReply, HttpSourceMessage, full, streamed, text_error_response};
-use crate::CanonicalMessage;
 use crate::support::sse::{ParsedSseEvent, find_sse_event_end, parse_sse_event};
 use crate::traits::{
     BoxFuture, CommitFunc, MessageDisposition, MessagePublisher, PublisherError, Sent,
 };
+use crate::{CanonicalMessage, Metadata};
 use anyhow::anyhow;
 use bytes::Bytes;
 use http_body_util::BodyExt;
@@ -146,7 +146,7 @@ pub(super) struct HttpReceiveStreamConfig {
 
 pub(super) async fn handle_streamable_request(
     mut body: Incoming,
-    metadata: HashMap<String, String>,
+    metadata: Metadata,
     config: HttpReceiveStreamConfig,
     request_format: HttpStreamFormat,
     response_format: HttpStreamFormat,
@@ -223,14 +223,14 @@ pub(super) async fn handle_streamable_request(
 async fn receive_streamable_body(
     config: HttpReceiveStreamConfig,
     body: &mut Incoming,
-    metadata: HashMap<String, String>,
+    metadata: Metadata,
     request_format: HttpStreamFormat,
     response_format: HttpStreamFormat,
     response_tx: Option<HttpStreamResponseTx>,
 ) -> anyhow::Result<()> {
     let correlation_id = metadata
         .get("correlation_id")
-        .cloned()
+        .map(str::to_owned)
         .unwrap_or_else(fast_uuid_v7::gen_id_string);
     let dispatch = HttpStreamDispatch {
         tx: config.tx,
@@ -324,7 +324,7 @@ async fn receive_streamable_body(
 async fn drain_ndjson_stream_items(
     dispatch: &HttpStreamDispatch,
     buffer: &mut Vec<u8>,
-    metadata: HashMap<String, String>,
+    metadata: Metadata,
     mut stream_index: usize,
 ) -> anyhow::Result<usize> {
     while let Some(newline_pos) = buffer.iter().position(|&b| b == b'\n') {
@@ -345,7 +345,7 @@ async fn drain_ndjson_stream_items(
 async fn drain_sse_stream_items(
     dispatch: &HttpStreamDispatch,
     buffer: &mut Vec<u8>,
-    metadata: HashMap<String, String>,
+    metadata: Metadata,
     mut stream_index: usize,
 ) -> anyhow::Result<usize> {
     while let Some(event_end) = find_sse_event_end(buffer) {
@@ -380,14 +380,14 @@ struct HttpStreamDispatch {
 async fn send_sse_stream_item(
     dispatch: &HttpStreamDispatch,
     event: ParsedSseEvent,
-    mut metadata: HashMap<String, String>,
+    mut metadata: Metadata,
     stream_index: usize,
 ) -> anyhow::Result<()> {
     if let Some(event_id) = event.event_id {
-        metadata.insert("sse_id".to_string(), event_id);
+        metadata.insert("sse_id", event_id);
     }
     if let Some(event_name) = event.event_name {
-        metadata.insert("sse_event".to_string(), event_name);
+        metadata.insert("sse_event", event_name);
     }
     send_stream_item(dispatch, event.payload, metadata, stream_index).await
 }
@@ -395,22 +395,13 @@ async fn send_sse_stream_item(
 async fn send_stream_item(
     dispatch: &HttpStreamDispatch,
     payload: Bytes,
-    mut metadata: HashMap<String, String>,
+    mut metadata: Metadata,
     stream_index: usize,
 ) -> anyhow::Result<()> {
-    metadata.insert(
-        "correlation_id".to_string(),
-        dispatch.correlation_id.clone(),
-    );
-    metadata.insert(
-        "http_stream_id".to_string(),
-        dispatch.correlation_id.clone(),
-    );
-    metadata.insert("http_stream_index".to_string(), stream_index.to_string());
-    metadata.insert(
-        "http_stream_format".to_string(),
-        dispatch.request_format.as_str().to_string(),
-    );
+    metadata.insert("correlation_id", &dispatch.correlation_id);
+    metadata.insert("http_stream_id", &dispatch.correlation_id);
+    metadata.insert("http_stream_index", stream_index.to_string());
+    metadata.insert("http_stream_format", dispatch.request_format.as_str());
 
     let mut message = CanonicalMessage::new_bytes(payload, None);
     trace!(
@@ -419,7 +410,7 @@ async fn send_stream_item(
         stream_index,
         "Received HTTP stream item"
     );
-    message = message.with_metadata(metadata);
+    message.metadata = metadata;
 
     let response_tx = dispatch.response_tx.clone();
     let response_format = dispatch.response_format;
@@ -525,7 +516,7 @@ fn format_sse_frame(event_id: Option<&str>, event: Option<&str>, payload: &[u8])
 pub(super) async fn publish_response_stream(
     mut body: Incoming,
     sink: Arc<dyn MessagePublisher>,
-    base_metadata: HashMap<String, String>,
+    base_metadata: Metadata,
     correlation_id: String,
     format: HttpStreamFormat,
     timeout: std::time::Duration,
@@ -779,7 +770,7 @@ pub(super) async fn publish_response_stream(
 async fn drain_ndjson_response_items(
     sink: &Arc<dyn MessagePublisher>,
     buffer: &mut Vec<u8>,
-    base_metadata: &HashMap<String, String>,
+    base_metadata: &Metadata,
     correlation_id: &str,
     format: HttpStreamFormat,
     index: &mut usize,
@@ -810,7 +801,7 @@ async fn drain_ndjson_response_items(
 async fn drain_sse_response_items(
     sink: &Arc<dyn MessagePublisher>,
     buffer: &mut Vec<u8>,
-    base_metadata: &HashMap<String, String>,
+    base_metadata: &Metadata,
     correlation_id: &str,
     format: HttpStreamFormat,
     index: &mut usize,
@@ -837,43 +828,43 @@ async fn drain_sse_response_items(
 async fn publish_sse_response_item(
     sink: &Arc<dyn MessagePublisher>,
     event: ParsedSseEvent,
-    base_metadata: &HashMap<String, String>,
+    base_metadata: &Metadata,
     correlation_id: &str,
     format: HttpStreamFormat,
     index: usize,
 ) -> Result<(), PublisherError> {
     let mut metadata = base_metadata.clone();
     if let Some(event_id) = event.event_id {
-        metadata.insert("sse_id".to_string(), event_id);
+        metadata.insert("sse_id", event_id);
     }
     if let Some(event_name) = event.event_name {
-        metadata.insert("sse_event".to_string(), event_name);
+        metadata.insert("sse_event", event_name);
     }
     publish_stream_payload(sink, event.payload, metadata, correlation_id, format, index).await
 }
 
 async fn publish_end_marker(
     sink: &Arc<dyn MessagePublisher>,
-    base_metadata: &HashMap<String, String>,
+    base_metadata: &Metadata,
     correlation_id: &str,
     format: HttpStreamFormat,
     index: usize,
 ) -> Result<(), PublisherError> {
     let mut metadata = base_metadata.clone();
-    metadata.insert("http_stream_end".to_string(), "true".to_string());
+    metadata.insert("http_stream_end", "true");
     publish_stream_payload(sink, Bytes::new(), metadata, correlation_id, format, index).await
 }
 
 async fn publish_error_marker(
     sink: &Arc<dyn MessagePublisher>,
-    base_metadata: &HashMap<String, String>,
+    base_metadata: &Metadata,
     correlation_id: &str,
     format: HttpStreamFormat,
     index: usize,
     error: &str,
 ) -> Result<(), PublisherError> {
     let mut metadata = base_metadata.clone();
-    metadata.insert("http_stream_error".to_string(), "true".to_string());
+    metadata.insert("http_stream_error", "true");
     publish_stream_payload(
         sink,
         Bytes::copy_from_slice(error.as_bytes()),
@@ -888,24 +879,21 @@ async fn publish_error_marker(
 async fn publish_stream_payload(
     sink: &Arc<dyn MessagePublisher>,
     payload: Bytes,
-    mut metadata: HashMap<String, String>,
+    mut metadata: Metadata,
     correlation_id: &str,
     format: HttpStreamFormat,
     index: usize,
 ) -> Result<(), PublisherError> {
-    metadata.insert("correlation_id".to_string(), correlation_id.to_string());
-    metadata.insert("http_stream_id".to_string(), correlation_id.to_string());
-    metadata.insert("http_stream_index".to_string(), index.to_string());
-    metadata.insert(
-        "http_stream_format".to_string(),
-        format.as_str().to_string(),
-    );
-    metadata
-        .entry("http_stream_end".to_string())
-        .or_insert_with(|| "false".to_string());
+    metadata.insert("correlation_id", correlation_id);
+    metadata.insert("http_stream_id", correlation_id);
+    metadata.insert("http_stream_index", index.to_string());
+    metadata.insert("http_stream_format", format.as_str());
+    if !metadata.contains_key("http_stream_end") {
+        metadata.insert("http_stream_end", "false");
+    }
 
     let mut message = CanonicalMessage::new_bytes(payload, None);
-    message = message.with_metadata(metadata);
+    message.metadata = metadata;
 
     match sink.send(message).await? {
         Sent::Ack | Sent::Response(_) => Ok(()),

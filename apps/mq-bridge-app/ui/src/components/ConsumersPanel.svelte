@@ -46,6 +46,7 @@
   import { formatEndpointTypeLabel, getEndpointTypeGroups } from "../lib/endpoint-metadata";
   import type { ConfigJsonVariant } from "../lib/import-export";
   import { appShell, getAppState } from "../lib/app-shell";
+  import { alertDialog } from "../lib/dialogs";
 
   let filterText = $state("");
   let addMenuOpen = $state(false);
@@ -267,7 +268,7 @@
         await importMqbToConsumerAction(text);
       }
     } catch (error) {
-      console.error(error);
+      await alertDialog(`Import failed: ${(error as Error).message}`, "Import");
     }
   }
 

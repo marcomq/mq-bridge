@@ -11,7 +11,7 @@
 //!
 //! Building that `Value` is the dominant cost — a seven-field object costs about fifteen
 //! allocations, most of them for fields the schema leaves exactly as they were. So when
-//! the configuration allows it (`fast_eligible`), `transform_fast` walks the payload's
+//! the configuration allows it (`Strategy::Walk`), `transform_fast` walks the payload's
 //! top-level fields as borrowed spans and copies the untouched ones straight to the
 //! output, parsing only the fields that actually need work and handing those to the very
 //! same `apply`. It decides *whether* a field is worth parsing, never *how* it is
@@ -30,19 +30,16 @@
 //! `contentMediaType`/`contentSchema` for embedded JSON. Other keywords are ignored
 //! rather than rejected, so a fuller schema can be pointed at without being rewritten.
 //!
-//! The module is split by stage: [`error`] (failure type), [`path`] (source-path parsing
-//! and the mapping stage), [`coerce`] (JSON types and value coercion), [`schema`] (the
-//! compiled JSON Schema subset), [`compiled`] (the per-config engine that ties the stages
-//! together) and [`endpoint`] (the publisher/consumer attach points).
+//! [`path`] parses source paths and runs the mapping stage, and [`compiled`] ties the stages
+//! together for one config. Types, value coercion and the compiled schema are in
+//! [`crate::support::json_schema`].
 
-mod coerce;
 mod compiled;
-mod error;
 mod path;
-mod schema;
 
 use crate::CanonicalMessage;
 use crate::models::TransformMiddleware;
+use crate::support::json_schema::error::TransformError;
 use crate::traits::{
     BoxFuture, ConsumerError, MessageConsumer, MessageDisposition, MessagePublisher,
     PublisherError, Received, ReceivedBatch, SentBatch,
@@ -54,36 +51,6 @@ use std::sync::Arc;
 
 /// Metadata key carrying the failure description when `on_error: pass_through`.
 pub const TRANSFORM_ERROR_KEY: &str = "mqb.transform_error";
-
-/// A schema compiled for checking a document against, nothing else.
-///
-/// Compiling and checking are separate so a caller can tell "this schema uses
-/// more of JSON Schema than we understand" from "this document does not match
-/// it" — the first is the schema author's problem, the second the user's.
-pub(crate) struct JsonSchemaCheck(schema::CompiledSchema);
-
-impl JsonSchemaCheck {
-    /// Compiles `schema`, or fails if it needs more than the supported subset:
-    /// `type`, `nullable`, `required`, `enum`, `items`, nested `properties`.
-    pub(crate) fn compile(schema: &serde_json::Value) -> anyhow::Result<Self> {
-        schema::CompiledSchema::compile(schema).map(Self)
-    }
-
-    /// Checks `value` without coercing it or filling defaults, so the document
-    /// is either accepted as it stands or refused naming the path that failed.
-    pub(crate) fn check(&self, value: &serde_json::Value) -> anyhow::Result<()> {
-        let opts = compiled::Opts {
-            coerce: false,
-            apply_defaults: false,
-            coerce_empty_as_null: false,
-        };
-        let mut candidate = value.clone();
-        let mut crumbs = Vec::new();
-        self.0
-            .apply(&mut candidate, &mut crumbs, opts)
-            .map_err(|error| anyhow::anyhow!("{} {}", error.path, error.detail))
-    }
-}
 
 #[cfg(test)]
 mod tests;
@@ -113,7 +80,7 @@ pub(crate) fn bench_apply(
 ///
 /// Boxed on the rejected side so the whole batch's `Vec` is sized by a transformed
 /// message rather than by the far larger error pair.
-type Transformed = Result<CanonicalMessage, Box<(CanonicalMessage, error::TransformError)>>;
+type Transformed = Result<CanonicalMessage, Box<(CanonicalMessage, TransformError)>>;
 
 /// Transforms a whole batch, spreading the work over cores when it is big enough.
 /// Outcomes come back in input order.
@@ -219,7 +186,7 @@ impl MessagePublisher for TransformPublisher {
                 .map(|outcome| outcome.map(Some).map_err(|rejected| rejected.1.into()))
                 .collect()
         };
-        Some(crate::middleware::lookup::lookup_through(self.inner.as_ref(), outcomes).await)
+        Some(crate::support::lookup_answer::lookup_through(self.inner.as_ref(), outcomes).await)
     }
 
     crate::traits::forward_publisher_meta!(inner);

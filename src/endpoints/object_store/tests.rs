@@ -102,6 +102,7 @@ fn test_publisher(store: Arc<dyn ObjectStore>) -> ObjectStorePublisher {
         recovered: Arc::new(tokio::sync::OnceCell::new()),
         keys: Arc::new(StdMutex::new(SequentialGenerator::new())),
         staging: None,
+        roll: None,
     }
 }
 
@@ -1774,4 +1775,159 @@ async fn a_drain_reads_every_object() {
 #[tokio::test]
 async fn an_object_without_records_does_not_end_a_drain() {
     assert_eq!(drain_through_a_route(6, true).await, 6);
+}
+
+fn rolling(store: Arc<dyn ObjectStore>, max_bytes: usize) -> ObjectStorePublisher {
+    let mut publisher = test_publisher(store);
+    publisher.roll = Some(Arc::new(Roll {
+        interval: Duration::from_secs(3600),
+        max_bytes,
+        open: StdMutex::default(),
+        upload: Mutex::new(false),
+    }));
+    publisher
+}
+
+async fn lines_of(store: &dyn ObjectStore, key: &str) -> usize {
+    let body = store.get(&ObjPath::from(key)).await.unwrap();
+    let body = body.bytes().await.unwrap();
+    body.split(|&b| b == b'\n')
+        .filter(|line| !line.is_empty())
+        .count()
+}
+
+/// Batches go into one open object, which only a flush writes.
+#[tokio::test]
+async fn rolling_collects_batches_into_one_object_on_flush() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let publisher = rolling(store.clone(), usize::MAX);
+    assert_eq!(
+        publisher.deferred_commit_interval(),
+        Some(Duration::from_secs(3600))
+    );
+    for n in 0..3 {
+        let sent = publisher.send_batch(vec![json_msg(serde_json::json!({ "n": n }))]);
+        assert!(matches!(sent.await.unwrap(), SentBatch::Ack));
+    }
+    assert!(
+        keys(store.as_ref()).await.is_empty(),
+        "written before the flush"
+    );
+
+    publisher.flush().await.unwrap();
+    let written = keys(store.as_ref()).await;
+    assert_eq!(written.len(), 1);
+    assert_eq!(lines_of(store.as_ref(), &written[0]).await, 3);
+    publisher.flush().await.unwrap();
+    assert_eq!(
+        keys(store.as_ref()).await,
+        written,
+        "an empty flush writes nothing"
+    );
+}
+
+#[tokio::test]
+async fn rolling_writes_early_once_the_object_reaches_roll_bytes() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let publisher = rolling(store.clone(), 1);
+    for n in 0..2 {
+        let batch = vec![json_msg(serde_json::json!({ "n": n }))];
+        publisher.send_batch(batch).await.unwrap();
+    }
+    assert_eq!(keys(store.as_ref()).await.len(), 2);
+}
+
+/// The rows of a failed upload were already acked to the route, so no later flush may
+/// release a commit: the route has to reconnect and read them again.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_upload_fails_every_later_flush() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let store = LocalFileSystem::new_with_prefix(dir.path()).unwrap();
+    let publisher = rolling(Arc::new(store), usize::MAX);
+    let mode = |m| std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(m));
+
+    publisher
+        .send_batch(vec![json_msg(serde_json::json!({ "n": 0 }))])
+        .await
+        .unwrap();
+    mode(0o555).unwrap();
+    let first = publisher.flush().await;
+    mode(0o755).unwrap();
+    assert!(first.is_err());
+
+    publisher
+        .send_batch(vec![json_msg(serde_json::json!({ "n": 1 }))])
+        .await
+        .unwrap();
+    assert!(publisher.flush().await.is_err());
+}
+
+#[tokio::test]
+async fn roll_settings_are_checked_at_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases = [
+        (None, Some(1), NameBy::WriteTime, "needs 'roll_interval_ms'"),
+        (Some(0), None, NameBy::WriteTime, "greater than 0"),
+        (
+            Some(10),
+            None,
+            NameBy::SourcePosition,
+            "name_by: write_time",
+        ),
+    ];
+    for (roll_interval_ms, roll_bytes, name_by, problem) in cases {
+        let config = ObjectStoreConfig {
+            url: format!("file://{}", dir.path().display()),
+            roll_interval_ms,
+            roll_bytes,
+            ..Default::default()
+        };
+        let Err(err) = ObjectStorePublisher::new_with_name_by(&config, name_by).await else {
+            panic!("accepted {roll_interval_ms:?} / {roll_bytes:?} / {name_by:?}");
+        };
+        assert!(format!("{err:#}").contains(problem), "{err:#}");
+    }
+}
+
+/// A drain with a long interval still writes everything: the route flushes when it ends,
+/// and the batches share objects instead of getting one each.
+#[tokio::test]
+async fn a_rolling_route_writes_every_row_in_fewer_objects_than_batches() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = crate::models::Endpoint::new_memory("roll_in", 100);
+    let channel = input.channel().unwrap();
+    let messages = (0..100)
+        .map(|n| json_msg(serde_json::json!({ "n": n })))
+        .collect();
+    channel.fill_messages(messages).await.unwrap();
+    channel.close();
+    let output = crate::models::Endpoint::new(crate::models::EndpointType::ObjectStore(
+        ObjectStoreConfig {
+            url: format!("file://{}", dir.path().display()),
+            format: FileFormat::Raw,
+            roll_interval_ms: Some(3_600_000),
+            ..Default::default()
+        },
+    ));
+    crate::Route::new(input, output)
+        .with_batch_size(10)
+        .with_exit_on_empty(true)
+        .run_until_err("rolling", None, None)
+        .await
+        .unwrap();
+
+    let store = LocalFileSystem::new_with_prefix(dir.path()).unwrap();
+    let mut objects = Vec::new();
+    let mut listing = store.list(None);
+    while let Some(meta) = listing.next().await {
+        objects.push(meta.unwrap().location.to_string());
+    }
+    assert!((1..10).contains(&objects.len()), "{objects:?}");
+    let mut rows = 0;
+    for key in &objects {
+        rows += lines_of(&store, key).await;
+    }
+    assert_eq!(rows, 100);
 }

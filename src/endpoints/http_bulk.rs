@@ -176,7 +176,7 @@ mod clear_text_tests {
     }
 }
 
-#[cfg(all(test, feature = "plugin", feature = "test-utils"))]
+#[cfg(all(test, feature = "plugin-host", feature = "test-utils"))]
 mod tests {
     use super::*;
     use serde_json::Value;

@@ -77,10 +77,10 @@ impl Client {
                 if let Some(cd) = message.get_metadata("correlation_id") {
                     props.correlation_data = Some(cd.as_bytes().to_vec().into());
                 }
-                let mut user_properties: Vec<(String, String)> =
-                    std::mem::take(message.metadata_map_mut())
-                        .into_iter()
-                        .collect();
+                let mut user_properties: Vec<(String, String)> = message
+                    .metadata_iter()
+                    .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                    .collect();
                 user_properties.push((
                     "mq_bridge.message_id".to_string(),
                     format!("{:032x}", message.message_id),
@@ -744,8 +744,7 @@ impl MessageConsumer for MqttListener {
         let redeliver_tx = self.redeliver_tx.clone();
         let client = self.client.clone();
         let acks = self.acks.clone();
-        let reply_topic = message.get_metadata("reply_to").map(str::to_owned);
-        let correlation_data = message.get_metadata("correlation_id").map(str::to_owned);
+        let (reply_topic, correlation_data) = message.reply_address();
         let ack_info = internal.ack;
 
         let commit = Box::new(move |disposition: MessageDisposition| {
@@ -790,13 +789,7 @@ impl MessageConsumer for MqttListener {
         };
         match first {
             Ok(internal) => {
-                reply_infos.push((
-                    internal.msg.get_metadata("reply_to").map(str::to_owned),
-                    internal
-                        .msg
-                        .get_metadata("correlation_id")
-                        .map(str::to_owned),
-                ));
+                reply_infos.push(internal.msg.reply_address());
                 messages.push(internal.msg);
                 acks.push(internal.ack);
             }
@@ -807,13 +800,7 @@ impl MessageConsumer for MqttListener {
         while messages.len() < max_messages {
             match self.try_next_message() {
                 Some(internal) => {
-                    reply_infos.push((
-                        internal.msg.get_metadata("reply_to").map(str::to_owned),
-                        internal
-                            .msg
-                            .get_metadata("correlation_id")
-                            .map(str::to_owned),
-                    ));
+                    reply_infos.push(internal.msg.reply_address());
                     messages.push(internal.msg);
                     acks.push(internal.ack);
                 }
@@ -1288,41 +1275,26 @@ fn publish_to_canonical_message_v5(p: &PublishV5) -> CanonicalMessage {
     let mut canonical_message = CanonicalMessage::new(p.payload.to_vec(), None);
 
     if let Some(props) = &p.properties {
-        let mut metadata = std::collections::HashMap::new();
         for (key, value) in &props.user_properties {
             if key == "mq_bridge.message_id" {
                 if let Ok(id) = u128::from_str_radix(value, 16) {
                     canonical_message.message_id = id;
                 }
             }
-            // Never let an inbound property spoof a reserved `mqb.src.*` value; the
-            // authoritative topic cursor is injected below.
-            if crate::canonical_message::is_source_metadata_key(key) {
-                continue;
-            }
-            metadata.insert(key.clone(), value.clone());
         }
+        let properties = props.user_properties.iter();
+        canonical_message.extend_received_metadata(properties.map(|(key, value)| (key, value)));
         if let Some(rt) = &props.response_topic {
-            metadata.insert("reply_to".to_string(), rt.clone());
+            canonical_message.set_metadata("reply_to", rt);
         }
         if let Some(cd) = &props.correlation_data {
-            metadata.insert(
-                "correlation_id".to_string(),
-                String::from_utf8_lossy(cd).into_owned(),
-            );
-        }
-
-        if !metadata.is_empty() {
-            canonical_message = canonical_message.with_metadata(metadata);
+            canonical_message.set_metadata("correlation_id", String::from_utf8_lossy(cd));
         }
     }
     // Per-message topic — the only source cursor MQTT offers.
     // Opt-in via the MQB_SOURCE_METADATA env var; off by default.
     if crate::canonical_message::source_metadata_enabled() {
-        canonical_message.set_metadata(
-            "mqb.src.mqtt_topic",
-            String::from_utf8_lossy(&p.topic).into_owned(),
-        );
+        canonical_message.set_metadata("mqb.src.mqtt_topic", String::from_utf8_lossy(&p.topic));
     }
     canonical_message
 }
@@ -1339,7 +1311,7 @@ fn publish_to_canonical_message_v3(p: &rumqttc::Publish) -> CanonicalMessage {
     msg.strip_source_metadata();
     // Opt-in via the MQB_SOURCE_METADATA env var; off by default.
     if crate::canonical_message::source_metadata_enabled() {
-        msg.set_metadata("mqb.src.mqtt_topic", p.topic.clone());
+        msg.set_metadata("mqb.src.mqtt_topic", &p.topic);
     }
     msg
 }

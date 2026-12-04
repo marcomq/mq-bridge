@@ -106,10 +106,3 @@ export function chooseDialog(message: string, title = "Choose", options: ChooseO
     choices: options.choices || [],
   }) as Promise<string | null>;
 }
-
-export function installDialogs(target: Window & Record<string, any> = window as Window & Record<string, any>) {
-  target.mqbAlert = alertDialog;
-  target.mqbConfirm = confirmDialog;
-  target.mqbPrompt = promptDialog;
-  target.mqbChoose = chooseDialog;
-}

@@ -31,8 +31,8 @@ use super::endpoint::{
 };
 use super::message::{AbiMessages, read_message};
 use crate::errors::{ConsumerError, PublisherError};
-use crate::middleware::deferred_commit::{DeferredCommits, run_all};
-use crate::middleware::lookup::lookup_through;
+use crate::support::deferred_commit::{DeferredCommits, run_all};
+use crate::support::lookup_answer::lookup_through;
 use crate::support::plugin_abi::{
     MQB_END_OF_STREAM, MQB_ERR_CONNECTION, MQB_ERR_INVALID_CONFIG, MQB_ERR_PANIC,
     MQB_ERR_PERMANENT, MQB_ERR_UNSUPPORTED, MQB_MESSAGE_DROPPED, MQB_MESSAGE_KEPT,
@@ -221,7 +221,7 @@ struct Filtered {
 struct Original {
     message_id: u128,
     payload: Option<Bytes>,
-    metadata: Option<HashMap<String, String>>,
+    metadata: Option<crate::Metadata>,
     /// The payload sent on, to tell apart messages that share an id.
     rewritten: Bytes,
 }
@@ -694,13 +694,13 @@ unsafe fn replace_in_place(
         fresh.payload = message.payload.clone();
     }
     if metadata {
-        *fresh.metadata_map_mut() = std::mem::take(message.metadata_map_mut());
+        fresh.metadata = std::mem::take(&mut message.metadata);
     }
     let mut source = std::mem::replace(message, fresh);
     Original {
         message_id: source.message_id,
         payload: (!payload).then(|| std::mem::take(&mut source.payload)),
-        metadata: (!metadata).then(|| std::mem::take(source.metadata_map_mut())),
+        metadata: (!metadata).then(|| std::mem::take(&mut source.metadata)),
         rewritten: message.payload.clone(),
     }
 }
@@ -732,7 +732,7 @@ fn restore_originals(originals: Vec<Original>, failed: &mut [(CanonicalMessage, 
             message.payload = payload;
         }
         if let Some(metadata) = original.metadata {
-            *message.metadata_map_mut() = metadata;
+            message.metadata = metadata;
         }
     }
 }
@@ -1237,12 +1237,12 @@ mod tests {
         let mut message = CanonicalMessage::new(b"body".to_vec(), None);
         message.set_metadata("kind", "order");
         let payload = message.payload.as_ptr();
-        let key = message.metadata_map().keys().next().unwrap().as_ptr();
+        let key = message.metadata_iter().next().unwrap().0.as_ptr();
         publisher.send_batch(vec![message]).await.unwrap();
 
         let sent = sent.lock().unwrap();
         assert_eq!(sent[0].payload.as_ptr(), payload);
-        assert_eq!(sent[0].metadata_map().keys().next().unwrap().as_ptr(), key);
+        assert_eq!(sent[0].metadata_iter().next().unwrap().0.as_ptr(), key);
     }
 
     /// Reads the batch in place: drops `kind=drop`, keeps `keep`, uppercases the rest.

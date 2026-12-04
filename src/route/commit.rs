@@ -6,6 +6,7 @@
 //! Committing in source order: sequencer, commit router, response mapping.
 
 use super::*;
+use std::cell::Cell;
 
 pub(super) type SequencerItem = (
     Vec<MessageDisposition>,
@@ -22,11 +23,60 @@ pub(super) struct CloseOnDrop<T>(pub(super) async_channel::Receiver<T>);
 /// the batch behind it in. The `send_batch` call, output middlewares included, is serialised
 /// unless a `parallel` output marker waits in its place; per-batch prep, disposition mapping
 /// and commits still run concurrently across the worker pool.
-pub(super) struct OrderTicket {
-    pub(super) prev: Option<tokio::sync::oneshot::Receiver<()>>,
-    pub(super) _release: tokio::sync::oneshot::Sender<()>,
+pub(crate) struct OrderTicket {
+    pub(crate) prev: Option<tokio::sync::oneshot::Receiver<()>>,
+    pub(crate) _release: tokio::sync::oneshot::Sender<()>,
     /// Set once a batch stopped the route: the batches behind it are not sent any more.
-    pub(super) failed: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) failed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// An [`OrderTicket`] handed to the output marker. `waiting` and `reached` signal when the
+/// marker starts and stops waiting, so the route can leave the queued time out of its stall check.
+pub(crate) struct PublishTurn {
+    pub(crate) ticket: OrderTicket,
+    pub(crate) waiting: Option<tokio::sync::oneshot::Sender<()>>,
+    pub(crate) reached: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+tokio::task_local! {
+    pub(crate) static TURN: Cell<Option<PublishTurn>>;
+}
+
+/// Runs `send` with `turn` handed to the output marker inside it. The turn always comes back,
+/// so the caller decides from the outer result when the next batch may go: a middleware above
+/// the marker can still fail a batch the sink accepted.
+pub(crate) async fn with_publish_turn<F: Future>(
+    turn: PublishTurn,
+    send: F,
+) -> (F::Output, Option<PublishTurn>) {
+    TURN.scope(Cell::new(Some(turn)), async {
+        let sent = send.await;
+        (sent, TURN.with(Cell::take))
+    })
+    .await
+}
+
+/// Whether a send left messages unsent.
+pub(crate) fn send_failed(sent: &Result<SentBatch, PublisherError>) -> bool {
+    match sent {
+        Ok(SentBatch::Ack) => false,
+        Ok(SentBatch::Partial { failed, .. }) => !failed.is_empty(),
+        Err(_) => true,
+    }
+}
+
+/// Sends `messages`, unless an earlier batch already stopped the route.
+pub(crate) async fn send_in_turn(
+    ticket: Option<&OrderTicket>,
+    publisher: &dyn MessagePublisher,
+    messages: Vec<crate::CanonicalMessage>,
+) -> Result<SentBatch, PublisherError> {
+    if ticket.is_some_and(|ticket| ticket.failed.load(Ordering::Relaxed)) {
+        return Err(PublisherError::Retryable(anyhow::anyhow!(
+            "An earlier batch failed; this one is not sent, to keep the output in source order"
+        )));
+    }
+    publisher.send_batch(messages).await
 }
 
 /// Routes batch commits either through the ordered sequencer (cumulative-ack

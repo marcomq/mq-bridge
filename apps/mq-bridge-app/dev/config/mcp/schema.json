@@ -1340,9 +1340,9 @@
           "default": false
         },
         "enable_nack": {
-          "description": "(Consumer only) If true, enables NACK support (re-queuing), which requires cloning messages. Defaults to false.",
+          "description": "(Consumer only) Redelivers a nacked message unless a requester waits for its answer. Keeps a copy of each message. Defaults to true.",
           "type": "boolean",
-          "default": false
+          "default": true
         }
       },
       "additionalProperties": false,

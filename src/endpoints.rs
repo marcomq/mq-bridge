@@ -11,6 +11,7 @@ pub(crate) mod backends;
 pub mod capabilities;
 #[cfg(feature = "clickhouse")]
 pub mod clickhouse;
+pub(crate) mod delivery;
 #[cfg(feature = "dir-spool")]
 pub mod dir_spool;
 #[cfg(feature = "file")]
@@ -303,19 +304,8 @@ fn check_middleware_endpoints(
     if allowed_types.is_none() {
         return Ok(());
     }
-    for middleware in &endpoint.middlewares {
-        let nested: Vec<&Endpoint> = match middleware {
-            Middleware::Dlq(cfg) => vec![&cfg.endpoint],
-            Middleware::Lookup(cfg) => cfg
-                .from
-                .iter()
-                .chain(cfg.entries.iter().map(|entry| &entry.from))
-                .collect(),
-            _ => continue,
-        };
-        for target in nested {
-            check_publisher_recursive(route_name, target, depth + 1, allowed_types)?;
-        }
+    for target in endpoint.middlewares.iter().flat_map(Middleware::endpoints) {
+        check_publisher_recursive(route_name, target, depth + 1, allowed_types)?;
     }
     Ok(())
 }
@@ -363,7 +353,8 @@ fn check_consumer_recursive(
         }
     }
     check_middleware_endpoints(route_name, endpoint, depth, allowed_types)?;
-    match &endpoint.endpoint_type {
+    // The options that this role ignores.
+    let ignored = match &endpoint.endpoint_type {
         EndpointType::Ref(name) => {
             let referenced = crate::route::get_endpoint(name).ok_or_else(|| {
                 anyhow!(
@@ -377,31 +368,15 @@ fn check_consumer_recursive(
             // However, to be thorough, we recurse on the referenced endpoint.
             // Note: This check ignores the middlewares on the 'ref' itself, which is acceptable for type checking.
             warnings.extend(check_input(&referenced)?);
-            Ok(warnings)
+            vec![]
         }
         #[cfg(feature = "aws")]
-        EndpointType::Aws(cfg) => {
-            warn_ignored(
-                &mut warnings,
-                "aws",
-                "consumer",
-                &[("topic_arn", cfg.topic_arn.is_some())],
-            );
-            Ok(warnings)
-        }
+        EndpointType::Aws(cfg) => vec![("topic_arn", cfg.topic_arn.is_some())],
         #[cfg(feature = "kafka")]
-        EndpointType::Kafka(cfg) => {
-            warn_ignored(
-                &mut warnings,
-                "kafka",
-                "consumer",
-                &[
-                    ("delayed_ack", cfg.delayed_ack),
-                    ("producer_options", cfg.producer_options.is_some()),
-                ],
-            );
-            Ok(warnings)
-        }
+        EndpointType::Kafka(cfg) => vec![
+            ("delayed_ack", cfg.delayed_ack),
+            ("producer_options", cfg.producer_options.is_some()),
+        ],
         #[cfg(feature = "nats")]
         EndpointType::Nats(cfg) => {
             if cfg.stream.is_none() {
@@ -410,57 +385,27 @@ fn check_consumer_recursive(
                     route_name
                 ));
             }
-            warn_ignored(
-                &mut warnings,
-                "nats",
-                "consumer",
-                &[
-                    ("request_reply", cfg.request_reply),
-                    ("request_timeout_ms", cfg.request_timeout_ms.is_some()),
-                    ("delayed_ack", cfg.delayed_ack),
-                    ("stream_max_messages", cfg.stream_max_messages.is_some()),
-                    ("stream_max_bytes", cfg.stream_max_bytes.is_some()),
-                ],
-            );
-            Ok(warnings)
+            vec![
+                ("request_reply", cfg.request_reply),
+                ("request_timeout_ms", cfg.request_timeout_ms.is_some()),
+                ("delayed_ack", cfg.delayed_ack),
+                ("stream_max_messages", cfg.stream_max_messages.is_some()),
+                ("stream_max_bytes", cfg.stream_max_bytes.is_some()),
+            ]
         }
         #[cfg(feature = "amqp")]
-        EndpointType::Amqp(cfg) => {
-            warn_ignored(
-                &mut warnings,
-                "amqp",
-                "consumer",
-                &[("delayed_ack", cfg.delayed_ack)],
-            );
-            Ok(warnings)
-        }
+        EndpointType::Amqp(cfg) => vec![("delayed_ack", cfg.delayed_ack)],
         #[cfg(feature = "mqtt")]
-        EndpointType::Mqtt(cfg) => {
-            warn_ignored(
-                &mut warnings,
-                "mqtt",
-                "consumer",
-                &[("delayed_ack", cfg.delayed_ack)],
-            );
-            Ok(warnings)
-        }
+        EndpointType::Mqtt(cfg) => vec![("delayed_ack", cfg.delayed_ack)],
         #[cfg(any(feature = "zeromq", feature = "zeromq-omq"))]
-        EndpointType::ZeroMq(_) => Ok(warnings),
+        EndpointType::ZeroMq(_) => vec![],
         #[cfg(feature = "redis-streams")]
-        EndpointType::RedisStreams(cfg) => {
-            warn_ignored(
-                &mut warnings,
-                "redis_streams",
-                "consumer",
-                &[
-                    ("maxlen", cfg.maxlen.is_some()),
-                    ("approx_trim", cfg.approx_trim.is_some()),
-                ],
-            );
-            Ok(warnings)
-        }
+        EndpointType::RedisStreams(cfg) => vec![
+            ("maxlen", cfg.maxlen.is_some()),
+            ("approx_trim", cfg.approx_trim.is_some()),
+        ],
         #[cfg(any(feature = "ibm-mq-static", feature = "ibm-mq"))]
-        EndpointType::IbmMq(_) => Ok(warnings),
+        EndpointType::IbmMq(_) => vec![],
         #[cfg(feature = "mongodb")]
         EndpointType::MongoDb(cfg) => {
             use crate::models::MongoConsume;
@@ -484,37 +429,23 @@ fn check_consumer_recursive(
                     .to_string(),
                 );
             }
-            warn_ignored(
-                &mut warnings,
-                "mongodb",
-                "consumer",
-                &[
-                    ("reply_polling_ms", cfg.reply_polling_ms.is_some()),
-                    ("request_reply", cfg.request_reply),
-                    ("request_timeout_ms", cfg.request_timeout_ms.is_some()),
-                    ("ttl_seconds", cfg.ttl_seconds.is_some()),
-                    ("capped_size_bytes", cfg.capped_size_bytes.is_some()),
-                ],
-            );
-            Ok(warnings)
+            vec![
+                ("reply_polling_ms", cfg.reply_polling_ms.is_some()),
+                ("request_reply", cfg.request_reply),
+                ("request_timeout_ms", cfg.request_timeout_ms.is_some()),
+                ("ttl_seconds", cfg.ttl_seconds.is_some()),
+                ("capped_size_bytes", cfg.capped_size_bytes.is_some()),
+            ]
         }
         #[cfg(feature = "grpc")]
-        EndpointType::Grpc(_) => Ok(warnings),
+        EndpointType::Grpc(_) => vec![],
         #[cfg(feature = "http")]
-        EndpointType::Http(cfg) => {
-            warn_ignored(
-                &mut warnings,
-                "http",
-                "consumer",
-                &[
-                    ("batch_concurrency", cfg.batch_concurrency.is_some()),
-                    ("tcp_keepalive_ms", cfg.tcp_keepalive_ms.is_some()),
-                    ("pool_idle_timeout_ms", cfg.pool_idle_timeout_ms.is_some()),
-                    ("stream_response_to", cfg.stream_response_to.is_some()),
-                ],
-            );
-            Ok(warnings)
-        }
+        EndpointType::Http(cfg) => vec![
+            ("batch_concurrency", cfg.batch_concurrency.is_some()),
+            ("tcp_keepalive_ms", cfg.tcp_keepalive_ms.is_some()),
+            ("pool_idle_timeout_ms", cfg.pool_idle_timeout_ms.is_some()),
+            ("stream_response_to", cfg.stream_response_to.is_some()),
+        ],
         #[cfg(feature = "http-bulk")]
         EndpointType::HttpBulk(cfg) => {
             if cfg.read.is_none() {
@@ -522,17 +453,11 @@ fn check_consumer_recursive(
                     "http_bulk endpoint used as a consumer requires 'read' (the request that lists documents)."
                 ));
             }
-            warn_ignored(
-                &mut warnings,
-                "http_bulk",
-                "consumer",
-                &[
-                    ("upsert", cfg.upsert.is_some()),
-                    ("delete", cfg.delete.is_some()),
-                    ("operation", cfg.operation.is_some()),
-                ],
-            );
-            Ok(warnings)
+            vec![
+                ("upsert", cfg.upsert.is_some()),
+                ("delete", cfg.delete.is_some()),
+                ("operation", cfg.operation.is_some()),
+            ]
         }
         #[cfg(feature = "clickhouse")]
         EndpointType::ClickHouse(cfg) => {
@@ -541,27 +466,13 @@ fn check_consumer_recursive(
                     "ClickHouse endpoint used as a consumer requires 'cursor_column' (ClickHouse has no native queue; only non-destructive cursor reads are supported)."
                 ));
             }
-            warn_ignored(
-                &mut warnings,
-                "clickhouse",
-                "consumer",
-                &[
-                    ("columns", cfg.columns.is_some()),
-                    ("async_insert", cfg.async_insert),
-                ],
-            );
-            Ok(warnings)
+            vec![
+                ("columns", cfg.columns.is_some()),
+                ("async_insert", cfg.async_insert),
+            ]
         }
         #[cfg(any(feature = "sqlite", feature = "sqlx"))]
-        EndpointType::Sqlx(cfg) => {
-            warn_ignored(
-                &mut warnings,
-                "sqlx",
-                "consumer",
-                &[("insert_query", cfg.insert_query.is_some())],
-            );
-            Ok(warnings)
-        }
+        EndpointType::Sqlx(cfg) => vec![("insert_query", cfg.insert_query.is_some())],
         #[cfg(feature = "postgres-cdc")]
         EndpointType::PostgresCdc(cfg) => {
             if cfg.publication.trim().is_empty() {
@@ -580,23 +491,15 @@ fn check_consumer_recursive(
                      temporary_slot: false."
                 ));
             }
-            Ok(warnings)
+            vec![]
         }
         #[cfg(feature = "sled")]
-        EndpointType::Sled(_) => Ok(warnings),
-        EndpointType::Static(_) => Ok(warnings),
-        EndpointType::Memory(cfg) => {
-            warn_ignored(
-                &mut warnings,
-                "memory",
-                "consumer",
-                &[
-                    ("request_reply", cfg.request_reply),
-                    ("request_timeout_ms", cfg.request_timeout_ms.is_some()),
-                ],
-            );
-            Ok(warnings)
-        }
+        EndpointType::Sled(_) => vec![],
+        EndpointType::Static(_) => vec![],
+        EndpointType::Memory(cfg) => vec![
+            ("request_reply", cfg.request_reply),
+            ("request_timeout_ms", cfg.request_timeout_ms.is_some()),
+        ],
         EndpointType::StreamBuffer(cfg) => {
             if cfg.correlation_id.is_none() {
                 return Err(anyhow!(
@@ -604,65 +507,54 @@ fn check_consumer_recursive(
                     route_name
                 ));
             }
-            Ok(warnings)
+            vec![]
         }
         #[cfg(feature = "file")]
-        EndpointType::File(_) => Ok(warnings),
+        EndpointType::File(_) => vec![],
         #[cfg(feature = "dir-spool")]
         EndpointType::DirSpool(cfg) => {
             dir_spool::validate_spool_layout(cfg)
                 .map_err(|error| anyhow!("[route:{route_name}] {error}"))?;
-            warn_ignored(
-                &mut warnings,
-                "dir_spool",
-                "consumer",
-                &[
-                    ("emit_done", !matches!(cfg.emit_done, SpoolDone::Never)),
-                    (
-                        "naming_pattern",
-                        cfg.naming_pattern
-                            != crate::models::defaults::default_spool_naming_pattern(),
-                    ),
-                    ("atomic", !cfg.atomic),
-                ],
-            );
-            Ok(warnings)
+            vec![
+                ("emit_done", !matches!(cfg.emit_done, SpoolDone::Never)),
+                (
+                    "naming_pattern",
+                    cfg.naming_pattern != crate::models::defaults::default_spool_naming_pattern(),
+                ),
+                ("atomic", !cfg.atomic),
+            ]
         }
         #[cfg(feature = "object-store")]
-        EndpointType::ObjectStore(cfg) => {
-            warn_ignored(
-                &mut warnings,
-                "object_store",
-                "consumer",
-                &[
-                    ("extension", cfg.extension.is_some()),
-                    ("date_partition", cfg.date_partition.is_some()),
-                    (
-                        "date_partition_style",
-                        cfg.date_partition_style != crate::models::DatePartitionStyle::Nested,
-                    ),
-                ],
-            );
-            Ok(warnings)
-        }
+        EndpointType::ObjectStore(cfg) => vec![
+            ("extension", cfg.extension.is_some()),
+            ("date_partition", cfg.date_partition.is_some()),
+            (
+                "date_partition_style",
+                cfg.date_partition_style != crate::models::DatePartitionStyle::Nested,
+            ),
+        ],
         #[cfg(feature = "websocket")]
-        EndpointType::WebSocket(_) => Ok(warnings),
-        EndpointType::Custom { .. } => Ok(warnings),
+        EndpointType::WebSocket(_) => vec![],
+        EndpointType::Custom { .. } => vec![],
         EndpointType::Sequence(cfg) => {
             check_sequence(route_name, cfg)?;
             for endpoint in &cfg.endpoints {
                 warnings.extend(check_input(endpoint)?);
             }
-            Ok(warnings)
+            vec![]
         }
-        EndpointType::Switch(_) => Err(anyhow!(
-            "[route:{}] Switch endpoint is only supported as an output",
-            route_name
-        )),
-        EndpointType::Reader(_) => Err(anyhow!(
-            "[route:{}] Reader endpoint is only supported as an output",
-            route_name
-        )),
+        EndpointType::Switch(_) => {
+            return Err(anyhow!(
+                "[route:{}] Switch endpoint is only supported as an output",
+                route_name
+            ));
+        }
+        EndpointType::Reader(_) => {
+            return Err(anyhow!(
+                "[route:{}] Reader endpoint is only supported as an output",
+                route_name
+            ));
+        }
         #[allow(unreachable_patterns)]
         _ => {
             if let Some(allowed) = allowed_types {
@@ -674,13 +566,16 @@ fn check_consumer_recursive(
             if builtin_endpoint_factory(endpoint.endpoint_type.name())?.is_some() {
                 return Ok(warnings);
             }
-            Err(anyhow!(
+            return Err(anyhow!(
                 "[route:{}] Unsupported consumer endpoint type '{}'",
                 route_name,
                 endpoint.endpoint_type.name()
-            ))
+            ));
         }
-    }
+    };
+    let name = endpoint.endpoint_type.name();
+    warn_ignored(&mut warnings, name, "consumer", &ignored);
+    Ok(warnings)
 }
 
 /// Config-only checks for a `sequence` input, run before anything connects.
@@ -1276,7 +1171,13 @@ pub fn relax_object_naming(
             ));
         }
         // A dropper anywhere above a sink makes every batch beneath it sparse.
-        let dropped_by = dropped_by.or_else(|| row_dropping_middleware(endpoint));
+        let mut dropped_by = dropped_by.or_else(|| row_dropping_middleware(endpoint));
+        if let EndpointType::Switch(config) = &endpoint.endpoint_type {
+            // Either switch mode without a `default` drops whatever matches nothing.
+            if config.default.is_none() && !(config.when.is_empty() && config.cases.is_empty()) {
+                dropped_by = dropped_by.or(Some("a `switch` with no `default`"));
+            }
+        }
         match &mut endpoint.endpoint_type {
             EndpointType::ObjectStore(config) => {
                 let Some(dropped_by) = dropped_by else {
@@ -1295,42 +1196,14 @@ pub fn relax_object_naming(
                     )
                 });
             }
-            EndpointType::Fanout(outputs) => {
-                for output in outputs {
-                    visit(route_name, output, dropped_by, depth + 1, relaxed)?;
-                }
-            }
-            EndpointType::Switch(config) => {
-                // Either switch mode without a `default` drops whatever matches nothing.
-                let dropped_by = dropped_by.or_else(|| {
-                    ((!config.when.is_empty() || !config.cases.is_empty())
-                        && config.default.is_none())
-                    .then_some("a `switch` with no `default`")
-                });
-                for output in config.cases.values_mut() {
-                    visit(route_name, output, dropped_by, depth + 1, relaxed)?;
-                }
-                for case in &mut config.when {
-                    visit(route_name, &mut case.to, dropped_by, depth + 1, relaxed)?;
-                }
-                if let Some(output) = config.default.as_deref_mut() {
-                    visit(route_name, output, dropped_by, depth + 1, relaxed)?;
-                }
-            }
             EndpointType::Reader(output) => {
                 visit(route_name, output, dropped_by, depth + 1, relaxed)?;
             }
-            EndpointType::Request(config) => {
-                visit(route_name, &mut config.to, dropped_by, depth + 1, relaxed)?;
-                visit(
-                    route_name,
-                    &mut config.forward_to,
-                    dropped_by,
-                    depth + 1,
-                    relaxed,
-                )?;
+            other => {
+                for output in other.output_legs_mut() {
+                    visit(route_name, output, dropped_by, depth + 1, relaxed)?;
+                }
             }
-            _ => {}
         }
         Ok(())
     }
@@ -1699,23 +1572,23 @@ fn custom_endpoint_factory(name: &str) -> Result<Arc<dyn CustomEndpointFactory>>
     ))
 }
 
-#[cfg(feature = "plugin")]
+#[cfg(feature = "plugin-host")]
 fn discover_custom_endpoint(name: &str) -> Result<Option<Arc<dyn CustomEndpointFactory>>> {
     crate::plugin::discover_endpoint_plugin_or_scan(name)?;
     Ok(get_endpoint_factory(name))
 }
 
-#[cfg(not(feature = "plugin"))]
+#[cfg(not(feature = "plugin-host"))]
 fn discover_custom_endpoint(_name: &str) -> Result<Option<Arc<dyn CustomEndpointFactory>>> {
     Ok(None)
 }
 
-#[cfg(feature = "plugin")]
+#[cfg(feature = "plugin-host")]
 fn custom_endpoint_hint(name: &str) -> String {
     format!(": {}", crate::plugin::search_path_hint(name))
 }
 
-#[cfg(not(feature = "plugin"))]
+#[cfg(not(feature = "plugin-host"))]
 fn custom_endpoint_hint(_name: &str) -> String {
     String::new()
 }
@@ -2063,7 +1936,7 @@ pub(crate) fn never_replies(endpoint: &Endpoint, depth: usize) -> Option<String>
         let option = REPLIES_WITH.iter().find(|(kind, _)| *kind == name)?.1;
         Some(format!("a '{name}' endpoint replies only with `{option}`"))
     };
-    let first_replying = |legs: &mut dyn Iterator<Item = &Endpoint>| {
+    let first_replying = |legs: Vec<&Endpoint>| {
         let mut reason = Some(format!("the '{name}' has no destination"));
         for leg in legs {
             reason = never_replies(leg, depth + 1);
@@ -2081,14 +1954,9 @@ pub(crate) fn never_replies(endpoint: &Endpoint, depth: usize) -> Option<String>
         EndpointType::ClickHouse(cfg) if cfg.lookup_query.is_none() => needs(),
         EndpointType::Ref(target) => crate::route::get_endpoint(target)
             .and_then(|referenced| never_replies(&referenced, depth + 1)),
-        EndpointType::Fanout(legs) => first_replying(&mut legs.iter()),
-        EndpointType::Switch(cfg) => first_replying(
-            &mut cfg
-                .cases
-                .values()
-                .chain(cfg.when.iter().map(|case| &case.to))
-                .chain(cfg.default.as_deref()),
-        ),
+        legs @ (EndpointType::Fanout(_) | EndpointType::Switch(_)) => {
+            first_replying(legs.output_legs())
+        }
         // A `request` passes the outcome of its forward leg up.
         EndpointType::Request(cfg) => never_replies(&cfg.forward_to, depth + 1),
         _ => None,
@@ -2132,7 +2000,8 @@ fn check_publisher_recursive(
     if let Some(source) = cancel_from {
         warnings.extend(check_input(source)?);
     }
-    match &endpoint.endpoint_type {
+    // The options that this role ignores.
+    let ignored = match &endpoint.endpoint_type {
         EndpointType::Ref(name) => {
             let referenced = crate::route::get_endpoint(name).ok_or_else(|| {
                 anyhow!(
@@ -2148,38 +2017,22 @@ fn check_publisher_recursive(
             if crate::publisher::get_publisher(name).is_some() {
                 return Ok(warnings);
             }
-            Err(anyhow!(
+            return Err(anyhow!(
                 "[route:{}] Referenced endpoint '{}' not found in any registry",
                 route_name,
                 name
-            ))
+            ));
         }
         #[cfg(feature = "aws")]
-        EndpointType::Aws(cfg) => {
-            warn_ignored(
-                &mut warnings,
-                "aws",
-                "publisher",
-                &[
-                    ("max_messages", cfg.max_messages.is_some()),
-                    ("wait_time_seconds", cfg.wait_time_seconds.is_some()),
-                ],
-            );
-            Ok(warnings)
-        }
+        EndpointType::Aws(cfg) => vec![
+            ("max_messages", cfg.max_messages.is_some()),
+            ("wait_time_seconds", cfg.wait_time_seconds.is_some()),
+        ],
         #[cfg(feature = "kafka")]
-        EndpointType::Kafka(cfg) => {
-            warn_ignored(
-                &mut warnings,
-                "kafka",
-                "publisher",
-                &[
-                    ("group_id", cfg.group_id.is_some()),
-                    ("consumer_options", cfg.consumer_options.is_some()),
-                ],
-            );
-            Ok(warnings)
-        }
+        EndpointType::Kafka(cfg) => vec![
+            ("group_id", cfg.group_id.is_some()),
+            ("consumer_options", cfg.consumer_options.is_some()),
+        ],
         #[cfg(feature = "nats")]
         EndpointType::Nats(cfg) => {
             // A JetStream publisher creates and publishes to `stream`; only Core NATS ignores it.
@@ -2189,102 +2042,48 @@ fn check_publisher_recursive(
                     .to_string()
                 );
             }
-            warn_ignored(
-                &mut warnings,
-                "nats",
-                "publisher",
-                &[
-                    ("subscriber_mode", cfg.subscriber_mode),
-                    ("prefetch_count", cfg.prefetch_count.is_some()),
-                ],
-            );
-            Ok(warnings)
+            vec![
+                ("subscriber_mode", cfg.subscriber_mode),
+                ("prefetch_count", cfg.prefetch_count.is_some()),
+            ]
         }
         #[cfg(feature = "amqp")]
-        EndpointType::Amqp(cfg) => {
-            warn_ignored(
-                &mut warnings,
-                "amqp",
-                "publisher",
-                &[
-                    ("subscribe_mode", cfg.subscribe_mode),
-                    ("prefetch_count", cfg.prefetch_count.is_some()),
-                ],
-            );
-            Ok(warnings)
-        }
+        EndpointType::Amqp(cfg) => vec![
+            ("subscribe_mode", cfg.subscribe_mode),
+            ("prefetch_count", cfg.prefetch_count.is_some()),
+        ],
         #[cfg(feature = "mqtt")]
-        EndpointType::Mqtt(cfg) => {
-            warn_ignored(
-                &mut warnings,
-                "mqtt",
-                "publisher",
-                &[("clean_session", cfg.clean_session)],
-            );
-            Ok(warnings)
-        }
+        EndpointType::Mqtt(cfg) => vec![("clean_session", cfg.clean_session)],
         #[cfg(any(feature = "zeromq", feature = "zeromq-omq"))]
-        EndpointType::ZeroMq(cfg) => {
-            warn_ignored(
-                &mut warnings,
-                "zeromq",
-                "publisher",
-                &[("topic", cfg.topic.is_some())],
-            );
-            Ok(warnings)
-        }
+        EndpointType::ZeroMq(cfg) => vec![("topic", cfg.topic.is_some())],
 
         #[cfg(feature = "http")]
-        EndpointType::Http(_cfg) => {
-            warn_ignored(
-                &mut warnings,
-                "http",
-                "publisher",
-                &[
-                    ("path", _cfg.path.is_some()),
-                    ("workers", _cfg.workers.is_some()),
-                    ("message_id_header", _cfg.message_id_header.is_some()),
-                    ("internal_buffer_size", _cfg.internal_buffer_size.is_some()),
-                    ("fire_and_forget", _cfg.fire_and_forget),
-                    ("receive_streamable", _cfg.receive_streamable),
-                ],
-            );
-            Ok(warnings)
-        }
+        EndpointType::Http(cfg) => vec![
+            ("path", cfg.path.is_some()),
+            ("workers", cfg.workers.is_some()),
+            ("message_id_header", cfg.message_id_header.is_some()),
+            ("internal_buffer_size", cfg.internal_buffer_size.is_some()),
+            ("fire_and_forget", cfg.fire_and_forget),
+            ("receive_streamable", cfg.receive_streamable),
+        ],
         #[cfg(feature = "redis-streams")]
-        EndpointType::RedisStreams(cfg) => {
-            warn_ignored(
-                &mut warnings,
-                "redis_streams",
-                "publisher",
-                &[
-                    ("group", cfg.group.is_some()),
-                    ("consumer_name", cfg.consumer_name.is_some()),
-                    ("subscriber_mode", cfg.subscriber_mode),
-                    ("block_ms", cfg.block_ms.is_some()),
-                    ("read_from_start", cfg.read_from_start),
-                    ("redelivery_timeout_ms", cfg.redelivery_timeout_ms.is_some()),
-                    ("internal_buffer_size", cfg.internal_buffer_size.is_some()),
-                ],
-            );
-            Ok(warnings)
-        }
+        EndpointType::RedisStreams(cfg) => vec![
+            ("group", cfg.group.is_some()),
+            ("consumer_name", cfg.consumer_name.is_some()),
+            ("subscriber_mode", cfg.subscriber_mode),
+            ("block_ms", cfg.block_ms.is_some()),
+            ("read_from_start", cfg.read_from_start),
+            ("redelivery_timeout_ms", cfg.redelivery_timeout_ms.is_some()),
+            ("internal_buffer_size", cfg.internal_buffer_size.is_some()),
+        ],
         #[cfg(feature = "grpc")]
-        EndpointType::Grpc(_) => Ok(warnings),
+        EndpointType::Grpc(_) => vec![],
         #[cfg(any(feature = "sqlite", feature = "sqlx"))]
-        EndpointType::Sqlx(cfg) => {
-            warn_ignored(
-                &mut warnings,
-                "sqlx",
-                "publisher",
-                &[
-                    ("select_query", cfg.select_query.is_some()),
-                    ("delete_after_read", cfg.delete_after_read),
-                    ("polling_interval_ms", cfg.polling_interval_ms.is_some()),
-                ],
-            );
-            Ok(warnings)
-        }
+        EndpointType::Sqlx(cfg) => vec![
+            ("select_query", cfg.select_query.is_some()),
+            ("delete_after_read", cfg.delete_after_read),
+            ("polling_interval_ms", cfg.polling_interval_ms.is_some()),
+        ],
         #[cfg(feature = "http-bulk")]
         EndpointType::HttpBulk(cfg) => {
             if cfg.upsert.is_none() && cfg.query.is_none() {
@@ -2292,66 +2091,26 @@ fn check_publisher_recursive(
                     "http_bulk endpoint used as a publisher requires 'upsert' (the request that writes documents) or 'query' (the request that answers lookups)."
                 ));
             }
-            warn_ignored(
-                &mut warnings,
-                "http_bulk",
-                "publisher",
-                &[("read", cfg.read.is_some())],
-            );
-            Ok(warnings)
+            vec![("read", cfg.read.is_some())]
         }
         #[cfg(feature = "clickhouse")]
-        EndpointType::ClickHouse(cfg) => {
-            warn_ignored(
-                &mut warnings,
-                "clickhouse",
-                "publisher",
-                &[
-                    ("cursor_column", cfg.cursor_column.is_some()),
-                    ("checkpoint_store", cfg.checkpoint_store.is_some()),
-                    ("polling_interval_ms", cfg.polling_interval_ms.is_some()),
-                ],
-            );
-            Ok(warnings)
-        }
+        EndpointType::ClickHouse(cfg) => vec![
+            ("cursor_column", cfg.cursor_column.is_some()),
+            ("checkpoint_store", cfg.checkpoint_store.is_some()),
+            ("polling_interval_ms", cfg.polling_interval_ms.is_some()),
+        ],
         #[cfg(any(feature = "ibm-mq-static", feature = "ibm-mq"))]
-        EndpointType::IbmMq(cfg) => {
-            warn_ignored(
-                &mut warnings,
-                "ibmmq",
-                "publisher",
-                &[("wait_timeout_ms", cfg.wait_timeout_ms != 1000)],
-            );
-            Ok(warnings)
-        }
+        EndpointType::IbmMq(cfg) => vec![("wait_timeout_ms", cfg.wait_timeout_ms != 1000)],
         #[cfg(feature = "mongodb")]
-        EndpointType::MongoDb(cfg) => {
-            warn_ignored(
-                &mut warnings,
-                "mongodb",
-                "publisher",
-                &[
-                    ("polling_interval_ms", cfg.polling_interval_ms.is_some()),
-                    ("change_stream", cfg.change_stream),
-                    ("cursor_id", cfg.cursor_id.is_some()),
-                ],
-            );
-            Ok(warnings)
-        }
+        EndpointType::MongoDb(cfg) => vec![
+            ("polling_interval_ms", cfg.polling_interval_ms.is_some()),
+            ("change_stream", cfg.change_stream),
+            ("cursor_id", cfg.cursor_id.is_some()),
+        ],
         #[cfg(feature = "file")]
-        EndpointType::File(_) => Ok(warnings),
+        EndpointType::File(_) => vec![],
         #[cfg(feature = "dir-spool")]
         EndpointType::DirSpool(cfg) => {
-            warn_ignored(
-                &mut warnings,
-                "dir_spool",
-                "publisher",
-                &[
-                    ("drain_on_read", !cfg.drain_on_read),
-                    ("stop_on_done", cfg.stop_on_done),
-                    ("source_metadata", cfg.source_metadata),
-                ],
-            );
             dir_spool::validate_spool_layout(cfg)
                 .map_err(|error| anyhow!("[route:{route_name}] {error}"))?;
             // Sink-only: the front of a chunk name has to be the sequence, or the queue
@@ -2359,65 +2118,37 @@ fn check_publisher_recursive(
             dir_spool::validate_naming_pattern(cfg)
                 .map_err(|error| anyhow!("[route:{route_name}] {error}"))?;
             warnings.extend(dir_spool::naming_pattern_warning(cfg));
-            Ok(warnings)
+            vec![
+                ("drain_on_read", !cfg.drain_on_read),
+                ("stop_on_done", cfg.stop_on_done),
+                ("source_metadata", cfg.source_metadata),
+            ]
         }
         #[cfg(feature = "object-store")]
-        EndpointType::ObjectStore(cfg) => {
-            warn_ignored(
-                &mut warnings,
-                "object_store",
-                "publisher",
-                &[
-                    ("checkpoint_store", cfg.checkpoint_store.is_some()),
-                    ("cursor_id", cfg.cursor_id.is_some()),
-                    ("polling_interval_ms", cfg.polling_interval_ms.is_some()),
-                    ("max_object_bytes", cfg.max_object_bytes.is_some()),
-                    (
-                        "on_decode_error",
-                        cfg.on_decode_error != crate::models::DecodeErrorPolicy::default(),
-                    ),
-                ],
-            );
-            Ok(warnings)
-        }
+        EndpointType::ObjectStore(cfg) => vec![
+            ("checkpoint_store", cfg.checkpoint_store.is_some()),
+            ("cursor_id", cfg.cursor_id.is_some()),
+            ("polling_interval_ms", cfg.polling_interval_ms.is_some()),
+            ("max_object_bytes", cfg.max_object_bytes.is_some()),
+            (
+                "on_decode_error",
+                cfg.on_decode_error != crate::models::DecodeErrorPolicy::default(),
+            ),
+        ],
         #[cfg(feature = "websocket")]
-        EndpointType::WebSocket(_) => Ok(warnings),
-        EndpointType::Static(_) => Ok(warnings),
-        EndpointType::Memory(cfg) => {
-            warn_ignored(
-                &mut warnings,
-                "memory",
-                "publisher",
-                &[
-                    ("subscribe_mode", cfg.subscribe_mode),
-                    ("enable_nack", cfg.enable_nack),
-                ],
-            );
-            Ok(warnings)
-        }
-        EndpointType::StreamBuffer(cfg) => {
-            warn_ignored(
-                &mut warnings,
-                "stream_buffer",
-                "publisher",
-                &[("correlation_id", cfg.correlation_id.is_some())],
-            );
-            Ok(warnings)
-        }
+        EndpointType::WebSocket(_) => vec![],
+        EndpointType::Static(_) => vec![],
+        EndpointType::Memory(cfg) => vec![
+            ("subscribe_mode", cfg.subscribe_mode),
+            ("enable_nack", cfg.enable_nack_overridden),
+        ],
+        EndpointType::StreamBuffer(cfg) => vec![("correlation_id", cfg.correlation_id.is_some())],
         #[cfg(feature = "sled")]
-        EndpointType::Sled(cfg) => {
-            warn_ignored(
-                &mut warnings,
-                "sled",
-                "publisher",
-                &[
-                    ("read_from_start", cfg.read_from_start),
-                    ("delete_after_read", cfg.delete_after_read),
-                ],
-            );
-            Ok(warnings)
-        }
-        EndpointType::Null => Ok(warnings),
+        EndpointType::Sled(cfg) => vec![
+            ("read_from_start", cfg.read_from_start),
+            ("delete_after_read", cfg.delete_after_read),
+        ],
+        EndpointType::Null => vec![],
         EndpointType::Fanout(endpoints) => {
             if endpoints.is_empty() {
                 return Err(anyhow!(
@@ -2428,29 +2159,24 @@ fn check_publisher_recursive(
             for endpoint in endpoints {
                 warnings.extend(check_output(endpoint)?);
             }
-            Ok(warnings)
+            vec![]
         }
         EndpointType::Switch(cfg) => {
             cfg.validate()?;
-            for endpoint in cfg
-                .cases
-                .values()
-                .chain(cfg.when.iter().map(|case| &case.to))
-            {
+            for endpoint in endpoint.endpoint_type.output_legs() {
                 warnings.extend(check_output(endpoint)?);
             }
-            if let Some(endpoint) = &cfg.default {
-                warnings.extend(check_output(endpoint)?);
-            }
-            Ok(warnings)
+            vec![]
         }
-        EndpointType::Response(_) => Ok(warnings),
-        EndpointType::Custom { .. } => Ok(warnings),
-        EndpointType::Sequence(_) => Err(anyhow!(
-            "[route:{}] Sequence endpoint is only supported as an input",
-            route_name
-        )),
-        EndpointType::Reader(inner) => check_consumer(route_name, inner, allowed_types),
+        EndpointType::Response(_) => vec![],
+        EndpointType::Custom { .. } => vec![],
+        EndpointType::Sequence(_) => {
+            return Err(anyhow!(
+                "[route:{}] Sequence endpoint is only supported as an input",
+                route_name
+            ));
+        }
+        EndpointType::Reader(inner) => return check_consumer(route_name, inner, allowed_types),
         EndpointType::Request(cfg) => {
             warnings.extend(check_output(&cfg.to)?);
             // With a `null` forward the response is discarded anyway, so `to` need not reply.
@@ -2463,7 +2189,7 @@ fn check_publisher_recursive(
                 ));
             }
             warnings.extend(check_output(&cfg.forward_to)?);
-            Ok(warnings)
+            vec![]
         }
         #[allow(unreachable_patterns)]
         _ => {
@@ -2476,13 +2202,16 @@ fn check_publisher_recursive(
             if builtin_endpoint_factory(endpoint.endpoint_type.name())?.is_some() {
                 return Ok(warnings);
             }
-            Err(anyhow!(
+            return Err(anyhow!(
                 "[route:{}] Unsupported publisher endpoint type '{}'",
                 route_name,
                 endpoint.endpoint_type.name()
-            ))
+            ));
         }
-    }
+    };
+    let name = endpoint.endpoint_type.name();
+    warn_ignored(&mut warnings, name, "publisher", &ignored);
+    Ok(warnings)
 }
 
 /// Creates a `MessagePublisher` based on the route's "out" configuration.

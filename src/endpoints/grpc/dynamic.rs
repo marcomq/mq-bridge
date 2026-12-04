@@ -439,8 +439,8 @@ impl DynamicConsumer {
 
         Ok(
             CanonicalMessage::new(payload, Some(u128::from_be_bytes(id)))
-                .with_metadata_kv("grpc.service", self.service_name.clone())
-                .with_metadata_kv("grpc.method", self.method_name.clone())
+                .with_metadata_kv("grpc.service", &self.service_name)
+                .with_metadata_kv("grpc.method", &self.method_name)
                 .with_metadata_kv("grpc.response_index", index.to_string())
                 .with_metadata_kv("grpc.ack_guarantee", "none"),
         )

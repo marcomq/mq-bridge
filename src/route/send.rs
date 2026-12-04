@@ -6,7 +6,7 @@
 //! Sending one batch to the output and committing it, with the failure policy.
 
 use super::*;
-use crate::endpoints::memory::failure_reply;
+use crate::outcomes::failure_reply;
 
 /// How many messages a runner may process before it must cooperatively yield.
 ///
@@ -50,8 +50,9 @@ pub(super) type SendTaskOutput = (anyhow::Result<()>, JoinSet<()>, BatchScratch)
 /// A finished send, taken from its task.
 pub(super) type Reaped = Option<Result<SendTaskOutput, tokio::task::JoinError>>;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum TransientPublishFailurePolicy {
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum TransientPublishFailurePolicy {
+    #[default]
     StopRoute,
     ReplyBadGateway,
     /// A memory input with `request_reply`: every failed message is answered with its
@@ -64,12 +65,21 @@ pub(super) struct BatchScratch {
     pub(super) request_ids: HashSet<u128>,
 }
 
+/// What the route's configuration says about its output.
+#[derive(Clone, Copy, Default)]
+pub(super) struct OutputPolicy {
+    pub(super) has_retry_middleware: bool,
+    pub(super) has_dlq_middleware: bool,
+    pub(super) has_parallel_marker: bool,
+    /// The disconnect hook commits what was loaded, as with `load_mode`.
+    pub(super) commits_on_close: bool,
+    pub(super) transient_failure_policy: TransientPublishFailurePolicy,
+}
+
 /// What a sequential send needs, owned so it can run in its own task.
 pub(super) struct SendContext {
     pub(super) publisher: Arc<dyn MessagePublisher>,
-    pub(super) has_retry_middleware: bool,
-    pub(super) has_dlq_middleware: bool,
-    pub(super) transient_failure_policy: TransientPublishFailurePolicy,
+    pub(super) policy: OutputPolicy,
     pub(super) err_tx: Sender<anyhow::Error>,
     pub(super) commit_semaphore: Option<Arc<tokio::sync::Semaphore>>,
     pub(super) drops: Option<Arc<RwLock<DropReport>>>,
@@ -157,48 +167,10 @@ pub(super) fn report_route_error(
     }
 }
 
-pub(super) fn transient_publish_failure_policy(
-    input: &Endpoint,
-    pass_through_status: bool,
-) -> TransientPublishFailurePolicy {
-    const MAX_DEPTH: usize = 16;
-
-    let of = |endpoint_type: &EndpointType| match endpoint_type {
-        EndpointType::Http(cfg)
-            if !cfg.fire_and_forget && !cfg.receive_streamable && pass_through_status =>
-        {
-            TransientPublishFailurePolicy::ReplyBadGateway
-        }
-        EndpointType::Memory(cfg)
-            if cfg.request_reply && crate::endpoints::memory::is_in_process(cfg) =>
-        {
-            TransientPublishFailurePolicy::ReplyError
-        }
-        _ => TransientPublishFailurePolicy::StopRoute,
-    };
-    let EndpointType::Ref(name) = &input.endpoint_type else {
-        return of(&input.endpoint_type);
-    };
-    let mut name = name.clone();
-    for _ in 0..MAX_DEPTH {
-        let Some(referenced) = get_endpoint(&name) else {
-            return TransientPublishFailurePolicy::StopRoute;
-        };
-        match referenced.endpoint_type {
-            EndpointType::Ref(next) => name = next,
-            other => return of(&other),
-        }
-    }
-    TransientPublishFailurePolicy::StopRoute
-}
-
 pub(super) fn bad_gateway_reply(message_id: u128) -> MessageDisposition {
     let mut response = crate::CanonicalMessage::new(b"Bad Gateway".to_vec(), Some(message_id));
     response.set_metadata("http_status_code", "502");
-    response.set_metadata(
-        "content-type".to_string(),
-        "text/plain; charset=utf-8".to_string(),
-    );
+    response.set_metadata("content-type", "text/plain; charset=utf-8");
     MessageDisposition::Reply(response)
 }
 
@@ -215,33 +187,6 @@ pub(super) fn apply_server_failure_policy(
             *disposition = bad_gateway_reply(*message_id);
         }
     }
-}
-
-/// Rejected credentials (or a server that can never serve the request): retrying a one-shot
-/// job against them only delays the error. A continuous route keeps retrying, since
-/// credentials can be rotated under it.
-pub(super) fn is_authentication_failure(error: &anyhow::Error) -> bool {
-    const MARKERS: &[&str] = &[
-        "password authentication failed",
-        "access_refused",
-        "authentication failed",
-        "access denied for user",
-        "invalid username or password",
-        "wrongpass",
-        "needs a replica set",
-    ];
-    let text = format!("{error:#}").to_ascii_lowercase();
-    // Any other gRPC status may quote another hop, so generic wording in it doesn't count.
-    #[cfg(feature = "grpc")]
-    let generic_marker_counts = match crate::endpoints::grpc::status_code(error) {
-        Some(tonic::Code::Unauthenticated) => return true,
-        status => status.is_none(),
-    };
-    #[cfg(not(feature = "grpc"))]
-    let generic_marker_counts = true;
-    MARKERS.iter().any(|marker| {
-        text.contains(marker) && (generic_marker_counts || *marker != "authentication failed")
-    })
 }
 
 /// Records a batch the route discarded after a permanent sink rejection.
@@ -380,9 +325,11 @@ pub(super) async fn send_batch_and_commit(
     ticket: &mut Option<OrderTicket>,
 ) -> anyhow::Result<()> {
     let (publisher, err_tx) = (&context.publisher, &context.err_tx);
-    let (has_retry_middleware, has_dlq_middleware) =
-        (context.has_retry_middleware, context.has_dlq_middleware);
-    let transient_failure_policy = context.transient_failure_policy;
+    let (has_retry_middleware, has_dlq_middleware) = (
+        context.policy.has_retry_middleware,
+        context.policy.has_dlq_middleware,
+    );
+    let transient_failure_policy = context.policy.transient_failure_policy;
     let commit_semaphore = context.commit_semaphore.as_ref();
     let drops = context.drops.as_ref();
     let send_slot = context.sends.as_deref().map(|sends| (sends, slot));
@@ -395,14 +342,12 @@ pub(super) async fn send_batch_and_commit(
         Some(owned) if publisher.takes_publish_turn() => {
             let (waiting, mut waiting_rx) = tokio::sync::oneshot::channel();
             let (reached, mut reached_rx) = tokio::sync::oneshot::channel();
-            let turn = crate::middleware::PublishTurn {
-                prev: owned.prev,
-                _release: owned._release,
+            let turn = PublishTurn {
+                ticket: owned,
                 waiting: Some(waiting),
                 reached: Some(reached),
-                failed: owned.failed,
             };
-            let send = crate::middleware::with_publish_turn(turn, publisher.send_batch(messages));
+            let send = with_publish_turn(turn, publisher.send_batch(messages));
             tokio::pin!(send);
             // Pending while working, not while queued for the turn.
             let mut _pending = send_slot.and_then(|(sends, index)| sends.begin(index));
@@ -428,12 +373,8 @@ pub(super) async fn send_batch_and_commit(
                 }
             };
             // As below: a failed send keeps its turn until the caller has marked the route.
-            let kept = kept.filter(|_| crate::middleware::send_failed(&sent));
-            *ticket = kept.map(|turn| OrderTicket {
-                prev: turn.prev,
-                _release: turn._release,
-                failed: turn.failed,
-            });
+            let kept = kept.filter(|_| send_failed(&sent));
+            *ticket = kept.map(|turn| turn.ticket);
             sent
         }
         mut turn => {
@@ -441,18 +382,9 @@ pub(super) async fn send_batch_and_commit(
                 let _ = prev.await;
             }
             let _pending = send_slot.and_then(|(sends, index)| sends.begin(index));
-            let stopped = turn
-                .as_ref()
-                .is_some_and(|turn| turn.failed.load(Ordering::Relaxed));
-            let sent = if stopped {
-                Err(PublisherError::Retryable(anyhow::anyhow!(
-                    "An earlier batch failed; this one is not sent, to keep the output in source order"
-                )))
-            } else {
-                publisher.send_batch(messages).await
-            };
+            let sent = send_in_turn(turn.as_ref(), publisher.as_ref(), messages).await;
             // A failed send keeps its turn until the caller has marked the route as stopped.
-            if crate::middleware::send_failed(&sent) {
+            if send_failed(&sent) {
                 *ticket = turn;
             }
             sent
