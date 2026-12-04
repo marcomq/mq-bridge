@@ -132,6 +132,42 @@ impl Endpoint {
         }
         nested
     }
+
+    /// As [`Self::nested`], in the same order. A new nesting field goes into both, and into the
+    /// test `nested_and_nested_mut_visit_the_same_endpoints`.
+    pub(crate) fn nested_mut(&mut self) -> Vec<&mut Endpoint> {
+        let mut nested: Vec<&mut Endpoint> = Vec::new();
+        for middleware in &mut self.middlewares {
+            match middleware {
+                Middleware::Dlq(config) => nested.push(&mut config.endpoint),
+                Middleware::Lookup(config) => {
+                    nested.extend(config.from.as_mut());
+                    nested.extend(config.entries.iter_mut().map(|entry| &mut entry.from));
+                }
+                _ => {}
+            }
+        }
+        match &mut self.endpoint_type {
+            EndpointType::HttpBulk(config) => {
+                if let Some(query) = &mut config.query {
+                    nested.extend(query.stream_to.as_deref_mut());
+                    nested.extend(query.cancel_from.as_deref_mut());
+                }
+            }
+            EndpointType::OpenAiChat(config) => {
+                nested.extend(config.stream_to.as_deref_mut());
+                nested.extend(config.cancel_from.as_deref_mut());
+            }
+            EndpointType::Sequence(config) => nested.extend(&mut config.endpoints),
+            EndpointType::Reader(inner) => nested.push(inner),
+            EndpointType::Http(config) => nested.extend(config.stream_response_to.as_deref_mut()),
+            EndpointType::LlmAgent(config) => {
+                nested.extend(config.tools.iter_mut().map(|tool| &mut *tool.endpoint));
+            }
+            other => nested.extend(other.output_legs_mut()),
+        }
+        nested
+    }
 }
 
 impl EndpointType {
@@ -1309,6 +1345,45 @@ impl RequestForwardConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_and_nested_mut_visit_the_same_endpoints() {
+        let memory = |topic: &str| serde_json::json!({ "memory": { "topic": topic } });
+        let configs = [
+            serde_json::json!({
+                "fanout": [memory("a"), memory("b")],
+                "middlewares": [
+                    { "dlq": { "endpoint": memory("dlq") } },
+                    { "lookup": { "from": memory("f"), "into": "x",
+                        "entries": [{ "from": memory("e"), "into": "y" }] } }
+                ]
+            }),
+            serde_json::json!({ "switch": { "metadata_key": "k",
+                "cases": { "x": memory("c") }, "default": memory("d") } }),
+            serde_json::json!({ "request": { "to": memory("t"), "forward_to": memory("f") } }),
+            serde_json::json!({ "sequence": { "endpoints": [memory("a"), memory("b")] } }),
+            serde_json::json!({ "reader": memory("r") }),
+            serde_json::json!({ "http": { "url": "http://h", "stream_response_to": memory("s") } }),
+            serde_json::json!({ "http_bulk": { "url": "http://h", "query": { "path": "/q", "request": "r",
+                "stream_to": memory("s"), "cancel_from": memory("c") } } }),
+            serde_json::json!({ "openai_chat": { "model": "m",
+                "stream_to": memory("s"), "cancel_from": memory("c") } }),
+            serde_json::json!({ "llm_agent": { "model": "m",
+                "tools": [{ "name": "t", "endpoint": memory("t") }] } }),
+        ];
+        for config in configs {
+            let mut endpoint: Endpoint = serde_json::from_value(config.clone()).unwrap();
+            let shared: Vec<*const Endpoint> =
+                endpoint.nested().into_iter().map(std::ptr::from_ref).collect();
+            let mutable: Vec<*const Endpoint> = endpoint
+                .nested_mut()
+                .into_iter()
+                .map(|nested| std::ptr::from_ref(nested))
+                .collect();
+            assert!(!shared.is_empty(), "{config}");
+            assert_eq!(shared, mutable, "{config}");
+        }
+    }
 
     #[test]
     fn endpoint_names_match_their_config_keys() {

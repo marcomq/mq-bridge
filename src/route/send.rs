@@ -314,6 +314,27 @@ pub(super) fn spawn_send(
     })
 }
 
+/// Starts `commit` in its own task once a permit is free, so a slow commit holds back the
+/// producer instead of queueing tasks without bound. Finished commits are reaped first.
+async fn spawn_commit(
+    context: &SendContext,
+    commit_tasks: &mut JoinSet<()>,
+    commit: BatchCommitFunc,
+    dispositions: Vec<MessageDisposition>,
+) {
+    let permit = acquire_commit_permit(context.commit_semaphore.as_ref()).await;
+    while let Some(res) = commit_tasks.try_join_next() {
+        report_join_result(res, "Commit task");
+    }
+    let err_tx = context.err_tx.clone();
+    commit_tasks.spawn(async move {
+        let _permit = permit;
+        if let Err(e) = commit(dispositions).await {
+            report_commit_failure(&err_tx, e);
+        }
+    });
+}
+
 /// Sends one batch and commits it; `slot` is the sender's index in the pending-sends report.
 pub(super) async fn send_batch_and_commit(
     context: &SendContext,
@@ -324,16 +345,26 @@ pub(super) async fn send_batch_and_commit(
     slot: usize,
     ticket: &mut Option<OrderTicket>,
 ) -> anyhow::Result<()> {
-    let (publisher, err_tx) = (&context.publisher, &context.err_tx);
+    let publisher = &context.publisher;
     let (has_retry_middleware, has_dlq_middleware) = (
         context.policy.has_retry_middleware,
         context.policy.has_dlq_middleware,
     );
     let transient_failure_policy = context.policy.transient_failure_policy;
-    let commit_semaphore = context.commit_semaphore.as_ref();
     let drops = context.drops.as_ref();
     let send_slot = context.sends.as_deref().map(|sends| (sends, slot));
     let batch_len = messages.len();
+    // A source packs whole batches, so the first message says whether rows need counting.
+    let batch_rows = match messages.first() {
+        Some(first)
+            if first
+                .get_metadata(crate::canonical_message::PACK_COUNT_KEY)
+                .is_some() =>
+        {
+            crate::canonical_message::packed_rows(&messages)
+        }
+        _ => batch_len,
+    };
     scratch.fill_from(&messages);
 
     // An order-sensitive sink admits one send at a time, in source order. The wait wraps
@@ -392,11 +423,9 @@ pub(super) async fn send_batch_and_commit(
     };
     let accepted = match &sent {
         Ok(SentBatch::Ack) => true,
-        // Rows of a packed block fail under the block's id, so count ids, not entries.
+        // Accepted if any row got through; a block's rows may fail one by one under its id.
         Ok(SentBatch::Partial { failed, .. }) => {
-            let ids: std::collections::HashSet<u128> =
-                failed.iter().map(|(m, _)| m.message_id).collect();
-            ids.len() < batch_len
+            crate::canonical_message::packed_rows(failed.iter().map(|(m, _)| m)) < batch_rows
         }
         Err(_) => false,
     };
@@ -454,39 +483,17 @@ pub(super) async fn send_batch_and_commit(
                 }
             }
             let dispositions = vec![MessageDisposition::Ack; batch_len];
-            // Acquire the dispatch slot before spawning so a slow commit backstreams
-            // pressure to the producer instead of queueing tasks unbounded.
-            let permit = acquire_commit_permit(commit_semaphore).await;
-            let err_tx = err_tx.clone();
-            // Reap finished commits so completed results don't accumulate until shutdown.
-            while let Some(res) = commit_tasks.try_join_next() {
-                report_join_result(res, "Commit task");
-            }
-            commit_tasks.spawn(async move {
-                let _permit = permit;
-                if let Err(e) = commit(dispositions).await {
-                    report_commit_failure(&err_tx, e);
-                }
-            });
+            spawn_commit(context, commit_tasks, commit, dispositions).await;
             Ok(())
         }
         Ok(SentBatch::Partial { responses, failed }) => {
-            let has_transient = failed.iter().any(|(_, e)| {
+            let transient = failed.iter().find(|(_, e)| {
                 matches!(
                     e,
                     PublisherError::Retryable(_) | PublisherError::Connection(_)
                 )
             });
-            if has_transient {
-                let (_, first_err) = failed
-                    .iter()
-                    .find(|(_, e)| {
-                        matches!(
-                            e,
-                            PublisherError::Retryable(_) | PublisherError::Connection(_)
-                        )
-                    })
-                    .expect("has_transient is true");
+            if let Some((_, first_err)) = transient {
                 let err = anyhow::anyhow!(
                     "Transient error in batch send ({} messages failed). First error: {}",
                     failed.len(),
@@ -548,7 +555,6 @@ pub(super) async fn send_batch_and_commit(
             } else {
                 record_dropped(drops, failed_ids);
             }
-            let err_tx = err_tx.clone();
             let dispositions = map_responses_to_dispositions(
                 &scratch.message_ids,
                 responses,
@@ -556,17 +562,7 @@ pub(super) async fn send_batch_and_commit(
                 &scratch.request_ids,
                 has_dlq_middleware,
             );
-            let permit = acquire_commit_permit(commit_semaphore).await;
-            // Reap finished commits so completed results don't accumulate until shutdown.
-            while let Some(res) = commit_tasks.try_join_next() {
-                report_join_result(res, "Commit task");
-            }
-            commit_tasks.spawn(async move {
-                let _permit = permit;
-                if let Err(e) = commit(dispositions).await {
-                    report_commit_failure(&err_tx, e);
-                }
-            });
+            spawn_commit(context, commit_tasks, commit, dispositions).await;
             Ok(())
         }
         Err(e) => {

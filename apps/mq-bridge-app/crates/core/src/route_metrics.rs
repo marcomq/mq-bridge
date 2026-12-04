@@ -97,10 +97,13 @@ impl mq_bridge::traits::Handler for CountingObserver {
         Some(self.passthrough)
     }
 
-    fn accepts_packed(&self, _format: &str) -> bool {
+    fn accepts_packed(&self, _format: &str) -> mq_bridge::traits::PackSupport {
         let accepts = self.capture.is_none();
         self.packed.store(accepts, Ordering::Relaxed);
-        accepts
+        match accepts {
+            true => mq_bridge::traits::PackSupport::Accept,
+            false => mq_bridge::traits::PackSupport::Disabled("message capture is on".into()),
+        }
     }
 }
 
@@ -442,11 +445,11 @@ mod tests {
             2,
             "no blocks promised"
         );
-        assert!(observer.accepts_packed("text/csv"));
+        assert!(observer.accepts_packed("text/csv").is_accept());
         observer.observe(&batch);
         assert_eq!(observer.counter.load(Ordering::Relaxed), 6);
         observer.capture = Some(MessageCapture::open("counting_observer_blocks"));
-        assert!(!observer.accepts_packed("text/csv"));
+        assert!(!observer.accepts_packed("text/csv").is_accept());
     }
 
     #[test]

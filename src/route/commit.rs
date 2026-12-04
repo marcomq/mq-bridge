@@ -51,7 +51,13 @@ pub(crate) async fn with_publish_turn<F: Future>(
 ) -> (F::Output, Option<PublishTurn>) {
     TURN.scope(Cell::new(Some(turn)), async {
         let sent = send.await;
-        (sent, TURN.with(Cell::take))
+        let mut turn = TURN.with(Cell::take);
+        // A batch that never reached the marker hasn't waited yet; its release must not
+        // let the next batch overtake one that is still sending.
+        if let Some(prev) = turn.as_mut().and_then(|turn| turn.ticket.prev.take()) {
+            let _ = prev.await;
+        }
+        (sent, turn)
     })
     .await
 }

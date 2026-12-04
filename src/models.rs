@@ -195,12 +195,12 @@ impl Clone for Endpoint {
 /// this endpoint feeds an HTTP response, those entries become response headers
 /// (e.g. `content-type`), otherwise they are ordinary message metadata.
 ///
-/// The `body` supports `${…}` placeholders (compiled once at startup): request
-/// fields `${payload:a.b}` / `${metadata:key}` / `${message:id}`, generators
-/// `${gen:uuid|now|timestamp|counter|random(1,100)}`. When the
+/// The `body` supports `%{…}` placeholders (compiled once at startup): request
+/// fields `%{payload:a.b}` / `%{metadata:key}` / `%{message:id}`, generators
+/// `%{gen:uuid|now|timestamp|counter|random(1,100)}`. When the
 /// `content-type` metadata is a JSON type, interpolated request values are
-/// JSON-escaped by default; append `| raw` to splice verbatim, and write `$${…}`
-/// to emit a literal `${…}`. See [`crate::support::interpolation`] for the full reference.
+/// JSON-escaped by default; append `| raw` to splice verbatim, and write `%%{…}`
+/// to emit a literal `%{…}`. See [`crate::support::interpolation`] for the full reference.
 #[derive(Debug, Clone, Default)]
 pub struct StaticConfig {
     /// The static response body.
@@ -416,7 +416,7 @@ impl std::fmt::Debug for EncryptionConfig {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Middleware {
-    /// Renders a template into the `mqb.id` metadata key, e.g. `id: "${payload:order_id}"`.
+    /// Renders a template into the `mqb.id` metadata key, e.g. `id: "%{payload:order_id}"`.
     /// Consumer-only; list it *after* anything that reads `mqb.id`, since the last consumer
     /// middleware in the list runs first.
     Id(String),
@@ -475,7 +475,7 @@ pub struct DeduplicationMiddleware {
     pub sled_path: Option<String>,
     /// Time-to-live for deduplication entries in seconds.
     pub ttl_seconds: u64,
-    /// Dedup key template, e.g. `${payload:order_id}`. Defaults to `message_id`.
+    /// Dedup key template, e.g. `%{payload:order_id}`. Defaults to `message_id`.
     #[serde(default)]
     pub key: Option<String>,
     /// Answer a duplicate request with the reply its first delivery produced. Off by default.
@@ -517,7 +517,7 @@ pub struct LookupMiddleware {
     /// The endpoint to ask; it must answer with a response. Use `entries` for several.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<Endpoint>,
-    /// Request metadata templates, e.g. `http_path: "/users/${payload:user_id}"`.
+    /// Request metadata templates, e.g. `http_path: "/users/%{payload:user_id}"`.
     #[serde(default)]
     pub metadata: HashMap<String, String>,
     /// Request payload template. Defaults to the message's own payload and metadata.
@@ -541,7 +541,7 @@ pub struct LookupMiddleware {
 pub struct LookupEntry {
     /// The endpoint to ask; it must answer with a response.
     pub from: Endpoint,
-    /// Request metadata templates, e.g. `http_path: "/users/${payload:user_id}"`.
+    /// Request metadata templates, e.g. `http_path: "/users/%{payload:user_id}"`.
     #[serde(default)]
     pub metadata: HashMap<String, String>,
     /// Request payload template. Defaults to the message's own payload and metadata.
@@ -573,7 +573,7 @@ pub struct AggregateMiddleware {
     /// States kept in memory per entry; beyond it the least recently used are dropped. Defaults to 1000000, 0 is unlimited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_keys: Option<usize>,
-    /// Key template selecting the state, e.g. `${payload:sensor_id}`. Use `entries` for several.
+    /// Key template selecting the state, e.g. `%{payload:sensor_id}`. Use `entries` for several.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     /// Expression returning the new state; reads payload fields, `meta.<key>` and `state`.
@@ -610,7 +610,7 @@ pub struct AggregateMiddleware {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct AggregateEntry {
-    /// Key template selecting the state, e.g. `${payload:sensor_id}`.
+    /// Key template selecting the state, e.g. `%{payload:sensor_id}`.
     pub key: String,
     /// Expression returning the new state; reads payload fields, `meta.<key>` and `state`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2113,15 +2113,15 @@ pub struct MongoDbConfig {
     #[serde(default)]
     pub format: MongoDbFormat,
     /// (Publisher only) Top-level payload field whose value becomes the document `_id`, or a
-    /// replay-stable `${...}` template such as `${metadata:mqb.id}`. Enables idempotent inserts
+    /// replay-stable `${...}` template such as `%{metadata:mqb.id}`. Enables idempotent inserts
     /// through MongoDB's unique `_id` index. Sink collections only.
     pub id_field: Option<String>,
     /// (Publisher only) Return the message with metadata `mongodb.outcome` = `inserted`/`existed`
     /// (dup-key) so a `request`+`switch` can branch. Sink collections only; pair with `id_field`.
     #[serde(default)]
     pub report_outcome: bool,
-    /// (Publisher only) Extended-JSON filter template for `lookup`, e.g. `{"_id": "${payload:id}"}`.
-    /// Answers with the first match. `{"_id": {"$in": ["${payload:id}"]}}` answers a batch at once.
+    /// (Publisher only) Extended-JSON filter template for `lookup`, e.g. `{"_id": "%{payload:id}"}`.
+    /// Answers with the first match. `{"_id": {"$in": ["%{payload:id}"]}}` answers a batch at once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub find: Option<String>,
     /// (Publisher only) Extended-JSON aggregation pipeline template for `lookup`; answers with the first result.
@@ -2927,21 +2927,21 @@ pub struct SqlxConfig {
     /// If not provided, a default `INSERT INTO {table} (payload) VALUES (?)` is used.
     ///
     /// For multi-column inserts, embed explicit source tokens directly in the query:
-    /// `${metadata:<key>}` binds `message.metadata["<key>"]`, and `${payload:<field>}`
+    /// `%{metadata:<key>}` binds `message.metadata["<key>"]`, and `%{payload:<field>}`
     /// binds the top-level JSON field `<field>` of the payload (types preserved:
     /// numbers/bools stay numeric/bool). There is no fallback between the two: an
     /// absent metadata key, non-JSON payload, or missing/non-scalar field binds SQL NULL.
-    /// Example: `INSERT INTO orders (customer_id, sku, qty) VALUES (${metadata:customer_id}, ${payload:sku}, ${payload:qty})`.
+    /// Example: `INSERT INTO orders (customer_id, sku, qty) VALUES (%{metadata:customer_id}, %{payload:sku}, %{payload:qty})`.
     /// A query with no `${...}` tokens behaves exactly as before (whole payload bound once).
     /// `auto_create_table` is not supported together with a token-based query.
     ///
     /// Tokens bind as text/number/bool; Postgres won't implicitly cast text into a
     /// `numeric`/`timestamptz` column (these arrive as JSON strings from a sql source).
     /// Add an explicit cast next to the token — it is preserved verbatim in the SQL:
-    /// `VALUES (${payload:amount}::numeric, ${payload:created_at}::timestamptz)`.
+    /// `VALUES (%{payload:amount}::numeric, %{payload:created_at}::timestamptz)`.
     pub insert_query: Option<String>,
     /// (Publisher only) SELECT for `lookup`, answering with the first row. Write `WHERE id IN
-    /// (${payload:id})` to answer a whole batch in one query, matching rows by `id`.
+    /// (%{payload:id})` to answer a whole batch in one query, matching rows by `id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lookup_query: Option<String>,
     /// (Consumer only) Optional. A custom SQL SELECT query to fetch messages. This is only supported for PostgreSQL and Microsoft SQL Server.
@@ -3045,7 +3045,7 @@ pub struct SqlxConfig {
 ///
 /// As a **publisher** it batch-inserts messages using `FORMAT JSONEachRow` — by default the whole
 /// message payload (which must be a JSON object) becomes one row; set `columns` to build each row
-/// from explicit `${payload:<field>}` / `${metadata:<key>}` tokens instead. As a **consumer** it
+/// from explicit `%{payload:<field>}` / `%{metadata:<key>}` tokens instead. As a **consumer** it
 /// reads an existing table **non-destructively** by paging over a monotonic `cursor_column`
 /// (ClickHouse has no native queue/pub-sub), serializing each row to a JSON payload.
 #[derive(Deserialize, Serialize, Clone, Default)]
@@ -3068,8 +3068,8 @@ pub struct ClickHouseConfig {
     /// The table to read from / write to. May be schema-qualified (`db.table`).
     pub table: String,
     /// (Publisher only) Optional per-column mapping. Each entry maps a target column name to a value
-    /// token: `${payload:<field>}` takes the top-level JSON field `<field>` of the payload (JSON type
-    /// preserved), `${metadata:<key>}` takes `message.metadata["<key>"]` (as a string), and any other
+    /// token: `%{payload:<field>}` takes the top-level JSON field `<field>` of the payload (JSON type
+    /// preserved), `%{metadata:<key>}` takes `message.metadata["<key>"]` (as a string), and any other
     /// value is inserted literally. When omitted, the whole payload JSON object is inserted as one row.
     pub columns: Option<std::collections::BTreeMap<String, String>>,
     /// (Publisher only) If true, set the ClickHouse `async_insert=1` server setting so inserts are
@@ -3081,7 +3081,7 @@ pub struct ClickHouseConfig {
     #[serde(default)]
     pub wait_for_async_insert: Option<bool>,
     /// (Publisher only) SELECT for `lookup`, answering with the first row. Write `WHERE id IN
-    /// (${payload:id})` to answer a whole batch in one query, matching rows by `id`.
+    /// (%{payload:id})` to answer a whole batch in one query, matching rows by `id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lookup_query: Option<String>,
     /// (Consumer only) Read an existing table **non-destructively** and resumably, paging by this
@@ -3156,7 +3156,7 @@ pub struct HttpBulkConfig {
     /// (Publisher only) The request that removes documents. Without it a delete message fails.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delete: Option<HttpBulkDelete>,
-    /// (Publisher only) Template for a message's operation, e.g. `${metadata:postgres.operation}`.
+    /// (Publisher only) Template for a message's operation, e.g. `%{metadata:postgres.operation}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation: Option<String>,
     /// (Publisher only) Operation values that mean delete. Defaults to `delete` and `d`.
@@ -3205,7 +3205,7 @@ pub struct HttpBulkUpsert {
     /// `Content-Type` header. Defaults to `application/x-ndjson` or `application/json`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_type: Option<String>,
-    /// `ndjson` only: a line sent before each document, e.g. `{"index":{"_id":"${payload:id}"}}`.
+    /// `ndjson` only: a line sent before each document, e.g. `{"index":{"_id":"%{payload:id}"}}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
     /// `json_array` only: the body around the array, e.g. `{"docs": {documents}}`.
@@ -3241,7 +3241,7 @@ pub struct HttpBulkQuery {
     /// `Content-Type` header. Defaults to `application/x-ndjson` or `application/json`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_type: Option<String>,
-    /// Template of one message's part of the body, e.g. `{"_id": "${payload:id}"}`. `{index}` is its number in the request.
+    /// Template of one message's part of the body, e.g. `{"_id": "%{payload:id}"}`. `{index}` is its number in the request.
     pub request: String,
     /// `json_array` only: the body around the array, e.g. `{"docs": {requests}}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3652,7 +3652,7 @@ pub struct TypesenseConfig {
     /// API key sent with every request.
     #[cfg_attr(feature = "schema", schemars(extend("format" = "password")))]
     pub api_key: Option<String>,
-    /// Template for a message's operation, e.g. `${metadata:postgres.operation}`.
+    /// Template for a message's operation, e.g. `%{metadata:postgres.operation}`.
     pub operation: Option<String>,
     /// Compression of request bodies.
     #[serde(default)]
@@ -3685,7 +3685,7 @@ pub struct ElasticsearchConfig {
     pub mode: ElasticsearchMode,
     /// `oauth2` or `aws_sigv4` credentials, as on `http_bulk`; JSON in a URI.
     pub auth: Option<serde_json::Value>,
-    /// Template for a message's operation, e.g. `${metadata:postgres.operation}`.
+    /// Template for a message's operation, e.g. `%{metadata:postgres.operation}`.
     pub operation: Option<String>,
     /// Compression of request bodies.
     #[serde(default)]
@@ -3729,7 +3729,7 @@ pub struct MeilisearchConfig {
     pub index: Option<String>,
     /// The document field Meilisearch keys documents by.
     pub primary_key: Option<String>,
-    /// Template for a message's operation, e.g. `${metadata:postgres.operation}`.
+    /// Template for a message's operation, e.g. `%{metadata:postgres.operation}`.
     pub operation: Option<String>,
     /// Operation values that mean delete. Defaults to `delete` and `d`.
     pub delete_values: Option<Vec<String>>,
@@ -3774,7 +3774,7 @@ pub struct QdrantConfig {
     pub api_key: Option<String>,
     /// Answer after the points are stored, not when they are queued. Defaults to true.
     pub wait: Option<bool>,
-    /// Template for a message's operation, e.g. `${metadata:postgres.operation}`.
+    /// Template for a message's operation, e.g. `%{metadata:postgres.operation}`.
     pub operation: Option<String>,
     /// Compression of request bodies.
     #[serde(default)]
@@ -3804,7 +3804,7 @@ pub struct OpenAiEmbeddingsConfig {
     pub api_key: Option<String>,
     /// Model name, e.g. `text-embedding-3-small`.
     pub model: String,
-    /// Template of the text to embed, e.g. `${payload:body}`.
+    /// Template of the text to embed, e.g. `%{payload:body}`.
     pub input: String,
     /// Length of the vectors, for models that can shorten them.
     pub dimensions: Option<u64>,
@@ -3834,7 +3834,7 @@ pub struct OpenAiChatConfig {
     pub model: String,
     /// Template of the system message.
     pub system: Option<String>,
-    /// Template of the user message, e.g. `Summarise: ${payload:body}`.
+    /// Template of the user message, e.g. `Summarise: %{payload:body}`.
     #[serde(default)]
     pub prompt: String,
     /// The payload is the `messages` array itself, e.g. a whole conversation.
@@ -3932,7 +3932,7 @@ pub struct LlmHostedAgentConfig {
     pub model: String,
     /// Template of the instructions (system prompt).
     pub system: Option<String>,
-    /// Template of the user input, e.g. `Triage: ${payload:body}`.
+    /// Template of the user input, e.g. `Triage: %{payload:body}`.
     #[serde(default)]
     pub prompt: String,
     /// The payload is the `input` (openai) or `messages` (anthropic) array itself.
@@ -4035,7 +4035,7 @@ pub struct LlmAgentConfig {
     pub model: String,
     /// Template of the instructions (system prompt).
     pub system: Option<String>,
-    /// Template of the user input, e.g. `Triage: ${payload:body}`.
+    /// Template of the user input, e.g. `Triage: %{payload:body}`.
     #[serde(default)]
     pub prompt: String,
     /// The payload is the provider's message array itself.

@@ -229,6 +229,15 @@ fn two_consumers_may_not_share_a_name() {
     }))
     .unwrap();
     config.check_unique_consumer_names().unwrap();
+
+    // A migrated route gets a free name even next to a consumer named with spaces.
+    let mut config: AppConfig = serde_json::from_value(serde_json::json!({
+        "consumers": [consumer(" orders ")],
+        "routes": { "orders": { "input": { "null": null }, "output": { "null": null } } }
+    }))
+    .unwrap();
+    config.migrate_legacy_routes();
+    config.check_unique_consumer_names().unwrap();
 }
 
 #[test]
@@ -363,6 +372,25 @@ fn app_schema_includes_the_built_in_pulsar_endpoint() {
             .iter()
             .any(|variant| variant["required"] == serde_json::json!(["pulsar"]))
     );
+}
+
+/// A preset registered under a built-in name (`elasticsearch`) must not add a second variant.
+#[test]
+#[cfg(feature = "http-bulk")]
+fn app_schema_lists_each_endpoint_name_once() {
+    crate::plugins::register_builtin_endpoints().unwrap();
+    let schema = app_config_schema();
+    let mut names: Vec<_> = schema["$defs"]["Endpoint"]["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|variant| variant["required"].get(0).and_then(|n| n.as_str()))
+        .collect();
+    let all = names.len();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), all);
+    assert!(names.contains(&"elasticsearch"));
 }
 
 /// A plugin's schema has to reach the UI the same way Pulsar's does, or the

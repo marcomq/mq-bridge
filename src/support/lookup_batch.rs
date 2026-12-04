@@ -8,6 +8,7 @@
 //! is repeated once per distinct key, and each returned record goes back to the requests whose
 //! key it carries.
 
+use crate::support::interpolation::{Piece, pieces};
 use anyhow::{anyhow, bail};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -22,7 +23,7 @@ pub(crate) struct ListQuery {
     pub before: String,
     /// The element's text before its token, e.g. `toUInt64(`.
     pub prefix: String,
-    /// The token itself, e.g. `${payload:id}`.
+    /// The token itself, e.g. `%{payload:id}`.
     pub token: String,
     /// The element's text after its token, e.g. `::bigint`.
     pub suffix: String,
@@ -100,19 +101,15 @@ pub(crate) fn pg_array_literal<'a>(keys: impl Iterator<Item = &'a str>) -> Strin
     out
 }
 
-/// Byte ranges of every `${…}` token in `text`.
+/// Byte ranges of every `%{…}` / `${…}` token in `text`.
 fn tokens(text: &str) -> anyhow::Result<Vec<(usize, usize)>> {
-    let mut found = Vec::new();
-    let mut from = 0;
-    while let Some(start) = text[from..].find("${").map(|i| from + i) {
-        let end = text[start..]
-            .find('}')
-            .map(|i| start + i + 1)
-            .ok_or_else(|| anyhow!("unterminated token at '{}'", &text[start..]))?;
-        found.push((start, end));
-        from = end;
-    }
-    Ok(found)
+    pieces(text)
+        .filter_map(|piece| match piece {
+            Piece::Text(_) => None,
+            Piece::Token { span, .. } => Some(Ok((span.start, span.end))),
+            Piece::Unclosed(rest) => Some(Err(anyhow!("unterminated token at '{rest}'"))),
+        })
+        .collect()
 }
 
 /// The innermost `open` bracket enclosing `pos` whose preceding text satisfies `accept`, and its
@@ -194,7 +191,7 @@ fn column_before_in(text: &str) -> anyhow::Result<String> {
         .trim_matches(|c| "\"`[]".contains(c));
     if column.is_empty() || column.eq_ignore_ascii_case("not") {
         bail!(
-            "the list form needs a plain column left of `IN (…)`, e.g. `WHERE id IN (${{payload:id}})`"
+            "the list form needs a plain column left of `IN (…)`, e.g. `WHERE id IN (%{{payload:id}})`"
         );
     }
     Ok(column.to_string())
@@ -242,16 +239,16 @@ pub(crate) fn parse_sql(sql: &str) -> anyhow::Result<Option<ListQuery>> {
         return Ok(None);
     }
     if found.len() > 1 {
-        bail!("a lookup query with `IN (${{…}})` must contain no other token");
+        bail!("a lookup query with `IN (%{{…}})` must contain no other token");
     }
     if has_top_level_comma(element) {
         bail!(
-            "`IN (…)` must hold just the one element with the token, e.g. `IN (${{payload:id}})`"
+            "`IN (…)` must hold just the one element with the token, e.g. `IN (%{{payload:id}})`"
         );
     }
     if has_plain_limit(sql) {
         bail!(
-            "drop `LIMIT` from a lookup query with `IN (${{…}})`: it would cap the whole batch, not each key"
+            "drop `LIMIT` from a lookup query with `IN (%{{…}})`: it would cap the whole batch, not each key"
         );
     }
     Ok(Some(ListQuery {
@@ -304,10 +301,10 @@ pub(crate) fn parse_mongodb(filter: &str) -> anyhow::Result<Option<ListQuery>> {
         return Ok(None);
     };
     if found.len() > 1 {
-        bail!("a `find` or `aggregate_query` with `$in: [${{…}}]` must contain no other token");
+        bail!("a `find` or `aggregate_query` with `$in: [%{{…}}]` must contain no other token");
     }
     let field = in_field(&filter[..open])
-        .ok_or_else(|| anyhow!("`$in: [${{…}}]` must be the whole condition of one field, e.g. {{\"_id\": {{\"$in\": [${{payload:id}}]}}}}"))?;
+        .ok_or_else(|| anyhow!("`$in: [%{{…}}]` must be the whole condition of one field, e.g. {{\"_id\": {{\"$in\": [%{{payload:id}}]}}}}"))?;
     Ok(Some(ListQuery {
         key: field,
         before: filter[..=open].to_string(),

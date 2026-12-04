@@ -42,7 +42,7 @@ module.exports = defineConfig({
   reporter: [["line"]],
   // Projects would otherwise push the project name into the baseline filename
   // and orphan every reviewed screenshot; keep the established naming.
-  snapshotPathTemplate: "{testFilePath}-snapshots/{arg}-{platform}{ext}",
+  snapshotPathTemplate: "{testDir}/{testFilePath}-snapshots/{arg}-{platform}{ext}",
   use: {
     // baseURL is not set here: the appServer fixture assigns each worker the
     // port its own app process actually bound.

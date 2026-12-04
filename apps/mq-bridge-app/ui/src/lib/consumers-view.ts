@@ -159,6 +159,10 @@ function normalizeConsumerConfig(input: ConsumerConfig): ConsumerConfig {
   next.endpoint = normalizeEndpointRecord(next.endpoint);
   next.message_capture = normalizeMessageCapture(next.message_capture);
   next.output = normalizeOutput(next.output);
+  // An old config's top-level response becomes the output when there is none, as on load.
+  if (next.output.mode === "none" && next.response) {
+    next.output = { mode: "response", response: next.response };
+  }
   delete next.response;
   return next;
 }

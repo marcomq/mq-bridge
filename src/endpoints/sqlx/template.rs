@@ -6,6 +6,8 @@
 //! SQL insert templates: `VALUES` tuples, placeholders and binding message fields.
 
 use super::*;
+use crate::support::interpolation::{Piece, has_token, pieces};
+use anyhow::bail;
 
 /// Checks if a SQL query string contains a `(payload)` clause, ignoring case and whitespace.
 /// Locate the top-level `VALUES` keyword that introduces the insert tuple.
@@ -74,9 +76,9 @@ pub(super) fn audited_sql(sql: &str) -> AssertSqlSafe<&str> {
 /// Resolved per-row; never falls back between the two sources.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum ColumnSource {
-    /// `${metadata:<key>}` — `message.get_metadata(key)`, else NULL.
+    /// `%{metadata:<key>}` — `message.get_metadata(key)`, else NULL.
     Metadata(String),
-    /// `${payload:<field>}` — top-level JSON field of the payload, else NULL.
+    /// `%{payload:<field>}` — top-level JSON field of the payload, else NULL.
     Payload(String),
 }
 
@@ -117,7 +119,7 @@ pub(super) fn skip_sql_comments(mut sql: &str) -> Option<&str> {
 /// True when `sql` still binds a value: an unrewritten `${…}` token, or a positional
 /// placeholder in any of the driver spellings (`?`, `$N`, `@pN`).
 pub(super) fn binds_after_values(sql: &str) -> bool {
-    if sql.contains("${") {
+    if has_token(sql) {
         return true;
     }
     let bytes = sql.as_bytes();
@@ -217,7 +219,7 @@ pub(super) fn render_tuple(
     }
 }
 
-/// Parse `${metadata:<key>}` / `${payload:<field>}` tokens out of an `insert_query`,
+/// Parse `%{metadata:<key>}` / `%{payload:<field>}` tokens out of an `insert_query`,
 /// rewriting each into a driver-appropriate positional placeholder assigned a running
 /// 1-based index in encounter order. Returns the rewritten query and the ordered
 /// sources (`sources[i]` resolves the value for the i-th placeholder). An empty
@@ -236,49 +238,30 @@ pub(super) fn parse_template_with(
 ) -> anyhow::Result<(String, Vec<ColumnSource>)> {
     let mut out = String::with_capacity(query.len());
     let mut sources: Vec<ColumnSource> = Vec::new();
-    let bytes = query.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-            // Find the closing brace.
-            let close = query[i + 2..].find('}').map(|off| i + 2 + off);
-            let close = close.ok_or_else(|| {
-                anyhow!(
-                    "Malformed token in insert_query: unclosed '${{' near '{}'",
-                    &query[i..]
-                )
-            })?;
-            let inner = &query[i + 2..close];
-            let (prefix, name) = inner.split_once(':').ok_or_else(|| {
-                anyhow!("Malformed token in insert_query: '${{{}}}' is missing a ':' separator (expected ${{metadata:key}} or ${{payload:field}})", inner)
-            })?;
-            let name = name.trim();
-            if name.is_empty() {
-                return Err(anyhow!(
-                    "Malformed token in insert_query: '${{{}}}' has an empty key/field name",
-                    inner
-                ));
+    for piece in pieces(query) {
+        let inner = match piece {
+            Piece::Text(text) => {
+                out.push_str(text);
+                continue;
             }
-            let source = match prefix.trim() {
-                "metadata" => ColumnSource::Metadata(name.to_string()),
-                "payload" => ColumnSource::Payload(name.to_string()),
-                other => {
-                    return Err(anyhow!(
-                        "Malformed token in insert_query: unknown prefix '{}' in '${{{}}}' (expected 'metadata' or 'payload')",
-                        other,
-                        inner
-                    ));
-                }
-            };
-            sources.push(source);
-            out.push_str(&placeholder(sources.len()));
-            i = close + 1;
-        } else {
-            // Copy this UTF-8 char verbatim.
-            let ch = query[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
+            Piece::Unclosed(rest) => bail!("Malformed token in insert_query: unclosed '${{' near '{rest}'"),
+            Piece::Token { inner, .. } => inner,
+        };
+        let (prefix, name) = inner.split_once(':').ok_or_else(|| {
+            anyhow!("Malformed token in insert_query: '{inner}' is missing a ':' separator (expected %{{metadata:key}} or %{{payload:field}})")
+        })?;
+        let name = name.trim();
+        if name.is_empty() {
+            bail!("Malformed token in insert_query: '{inner}' has an empty key/field name");
         }
+        sources.push(match prefix.trim() {
+            "metadata" => ColumnSource::Metadata(name.to_string()),
+            "payload" => ColumnSource::Payload(name.to_string()),
+            other => bail!(
+                "Malformed token in insert_query: unknown prefix '{other}' in '{inner}' (expected 'metadata' or 'payload')"
+            ),
+        });
+        out.push_str(&placeholder(sources.len()));
     }
     Ok((out, sources))
 }
@@ -338,7 +321,7 @@ pub(super) fn resolve_source(
                         None => "is missing from the payload",
                     };
                     warn!(
-                        "`${{payload:{field}}}` binds NULL: the field {reason}. Tokens read top-level scalar fields only. Further occurrences are not logged."
+                        "`%{{payload:{field}}}` binds NULL: the field {reason}. Tokens read top-level scalar fields only. Further occurrences are not logged."
                     );
                 }
                 BindValue::Null
@@ -388,7 +371,7 @@ pub(super) fn reject_embedded_nul(
         ColumnSource::Payload(f) => ("payload", f),
     };
     Err(PublisherError::NonRetryable(anyhow!(
-        "${{{kind}:{name}}} contains an embedded NUL byte, which a SQL text column cannot store"
+        "%{{{kind}:{name}}} contains an embedded NUL byte, which a SQL text column cannot store"
     )))
 }
 

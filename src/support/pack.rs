@@ -405,18 +405,7 @@ pub(crate) fn is_block(message: &CanonicalMessage, format: &str) -> bool {
         .is_some_and(|media| media.split(';').next() == Some(format))
 }
 
-/// Rows the messages hold: a block counts its records, any other message one.
-pub(crate) fn rows(messages: &[CanonicalMessage]) -> usize {
-    messages
-        .iter()
-        .map(|message| {
-            message
-                .get_metadata(PACK_COUNT_KEY)
-                .and_then(|count| count.parse().ok())
-                .unwrap_or(1)
-        })
-        .sum()
-}
+pub(crate) use crate::canonical_message::packed_rows as rows;
 
 #[cfg(test)]
 mod tests {

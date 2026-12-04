@@ -138,37 +138,6 @@ pub(crate) fn decode_chunk_count(len: usize) -> usize {
     chunk_count(len).min(pool_workers() + 1)
 }
 
-/// Runs `job` for each part on the decode pool and returns the results in order. The calling
-/// thread runs part 0, where it would otherwise just wait, and a panic is raised again on it.
-/// Every worker has dropped `job`, and what it shares, by the time this returns.
-#[cfg(feature = "parquet")]
-pub(crate) fn run_parts<T: Send + 'static>(
-    parts: usize,
-    job: impl Fn(usize) -> T + Send + Sync + 'static,
-) -> Vec<T> {
-    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-
-    let job = std::sync::Arc::new(job);
-    let (tx, rx) = std::sync::mpsc::channel();
-    for part in 1..parts {
-        let (job, tx) = (std::sync::Arc::clone(&job), tx.clone());
-        pool().submit(Box::new(move || {
-            // Caught so that a panic can't take down a shared worker.
-            let result = catch_unwind(AssertUnwindSafe(|| job(part)));
-            drop(job);
-            let _ = tx.send((part, result));
-        }));
-    }
-    drop(tx);
-    let mut results = vec![(0, Ok(job(0)))];
-    results.extend(rx);
-    results.sort_unstable_by_key(|(part, _)| *part);
-    let results = results.into_iter();
-    results
-        .map(|(_, result)| result.unwrap_or_else(|panic| resume_unwind(panic)))
-        .collect()
-}
-
 /// Applies `f` to every message, on the blocking pool in contiguous chunks when the batch
 /// is large enough to pay for the split.
 ///
@@ -253,23 +222,6 @@ mod tests {
         (0..n)
             .map(|i| CanonicalMessage::new(i.to_string().into_bytes(), None))
             .collect()
-    }
-
-    #[cfg(feature = "parquet")]
-    #[test]
-    fn parts_come_back_in_order_release_what_they_share_and_pass_on_a_panic() {
-        let shared = std::sync::Arc::new(10);
-        let data = std::sync::Arc::clone(&shared);
-        let results = run_parts(20, move |part| {
-            std::thread::sleep(std::time::Duration::from_millis(20 - part as u64));
-            part + *data
-        });
-        assert_eq!(results, (10..30).collect::<Vec<_>>());
-        assert_eq!(std::sync::Arc::try_unwrap(shared), Ok(10));
-
-        let panic = std::panic::catch_unwind(|| run_parts(3, |part| assert_ne!(part, 2)));
-        assert!(panic.is_err());
-        assert_eq!(run_parts(3, |part| part), [0, 1, 2]);
     }
 
     /// Order is the whole contract: a parallel run must be indistinguishable from a

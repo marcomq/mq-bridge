@@ -983,15 +983,22 @@ impl MessagePublisher for FilePublisher {
 
     /// `raw` writes each payload and the delimiter, so an NDJSON block comes out as its rows
     /// would. Other formats write one record per message.
-    fn accepts_packed(&self, format: &str) -> bool {
+    fn accepts_packed(&self, format: &str) -> crate::traits::PackSupport {
+        use crate::traits::PackSupport::{Accept, Disabled, Unsupported};
+        if format != crate::support::pack::NDJSON {
+            return Unsupported("the file sink takes NDJSON blocks only".into());
+        }
         #[cfg(any(feature = "compression", feature = "encryption"))]
         if self.is_member_mode() {
-            return false;
+            return Disabled("the file sink compresses or encrypts each message".into());
         }
-        format == crate::support::pack::NDJSON
-            && matches!(self.format, FileFormat::Raw)
-            && self.delimiter == b"\n"
-            && self.name_by != NameBy::SourcePosition
+        if !matches!(self.format, FileFormat::Raw) || self.delimiter != b"\n" {
+            return Disabled("the file sink takes blocks with `format: raw` and `\\n` only".into());
+        }
+        if self.name_by == NameBy::SourcePosition {
+            return Disabled("the file sink names its files by source position".into());
+        }
+        Accept
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -1454,6 +1461,21 @@ fn read_until_bytes_sync<R: std::io::BufRead>(
     }
 }
 
+/// Which file a path pointed to, so a tail notices a rotated file that's already longer than
+/// its position. `None` on Windows, where the file index isn't stable API.
+fn file_identity(metadata: &std::fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_file_tail_task_sync(
     path: String,
@@ -1469,6 +1491,7 @@ fn run_file_tail_task_sync(
     packing: std::sync::mpsc::Receiver<usize>,
 ) {
     let mut last_position: u64 = initial_offset;
+    let mut identity = None;
     let mut pack = 0;
     let mut reader: Option<std::io::BufReader<std::fs::File>> = None;
     let mut current_sleep = std::time::Duration::from_millis(1);
@@ -1504,10 +1527,15 @@ fn run_file_tail_task_sync(
             let metadata = file.metadata().ok();
             stream = metadata.as_ref().is_some_and(|m| !m.file_type().is_file());
             if let Some(metadata) = metadata.filter(|_| !stream) {
-                if metadata.len() < last_position {
-                    tracing::warn!("File {} was truncated. Resetting position to 0.", path);
+                let id = file_identity(&metadata);
+                if identity.is_some() && id != identity {
+                    warn!("File {} was replaced. Reading the new one from the start.", path);
+                    last_position = 0;
+                } else if metadata.len() < last_position {
+                    warn!("File {} was truncated. Resetting position to 0.", path);
                     last_position = 0;
                 }
+                identity = id;
             }
 
             if stream {
@@ -2581,7 +2609,9 @@ impl FileConsumer {
         }
 
         let path_clone = path.to_string();
-        let packable = matches!(format, FileFormat::Csv) && group_id.is_none();
+        // A block splits on `\n`, so another delimiter could cut a record holding one.
+        let packable =
+            matches!(format, FileFormat::Csv) && group_id.is_none() && delimiter == b"\n";
         let format_clone = format;
         let csv_clone = csv;
         let fatal_error: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
@@ -2662,12 +2692,12 @@ impl MessageConsumer for FileConsumer {
 
     /// Packs CSV records into `text/csv` blocks when the sink takes them and nothing needs a
     /// row of its own: no source metadata, no offsets to commit per row.
-    fn offer_packed(&mut self, accepts: &dyn Fn(&str) -> bool) {
+    fn offer_packed(&mut self, accepts: &dyn Fn(&str) -> crate::traits::PackSupport) {
         if let ConsumerBackend::Tail(c) = &mut self.backend {
             c.packs = c.decide_packing.is_some()
                 && !self.source_metadata
                 && c.offset_file.is_none()
-                && accepts(crate::support::pack::CSV);
+                && accepts(crate::support::pack::CSV).is_accept();
         }
     }
 

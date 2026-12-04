@@ -290,7 +290,7 @@ impl Route {
             warnings.push(format!(
                 "Route '{name}' deduplicates on `message_id`, which this input mints fresh on \
                  every read, so a redelivery never matches. Set the deduplication `key` to a \
-                 business key, or to `${{metadata:mqb.id}}` derived by the `id` middleware."
+                 business key, or to `%{{metadata:mqb.id}}` derived by the `id` middleware."
             ));
         }
         if let Some(required) = self.options.required_delivery {

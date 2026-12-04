@@ -196,7 +196,7 @@ async fn test_sqlx_cursor_reader_non_unique_column_no_loss() {
     );
 }
 
-// A table larger than four batches is read in cursor ranges on several connections. Gaps and
+// A table larger than four ranges is read in cursor ranges on several connections. Gaps and
 // runs of equal values must still come out in cursor order, every row once, and a nack must
 // rewind the reader to the nacked row.
 #[tokio::test]
@@ -209,27 +209,21 @@ async fn test_sqlx_cursor_reader_range_reads_keep_order_and_rewind_on_nack() {
     let pool = AnyPool::connect(&url).await.unwrap();
     // Runs of three equal values, seven apart. `skewed` starts at `i64::MIN` and ends far
     // away, so one range holds nearly every row and has to be cut.
-    let ts_of = |table: &str, id: i64| match (table, id) {
-        ("skewed", 0) => i64::MIN,
-        ("skewed", 199) => 1 << 50,
-        _ => id / 3 * 7,
-    };
-    for table in ["events", "skewed"] {
-        sqlx::query(template::audited_sql(&format!(
-            "CREATE TABLE {table} (id INTEGER PRIMARY KEY, ts INTEGER)"
-        )))
-        .execute(&pool)
-        .await
-        .unwrap();
-        for id in 0..200i64 {
-            sqlx::query(template::audited_sql(&format!(
-                "INSERT INTO {table} (id, ts) VALUES (?, ?)"
-            )))
-            .bind(id)
-            .bind(ts_of(table, id))
-            .execute(&pool)
-            .await
-            .unwrap();
+    for (table, ts) in [
+        ("events", "i / 3 * 7"),
+        ("skewed", "CASE i WHEN 0 THEN -9223372036854775808 WHEN 1999 THEN 1 << 50 ELSE i / 3 * 7 END"),
+    ] {
+        for sql in [
+            format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY, ts INTEGER)"),
+            format!(
+                "INSERT INTO {table} (id, ts) WITH RECURSIVE s(i) AS \
+                 (SELECT 0 UNION ALL SELECT i + 1 FROM s WHERE i < 1999) SELECT i, {ts} FROM s"
+            ),
+        ] {
+            sqlx::query(template::audited_sql(&sql))
+                .execute(&pool)
+                .await
+                .unwrap();
         }
     }
     let config_of = |table: &str| SqlxConfig {
@@ -265,7 +259,7 @@ async fn test_sqlx_cursor_reader_range_reads_keep_order_and_rewind_on_nack() {
         ids.sort_unstable();
         assert_eq!(
             ids,
-            (0..200).collect::<Vec<_>>(),
+            (0..2000).collect::<Vec<_>>(),
             "{table}: every row exactly once"
         );
     }

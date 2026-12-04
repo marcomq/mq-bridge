@@ -677,6 +677,7 @@ impl UiApp {
             for consumer_key in changed {
                 if let Some(handle) = handles.remove(&consumer_key) {
                     handle.stop().await;
+                    consumers::release_collector_route(&consumer_key);
                 }
             }
         }

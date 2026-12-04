@@ -13,9 +13,16 @@ pub fn consumer_runtime_key(consumer: &ConsumerConfig) -> String {
     }
 }
 
-/// Route name -> consumer key and the name it was claimed for, of every consumer started in
-/// this process.
-static COLLECTOR_ROUTES: std::sync::LazyLock<std::sync::RwLock<HashMap<String, (String, String)>>> =
+/// A route name a consumer started in this process has claimed. It keeps the name across
+/// restarts, but owns the route only while `active`: once stopped, a route of that name is
+/// someone else's.
+struct Claim {
+    key: String,
+    base: String,
+    active: bool,
+}
+
+static COLLECTOR_ROUTES: std::sync::LazyLock<std::sync::RwLock<HashMap<String, Claim>>> =
     std::sync::LazyLock::new(Default::default);
 
 /// The mq-bridge route name a started consumer runs under, which is what
@@ -24,14 +31,24 @@ pub fn collector_route_name(consumer_key: &str) -> Option<String> {
     let routes = COLLECTOR_ROUTES.read().unwrap_or_else(|e| e.into_inner());
     routes
         .iter()
-        .find(|(_, (key, _))| key.as_str() == consumer_key)
+        .find(|(_, claim)| claim.active && claim.key == consumer_key)
         .map(|(name, _)| name.clone())
 }
 
 /// The consumer key behind a route name, if the route runs a consumer.
 pub fn collector_consumer_key(route_name: &str) -> Option<String> {
     let routes = COLLECTOR_ROUTES.read().unwrap_or_else(|e| e.into_inner());
-    routes.get(route_name).map(|(key, _)| key.clone())
+    (routes.get(route_name))
+        .filter(|claim| claim.active)
+        .map(|claim| claim.key.clone())
+}
+
+/// Marks a stopped consumer's route name as no longer its route; the name stays its claim.
+pub(super) fn release_collector_route(consumer_key: &str) {
+    let mut routes = COLLECTOR_ROUTES.write().unwrap_or_else(|e| e.into_inner());
+    (routes.values_mut())
+        .filter(|claim| claim.key == consumer_key)
+        .for_each(|claim| claim.active = false);
 }
 
 /// The name a consumer's route asks for: its configured name, else its key.
@@ -47,7 +64,8 @@ pub(super) fn collector_route_base<'a>(
 
 /// The route name for a consumer: its configured name, with `#2`, `#3` … added while a running
 /// consumer or another route has that name, as config ids do. Kept across restarts until the
-/// consumer is renamed; `is_running` says whether a consumer key still runs.
+/// consumer is renamed or a route of another kind took it; `is_running` says whether a
+/// consumer key still runs.
 pub(super) fn claim_collector_route_name(
     consumer: &ConsumerConfig,
     consumer_key: &str,
@@ -55,20 +73,21 @@ pub(super) fn claim_collector_route_name(
 ) -> String {
     let base = collector_route_base(consumer, consumer_key);
     let mut routes = COLLECTOR_ROUTES.write().unwrap_or_else(|e| e.into_inner());
+    let running = mq_bridge::list_routes();
     let owned = routes
         .iter()
-        .find(|(_, (key, _))| key.as_str() == consumer_key)
-        .map(|(name, (_, claimed_for))| (name.clone(), claimed_for == base));
+        .find(|(_, claim)| claim.key == consumer_key)
+        .map(|(name, claim)| (name.clone(), claim.base == base));
     if let Some((name, same_base)) = owned {
-        if same_base {
+        routes.remove(&name);
+        if same_base && !running.contains(&name) {
+            routes.insert(name.clone(), claim(consumer_key, base));
             return name;
         }
-        routes.remove(&name);
     }
-    let running = mq_bridge::list_routes();
-    let taken = |name: &str| match routes.get(name) {
-        Some((owner, _)) => is_running(owner),
-        None => running.iter().any(|r| r == name),
+    let taken = |name: &str| {
+        running.iter().any(|r| r == name)
+            || (routes.get(name)).is_some_and(|claim| claim.active && is_running(&claim.key))
     };
     let mut name = base.to_string();
     let mut attempt = 2;
@@ -76,8 +95,16 @@ pub(super) fn claim_collector_route_name(
         name = format!("{base}#{attempt}");
         attempt += 1;
     }
-    routes.insert(name.clone(), (consumer_key.to_string(), base.to_string()));
+    routes.insert(name.clone(), claim(consumer_key, base));
     name
+}
+
+fn claim(key: &str, base: &str) -> Claim {
+    Claim {
+        key: key.to_string(),
+        base: base.to_string(),
+        active: true,
+    }
 }
 
 pub(super) fn consumer_matches_lookup(consumer: &ConsumerConfig, lookup: &str) -> bool {
@@ -86,10 +113,15 @@ pub(super) fn consumer_matches_lookup(consumer: &ConsumerConfig, lookup: &str) -
 
 pub(super) fn endpoint_supports_consumer_response(endpoint: &Endpoint) -> bool {
     use mq_bridge::endpoints::capabilities::Capability;
-    !matches!(
-        endpoint.endpoint_type.capabilities().answers,
-        Capability::No | Capability::NotApplicable
-    )
+    match &endpoint.endpoint_type {
+        // A gRPC client has no caller to answer; only the embedded server has.
+        #[cfg(feature = "grpc")]
+        EndpointType::Grpc(config) => config.server_mode,
+        endpoint_type => !matches!(
+            endpoint_type.capabilities().answers,
+            Capability::No | Capability::NotApplicable
+        ),
+    }
 }
 
 pub(super) fn normalize_consumer_response(
@@ -241,9 +273,12 @@ impl mq_bridge::traits::Handler for CollectorContext {
         Some(self.passthrough())
     }
 
-    fn accepts_packed(&self, _format: &str) -> bool {
+    fn accepts_packed(&self, _format: &str) -> mq_bridge::traits::PackSupport {
         self.packed.store(!self.capture_enabled, Ordering::Relaxed);
-        !self.capture_enabled
+        match self.capture_enabled {
+            true => mq_bridge::traits::PackSupport::Disabled("message capture is on".into()),
+            false => mq_bridge::traits::PackSupport::Accept,
+        }
     }
 }
 
@@ -507,6 +542,7 @@ impl UiApp {
         let mut handles = self.ui_handles.write().await;
         if let Some(handle) = handles.remove(handle_key) {
             handle.stop().await;
+            release_collector_route(handle_key);
             true
         } else {
             false

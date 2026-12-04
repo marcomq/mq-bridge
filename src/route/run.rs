@@ -6,6 +6,7 @@
 //! The run loops: start, reconnect, sequential and concurrent execution.
 
 use super::*;
+use crate::traits::PackSupport;
 
 impl RouteOptions {
     /// Runs a route on a consumer and a publisher made in code, without a configuration.
@@ -411,8 +412,26 @@ impl RouteParts {
     ) -> anyhow::Result<bool> {
         self.consumer.set_exit_on_empty(options.exit_on_empty);
         let publisher = &self.publisher;
-        self.consumer
-            .offer_packed(&|format| publisher.accepts_packed(format));
+        // The answer the source got; an `Accept` to any format it asked for stays.
+        let answer = std::cell::RefCell::new(None);
+        self.consumer.offer_packed(&|format| {
+            let support = publisher.accepts_packed(format);
+            let mut answer = answer.borrow_mut();
+            if !answer.as_ref().is_some_and(PackSupport::is_accept) {
+                *answer = Some(support.clone());
+            }
+            support
+        });
+        // Only a source that wanted to pack asked; a decline it can fix is worth an info line.
+        match answer.into_inner() {
+            Some(PackSupport::Disabled(why)) => {
+                tracing::info!(route = %name, "Route reads one message per record: {why}")
+            }
+            Some(PackSupport::Unsupported(why)) => {
+                tracing::debug!(route = %name, "Route reads one message per record: {why}")
+            }
+            _ => {}
+        }
         let (publisher, consumer) = (&self.publisher, self.consumer.as_ref());
         if let Err(err) = run_publisher_connect_hook(name, publisher).await {
             run_publisher_disconnect_hook(name, publisher, DisconnectOutcome::Failed).await;

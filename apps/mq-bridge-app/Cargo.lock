@@ -5038,9 +5038,9 @@ dependencies = [
 
 [[package]]
 name = "mq-bridge-pulsar"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "912dbc56c38b04e343d0ffac3093d73b1acd163207d70fef6231e62efaba3e07"
+checksum = "6d492035205ef3062187387d39be3aab23e801e2923a16bfc6435796e15f92a8"
 dependencies = [
  "anyhow",
  "async-trait",

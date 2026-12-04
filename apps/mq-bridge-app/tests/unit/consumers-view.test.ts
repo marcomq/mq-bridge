@@ -304,6 +304,27 @@ describe("initConsumers", () => {
     expect(get(consumersPanelState).responsePayload).toBe("{\"ok\":true}");
   });
 
+  test("an old top-level response becomes the response output", async () => {
+    await initConsumers(
+      {
+        consumers: [
+          {
+            name: "orders_http",
+            endpoint: { http: {} },
+            response: { headers: {}, payload: "{\"ok\":true}" },
+          },
+        ],
+        routes: {},
+        publishers: [],
+      },
+      { properties: { consumers: { items: { properties: { response: {} } } } } },
+    );
+
+    selectConsumerSubtab("response");
+
+    expect(get(consumersPanelState).responsePayload).toBe("{\"ok\":true}");
+  });
+
   test("switches consumer output modes and persists publisher selection", async () => {
     const config = {
       consumers: [

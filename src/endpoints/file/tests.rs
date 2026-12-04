@@ -4540,3 +4540,37 @@ async fn part_files_appear_after_the_grouped_sync() {
         assert_eq!(parts(), 1, "{fsync:?}");
     }
 }
+
+/// A file replaced by a longer one (rotation by rename) is read from its start.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_tail_reads_a_replaced_file_from_the_start() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("rotated.log");
+    std::fs::write(&path, "a\nb\n").unwrap();
+    let config = FileConfig {
+        path: path.to_str().unwrap().to_string(),
+        format: FileFormat::Raw,
+        ..Default::default()
+    };
+    let mut source = FileConsumer::new(&config).await.unwrap();
+    let first = tokio::time::timeout(std::time::Duration::from_secs(5), read_acked(&mut source, 2));
+    assert_eq!(first.await.unwrap(), ["a", "b"]);
+    let next = dir.path().join("next.log");
+    std::fs::write(&next, "c\nd\ne\n").unwrap();
+    std::fs::rename(&next, &path).unwrap();
+    let second = tokio::time::timeout(std::time::Duration::from_secs(5), read_acked(&mut source, 3));
+    assert_eq!(second.await.unwrap(), ["c", "d", "e"]);
+}
+
+#[cfg(unix)]
+async fn read_acked(source: &mut FileConsumer, n: usize) -> Vec<bytes::Bytes> {
+    let mut got = Vec::new();
+    while got.len() < n {
+        let batch = source.receive_batch(10).await.unwrap();
+        got.extend(batch.messages.iter().map(|m| m.payload.clone()));
+        let acks = vec![crate::traits::MessageDisposition::Ack; batch.messages.len()];
+        (batch.commit)(acks).await.unwrap();
+    }
+    got
+}

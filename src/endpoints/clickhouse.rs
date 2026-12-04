@@ -21,13 +21,13 @@ use crate::CanonicalMessage;
 use crate::checkpoint::{self, CheckpointBackend, CheckpointStore, VersionedCheckpoint};
 use crate::models::{ClickHouseConfig, Compression};
 use crate::support::cursor_batch::{CursorPosition, Unsettled};
-use crate::support::interpolation::pick_fields;
+use crate::support::interpolation::{Piece, pick_fields, pieces};
 use crate::support::lookup_batch::{self, ListQuery};
 use crate::traits::{
     BoxFuture, ConsumerError, EndpointStatus, MessageConsumer, MessageDisposition,
     MessagePublisher, PublisherError, ReceivedBatch, Sent, SentBatch,
 };
-use anyhow::{Context, anyhow};
+use anyhow::{Context, anyhow, bail};
 use async_trait::async_trait;
 use percent_encoding::percent_decode_str;
 use std::sync::{Arc, Mutex};
@@ -45,7 +45,7 @@ fn is_valid_ident(name: &str, allow_dot: bool) -> bool {
 }
 
 /// Resolve a publisher column-mapping token for one message into a JSON value.
-/// `${payload:<field>}` → top-level payload field (JSON type preserved); `${metadata:<key>}` →
+/// `%{payload:<field>}` → top-level payload field (JSON type preserved); `%{metadata:<key>}` →
 /// metadata string; anything else is a literal string. Unresolvable tokens yield JSON null.
 fn resolve_token(
     token: &str,
@@ -67,9 +67,12 @@ fn resolve_token(
     }
 }
 
-/// `${prefix:name}` as its trimmed `(prefix, name)`.
+/// `%{prefix:name}` as its trimmed `(prefix, name)`.
 fn token_parts(token: &str) -> Option<(&str, &str)> {
-    let inner = token.strip_prefix("${")?.strip_suffix('}')?;
+    let mut pieces = pieces(token);
+    let (Some(Piece::Token { inner, .. }), None) = (pieces.next(), pieces.next()) else {
+        return None;
+    };
     let (prefix, name) = inner.split_once(':')?;
     Some((prefix.trim(), name.trim()))
 }
@@ -115,7 +118,7 @@ fn build_row(
     }
 }
 
-/// A `lookup_query` split around its `${payload:…}` / `${metadata:…}` tokens. Each token is
+/// A `lookup_query` split around its `%{payload:…}` / `%{metadata:…}` tokens. Each token is
 /// sent as a typed query parameter `{pN:Type}`, so values never enter the SQL text.
 struct LookupQuery {
     parts: Vec<String>,
@@ -129,22 +132,22 @@ impl LookupQuery {
         let list = lookup_batch::parse_sql(sql)?;
         let mut parts = Vec::new();
         let mut tokens = Vec::new();
-        let mut rest = sql;
-        while let Some(start) = rest.find("${") {
-            let len = rest[start..].find('}').ok_or_else(|| {
-                anyhow!("lookup_query: unterminated token at '{}'", &rest[start..])
-            })? + 1;
-            let token = &rest[start..start + len];
-            if !(token.starts_with("${payload:") || token.starts_with("${metadata:")) {
-                return Err(anyhow!(
-                    "lookup_query: unsupported token '{token}'; use ${{payload:…}} or ${{metadata:…}}"
-                ));
+        let mut part = String::new();
+        for piece in pieces(sql) {
+            match piece {
+                Piece::Text(text) => part.push_str(text),
+                Piece::Unclosed(rest) => bail!("lookup_query: unterminated token at '{rest}'"),
+                Piece::Token { span, .. } => {
+                    let token = &sql[span];
+                    if !matches!(token_parts(token), Some(("payload" | "metadata", _))) {
+                        bail!("lookup_query: unsupported token '{token}'; use %{{payload:…}} or %{{metadata:…}}");
+                    }
+                    parts.push(std::mem::take(&mut part));
+                    tokens.push(token.to_string());
+                }
             }
-            parts.push(rest[..start].to_string());
-            tokens.push(token.to_string());
-            rest = &rest[start + len..];
         }
-        parts.push(rest.to_string());
+        parts.push(part);
         Ok(Self {
             parts,
             tokens,

@@ -5,6 +5,10 @@ use super::*;
 /// Generates the application schema with the app's route defaults rather than
 /// the library's.
 pub fn app_config_schema() -> serde_json::Value {
+    // Built-in endpoints such as `pulsar` declare their schema only once registered.
+    if let Err(error) = crate::plugins::register_builtin_endpoints() {
+        tracing::warn!("built-in endpoints are missing from the schema: {error:#}");
+    }
     let mut schema = serde_json::to_value(schemars::schema_for!(AppConfig))
         .expect("AppConfig schema should serialize");
     for definition in ["RouteConfig", "ConsumerConfig"] {
@@ -21,7 +25,19 @@ pub fn app_config_schema() -> serde_json::Value {
     }
 
     let known = schema["$defs"].as_object().cloned().unwrap_or_default();
-    for (name, declared) in registered_endpoint_schemas() {
+    // A factory named like a built-in variant (an `http_bulk` preset such as `elasticsearch`)
+    // is never reached from a config, which reads that key as the variant.
+    let variants: Vec<serde_json::Value> = schema["$defs"]["Endpoint"]["oneOf"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|variant| variant["required"].get(0).cloned())
+        .collect();
+    let endpoints = mq_bridge::extensions::endpoint_config_schemas();
+    for (name, declared) in endpoints
+        .into_iter()
+        .filter(|(name, _)| !variants.contains(&serde_json::Value::from(name.as_str())))
+    {
         let prefix = pascal_case(&name);
         let definition = format!("{prefix}Config");
         add_variant_definition(
@@ -49,30 +65,6 @@ pub fn app_config_schema() -> serde_json::Value {
         );
     }
     schema
-}
-
-/// What every registered endpoint says about its own configuration.
-///
-/// `mq-bridge-pulsar` declares its own schema from 0.3.0 on; for 0.2.0 its shape is described
-/// here. Remove this once the app depends on 0.3.0.
-pub(super) fn registered_endpoint_schemas() -> std::collections::BTreeMap<String, serde_json::Value>
-{
-    #[cfg_attr(not(feature = "pulsar"), allow(unused_mut))]
-    let mut schemas = mq_bridge::extensions::endpoint_config_schemas();
-    #[cfg(feature = "pulsar")]
-    schemas.entry("pulsar".to_string()).or_insert_with(|| {
-        serde_json::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "url": { "type": "string" },
-                "topic": { "type": "string" },
-                "subscription": { "type": "string" }
-            },
-            "required": ["url"]
-        })
-    });
-    schemas
 }
 
 /// Puts one endpoint's or middleware's declared schema into the document and

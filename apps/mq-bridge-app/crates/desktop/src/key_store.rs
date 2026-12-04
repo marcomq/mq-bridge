@@ -246,10 +246,8 @@ pub(crate) fn load_desktop_secrets(metadata_path: &Path, service: &str) -> anyho
             continue;
         }
 
-        let entry = keyring::Entry::new(service, &key)
-            .with_context(|| format!("Failed to open desktop keyring entry for '{key}'"))?;
-
-        match entry.get_password() {
+        // Opening may fail too (keyring 4 connects then on Linux): a missing secret, not a stop.
+        match keyring::Entry::new(service, &key).and_then(|entry| entry.get_password()) {
             Ok(value) => set_process_secret(key, value),
             Err(keyring::Error::NoEntry) => {}
             Err(error) => {
@@ -268,10 +266,7 @@ pub(crate) fn delete_desktop_secrets_for_metadata(
     let mut deleted = 0usize;
     let mut remaining_keys = Vec::new();
     for key in read_desktop_secret_metadata(metadata_path) {
-        let entry = keyring::Entry::new(service, &key)
-            .with_context(|| format!("Failed to open desktop keyring entry for '{key}'"))?;
-
-        match entry.delete_credential() {
+        match keyring::Entry::new(service, &key).and_then(|entry| entry.delete_credential()) {
             Ok(()) => deleted += 1,
             Err(keyring::Error::NoEntry) => {}
             Err(error) => {

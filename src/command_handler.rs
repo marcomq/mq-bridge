@@ -184,8 +184,12 @@ impl MessagePublisher for CommandPublisher {
         self.inner.takes_publish_turn()
     }
 
-    fn accepts_packed(&self, format: &str) -> bool {
-        self.inner.accepts_packed(format) && self.handler.accepts_packed(format)
+    /// The handler is asked only once the sink accepts: an `Accept` from it means blocks come.
+    fn accepts_packed(&self, format: &str) -> crate::traits::PackSupport {
+        match self.inner.accepts_packed(format) {
+            crate::traits::PackSupport::Accept => self.handler.accepts_packed(format),
+            declined => declined,
+        }
     }
 
     fn as_any(&self) -> &dyn Any {

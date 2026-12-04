@@ -5037,8 +5037,8 @@ async fn packed_csv_blocks_write_what_rows_write() {
         fn observe(&self, _: &[CanonicalMessage]) -> Option<crate::Passthrough> {
             Some(crate::Passthrough::Forward)
         }
-        fn accepts_packed(&self, _: &str) -> bool {
-            true
+        fn accepts_packed(&self, _: &str) -> crate::traits::PackSupport {
+            crate::traits::PackSupport::Accept
         }
     }
     let dir = tempfile::tempdir().unwrap();

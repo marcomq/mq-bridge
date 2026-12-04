@@ -20,8 +20,8 @@ pub(crate) use structural::*;
 /// A literal `|` in the URI is written `%7C`.
 ///
 /// Structural endpoints take nested endpoint URIs as params, e.g.
-/// `fanout:?mirror=<uri>&to=<uri>` or `switch:?when=<expr>&to=<uri>`; a nested URI
-/// needs percent-encoding only for its own `&`, `#` or `|`.
+/// `fanout:?mirror=<uri>&to=<uri>` or `switch:?when=<expr>&to=<uri>`. A nested URI is
+/// query-decoded, so its own `&`, `#`, `|`, `+` and `%` must be percent-encoded.
 pub fn endpoint_from_uri(uri: &str) -> anyhow::Result<mq_bridge::models::Endpoint> {
     let shown = copy_pipeline::redact_uri(uri);
     let mut parts = uri.split('|');

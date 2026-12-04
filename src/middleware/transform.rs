@@ -232,11 +232,16 @@ impl MessagePublisher for TransformPublisher {
 
     /// A schema-only transform writes `text/csv` blocks as NDJSON blocks for a sink that
     /// takes those.
-    fn accepts_packed(&self, format: &str) -> bool {
-        cfg!(feature = "file")
-            && format == crate::support::pack::CSV
-            && self.compiled.is_schema_only()
-            && self.inner.accepts_packed(crate::support::pack::NDJSON)
+    fn accepts_packed(&self, format: &str) -> crate::traits::PackSupport {
+        use crate::traits::PackSupport::{Disabled, Unsupported};
+        if !cfg!(feature = "file") || format != crate::support::pack::CSV {
+            return Unsupported("transform turns text/csv blocks only".into());
+        }
+        let inner = self.inner.accepts_packed(crate::support::pack::NDJSON);
+        if !self.compiled.is_schema_only() {
+            return Disabled("transform does more than apply a schema".into()).and(inner);
+        }
+        inner
     }
 
     fn as_any(&self) -> &dyn Any {

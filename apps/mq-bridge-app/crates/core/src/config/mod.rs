@@ -482,7 +482,7 @@ impl AppConfig {
             let mut existing_consumer_names: HashSet<String> = self
                 .consumers
                 .iter()
-                .map(|consumer| consumer.name.clone())
+                .map(|consumer| consumer.name.trim().to_string())
                 .collect();
             // Sorted, so colliding names get the same suffix on every start.
             let mut routes: Vec<_> = std::mem::take(&mut self.routes).into_iter().collect();

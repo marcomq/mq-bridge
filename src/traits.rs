@@ -13,6 +13,40 @@ use std::any::Any;
 use std::sync::Arc;
 use tracing::warn;
 
+/// Whether a publisher or handler takes packed messages of a format (see
+/// [`MessagePublisher::accepts_packed`]), and why not. The route logs a decline once at start,
+/// and only when the source wanted to pack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PackSupport {
+    Accept,
+    /// It could pack, but this configuration turns it off; logged at info, as it can be changed.
+    Disabled(std::borrow::Cow<'static, str>),
+    /// It can't pack at all; logged at debug.
+    Unsupported(std::borrow::Cow<'static, str>),
+}
+
+impl PackSupport {
+    pub fn is_accept(&self) -> bool {
+        matches!(self, Self::Accept)
+    }
+
+    /// Both must accept. Of two declines, `Unsupported` wins, then the first.
+    pub fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Accept, other) => other,
+            (Self::Disabled(_), unsupported @ Self::Unsupported(_)) => unsupported,
+            (declined, _) => declined,
+        }
+    }
+
+    /// The default answer: `Self` can't pack.
+    fn unsupported_by<T: ?Sized>() -> Self {
+        let name = std::any::type_name::<T>();
+        let name = name.rsplit("::").next().unwrap_or(name);
+        Self::Unsupported(format!("{name} takes one message per record").into())
+    }
+}
+
 /// The disposition of a processed message.
 ///
 /// Implements `From<Option<CanonicalMessage>>` for compatibility:
@@ -152,12 +186,12 @@ pub trait Handler: Send + Sync + 'static {
         None
     }
 
-    /// Returns true when `observe` forwards packed batches of `format` (see
+    /// [`PackSupport::Accept`] when `observe` forwards packed batches of `format` (see
     /// [`MessagePublisher::accepts_packed`]); one message then holds many rows. Asked at most
-    /// once, at route start and only after the rest of the chain accepted, so a `true` here
+    /// once, at route start and only after the rest of the chain accepted, so `Accept` here
     /// means blocks will come.
-    fn accepts_packed(&self, _format: &str) -> bool {
-        false
+    fn accepts_packed(&self, _format: &str) -> PackSupport {
+        PackSupport::unsupported_by::<Self>()
     }
 
     /// Named outputs as `(name, target)`, for the [`Topology`](crate::Topology) diagram.
@@ -195,7 +229,7 @@ impl<T: Handler + ?Sized> Handler for Arc<T> {
         (**self).observe(msgs)
     }
 
-    fn accepts_packed(&self, format: &str) -> bool {
+    fn accepts_packed(&self, format: &str) -> PackSupport {
         (**self).accepts_packed(format)
     }
 
@@ -402,8 +436,9 @@ pub trait MessageConsumer: Send + Sync {
     /// Called once by the route right after creation, with the publisher's
     /// [`MessagePublisher::accepts_packed`]. A source that can read whole blocks of records
     /// may then send packed messages in a format the publisher accepts; one that does not,
-    /// or the default, keeps sending one message per record.
-    fn offer_packed(&mut self, _accepts: &dyn Fn(&str) -> bool) {}
+    /// or the default, keeps sending one message per record. Ask only for a format it would
+    /// send: the route logs why a declined one was declined.
+    fn offer_packed(&mut self, _accepts: &dyn Fn(&str) -> PackSupport) {}
 
     /// Whether this consumer's commits (acks) must be applied in the order the
     /// batches were received.
@@ -616,17 +651,18 @@ pub trait MessagePublisher: Send + Sync + 'static {
         false
     }
 
-    /// `true` when this publisher takes a packed message in `format` (a media type such as
-    /// `application/x-ndjson`): one message that carries a whole block of records, with
-    /// `mqb.pack.count` naming how many. A source asks this once at route start (see
+    /// [`PackSupport::Accept`] when this publisher takes a packed message in `format` (a media
+    /// type such as `application/x-ndjson`): one message that carries a whole block of records,
+    /// with `mqb.pack.count` naming how many. A source asks this once at route start (see
     /// [`MessageConsumer::offer_packed`]) and then may send blocks instead of rows.
     ///
-    /// Defaults to `false`. A wrapper says `true` only if it really handles a block: one that
-    /// counts, filters or dead-letters per message would treat a block as a single row.
+    /// Defaults to `Unsupported`. A wrapper accepts only if it really handles a block: one that
+    /// counts, filters or dead-letters per message would treat a block as a single row. It
+    /// says `Disabled` when only its configuration is in the way, so the route can tell why.
     /// A failed block must mean that none of its records were written, because `retry`
     /// sends it again whole.
-    fn accepts_packed(&self, _format: &str) -> bool {
-        false
+    fn accepts_packed(&self, _format: &str) -> PackSupport {
+        PackSupport::unsupported_by::<Self>()
     }
 
     /// `Some(interval)` when this publisher's acks only become durable with its next
@@ -690,7 +726,7 @@ impl<T: MessagePublisher + ?Sized> MessagePublisher for Arc<T> {
         (**self).requires_ordered_publish()
     }
 
-    fn accepts_packed(&self, format: &str) -> bool {
+    fn accepts_packed(&self, format: &str) -> PackSupport {
         (**self).accepts_packed(format)
     }
 
@@ -754,7 +790,7 @@ impl<T: MessagePublisher + ?Sized> MessagePublisher for Box<T> {
         (**self).requires_ordered_publish()
     }
 
-    fn accepts_packed(&self, format: &str) -> bool {
+    fn accepts_packed(&self, format: &str) -> PackSupport {
         (**self).accepts_packed(format)
     }
 
@@ -1055,6 +1091,28 @@ pub fn into_batch_commit_func(commit: CommitFunc) -> BatchCommitFunc {
 mod tests {
     use super::*;
     use crate::CanonicalMessage;
+
+    #[test]
+    fn pack_support_declines_with_the_strongest_reason() {
+        use PackSupport::{Accept, Disabled, Unsupported};
+        let (off, never) = (Disabled("off".into()), Unsupported("never".into()));
+        assert_eq!(Accept.and(Accept), Accept);
+        assert_eq!(Accept.and(off.clone()), off);
+        assert_eq!(off.clone().and(never.clone()), never);
+        assert_eq!(never.clone().and(off.clone()), never);
+        assert_eq!(off.clone().and(Disabled("later".into())), off);
+        struct Plain;
+        #[async_trait]
+        impl Handler for Plain {
+            async fn handle(&self, msg: CanonicalMessage) -> Result<Handled, HandlerError> {
+                Ok(Handled::Publish(msg))
+            }
+        }
+        assert_eq!(
+            Plain.accepts_packed("text/csv"),
+            Unsupported("Plain takes one message per record".into())
+        );
+    }
     use anyhow::anyhow;
     use std::sync::{
         Arc,

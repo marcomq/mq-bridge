@@ -607,7 +607,7 @@ impl MessagePublisher for TurnPublisher {
         true
     }
 
-    fn accepts_packed(&self, format: &str) -> bool {
+    fn accepts_packed(&self, format: &str) -> crate::traits::PackSupport {
         self.inner.accepts_packed(format)
     }
 
@@ -1118,6 +1118,86 @@ mod tests {
             sent.unwrap().0.unwrap();
         }
         assert_eq!(*sink.arrived.lock().unwrap(), (0..12).collect::<Vec<_>>());
+    }
+
+    /// Above the marker, answers batch 1 without sending it on, as a handler that only acks.
+    struct SkipOne(Box<dyn MessagePublisher>);
+
+    #[async_trait]
+    impl MessagePublisher for SkipOne {
+        async fn send_batch(
+            &self,
+            messages: Vec<CanonicalMessage>,
+        ) -> Result<SentBatch, PublisherError> {
+            match messages[0].get_payload_str().as_ref() {
+                "1" => Ok(SentBatch::Ack),
+                _ => self.0.send_batch(messages).await,
+            }
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    /// An ordered sink that is slow for batch 0.
+    struct SlowFirst(Arc<Stats>);
+
+    #[async_trait]
+    impl MessagePublisher for SlowFirst {
+        async fn send_batch(
+            &self,
+            messages: Vec<CanonicalMessage>,
+        ) -> Result<SentBatch, PublisherError> {
+            let seq: u64 = messages[0].get_payload_str().parse().unwrap();
+            if seq == 0 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            self.0.arrived.lock().unwrap().push(seq);
+            Ok(SentBatch::Ack)
+        }
+
+        fn requires_ordered_publish(&self) -> bool {
+            true
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    /// A batch that never reaches the marker must still pass its turn on in order.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_batch_that_skips_the_marker_keeps_the_order() {
+        let sink = Arc::new(Stats::default());
+        let chain: Arc<dyn MessagePublisher> = Arc::new(SkipOne(Box::new(TurnPublisher::new(
+            Box::new(SlowFirst(sink.clone())),
+        ))));
+        let mut prev = None;
+        let mut sends = tokio::task::JoinSet::new();
+        for seq in 0..3u64 {
+            let (release, next) = tokio::sync::oneshot::channel();
+            let turn = PublishTurn {
+                ticket: OrderTicket {
+                    prev: prev.replace(next),
+                    _release: release,
+                    failed: Default::default(),
+                },
+                waiting: None,
+                reached: None,
+            };
+            let chain = chain.clone();
+            sends.spawn(with_publish_turn(turn, async move {
+                chain
+                    .send_batch(vec![CanonicalMessage::from(seq.to_string())])
+                    .await
+            }));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        while let Some(sent) = sends.join_next().await {
+            sent.unwrap().0.unwrap();
+        }
+        assert_eq!(*sink.arrived.lock().unwrap(), vec![0, 2]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

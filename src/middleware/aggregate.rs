@@ -606,7 +606,7 @@ impl Entry {
         }
         let key = CompiledTemplate::compile(key, None)?;
         if !key.is_dynamic() {
-            anyhow::bail!("aggregate: `key` must read the message, e.g. `${{payload:sensor_id}}`");
+            anyhow::bail!("aggregate: `key` must read the message, e.g. `%{{payload:sensor_id}}`");
         }
         let key_field = key
             .sole_payload_path()

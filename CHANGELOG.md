@@ -54,6 +54,11 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
 
 ### Added
 
+- **Message templates are written `%{payload:id}`.** `${payload:id}` still works, so no config
+  has to change; the docs and examples use the new form, which Docker Compose, Spring and shell
+  tools don't try to expand. `%%{…}` writes a literal `%{…}`, like `$${…}` does for `${…}`. A
+  `%{…}` without a `namespace:`, such as `LIKE '%{a}'`, stays plain text. One scanner now reads
+  the tokens of templates, `sqlx` and `clickhouse` queries and lookup queries.
 - **Packed batches: a CSV source hands a schema-only `transform` whole blocks of records.**
   `transform` writes each cell straight into typed JSON instead of building a JSON object per row:
   CSV -> schema -> JSONL 16 to 32 % faster with 30 to 45 % less CPU and memory. It happens on its
@@ -61,7 +66,9 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
   and a `raw` `file` sink behind `transform` with only `retry`, `timeout`, `delay`, `limiter` or
   `metrics` around it. The output is byte for byte the same. A custom endpoint or handler opts in
   with `MessagePublisher::accepts_packed`, `MessageConsumer::offer_packed` and
-  `Handler::accepts_packed`; the defaults change nothing.
+  `Handler::accepts_packed`; the defaults change nothing. They answer with `PackSupport`
+  (`Accept`, `Disabled(reason)` or `Unsupported(reason)`), and the route logs once at start why
+  a source that could pack doesn't: at info when the config turns it off, else at debug.
 - **`EndpointCapabilities::answers`:** whether an input sends the route's reply back to its caller,
   as a `response` output needs (`docs/CAPABILITIES.md`).
 - **Python: `Caller.acall()` for asyncio.** `await caller.acall(path=key)` returns the answer
@@ -87,15 +94,22 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
 
 ### Changed
 
+- **A `lookup` request dropped by a middleware on `from` skips that entry.** A `filter` (or
+  `transform`, or a plugin middleware) on `from` that drops a request used to fail the message
+  with "it must be request-capable"; now the entry's field and `found` flag stay as they were,
+  as in Redpanda Connect's `branch`.
 - **SQLite reads are about twice as fast.** The bundled SQLite is built with
   `SQLITE_DEFAULT_MEMSTATUS=0`, as SQLite recommends, so allocating and freeing a value no longer
   takes a global mutex (SQLite -> JSONL, 1M rows: 2.9 s -> 1.3 s). Builds from this repository,
   its CI and the app's Docker image get it through `LIBSQLITE3_FLAGS`; a crate that depends on
   `mq-bridge` sets the same variable to get it.
-- **SQLite cursor reads use several connections at once.** With an integer `cursor_column` and
-  more than four batches left, the source reads four cursor ranges in parallel and hands them out
-  in order: SQLite -> JSONL 36 to 43 % faster (1M rows: 1.29 s -> 0.83 s), for more CPU and about
-  30 MiB more memory.
+- **SQLite and Postgres cursor reads use several connections at once.** With an integer
+  `cursor_column` and more than four ranges of rows left, the source reads four cursor ranges in
+  parallel and hands them out in order: SQLite -> JSONL 36 to 43 % faster (1M rows: 1.29 s ->
+  0.83 s), Postgres -> JSONL 21 to 78 % faster (1M rows: 2.51 s -> 1.59 s; batch 1: 5.99 s ->
+  1.32 s), for more CPU and memory (about five batches of rows in flight). Postgres starts such a round only while no
+  transaction is open on the server, so no row can commit behind a range; otherwise it reads
+  keyset pages as before.
 - **SQL cursor reads encode each row as it arrives**, so the driver reads ahead while a row is
   encoded and each row is freed at once: 6 to 16 % faster on SQLite and Postgres -> JSONL, with
   about a quarter less memory.
@@ -115,6 +129,16 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
 ### Fixed
 
 - **If `connect` panics before it returns, the route reconnects instead of ending.**
+- **An ordered sink behind a `parallel` output marker keeps the batch order when a batch
+  doesn't reach the marker,** for example because a handler only acks it. Its turn let the next
+  batch go at once, which could then overtake a batch that was still sending.
+- **A `file` tail notices a replaced file** (rotation by rename) on Unix, even when the new file is
+  already longer than the read position, and reads it from the start. Before, only a shorter file
+  was noticed, and a longer one was read from the middle.
+- **App: the config schema lists each endpoint once.** The `http_bulk` presets (`elasticsearch`,
+  `llm_agent`, ...) appeared a second time in `Endpoint`, so a strict validator rejected valid
+  configs. `--schema` now includes the built-in endpoints, such as Pulsar (0.3.0, with its own
+  schema).
 
 ## 1.7.1
 

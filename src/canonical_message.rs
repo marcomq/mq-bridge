@@ -22,6 +22,20 @@ pub const ORIGINAL_ID_KEY: &str = "mq_bridge.original_id";
 /// Metadata key on a packed message: how many rows it holds.
 pub const PACK_COUNT_KEY: &str = "mqb.pack.count";
 
+/// Rows the messages hold: a block counts its records, any other message one. The count may
+/// come from outside, so it is capped at one row per payload byte.
+pub(crate) fn packed_rows<'a>(messages: impl IntoIterator<Item = &'a CanonicalMessage>) -> usize {
+    messages
+        .into_iter()
+        .map(|message| {
+            message
+                .get_metadata(PACK_COUNT_KEY)
+                .and_then(|count| count.parse::<usize>().ok())
+                .map_or(1, |count| count.min(message.payload.len()).max(1))
+        })
+        .sum()
+}
+
 /// The unified message format.
 ///
 /// `Serialize`/`Deserialize` are hand-written (see below) because the derived JSON

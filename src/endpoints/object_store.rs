@@ -538,7 +538,7 @@ impl ObjectStorePublisher {
     /// [`ObjectStoreConsumer::decode_object`] reads either without knowing which wrote it.
     /// Parquet compresses its columns itself, so it skips the outer compression.
     #[allow(unused_mut)]
-    fn encode_object_body(&self, mut body: ObjectBody) -> Result<Vec<u8>, PublisherError> {
+    fn encode_object_body(&self, body: ObjectBody) -> Result<Vec<u8>, PublisherError> {
         #[cfg(feature = "parquet")]
         let mut body = if self.format == FileFormat::Parquet {
             body.rows
@@ -860,11 +860,18 @@ impl MessagePublisher for ObjectStorePublisher {
     // Ordered cloud export needs the key allocated while the batches are still sequenced.
 
     /// A Parquet body collects NDJSON rows, so it takes a block's lines as they are.
-    fn accepts_packed(&self, format: &str) -> bool {
-        cfg!(feature = "parquet")
-            && format == crate::support::pack::NDJSON
-            && self.format == FileFormat::Parquet
-            && self.name_by != NameBy::SourcePosition
+    fn accepts_packed(&self, format: &str) -> crate::traits::PackSupport {
+        use crate::traits::PackSupport::{Accept, Disabled, Unsupported};
+        if !cfg!(feature = "parquet")
+            || format != crate::support::pack::NDJSON
+            || self.format != FileFormat::Parquet
+        {
+            return Unsupported("object_store takes NDJSON blocks only when it writes Parquet".into());
+        }
+        if self.name_by == NameBy::SourcePosition {
+            return Disabled("object_store names its objects by source position".into());
+        }
+        Accept
     }
 
     fn as_any(&self) -> &dyn Any {

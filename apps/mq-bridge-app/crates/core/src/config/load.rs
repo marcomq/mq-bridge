@@ -43,26 +43,40 @@ pub(super) fn expand_variables(
 /// `env_vars` values with their own references expanded, against the environment
 /// and each other. A value in a cycle, or naming nothing, stays as written.
 fn resolve_inline_env_vars(raw: &HashMap<String, String>) -> HashMap<String, String> {
+    /// Keys being resolved (a cycle check) and finished results, so each key is expanded once.
+    #[derive(Default)]
+    struct State {
+        open: Vec<String>,
+        done: HashMap<String, Option<String>>,
+    }
     fn resolve(
         key: &str,
         raw: &HashMap<String, String>,
-        stack: &std::cell::RefCell<Vec<String>>,
+        state: &std::cell::RefCell<State>,
     ) -> Option<String> {
         let value = raw.get(key)?;
-        if stack.borrow().iter().any(|open| open == key) {
+        if let Some(done) = state.borrow().done.get(key) {
+            return done.clone();
+        }
+        if state.borrow().open.iter().any(|open| open == key) {
             return None;
         }
-        stack.borrow_mut().push(key.to_string());
+        state.borrow_mut().open.push(key.to_string());
         let expanded = crate::env_refs::expand(value, |name| {
-            env_or_process_secret(name).or_else(|| resolve(name, raw, stack))
+            env_or_process_secret(name).or_else(|| resolve(name, raw, state))
         });
-        stack.borrow_mut().pop();
-        expanded.ok()
+        state.borrow_mut().open.pop();
+        let expanded = expanded.ok();
+        // Inside a cycle the result depends on where it was entered, so only keep it outside.
+        if state.borrow().open.is_empty() || expanded.is_some() {
+            state.borrow_mut().done.insert(key.to_string(), expanded.clone());
+        }
+        expanded
     }
-    let stack = std::cell::RefCell::new(Vec::new());
+    let state = std::cell::RefCell::default();
     raw.iter()
         .map(|(key, value)| {
-            let resolved = resolve(key, raw, &stack).unwrap_or_else(|| value.clone());
+            let resolved = resolve(key, raw, &state).unwrap_or_else(|| value.clone());
             (key.clone(), resolved)
         })
         .collect()

@@ -586,7 +586,7 @@
       "description": "An enumeration of all supported middleware types.",
       "oneOf": [
         {
-          "description": "Renders a template into the `mqb.id` metadata key, e.g. `id: \"${payload:order_id}\"`.\nConsumer-only; list it *after* anything that reads `mqb.id`, since the last consumer\nmiddleware in the list runs first.",
+          "description": "Renders a template into the `mqb.id` metadata key, e.g. `id: \"%{payload:order_id}\"`.\nConsumer-only; list it *after* anything that reads `mqb.id`, since the last consumer\nmiddleware in the list runs first.",
           "type": "object",
           "properties": {
             "id": {
@@ -909,7 +909,7 @@
           "minimum": 0
         },
         "key": {
-          "description": "Dedup key template, e.g. `${payload:order_id}`. Defaults to `message_id`.",
+          "description": "Dedup key template, e.g. `%{payload:order_id}`. Defaults to `message_id`.",
           "type": [
             "string",
             "null"
@@ -952,7 +952,7 @@
           ]
         },
         "metadata": {
-          "description": "Request metadata templates, e.g. `http_path: \"/users/${payload:user_id}\"`.",
+          "description": "Request metadata templates, e.g. `http_path: \"/users/%{payload:user_id}\"`.",
           "type": "object",
           "additionalProperties": {
             "type": "string"
@@ -999,7 +999,7 @@
           "$ref": "#/$defs/Endpoint"
         },
         "metadata": {
-          "description": "Request metadata templates, e.g. `http_path: \"/users/${payload:user_id}\"`.",
+          "description": "Request metadata templates, e.g. `http_path: \"/users/%{payload:user_id}\"`.",
           "type": "object",
           "additionalProperties": {
             "type": "string"
@@ -1050,7 +1050,7 @@
           "minimum": 0
         },
         "key": {
-          "description": "Key template selecting the state, e.g. `${payload:sensor_id}`. Use `entries` for several.",
+          "description": "Key template selecting the state, e.g. `%{payload:sensor_id}`. Use `entries` for several.",
           "type": [
             "string",
             "null"
@@ -1153,7 +1153,7 @@
       "type": "object",
       "properties": {
         "key": {
-          "description": "Key template selecting the state, e.g. `${payload:sensor_id}`.",
+          "description": "Key template selecting the state, e.g. `%{payload:sensor_id}`.",
           "type": "string"
         },
         "expression": {
@@ -3351,7 +3351,7 @@
           "default": "normal"
         },
         "id_field": {
-          "description": "(Publisher only) Top-level payload field whose value becomes the document `_id`, or a\nreplay-stable `${...}` template such as `${metadata:mqb.id}`. Enables idempotent inserts\nthrough MongoDB's unique `_id` index. Sink collections only.",
+          "description": "(Publisher only) Top-level payload field whose value becomes the document `_id`, or a\nreplay-stable `${...}` template such as `%{metadata:mqb.id}`. Enables idempotent inserts\nthrough MongoDB's unique `_id` index. Sink collections only.",
           "type": [
             "string",
             "null"
@@ -3363,7 +3363,7 @@
           "default": false
         },
         "find": {
-          "description": "(Publisher only) Extended-JSON filter template for `lookup`, e.g. `{\"_id\": \"${payload:id}\"}`.\nAnswers with the first match. `{\"_id\": {\"$in\": [\"${payload:id}\"]}}` answers a batch at once.",
+          "description": "(Publisher only) Extended-JSON filter template for `lookup`, e.g. `{\"_id\": \"%{payload:id}\"}`.\nAnswers with the first match. `{\"_id\": {\"$in\": [\"%{payload:id}\"]}}` answers a batch at once.",
           "type": [
             "string",
             "null"
@@ -4653,14 +4653,14 @@
           "type": "string"
         },
         "insert_query": {
-          "description": "(Publisher only) Optional. A custom SQL INSERT query. Use `?` as a placeholder for the payload.\nIf not provided, a default `INSERT INTO {table} (payload) VALUES (?)` is used.\n\nFor multi-column inserts, embed explicit source tokens directly in the query:\n`${metadata:<key>}` binds `message.metadata[\"<key>\"]`, and `${payload:<field>}`\nbinds the top-level JSON field `<field>` of the payload (types preserved:\nnumbers/bools stay numeric/bool). There is no fallback between the two: an\nabsent metadata key, non-JSON payload, or missing/non-scalar field binds SQL NULL.\nExample: `INSERT INTO orders (customer_id, sku, qty) VALUES (${metadata:customer_id}, ${payload:sku}, ${payload:qty})`.\nA query with no `${...}` tokens behaves exactly as before (whole payload bound once).\n`auto_create_table` is not supported together with a token-based query.\n\nTokens bind as text/number/bool; Postgres won't implicitly cast text into a\n`numeric`/`timestamptz` column (these arrive as JSON strings from a sql source).\nAdd an explicit cast next to the token — it is preserved verbatim in the SQL:\n`VALUES (${payload:amount}::numeric, ${payload:created_at}::timestamptz)`.",
+          "description": "(Publisher only) Optional. A custom SQL INSERT query. Use `?` as a placeholder for the payload.\nIf not provided, a default `INSERT INTO {table} (payload) VALUES (?)` is used.\n\nFor multi-column inserts, embed explicit source tokens directly in the query:\n`%{metadata:<key>}` binds `message.metadata[\"<key>\"]`, and `%{payload:<field>}`\nbinds the top-level JSON field `<field>` of the payload (types preserved:\nnumbers/bools stay numeric/bool). There is no fallback between the two: an\nabsent metadata key, non-JSON payload, or missing/non-scalar field binds SQL NULL.\nExample: `INSERT INTO orders (customer_id, sku, qty) VALUES (%{metadata:customer_id}, %{payload:sku}, %{payload:qty})`.\nA query with no `${...}` tokens behaves exactly as before (whole payload bound once).\n`auto_create_table` is not supported together with a token-based query.\n\nTokens bind as text/number/bool; Postgres won't implicitly cast text into a\n`numeric`/`timestamptz` column (these arrive as JSON strings from a sql source).\nAdd an explicit cast next to the token — it is preserved verbatim in the SQL:\n`VALUES (%{payload:amount}::numeric, %{payload:created_at}::timestamptz)`.",
           "type": [
             "string",
             "null"
           ]
         },
         "lookup_query": {
-          "description": "(Publisher only) SELECT for `lookup`, answering with the first row. Write `WHERE id IN\n(${payload:id})` to answer a whole batch in one query, matching rows by `id`.",
+          "description": "(Publisher only) SELECT for `lookup`, answering with the first row. Write `WHERE id IN\n(%{payload:id})` to answer a whole batch in one query, matching rows by `id`.",
           "type": [
             "string",
             "null"
@@ -4926,7 +4926,7 @@
       ]
     },
     "ClickHouseConfig": {
-      "description": "ClickHouse endpoint configuration (talks the ClickHouse HTTP interface).\n\nAs a **publisher** it batch-inserts messages using `FORMAT JSONEachRow` — by default the whole\nmessage payload (which must be a JSON object) becomes one row; set `columns` to build each row\nfrom explicit `${payload:<field>}` / `${metadata:<key>}` tokens instead. As a **consumer** it\nreads an existing table **non-destructively** by paging over a monotonic `cursor_column`\n(ClickHouse has no native queue/pub-sub), serializing each row to a JSON payload.",
+      "description": "ClickHouse endpoint configuration (talks the ClickHouse HTTP interface).\n\nAs a **publisher** it batch-inserts messages using `FORMAT JSONEachRow` — by default the whole\nmessage payload (which must be a JSON object) becomes one row; set `columns` to build each row\nfrom explicit `%{payload:<field>}` / `%{metadata:<key>}` tokens instead. As a **consumer** it\nreads an existing table **non-destructively** by paging over a monotonic `cursor_column`\n(ClickHouse has no native queue/pub-sub), serializing each row to a JSON payload.",
       "type": "object",
       "properties": {
         "url": {
@@ -4963,7 +4963,7 @@
           "type": "string"
         },
         "columns": {
-          "description": "(Publisher only) Optional per-column mapping. Each entry maps a target column name to a value\ntoken: `${payload:<field>}` takes the top-level JSON field `<field>` of the payload (JSON type\npreserved), `${metadata:<key>}` takes `message.metadata[\"<key>\"]` (as a string), and any other\nvalue is inserted literally. When omitted, the whole payload JSON object is inserted as one row.",
+          "description": "(Publisher only) Optional per-column mapping. Each entry maps a target column name to a value\ntoken: `%{payload:<field>}` takes the top-level JSON field `<field>` of the payload (JSON type\npreserved), `%{metadata:<key>}` takes `message.metadata[\"<key>\"]` (as a string), and any other\nvalue is inserted literally. When omitted, the whole payload JSON object is inserted as one row.",
           "type": [
             "object",
             "null"
@@ -4986,7 +4986,7 @@
           "default": null
         },
         "lookup_query": {
-          "description": "(Publisher only) SELECT for `lookup`, answering with the first row. Write `WHERE id IN\n(${payload:id})` to answer a whole batch in one query, matching rows by `id`.",
+          "description": "(Publisher only) SELECT for `lookup`, answering with the first row. Write `WHERE id IN\n(%{payload:id})` to answer a whole batch in one query, matching rows by `id`.",
           "type": [
             "string",
             "null"
@@ -5153,7 +5153,7 @@
           ]
         },
         "operation": {
-          "description": "(Publisher only) Template for a message's operation, e.g. `${metadata:postgres.operation}`.",
+          "description": "(Publisher only) Template for a message's operation, e.g. `%{metadata:postgres.operation}`.",
           "type": [
             "string",
             "null"
@@ -5399,7 +5399,7 @@
           ]
         },
         "action": {
-          "description": "`ndjson` only: a line sent before each document, e.g. `{\"index\":{\"_id\":\"${payload:id}\"}}`.",
+          "description": "`ndjson` only: a line sent before each document, e.g. `{\"index\":{\"_id\":\"%{payload:id}\"}}`.",
           "type": [
             "string",
             "null"
@@ -5656,7 +5656,7 @@
           ]
         },
         "request": {
-          "description": "Template of one message's part of the body, e.g. `{\"_id\": \"${payload:id}\"}`. `{index}` is its number in the request.",
+          "description": "Template of one message's part of the body, e.g. `{\"_id\": \"%{payload:id}\"}`. `{index}` is its number in the request.",
           "type": "string"
         },
         "envelope": {
@@ -6184,7 +6184,7 @@
           "description": "`oauth2` or `aws_sigv4` credentials, as on `http_bulk`; JSON in a URI."
         },
         "operation": {
-          "description": "Template for a message's operation, e.g. `${metadata:postgres.operation}`.",
+          "description": "Template for a message's operation, e.g. `%{metadata:postgres.operation}`.",
           "type": [
             "string",
             "null"
@@ -6262,7 +6262,7 @@
           ]
         },
         "operation": {
-          "description": "Template for a message's operation, e.g. `${metadata:postgres.operation}`.",
+          "description": "Template for a message's operation, e.g. `%{metadata:postgres.operation}`.",
           "type": [
             "string",
             "null"
@@ -6393,7 +6393,7 @@
           ]
         },
         "prompt": {
-          "description": "Template of the user message, e.g. `Summarise: ${payload:body}`.",
+          "description": "Template of the user message, e.g. `Summarise: %{payload:body}`.",
           "type": "string",
           "default": ""
         },
@@ -6518,7 +6518,7 @@
           ]
         },
         "prompt": {
-          "description": "Template of the user input, e.g. `Triage: ${payload:body}`.",
+          "description": "Template of the user input, e.g. `Triage: %{payload:body}`.",
           "type": "string",
           "default": ""
         },
@@ -6691,7 +6691,7 @@
           ]
         },
         "prompt": {
-          "description": "Template of the user input, e.g. `Triage: ${payload:body}`.",
+          "description": "Template of the user input, e.g. `Triage: %{payload:body}`.",
           "type": "string",
           "default": ""
         },
@@ -6919,7 +6919,7 @@
           "type": "string"
         },
         "input": {
-          "description": "Template of the text to embed, e.g. `${payload:body}`.",
+          "description": "Template of the text to embed, e.g. `%{payload:body}`.",
           "type": "string"
         },
         "dimensions": {
@@ -6993,7 +6993,7 @@
           ]
         },
         "operation": {
-          "description": "Template for a message's operation, e.g. `${metadata:postgres.operation}`.",
+          "description": "Template for a message's operation, e.g. `%{metadata:postgres.operation}`.",
           "type": [
             "string",
             "null"
@@ -7062,7 +7062,7 @@
           "format": "password"
         },
         "operation": {
-          "description": "Template for a message's operation, e.g. `${metadata:postgres.operation}`.",
+          "description": "Template for a message's operation, e.g. `%{metadata:postgres.operation}`.",
           "type": [
             "string",
             "null"

@@ -236,7 +236,7 @@ impl MessagePublisher for RetryPublisher {
 
     crate::traits::forward_publisher_meta!(inner);
 
-    fn accepts_packed(&self, format: &str) -> bool {
+    fn accepts_packed(&self, format: &str) -> crate::traits::PackSupport {
         self.inner.accepts_packed(format)
     }
 

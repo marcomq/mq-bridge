@@ -90,7 +90,8 @@ impl MessagePublisher for MetricsPublisher {
 
         match &result {
             SentBatch::Partial { failed, .. } => {
-                let successful_count = total_count - failed.len();
+                let failed_rows = crate::support::pack::rows(failed.iter().map(|(m, _)| m));
+                let successful_count = total_count.saturating_sub(failed_rows);
                 if successful_count > 0 {
                     self.handles.record(successful_count as u64, duration);
                 }
@@ -107,7 +108,7 @@ impl MessagePublisher for MetricsPublisher {
 
     crate::traits::forward_publisher_meta!(inner);
 
-    fn accepts_packed(&self, format: &str) -> bool {
+    fn accepts_packed(&self, format: &str) -> crate::traits::PackSupport {
         self.inner.accepts_packed(format)
     }
 

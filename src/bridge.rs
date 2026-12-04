@@ -36,7 +36,7 @@
 //! A `custom` endpoint's config is opaque, so names inside it are not rewritten.
 
 use crate::endpoints::memory::{MemoryChannel, get_or_create_channel, transport::TransportUrl};
-use crate::models::{Endpoint, EndpointType, MemoryConfig, Middleware};
+use crate::models::{Endpoint, EndpointType, MemoryConfig};
 use crate::route::RouteOutcome;
 use crate::traits::EndpointStatus;
 use crate::{Caller, Publisher, Route};
@@ -50,6 +50,8 @@ const SEPARATOR: &str = "::";
 pub trait PolicyHook: Send + Sync {
     /// Called for every endpoint in a configuration, including nested ones such as
     /// `fanout` legs and `dlq` targets. An `Err` stops the operation with that reason.
+    /// Some endpoints start local programs, so a policy for untrusted configurations should
+    /// check [`PolicyRequest::programs`].
     fn check(&self, request: &PolicyRequest<'_>) -> Result<(), String>;
 }
 
@@ -62,6 +64,20 @@ pub struct PolicyRequest<'a> {
     pub name: &'a str,
     /// The endpoint as it will run: `ref` names and in-process topics read `namespace::name`.
     pub endpoint: &'a Endpoint,
+}
+
+impl PolicyRequest<'_> {
+    /// The programs this endpoint starts as local processes (`llm_agent.mcp_servers[].command`).
+    pub fn programs(&self) -> Vec<&str> {
+        match &self.endpoint.endpoint_type {
+            EndpointType::LlmAgent(agent) => agent
+                .mcp_servers
+                .iter()
+                .filter_map(|server| server.command.as_deref())
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// Receives what a [`Bridge`] did. Runs inline, so it must return quickly.
@@ -384,47 +400,8 @@ impl Bridge {
 /// Calls `f` on `endpoint` and every endpoint nested in its config or middlewares.
 fn for_each_endpoint(endpoint: &mut Endpoint, f: &mut dyn FnMut(&mut Endpoint)) {
     f(endpoint);
-    for middleware in &mut endpoint.middlewares {
-        match middleware {
-            Middleware::Dlq(config) => for_each_endpoint(&mut config.endpoint, f),
-            Middleware::Lookup(config) => {
-                if let Some(from) = &mut config.from {
-                    for_each_endpoint(from, f);
-                }
-                for entry in &mut config.entries {
-                    for_each_endpoint(&mut entry.from, f);
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut visit_optional = |nested: &mut Option<Box<Endpoint>>| {
-        if let Some(nested) = nested {
-            for_each_endpoint(nested, f);
-        }
-    };
-    match &mut endpoint.endpoint_type {
-        EndpointType::Http(config) => visit_optional(&mut config.stream_response_to),
-        EndpointType::HttpBulk(config) => {
-            if let Some(query) = &mut config.query {
-                visit_optional(&mut query.stream_to);
-                visit_optional(&mut query.cancel_from);
-            }
-        }
-        EndpointType::OpenAiChat(config) => {
-            visit_optional(&mut config.stream_to);
-            visit_optional(&mut config.cancel_from);
-        }
-        EndpointType::Sequence(config) => config
-            .endpoints
-            .iter_mut()
-            .for_each(|o| for_each_endpoint(o, f)),
-        EndpointType::Reader(inner) => for_each_endpoint(inner, f),
-        EndpointType::LlmAgent(config) => config
-            .tools
-            .iter_mut()
-            .for_each(|tool| for_each_endpoint(&mut tool.endpoint, f)),
-        other => (other.output_legs_mut().into_iter()).for_each(|o| for_each_endpoint(o, f)),
+    for nested in endpoint.nested_mut() {
+        for_each_endpoint(nested, f);
     }
 }
 
@@ -587,6 +564,21 @@ mod tests {
             .unwrap()
             .scoped_endpoint(Endpoint::new(EndpointType::Ref("other::secret".into())));
         assert_eq!(names(&scoped), ["tenant::other::secret"]);
+    }
+
+    #[test]
+    fn a_policy_sees_the_programs_an_endpoint_starts() {
+        let agent: Endpoint = serde_json::from_value(json!({ "llm_agent": { "model": "m",
+            "mcp_servers": [{ "name": "a", "command": "npx" }, { "name": "b", "url": "http://b" }]
+        } }))
+        .unwrap();
+        let request = |endpoint| PolicyRequest {
+            namespace: "n",
+            name: "r",
+            endpoint,
+        };
+        assert_eq!(request(&agent).programs(), ["npx"]);
+        assert!(request(&Endpoint::new_memory("m", 1)).programs().is_empty());
     }
 
     #[test]
