@@ -105,7 +105,17 @@ impl Endpoint {
                 _ => {}
             }
         }
+        for nested in crate::endpoints::streaming_endpoints(&self.endpoint_type)
+            .into_iter()
+            .flatten()
+        {
+            nested.check_secret_keys()?;
+        }
         match &self.endpoint_type {
+            EndpointType::Http(cfg) => cfg
+                .stream_response_to
+                .as_deref()
+                .map_or(Ok(()), Endpoint::check_secret_keys),
             EndpointType::Fanout(endpoints) => {
                 endpoints.iter().try_for_each(Endpoint::check_secret_keys)
             }

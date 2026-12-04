@@ -1269,6 +1269,18 @@ r:
         .expect("config parses");
         let error = check_config_secret_keys(&switch).unwrap_err();
         assert!(error.to_string().contains("switch case"), "{error}");
+
+        let clash = "{ switch: { metadata_key: kind, cases: { a-b: { \"null\": null }, a_b: { \"null\": null } } } }";
+        for output in [
+            format!("http: {{ url: \"http://localhost:1\", stream_response_to: {clash} }}"),
+            format!("openai_chat: {{ model: m, stream_to: {clash} }}"),
+        ] {
+            let yaml =
+                format!("r:\n  input: {{ memory: {{ topic: a }} }}\n  output: {{ {output} }}\n");
+            let config: Config = serde_yaml_ng::from_str(&yaml).expect("config parses");
+            let error = check_config_secret_keys(&config).unwrap_err();
+            assert!(error.to_string().contains("switch case"), "{error}");
+        }
     }
 
     #[test]

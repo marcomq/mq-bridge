@@ -35,8 +35,23 @@ pub(super) fn check_fault_middleware_allowed(
         ));
     }
     for middleware in &endpoint.middlewares {
-        if let Middleware::Dlq(config) = middleware {
-            check_fault_middleware_allowed(&config.endpoint, route_name, role, depth + 1, visited)?;
+        match middleware {
+            Middleware::Dlq(config) => {
+                check_fault_middleware_allowed(
+                    &config.endpoint,
+                    route_name,
+                    role,
+                    depth + 1,
+                    visited,
+                )?;
+            }
+            Middleware::Lookup(config) => {
+                let entries = config.entries.iter().map(|entry| &entry.from);
+                for from in config.from.iter().chain(entries) {
+                    check_fault_middleware_allowed(from, route_name, role, depth + 1, visited)?;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -82,6 +97,22 @@ pub(super) fn check_fault_middleware_allowed(
         }
         EndpointType::Reader(inner) => {
             check_fault_middleware_allowed(inner, route_name, role, depth + 1, visited)?;
+        }
+        EndpointType::Http(cfg) => {
+            if let Some(endpoint) = &cfg.stream_response_to {
+                check_fault_middleware_allowed(endpoint, route_name, role, depth + 1, visited)?;
+            }
+        }
+        EndpointType::LlmAgent(cfg) => {
+            for tool in &cfg.tools {
+                check_fault_middleware_allowed(
+                    &tool.endpoint,
+                    route_name,
+                    role,
+                    depth + 1,
+                    visited,
+                )?;
+            }
         }
         _ => {}
     }
@@ -281,6 +312,12 @@ fn nested_load_mode_sink(endpoint: &Endpoint, visited_refs: &mut HashSet<String>
         EndpointType::Request(config) => {
             nested(&config.to, visited_refs) || nested(&config.forward_to, visited_refs)
         }
+        EndpointType::Sequence(config) => config.endpoints.iter().any(|e| nested(e, visited_refs)),
+        EndpointType::Reader(inner) => nested(inner, visited_refs),
+        EndpointType::LlmAgent(config) => config
+            .tools
+            .iter()
+            .any(|tool| nested(&tool.endpoint, visited_refs)),
         EndpointType::Http(config) => config
             .stream_response_to
             .as_deref()
@@ -320,7 +357,8 @@ impl Route {
         {
             return invalid(format!(
                 "Route '{name}': `load_mode` is only supported on a SQL or MongoDB endpoint that is the route \
-                 output itself, not inside ref, fanout, switch, request or a middleware such as dlq."
+                 output itself, not inside another endpoint (ref, fanout, switch, request, sequence, reader, an \
+                 llm_agent tool) or a middleware such as dlq."
             ));
         }
         if load_mode(&self.input).is_some() {

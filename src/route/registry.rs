@@ -113,17 +113,21 @@ pub(crate) fn route_display_name(route: &str) -> String {
 
 /// Swaps the route key for its display name where text embeds it: `[route:…]` or quoted.
 pub(super) fn show_route_name(text: String, name: &str, shown: &str) -> String {
+    /// Only looks at text between earlier matches, so it never changes an inserted `shown`.
+    fn swap(text: &str, name: &str, shown: &str, marks: &[(&str, &str)]) -> String {
+        let Some(((open, close), rest)) = marks.split_first() else {
+            return text.to_string();
+        };
+        let key = format!("{open}{name}{close}");
+        let parts = text.split(&key).map(|part| swap(part, name, shown, rest));
+        let parts: Vec<_> = parts.collect();
+        parts.join(&format!("{open}{shown}{close}"))
+    }
     if name == shown {
         return text;
     }
-    [("[route:", "]"), ("'", "'"), ("`", "`")]
-        .iter()
-        .fold(text, |text, (open, close)| {
-            text.replace(
-                &format!("{open}{name}{close}"),
-                &format!("{open}{shown}{close}"),
-            )
-        })
+    let marks = [("[route:", "]"), ("'", "'"), ("`", "`")];
+    swap(&text, name, shown, &marks)
 }
 
 /// [`show_route_name`] for an error. Left as it is, type included, without a display name.

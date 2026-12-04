@@ -764,7 +764,7 @@ pub(crate) async fn pin_resume_position(route_name: &str, endpoint: &Endpoint) -
     Ok(())
 }
 
-fn resolve_endpoint(endpoint: &Endpoint, route_name: &str) -> Result<Endpoint> {
+pub(crate) fn resolve_endpoint(endpoint: &Endpoint, route_name: &str) -> Result<Endpoint> {
     let mut visited = std::collections::HashSet::new();
     resolve_endpoint_recursive(endpoint, route_name, &mut visited)
 }

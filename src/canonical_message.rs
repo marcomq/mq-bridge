@@ -3,7 +3,7 @@
 //  Licensed under MIT OR Apache-2.0, see LICENSE file for more details
 //  git clone https://github.com/marcomq/mq-bridge
 
-// This module owns the `metadata` fields (deprecated under `--cfg mqb_deprecate_metadata`)
+// This module owns the deprecated `metadata` fields
 // and implements their accessors.
 #![allow(deprecated)]
 
@@ -29,12 +29,9 @@ pub struct CanonicalMessage {
     /// String key/value pairs next to the payload. Use [`Self::get_metadata`],
     /// [`Self::set_metadata`], [`Self::remove_metadata`] and [`Self::metadata_iter`];
     /// in 2.0 this field becomes an opaque `Metadata` type.
-    #[cfg_attr(
-        mqb_deprecate_metadata,
-        deprecated(
-            since = "1.5.0",
-            note = "becomes an opaque Metadata type in 2.0; use get_metadata / set_metadata / remove_metadata / metadata_iter"
-        )
+    #[deprecated(
+        since = "1.5.0",
+        note = "becomes an opaque Metadata type in 2.0; use get_metadata / set_metadata / remove_metadata / metadata_iter"
     )]
     pub metadata: HashMap<String, String>,
 }
@@ -740,12 +737,9 @@ pub struct MessageContext {
     pub message_id: u128,
     /// Use [`Self::get_metadata`] and [`Self::metadata_iter`]; in 2.0 this field
     /// becomes an opaque `Metadata` type.
-    #[cfg_attr(
-        mqb_deprecate_metadata,
-        deprecated(
-            since = "1.5.0",
-            note = "becomes an opaque Metadata type in 2.0; use get_metadata / set_metadata / remove_metadata / metadata_iter"
-        )
+    #[deprecated(
+        since = "1.5.0",
+        note = "becomes an opaque Metadata type in 2.0; use get_metadata / set_metadata / remove_metadata / metadata_iter"
     )]
     pub metadata: HashMap<String, String>,
 }
