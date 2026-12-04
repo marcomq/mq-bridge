@@ -509,7 +509,7 @@ fn piece_at(text: &str, i: usize) -> Option<(Piece<'_>, usize)> {
     if rest.first() != Some(&b'{') {
         return None;
     }
-    let body = text[i + 2..].as_bytes();
+    let body = &text.as_bytes()[i + 2..];
     let len = if sigil == b'$' {
         let Some(len) = body.iter().position(|b| *b == b'}') else {
             return Some((Piece::Unclosed(&text[i..]), text.len()));

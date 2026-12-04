@@ -481,16 +481,11 @@ pub async fn test_postgres_cursor_range_reads() {
             .unwrap();
         read_until(&mut reader, &mut rows, 3000).await;
         assert_eq!(rows.len(), 3000, "nothing past the open transaction's row");
-        // The newer rows are committed, but the open row sits before them: they stay held.
+        // The newer rows are committed, but the open row sits before them: the reader keeps
+        // polling for them instead of returning.
         let held =
-            tokio::time::timeout(std::time::Duration::from_secs(10), reader.receive_batch(5))
-                .await
-                .expect("a batch within 10 s")
-                .unwrap();
-        assert!(
-            held.messages.is_empty(),
-            "no row past the open transaction's row"
-        );
+            tokio::time::timeout(std::time::Duration::from_secs(2), reader.receive_batch(5)).await;
+        assert!(held.is_err(), "no row past the open transaction's row");
         open.commit().await.unwrap();
         read_until(&mut reader, &mut rows, 4000).await;
         assert!(

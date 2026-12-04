@@ -169,6 +169,7 @@ pub(super) fn report_commit_failure(err_tx: &Sender<anyhow::Error>, err: anyhow:
     }
     error!("Commit failed: {}", err);
     report_route_error(err_tx, err, "Could not send commit error to main task");
+    crate::support::probe::probe!("route.commit_failure_reported");
 }
 
 pub(super) fn report_route_error(

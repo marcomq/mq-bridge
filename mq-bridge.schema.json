@@ -3351,7 +3351,7 @@
           "default": "normal"
         },
         "id_field": {
-          "description": "(Publisher only) Top-level payload field whose value becomes the document `_id`, or a\nreplay-stable `${...}` template such as `%{metadata:mqb.id}`. Enables idempotent inserts\nthrough MongoDB's unique `_id` index. Sink collections only.",
+          "description": "(Publisher only) Top-level payload field whose value becomes the document `_id`, or a\nreplay-stable `%{...}` template such as `%{metadata:mqb.id}`. Enables idempotent inserts\nthrough MongoDB's unique `_id` index. Sink collections only.",
           "type": [
             "string",
             "null"

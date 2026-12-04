@@ -2734,8 +2734,8 @@ impl FileConsumer {
                     let _ = decide.send(if c.packs { max_messages } else { 0 });
                 }
                 // A previous greedy fill saw the end-of-file marker trailing the
-                // data it returned; surface it now as an empty batch.
-                if c.pending_eof {
+                // data it returned; surface it as an empty batch once that data is served.
+                if c.pending_eof && c.buffer.is_empty() {
                     c.pending_eof = false;
                     return Ok(ReceivedBatch {
                         messages: Vec::new(),
@@ -2769,7 +2769,7 @@ impl FileConsumer {
                     .take_while(|m| crate::support::pack::is_block(m, crate::support::pack::CSV))
                     .count();
                 // Greedily fill buffer from channel if more messages are available
-                while blocks == 0 && c.buffer.len() < max_messages {
+                while blocks == 0 && !c.pending_eof && c.buffer.len() < max_messages {
                     match c.msg_rx.try_recv() {
                         // Stop at the end-of-file marker; remember it so the next
                         // call surfaces the empty batch after this data is served.
@@ -2840,8 +2840,8 @@ impl FileConsumer {
             }
             ConsumerBackend::Queue(c) => {
                 // A previous greedy fill saw the watcher's end-of-file marker
-                // after data; surface it now as an empty batch.
-                if c.pending_eof {
+                // after data; surface it as an empty batch once that data is served.
+                if c.pending_eof && c.buffer.lock().await.is_empty() {
                     c.pending_eof = false;
                     return Ok(ReceivedBatch {
                         messages: Vec::new(),
@@ -2863,7 +2863,7 @@ impl FileConsumer {
                 }
                 let mut buffer = c.buffer.lock().await;
 
-                while buffer.len() < max_messages {
+                while !c.pending_eof && buffer.len() < max_messages {
                     match c.msg_rx.try_recv() {
                         // Stop at the end-of-file marker; remember it so the next
                         // call surfaces the empty batch after this data is served.

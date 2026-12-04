@@ -1631,7 +1631,19 @@ async fn a_route_error_during_the_send_ahead_returns_the_next_batch_unsent() {
     probe.gate.add_permits(1);
     wait_for_reads(&probe, 3).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
+    #[cfg(feature = "test-utils")]
+    let reported = crate::support::probe::count("route.commit_failure_reported");
     probe.commit_release.notify_one();
+    // Send 1 may only finish once the commit error is queued.
+    #[cfg(feature = "test-utils")]
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while crate::support::probe::count("route.commit_failure_reported") == reported {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the commit failure is reported");
+    #[cfg(not(feature = "test-utils"))]
     tokio::time::sleep(Duration::from_millis(200)).await;
     probe.gate.add_permits(4);
     let result = tokio::time::timeout(Duration::from_secs(5), running)

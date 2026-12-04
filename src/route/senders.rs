@@ -129,7 +129,9 @@ impl<'a> Inline<'a> {
                     task.await
                 }
             };
-            if let Err(err) = self.settle(joined, ending).await {
+            let settled = self.settle(joined, ending);
+            self.cooperative.yield_if_due().await;
+            if let Err(err) = settled {
                 // Read but not sent: it goes back.
                 let _ = commit(vec![MessageDisposition::Nack; messages.len()]).await;
                 return Some(Err(err));
@@ -149,20 +151,22 @@ impl<'a> Inline<'a> {
             };
             let joined = task.await;
             self.sending = None;
-            if let Err(err) = self.settle(joined, Ok(())).await {
+            // Settled before the yield: cancelling this future must not lose a failure.
+            if let Err(err) = self.settle(joined, Ok(())) {
                 return err;
             }
+            self.cooperative.yield_if_due().await;
         }
     }
 
     /// Takes a finished send into how the run ends: the first error wins, except a send task
-    /// that died, whose batch is never committed. Then yields if enough messages went by.
-    async fn settle<T>(
+    /// that died, whose batch is never committed.
+    fn settle<T>(
         &mut self,
         joined: Result<SendTaskOutput, tokio::task::JoinError>,
         ending: anyhow::Result<T>,
     ) -> anyhow::Result<T> {
-        let ending = match joined {
+        match joined {
             Ok((sent, tasks, scratch)) => {
                 self.parts = Some((tasks, scratch));
                 match (ending, sent) {
@@ -177,14 +181,12 @@ impl<'a> Inline<'a> {
                     "The send task failed; its batch was never committed: {join_error}"
                 ))
             }
-        };
-        self.cooperative.yield_if_due().await;
-        ending
+        }
     }
 
     async fn close(mut self, mut result: anyhow::Result<RunEnd>) -> anyhow::Result<RunEnd> {
         if let Some(task) = self.sending.take() {
-            result = self.settle(task.await, result).await;
+            result = self.settle(task.await, result);
         }
         self.run.close_gate(result.is_ok());
         // A failed send task took its commit tasks with it.

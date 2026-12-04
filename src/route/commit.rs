@@ -374,8 +374,15 @@ pub(super) fn map_responses_to_dispositions(
     // Fast path for single message batches (very common for high-concurrency low-batch setups)
     if len == 1 {
         let id = message_ids[0];
-        if let Some((_, error)) = failed.first() {
-            return vec![failure_disposition(error, has_dlq_middleware)];
+        if !failed.is_empty() {
+            let redeliver = failed
+                .iter()
+                .any(|(_, error)| matches!(failure_disposition(error, has_dlq_middleware), MessageDisposition::Nack));
+            return vec![if redeliver {
+                MessageDisposition::Nack
+            } else {
+                MessageDisposition::Ack
+            }];
         }
         if let Some(mut resps) = responses {
             if let Some(resp) = resps.pop() {
@@ -389,10 +396,15 @@ pub(super) fn map_responses_to_dispositions(
     }
 
     let mut dispositions = Vec::with_capacity(len);
-    // Build failed_ids manually to avoid collect() overhead
+    // A block's rows fail one by one under its id: one that needs redelivery decides.
     let mut failed_ids = std::collections::HashMap::with_capacity(failed.len());
     for (message, error) in failed {
-        failed_ids.insert(message.message_id, error);
+        let redeliver = matches!(
+            failure_disposition(error, has_dlq_middleware),
+            MessageDisposition::Nack
+        );
+        let entry = failed_ids.entry(message.message_id).or_insert(false);
+        *entry |= redeliver;
     }
 
     // Create a map from message_id to response message for efficient lookup.
@@ -403,8 +415,12 @@ pub(super) fn map_responses_to_dispositions(
         .collect();
 
     for id in message_ids {
-        if let Some(error) = failed_ids.get(id) {
-            dispositions.push(failure_disposition(error, has_dlq_middleware));
+        if let Some(redeliver) = failed_ids.get(id) {
+            dispositions.push(if *redeliver {
+                MessageDisposition::Nack
+            } else {
+                MessageDisposition::Ack
+            });
         } else if let Some(resp) = response_map.remove(id) {
             // If a response exists for this specific ID, use it.
             dispositions.push(MessageDisposition::Reply(resp));

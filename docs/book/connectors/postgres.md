@@ -132,8 +132,11 @@ With an integer cursor column and more than four batches left, the source instea
 cursor ranges at once (`WHERE id > a AND id <= b`), each on its own connection, and hands the
 rows out in cursor order, as DuckDB's `sqlite_scan` does with rowids. Commits, resume and order
 are the same as with pages; a range read covers the rows that existed when it started, and later
-rows are read after it. Postgres starts such a round only while no transaction is open on the
-server, so no row can commit behind a range; otherwise it reads pages. The ranges in flight hold
+rows are read after it. When the reader can read `xmin` (the commit-order guard described
+below), Postgres starts such a round only while no transaction is open on the server and reads
+pages otherwise; on a table without `xmin`, such as a view, a round can start while one is open.
+Either way a row whose sequence number was drawn before the round can still commit behind a
+range: the gap described under the cursor column below. The ranges in flight hold
 about five batches of rows in memory, so with wide rows keep `batch_size` moderate.
 
 Each row becomes one message whose payload is a JSON object with one field per column:

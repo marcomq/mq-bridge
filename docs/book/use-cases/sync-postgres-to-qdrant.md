@@ -177,7 +177,7 @@ by hand also needs `http`:
 
 ```toml
 [dependencies]
-mq-bridge = { version = "1", features = ["postgres-cdc", "http-bulk", "yaml"] }
+mq-bridge = { version = "2", features = ["postgres-cdc", "http-bulk", "yaml"] }
 tokio = { version = "1", features = ["full"] }
 anyhow = "1"
 ```
