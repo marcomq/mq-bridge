@@ -135,14 +135,12 @@ The app now also expands an env reference with a filter (`${env:KEY | base64}`, 
 `| json_array`), which 1.x left to the engine. Message templates such as `${payload:id}`, `$$` and
 `$${…}` are left to the engine, as before.
 
-## Library: no environment variables in config values
+## Library: templates read no environment variables
 
-The library no longer reads environment variables for config values. In 1.x it replaced
-`${env:VAR}` in `static` bodies and other templates, and in `encryption` keys. In 2.0 a template
-keeps `${env:VAR}` as written, and an `encryption` key that starts with `${` is refused with an
-error. The app is unchanged for you: it expands `${env:VAR}` when it loads a config. If you call
-the library or the Python/Node bindings directly, read the variable in your own code and pass the
-value in the config.
+In 1.x the library replaced `${env:VAR}` in `static` bodies and other templates. In 2.0 a template
+keeps `${env:VAR}` as written. The app is unchanged for you: it expands `${env:VAR}` when it loads
+a config. If you call the library or the Python/Node bindings directly, read the variable in your
+own code and pass the value in the config. An `encryption` key still takes `${env:VAR}`.
 
 ## App: config routes run under their configured name
 

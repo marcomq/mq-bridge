@@ -75,10 +75,11 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
   `$NAME` is no longer expanded, so `$user` in a SQL query stays as written, and a variable that
   is unset and has no default stops the start with an error that names it, instead of staying
   in the config as text. The app now also expands `${env:NAME | base64}`, `| raw` and `| json_array`.
-- **Breaking: the library reads no environment variables for config values.** `${env:VAR}` in a
-  template (`static` body and others) stays as written, and an `encryption` key that starts with
-  `${` is refused. The app still expands `${env:VAR}` when it loads a config; library and binding
-  users pass the value themselves. A test now checks that `src/` reads only the documented
+- **Breaking: templates no longer read environment variables.** `${env:VAR}` in a template
+  (`static` body and others) stays as written, so a message can't reveal a variable it wasn't
+  given. The app still expands `${env:VAR}` when it loads a config; library and binding users pass
+  the value themselves. An `encryption` key still accepts `${env:VAR}`, because the config names the
+  variable explicitly. A test now checks that `src/` reads only these and the documented
   `MQB_`/`MQ_BRIDGE_` settings.
 - **Breaking: the MongoDB sink no longer overwrites the metadata key `type`.** It used to store
   `type: json` or `type: text` there, replacing a user's own `type`. The tag is now the

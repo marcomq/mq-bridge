@@ -52,9 +52,8 @@ For those, reference the secret from the environment as above.
 
 ## Encryption keys from the environment
 
-The [`encryption`](encryption.md) middleware and the file endpoints take their key as text. Write
-`${env:VAR}` and the app puts the variable in when it loads the config; the library itself reads
-no environment variables:
+The [`encryption`](encryption.md) middleware and the file endpoints read their key with the
+`${env:VAR}` form:
 
 ```yaml
 - encryption: { key: "${env:MQB_ENC_KEY}" }

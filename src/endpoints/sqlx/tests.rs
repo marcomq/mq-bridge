@@ -207,49 +207,68 @@ async fn test_sqlx_cursor_reader_range_reads_keep_order_and_rewind_on_nack() {
     let url = sqlite_url(&path);
     drop(tokio::fs::File::create(&path).await.unwrap());
     let pool = AnyPool::connect(&url).await.unwrap();
-    sqlx::query("CREATE TABLE events (id INTEGER PRIMARY KEY, ts INTEGER)")
+    // Runs of three equal values, seven apart. `skewed` starts at `i64::MIN` and ends far
+    // away, so one range holds nearly every row and has to be cut.
+    let ts_of = |table: &str, id: i64| match (table, id) {
+        ("skewed", 0) => i64::MIN,
+        ("skewed", 199) => 1 << 50,
+        _ => id / 3 * 7,
+    };
+    for table in ["events", "skewed"] {
+        sqlx::query(template::audited_sql(&format!(
+            "CREATE TABLE {table} (id INTEGER PRIMARY KEY, ts INTEGER)"
+        )))
         .execute(&pool)
         .await
         .unwrap();
-    // Runs of three equal values, seven apart.
-    for id in 0..200i64 {
-        sqlx::query("INSERT INTO events (id, ts) VALUES (?, ?)")
+        for id in 0..200i64 {
+            sqlx::query(template::audited_sql(&format!(
+                "INSERT INTO {table} (id, ts) VALUES (?, ?)"
+            )))
             .bind(id)
-            .bind(id / 3 * 7)
+            .bind(ts_of(table, id))
             .execute(&pool)
             .await
             .unwrap();
+        }
     }
-    let config = SqlxConfig {
+    let config_of = |table: &str| SqlxConfig {
         url: url.clone(),
-        table: "events".to_string(),
+        table: table.to_string(),
         cursor_column: Some("ts".to_string()),
         ..Default::default()
     };
+    let config = config_of("events");
     let read = |m: &CanonicalMessage| {
         let v: serde_json::Value = serde_json::from_slice(&m.payload).unwrap();
         (v["ts"].as_i64().unwrap(), v["id"].as_i64().unwrap())
     };
 
-    let mut reader = SqlxCursorReader::new(&config).await.unwrap();
-    let mut rows = Vec::new();
-    loop {
-        let b = reader.receive_batch(5).await.unwrap();
-        if b.messages.is_empty() {
-            break;
+    for table in ["events", "skewed"] {
+        let mut reader = SqlxCursorReader::new(&config_of(table)).await.unwrap();
+        let mut rows = Vec::new();
+        loop {
+            let b = reader.receive_batch(5).await.unwrap();
+            if b.messages.is_empty() {
+                break;
+            }
+            assert!(b.messages.len() <= 5);
+            rows.extend(b.messages.iter().map(read));
+            let n = b.messages.len();
+            (b.commit)(vec![MessageDisposition::Ack; n]).await.unwrap();
         }
-        assert!(b.messages.len() <= 5);
-        rows.extend(b.messages.iter().map(read));
-        let n = b.messages.len();
-        (b.commit)(vec![MessageDisposition::Ack; n]).await.unwrap();
+        assert!(
+            rows.windows(2).all(|w| w[0].0 <= w[1].0),
+            "{table}: cursor order kept"
+        );
+        let mut ids: Vec<i64> = rows.iter().map(|r| r.1).collect();
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            (0..200).collect::<Vec<_>>(),
+            "{table}: every row exactly once"
+        );
     }
-    assert!(
-        rows.windows(2).all(|w| w[0].0 <= w[1].0),
-        "cursor order kept"
-    );
-    let mut ids: Vec<i64> = rows.iter().map(|r| r.1).collect();
-    ids.sort_unstable();
-    assert_eq!(ids, (0..200).collect::<Vec<_>>(), "every row exactly once");
 
     let mut reader = SqlxCursorReader::new(&config).await.unwrap();
     for _ in 0..3 {

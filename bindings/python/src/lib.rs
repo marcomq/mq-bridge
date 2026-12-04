@@ -1620,15 +1620,21 @@ impl Caller {
         let future = event_loop.call_method0("create_future")?.unbind();
         let reply_to = (event_loop.unbind(), future.clone_ref(py));
         let caller = self.caller.clone();
+        let runtime = Arc::clone(&self.runtime);
         self.runtime.spawn(async move {
             let answer = caller.call_message(request).await;
             let (event_loop, future) = reply_to;
-            let _ = async_replies().send(AsyncReply {
+            let reply = AsyncReply {
                 event_loop,
                 future,
                 caller: caller.name().to_string(),
                 answer,
-            });
+                runtime: Some(runtime),
+            };
+            if let Err(mpsc::SendError(reply)) = async_replies().send(reply) {
+                // The interpreter is shutting down; dropping the runtime here would panic.
+                std::mem::forget(reply.runtime);
+            }
         });
         Ok(future)
     }
@@ -1793,6 +1799,9 @@ struct AsyncReply {
     future: Py<PyAny>,
     caller: String,
     answer: anyhow::Result<CanonicalMessage>,
+    /// Keeps the runtime alive until the reply is out, even if the `Caller` is gone. Dropped
+    /// on the reply thread, as a runtime can't be shut down on its own workers.
+    runtime: Option<Arc<Runtime>>,
 }
 
 fn async_replies() -> &'static mpsc::Sender<AsyncReply> {
@@ -1813,12 +1822,18 @@ fn async_replies() -> &'static mpsc::Sender<AsyncReply> {
 /// goes in one GIL acquisition and one `call_soon_threadsafe` per loop.
 fn deliver_async_replies(receiver: &mpsc::Receiver<AsyncReply>) {
     while let Ok(first) = receiver.recv() {
-        let replies: Vec<AsyncReply> = std::iter::once(first).chain(receiver.try_iter()).collect();
+        let mut replies: Vec<AsyncReply> =
+            std::iter::once(first).chain(receiver.try_iter()).collect();
+        let runtimes: Vec<_> = replies
+            .iter_mut()
+            .filter_map(|r| r.runtime.take())
+            .collect();
         let attached = Python::try_attach(|py| {
             if let Err(err) = schedule_async_replies(py, replies) {
                 error!("failed to deliver asyncio replies: {err}");
             }
         });
+        drop(runtimes);
         if attached.is_none() {
             return;
         }

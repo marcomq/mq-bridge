@@ -768,7 +768,7 @@ describe("initConsumers", () => {
       publisher: "audit_pub",
       publisher_id: expect.any(String),
     });
-    expect(savedConsumers[0].response).toBeNull();
+    expect(savedConsumers[0].response).toBeUndefined();
   });
 
   test("keeps output mode none on save after form edits", async () => {
@@ -822,7 +822,7 @@ describe("initConsumers", () => {
 
     const savedConsumers = (window.saveConfigSection as any).mock.calls.at(-1)?.[1];
     expect(savedConsumers[0].output).toEqual({ mode: "none" });
-    expect(savedConsumers[0].response).toBeNull();
+    expect(savedConsumers[0].response).toBeUndefined();
     expect(savedConsumers[0].endpoint.static).toBe("changed");
   });
 
@@ -1927,7 +1927,6 @@ describe("initConsumers", () => {
           endpoint: { middlewares: [{ metrics: {} }], memory: {} },
           message_capture: { enabled: true, keep_last: 100 },
           output: { mode: "none" },
-          response: null,
         }),
       ],
       false,
@@ -2169,7 +2168,6 @@ describe("initConsumers", () => {
           endpoint: { middlewares: [{ metrics: {} }], http: {} },
           message_capture: { enabled: true, keep_last: 100 },
           output: { mode: "none" },
-          response: null,
         }),
       ]));
     } finally {

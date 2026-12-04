@@ -387,3 +387,11 @@ def test_caller_returns_the_answer_and_raises_a_handler_error() -> None:
         with pytest.raises(RuntimeError, match="no running event loop"):
             caller.acall(n=1)
 
+
+def test_acall_answers_after_its_caller_is_gone() -> None:
+    async def call_a_temporary_caller():
+        config = {"input": {"memory": {"topic": _unique("pytest.tmp_caller")}}}
+        return await Caller.from_config(config, _unique("tmp_caller")).acall(n=1)
+
+    assert asyncio.run(asyncio.wait_for(call_a_temporary_caller(), 10)) == {"n": 1}
+

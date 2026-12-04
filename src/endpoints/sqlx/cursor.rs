@@ -811,6 +811,8 @@ struct RangeRound {
     next: i64,
     end: i64,
     width: i64,
+    /// Most rows one range returns, so unevenly spread values can't fill memory.
+    cap: usize,
     reads: std::collections::VecDeque<tokio::task::JoinHandle<Page>>,
     ready: std::collections::VecDeque<(SqlCursor, CanonicalMessage)>,
 }
@@ -1037,7 +1039,7 @@ impl SqlxCursorReader {
                     config.table
                 ),
                 format!(
-                    "SELECT {projection} FROM {} WHERE {cursor_column} > ? AND {cursor_column} <= ? ORDER BY {order_column} ASC",
+                    "SELECT {projection} FROM {} WHERE {cursor_column} > ? AND {cursor_column} <= ? ORDER BY {order_column} ASC LIMIT ?",
                     config.table
                 ),
             )
@@ -1169,13 +1171,12 @@ impl SqlxCursorReader {
             self.round = None;
         }
         if self.round.is_none() {
-            let after = match last {
-                None => i64::MIN,
-                Some(SqlCursor::Int(n)) => *n,
-                Some(SqlCursor::Text(_)) => return Ok(None),
+            // The first page is a keyset page, so a row at `i64::MIN` isn't skipped.
+            let Some(SqlCursor::Int(after)) = last else {
+                return Ok(None);
             };
             let row = sqlx::query(audited_sql(span_sql))
-                .bind(after)
+                .bind(*after)
                 .fetch_one(&self.pool)
                 .await
                 .map_err(classify_sql_consumer_error)?;
@@ -1199,6 +1200,7 @@ impl SqlxCursorReader {
                 next: min.saturating_sub(1),
                 end: max,
                 width: width as i64,
+                cap: RANGE_READS * max_messages,
                 reads: Default::default(),
                 ready: Default::default(),
             });
@@ -1209,7 +1211,11 @@ impl SqlxCursorReader {
                 let hi = round.next.saturating_add(round.width).min(round.end);
                 let read = Arc::clone(&self.pages).read(
                     range_sql.clone(),
-                    vec![SqlCursor::Int(round.next), SqlCursor::Int(hi)],
+                    vec![
+                        SqlCursor::Int(round.next),
+                        SqlCursor::Int(hi),
+                        SqlCursor::Int(round.cap as i64),
+                    ],
                 );
                 round.reads.push_back(tokio::spawn(read));
                 round.next = hi;
@@ -1224,10 +1230,22 @@ impl SqlxCursorReader {
                 return Ok(None);
             };
             // Awaited in place, so a cancelled poll leaves the read where it was.
-            let rows = read
+            let mut rows = read
                 .await
                 .map_err(|e| ConsumerError::Connection(anyhow!("SQLx range read failed: {e}")))??;
             round.reads.pop_front();
+            if rows.len() >= round.cap {
+                // More rows than expected: keep whole runs of equal values and end the round,
+                // so the next one starts after the last row kept.
+                let last = rows.last().map(|(cursor, _)| cursor.clone());
+                let keep = rows
+                    .iter()
+                    .rposition(|(cursor, _)| Some(cursor) != last.as_ref())
+                    .map_or(0, |i| i + 1);
+                rows.truncate(keep);
+                round.next = round.end;
+                round.reads.drain(..).for_each(|read| read.abort());
+            }
             round.ready.extend(rows);
         }
     }

@@ -351,8 +351,8 @@ pub(super) fn cli_status_lease(
                             let id = consumer_runtime_key(consumer);
                             // No handle (not started here): the route registry decides.
                             let summary = tracked.remove(&id).unwrap_or_else(|| {
-                                let running = collector_route_name(&id)
-                                    .is_some_and(|name| is_running(&name));
+                                let running =
+                                    collector_route_name(&id).is_some_and(|name| is_running(&name));
                                 StatusSummary {
                                     running,
                                     healthy: running,

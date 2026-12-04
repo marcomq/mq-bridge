@@ -153,7 +153,10 @@ function normalizeConsumerConfig(input: ConsumerConfig): ConsumerConfig {
   next.endpoint = normalizeEndpointRecord(next.endpoint);
   next.message_capture = normalizeMessageCapture(next.message_capture);
   next.output = normalizeOutput(next.output);
-  next.response = normalizeConsumerResponse(next.response) ?? null;
+  // The server leaves out an empty response, so it stays out here too.
+  const response = normalizeConsumerResponse(next.response);
+  if (response) next.response = response;
+  else delete next.response;
   return next;
 }
 

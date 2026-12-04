@@ -518,8 +518,8 @@ impl Compiled {
             Some(keys) => keys.contains(name),
             None => schema
                 .properties
-                .iter()
-                .any(|(declared, _)| declared == name),
+                .binary_search_by(|(declared, _)| declared.as_str().cmp(name))
+                .is_ok(),
         };
 
         let defaults: Vec<(&'a str, &'a CompiledSchema, &'a Value)> = if self.opts.apply_defaults {

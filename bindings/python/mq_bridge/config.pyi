@@ -780,6 +780,8 @@ class ObjectStoreConfig(TypedDict, total=False):
     name_by: NameBy
     on_decode_error: DecodeErrorPolicy
     polling_interval_ms: Optional[int]
+    roll_bytes: Optional[int]
+    roll_interval_ms: Optional[int]
     url: Required[str]
 
 

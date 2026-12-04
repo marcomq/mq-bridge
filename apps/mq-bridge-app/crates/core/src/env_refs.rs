@@ -129,17 +129,17 @@ mod tests {
 
     #[test]
     fn leaves_everything_else_alone() {
-        let text =
-            "$HOST $user $$ $${HOST} ${payload:id} ${HOST | base64} ${1X} $ ${ x} ${HOST";
+        let text = "$HOST $user $$ $${HOST} ${payload:id} ${HOST | base64} ${1X} $ ${ x} ${HOST";
         assert_eq!(expand(text, env).unwrap(), text);
     }
 
     #[test]
     fn env_filters_match_the_engine_templates() {
         assert_eq!(
-            expand("${env:HOST | raw} ${env:HOST|base64} ${env:LIST | json_array}", |name| {
-                (name == "LIST").then(|| "[1]".into()).or_else(|| env(name))
-            })
+            expand(
+                "${env:HOST | raw} ${env:HOST|base64} ${env:LIST | json_array}",
+                |name| { (name == "LIST").then(|| "[1]".into()).or_else(|| env(name)) }
+            )
             .unwrap(),
             "db ZGI= [1]"
         );

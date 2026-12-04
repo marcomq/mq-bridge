@@ -13,8 +13,9 @@ pub fn consumer_runtime_key(consumer: &ConsumerConfig) -> String {
     }
 }
 
-/// Route name -> consumer key of every consumer started in this process.
-static COLLECTOR_ROUTES: std::sync::LazyLock<std::sync::RwLock<HashMap<String, String>>> =
+/// Route name -> consumer key and the name it was claimed for, of every consumer started in
+/// this process.
+static COLLECTOR_ROUTES: std::sync::LazyLock<std::sync::RwLock<HashMap<String, (String, String)>>> =
     std::sync::LazyLock::new(Default::default);
 
 /// The mq-bridge route name a started consumer runs under, which is what
@@ -23,14 +24,25 @@ pub fn collector_route_name(consumer_key: &str) -> Option<String> {
     let routes = COLLECTOR_ROUTES.read().unwrap_or_else(|e| e.into_inner());
     routes
         .iter()
-        .find(|(_, key)| key.as_str() == consumer_key)
+        .find(|(_, (key, _))| key.as_str() == consumer_key)
         .map(|(name, _)| name.clone())
 }
 
 /// The consumer key behind a route name, if the route runs a consumer.
 pub fn collector_consumer_key(route_name: &str) -> Option<String> {
     let routes = COLLECTOR_ROUTES.read().unwrap_or_else(|e| e.into_inner());
-    routes.get(route_name).cloned()
+    routes.get(route_name).map(|(key, _)| key.clone())
+}
+
+/// The name a consumer's route asks for: its configured name, else its key.
+pub(super) fn collector_route_base<'a>(
+    consumer: &'a ConsumerConfig,
+    consumer_key: &'a str,
+) -> &'a str {
+    match consumer.name.trim() {
+        "" => consumer_key,
+        name => name,
+    }
 }
 
 /// The route name for a consumer: its configured name, with `#2`, `#3` … added while a running
@@ -41,25 +53,21 @@ pub(super) fn claim_collector_route_name(
     consumer_key: &str,
     is_running: impl Fn(&str) -> bool,
 ) -> String {
-    let base = match consumer.name.trim() {
-        "" => consumer_key,
-        name => name,
-    };
+    let base = collector_route_base(consumer, consumer_key);
     let mut routes = COLLECTOR_ROUTES.write().unwrap_or_else(|e| e.into_inner());
     let owned = routes
         .iter()
-        .find(|(_, key)| key.as_str() == consumer_key)
-        .map(|(name, _)| name.clone());
-    if let Some(name) = owned {
-        let suffix = name.strip_prefix(base);
-        if suffix.is_some_and(|s| s.is_empty() || s.starts_with('#')) {
+        .find(|(_, (key, _))| key.as_str() == consumer_key)
+        .map(|(name, (_, claimed_for))| (name.clone(), claimed_for == base));
+    if let Some((name, same_base)) = owned {
+        if same_base {
             return name;
         }
         routes.remove(&name);
     }
     let running = mq_bridge::list_routes();
     let taken = |name: &str| match routes.get(name) {
-        Some(owner) => is_running(owner),
+        Some((owner, _)) => is_running(owner),
         None => running.iter().any(|r| r == name),
     };
     let mut name = base.to_string();
@@ -68,7 +76,7 @@ pub(super) fn claim_collector_route_name(
         name = format!("{base}#{attempt}");
         attempt += 1;
     }
-    routes.insert(name.clone(), consumer_key.to_string());
+    routes.insert(name.clone(), (consumer_key.to_string(), base.to_string()));
     name
 }
 
@@ -759,7 +767,7 @@ impl UiApp {
                     .get(key)
                     .is_some_and(|handle| handle.outcome().is_none())
             });
-            if route_name != consumer.name.trim() {
+            if route_name != collector_route_base(consumer, &consumer_key) {
                 tracing::info!(
                     "Route '{}' runs as '{route_name}', because another route has its name",
                     consumer.name

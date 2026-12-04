@@ -744,7 +744,7 @@ output. Requires the `encryption` feature.
 |---|---|---|
 | `cipher` | `xchacha20poly1305` \| `aes256gcm` | `xchacha20poly1305` |
 | `key_id` | string | `default` |
-| `key` | string — base64-encoded 32-byte key; the app expands `${env:VAR}` in it when it loads the config (the library reads no environment variables) | required |
+| `key` | string — base64-encoded 32-byte key; `${env:VAR}` reads it from the environment | required |
 | `decrypt_keys` | map key_id → key | `{}` |
 | `authenticate_metadata` | list of metadata keys bound into the AEAD tag (middleware only) | `[]` |
 | `on_error` | `drop` \| `fail` — what an input does with a payload it cannot decrypt (middleware only) | `drop` |

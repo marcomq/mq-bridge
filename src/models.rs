@@ -338,7 +338,7 @@ pub struct EncryptionConfig {
     /// Key identifier written into each envelope; selects the key when decrypting. Defaults to `default`.
     #[serde(default = "default_encryption_key_id")]
     pub key_id: String,
-    /// Base64-encoded 32-byte key; the app expands `${env:VAR}` in it.
+    /// Base64-encoded 32-byte key. Supports `${env:VAR}` to read it from the environment.
     #[cfg_attr(feature = "schema", schemars(extend("format"="password")))]
     pub key: String,
     /// Extra `key_id -> base64 key` entries accepted when decrypting (key rotation).

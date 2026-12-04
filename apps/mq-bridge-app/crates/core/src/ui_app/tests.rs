@@ -331,6 +331,11 @@ fn collector_routes_run_under_their_name_and_share_it_only_when_free() {
     // A renamed consumer runs under its new name.
     assert_eq!(claim("e6-b", "invoices_e6", &|_| true), "invoices_e6");
     assert_eq!(collector_route_name("e6-b").as_deref(), Some("invoices_e6"));
+    // Renamed to a name whose `#2` form it ran under, it takes the free name itself.
+    assert_eq!(claim("e6-d", "pay_e6", &|_| true), "pay_e6");
+    assert_eq!(claim("e6-e", "pay_e6", &|_| true), "pay_e6#2");
+    assert_eq!(claim("e6-e", "pay_e6#2", &|_| true), "pay_e6#2");
+    assert_eq!(claim("e6-e", "pay_e6", &|key| key != "e6-d"), "pay_e6");
 }
 
 fn memory_consumer(id: &str, name: &str, topic: &str) -> crate::config::ConsumerConfig {

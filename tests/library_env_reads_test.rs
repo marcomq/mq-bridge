@@ -36,6 +36,8 @@ const ALLOWED: &[(&str, &str)] = &[
     ("src/plugin/sdk.rs", "\"MQB_PLUGIN_WORKER_THREADS\""),
     ("src/plugin/sdk.rs", "\"MQB_PLUGIN_CALL_TIMEOUT_SECS\""),
     ("src/support/config_schema.rs", "VALIDATE_VAR"),
+    // An encryption key written as `${env:VAR}`: the config names the variable itself.
+    ("src/support/crypto.rs", "var"),
     ("src/traits.rs", "\"MQ_BRIDGE_DRAIN_IDLE_TIMEOUT_MS\""),
 ];
 

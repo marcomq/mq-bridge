@@ -124,16 +124,20 @@ pub struct Crypto {
     authenticate_metadata: Vec<String>,
 }
 
-/// Decodes a configured key: base64 to exactly 32 bytes. The library reads no environment
-/// variables; the mq-bridge app expands `${env:VAR}` before the key gets here.
+/// Decodes a configured key: optional `${env:VAR}` indirection, then base64 to
+/// exactly 32 bytes. The reference is written in the config, so the read is explicit.
 fn decode_key(configured: &str, key_id: &str) -> anyhow::Result<Zeroizing<[u8; 32]>> {
-    if configured.trim_start().starts_with("${") {
-        return Err(anyhow!(
-            "encryption key '{key_id}' is a reference ('{configured}'): the library doesn't read environment \
-             variables, so pass the key itself (the mq-bridge app expands `${{env:VAR}}` when it loads a config)"
-        ));
-    }
-    let raw = Zeroizing::new(configured.to_string());
+    let raw = Zeroizing::new(
+        match configured
+            .strip_prefix("${env:")
+            .and_then(|r| r.strip_suffix('}'))
+        {
+            Some(var) => std::env::var(var).with_context(|| {
+                format!("environment variable '{var}' for encryption key '{key_id}' is not set")
+            })?,
+            None => configured.to_string(),
+        },
+    );
     let bytes = Zeroizing::new(
         base64::engine::general_purpose::STANDARD
             .decode(raw.trim())
