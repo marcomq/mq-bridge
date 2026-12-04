@@ -14,6 +14,9 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
   that use `plugin` don't have to change anything. Without `config`, the core has about
   11,200 lines instead of 38,500 and 65 crates instead of 99, because `url` and four other
   crates are only needed with `config`. `UriSchema::config_from_uri` needs the feature `url`.
+- **rdkafka moves to 0.40,** and the re-export `mq_bridge::rdkafka` with it. Code that uses
+  its own `rdkafka = "0.39"` next to these types must move to 0.40 as well. The bundled
+  librdkafka stays at 2.16.0, so `link-dynamic` still needs librdkafka 2.16.0 or newer.
 - **`enable_nack` now defaults to `true` for `memory://` too,** as it already did for IPC. A
   nacked message, or one that was received but never committed, is redelivered instead of dropped.
   If a requester is still waiting for the answer, it gets the error at once and the message isn't
@@ -127,6 +130,8 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
 
 ### Fixed
 
+- **A Parquet batch of only empty objects (`{}`) fails instead of being lost.** The sink wrote
+  an object without rows and acked the batch. `{}` next to a row with fields is still kept.
 - **If `connect` panics before it returns, the route reconnects instead of ending.**
 - **An ordered sink behind a `parallel` output marker keeps the batch order when a batch
   doesn't reach the marker,** for example because a handler only acks it. Its turn let the next

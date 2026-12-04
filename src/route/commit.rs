@@ -375,9 +375,12 @@ pub(super) fn map_responses_to_dispositions(
     if len == 1 {
         let id = message_ids[0];
         if !failed.is_empty() {
-            let redeliver = failed
-                .iter()
-                .any(|(_, error)| matches!(failure_disposition(error, has_dlq_middleware), MessageDisposition::Nack));
+            let redeliver = failed.iter().any(|(_, error)| {
+                matches!(
+                    failure_disposition(error, has_dlq_middleware),
+                    MessageDisposition::Nack
+                )
+            });
             return vec![if redeliver {
                 MessageDisposition::Nack
             } else {
