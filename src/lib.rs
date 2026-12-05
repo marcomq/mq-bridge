@@ -122,7 +122,6 @@
 //! | `compression`, `encryption` | gzip / lz4 / zstd and AEAD encryption for files, objects and payloads |
 //! | `dedup`, `filter`, `aggregate` | The `deduplication`, `filter` and `aggregate` middlewares |
 //! | `metrics`, `otel` | Metrics and OpenTelemetry span middlewares |
-//! | `avro` | Confluent-framed Avro payloads with a schema registry |
 //! | `yaml` | YAML config files; JSON works without it |
 //! | `plugin`, `plugin-sdk` | Load native endpoint plugins; author one |
 //! | `config` | Configurations, with their endpoints and middlewares (on by default) |

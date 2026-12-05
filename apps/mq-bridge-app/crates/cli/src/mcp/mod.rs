@@ -958,8 +958,8 @@ const INSTRUCTIONS: &str = "mq-bridge: a universal, protocol-agnostic message an
      this machine is running, not only this server. Either endpoint may carry a `middlewares` array (retry, \
      dlq, deduplication, limiter, transform, compression, encryption, ...) to add delivery \
      behaviour without changing the route. `describe` lists each endpoint type and \
-     middleware with its typed params. Apache Pulsar is available too, but is not one \
-     of the endpoint variants in the tool schema: address it as {\"custom\": {\"name\": \
+     middleware with its typed params. Apache Pulsar is available once its plugin is \
+     installed (`mq-bridge-pulsar`), but is not one of the endpoint variants in the tool schema: address it as {\"custom\": {\"name\": \
      \"pulsar\", \"config\": {\"url\": \"pulsar://host:6650\", \"topic\": \"...\", \
      \"subscription\": \"...\", \"initial_position\": \"earliest\"}}}. A source needs \
      `initial_position: earliest` to read a topic's existing backlog; the default \

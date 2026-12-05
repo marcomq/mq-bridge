@@ -840,31 +840,6 @@ fn undeclared_registered_middleware_keeps_params_as_strings() {
     assert_eq!(config, serde_json::json!({ "id": "0123" }));
 }
 
-// A scheme naming a registered endpoint builds `custom`, so `copy` can
-// address an extension or `--plugin` endpoint the URI parser knows nothing
-// about. `pulsar` is compiled in, so registering it is enough to exercise it.
-#[test]
-#[cfg(feature = "pulsar")]
-fn registered_endpoint_scheme_builds_a_custom_endpoint() {
-    crate::plugins::register_builtin_endpoints().unwrap();
-
-    let endpoint = endpoint_from_uri(
-        "pulsar://localhost:6650?topic=persistent://public/default/orders&subscription=workers",
-    )
-    .unwrap();
-
-    let EndpointType::Custom { name, config } = endpoint.endpoint_type else {
-        panic!(
-            "expected a custom endpoint, got {:?}",
-            endpoint.endpoint_type
-        );
-    };
-    assert_eq!(name, "pulsar");
-    assert_eq!(config["url"], "pulsar://localhost:6650");
-    assert_eq!(config["topic"], "persistent://public/default/orders");
-    assert_eq!(config["subscription"], "workers");
-}
-
 /// A named endpoint's key and config, as a route file writes them.
 #[cfg(feature = "http-bulk")]
 fn named(endpoint: &mq_bridge::models::Endpoint) -> (String, serde_json::Value) {
@@ -1006,7 +981,6 @@ fn every_registered_extension_is_named_in_the_scheme_error() {
     let schemes = super::extension_schemes();
 
     for name in [
-        "pulsar",
         "meilisearch",
         "typesense",
         "elasticsearch",

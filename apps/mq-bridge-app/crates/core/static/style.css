@@ -485,23 +485,65 @@ body {
     font-weight: 600;
 }
 
+.group-count {
+    font-size: 10px;
+    font-weight: 500;
+    line-height: 14px;
+    width: 21px;
+    margin-right: -7px;
+    box-sizing: border-box;
+    text-align: center;
+    border-radius: 7px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+}
+
+.sidebar-item .proto-badge {
+    box-sizing: border-box;
+    min-width: 46px;
+}
+
 .tree-guide {
     display: block;
     align-self: stretch;
     flex: 0 0 auto;
     min-width: 0;
-    background-image: repeating-linear-gradient(
-        to right,
-        transparent 0 11px,
-        color-mix(in srgb, var(--border) 80%, transparent) 11px 12px,
-        transparent 12px 14px
-    );
+    position: relative;
     opacity: 0.85;
+}
+
+.tree-guide--branch::before,
+.tree-guide--branch::after {
+    content: "";
+    position: absolute;
+    left: var(--branch-x);
+    background: var(--border);
+}
+
+/* Spans the row padding so the lines join between rows. */
+.tree-guide--branch::before {
+    top: -5px;
+    bottom: -5px;
+    width: 1px;
+}
+
+.tree-guide--last::before {
+    bottom: 50%;
+}
+
+.tree-guide--branch::after {
+    top: 50%;
+    width: calc(100% - var(--branch-x) - 2px);
+    height: 1px;
 }
 
 .tree-caret {
     width: 12px;
     flex: 0 0 12px;
+    text-align: center;
     color: var(--text-dim);
 }
 
@@ -648,8 +690,8 @@ button.sidebar-item:focus-visible {
 }
 
 .item-status {
-    width: 5px;
-    height: 5px;
+    width: 7px;
+    height: 7px;
     border-radius: 50%;
     flex-shrink: 0;
 }
@@ -658,7 +700,8 @@ button.sidebar-item:focus-visible {
     background: var(--accent-http);
 }
 
-.status-err {
+.status-err,
+.status-error {
     background: var(--accent-kafka);
 }
 

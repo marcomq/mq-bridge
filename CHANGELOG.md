@@ -45,6 +45,20 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
   `$NAME` is no longer expanded, so `$user` in a SQL query stays as written, and a variable that
   is unset and has no default stops the start with an error that names it, instead of staying
   in the config as text. The app now also expands `${env:NAME | base64}`, `| raw` and `| json_array`.
+- **App: Pulsar is no longer compiled in.** Its build needed `protoc`, so a plain
+  `cargo install mq-bridge-app` failed without it. Install the plugin instead
+  (`brew install marcomq/tap/mq-bridge-pulsar` or `conda install -c marcomq mq-bridge-pulsar`);
+  routes and `pulsar://` URIs work unchanged once it is installed.
+- **`full` and `portable` no longer include the `zmq` ZeroMQ backend (`zeromq` feature).**
+  ZeroMQ runs on `omq` (`zeromq-omq`), which the default `backend: try_omq` already chose. A config
+  with `backend: zmq` needs a build with the `zeromq` feature. The `basic` sets of the Node and C
+  bindings switch to `zeromq-omq` too.
+- **`dir_spool` claims are OS file locks** instead of pid files (the `pidlock` crate is gone).
+  The OS releases a lock when its process exits, so a crash no longer depends on a pid check,
+  and containers on one host exclude each other. `PRODUCER` and `CONSUMER` now stay in the
+  directory after the endpoint closes; a file nobody has locked is free.
+- **The `avro` feature is removed.** It only pulled in `apache-avro`; no code used it. Avro over
+  Redpanda Connect (`connect_avro`) is unaffected.
 - **Templates no longer read environment variables.** `${env:VAR}` in a template
   (`static` body and others) stays as written, so a message can't reveal a variable it wasn't
   given. The app still expands `${env:VAR}` when it loads a config; library and binding users pass

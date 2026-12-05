@@ -21,7 +21,6 @@ path = "src/lib.rs"
 # `plugin` is not optional: native plugin loading is a runtime setting, so every
 # build must be able to honour a `plugins:` entry. It only adds `libloading`.
 mq-bridge = { workspace = true, features = ["schema", "plugin"] }
-mq-bridge-pulsar = { workspace = true, optional = true }
 # The workspace dependency resolves to the root engine locally and retains a
 # registry version for publishing.
 
@@ -73,8 +72,8 @@ default = ["full", "zeromq-omq"]
 integration-test = []
 ibm-mq = ["mq-bridge/ibm-mq"]
 arm64-cross-compile = ["rdkafka", "rdkafka/cmake-build"]
-full = ["mq-bridge/full", "otel", "rustls-aws-lc", "pulsar", "http-bulk", "llm-agent"]
-full-dynamic = ["mq-bridge/full-dynamic", "otel", "rustls-aws-lc", "pulsar", "http-bulk", "llm-agent"]
+full = ["mq-bridge/full", "otel", "rustls-aws-lc", "http-bulk", "llm-agent"]
+full-dynamic = ["mq-bridge/full-dynamic", "otel", "rustls-aws-lc", "http-bulk", "llm-agent"]
 # Lean feature set for the ETL/CDC benchmarks (benches/etl): Postgres bulk-insert
 # (sqlx) + logical-replication CDC + per-route metrics. Avoids the heavy `full`
 # deps (rdkafka/librdkafka, grpc/protoc, ibm-mq) that aren't needed to move
@@ -127,7 +126,3 @@ object-store = ["mq-bridge/object-store"]
 http-bulk = ["mq-bridge/http-bulk"]
 # `llm_agent`: the tool loop with endpoints and MCP servers as tools.
 llm-agent = ["http-bulk", "mq-bridge/llm-agent"]
-# Extension endpoint maintained as a separate crate. `pulsar` is in `full`, so a
-# default build addresses `pulsar://` with no install step. It is also loadable
-# as a plugin, so leaving it out costs no reach.
-pulsar = ["dep:mq-bridge-pulsar"]

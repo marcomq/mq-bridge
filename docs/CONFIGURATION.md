@@ -561,8 +561,9 @@ corrupts the queue rather than sharing it: two producers seed from the same high
 number and overwrite each other's chunks, and two draining consumers each deliver every
 chunk they win the race to read.
 
-So each side takes a pid lock on its own file in the spool — `producer_file` and
-`consumer_file` — created when the endpoint opens and removed when it closes, and `claim:
+So each side takes an OS file lock on its own file in the spool — `producer_file` and
+`consumer_file` — while the endpoint is open, and the OS releases it when the process exits.
+The files stay in place and hold the last holder's pid for messages. `claim:
 exclusive` (the default) refuses to start when its role is already held, naming the holder.
 The two roles never conflict with each other, so a producer and a consumer sharing a
 directory — the point of the endpoint — needs no configuration. Every instance touching one
