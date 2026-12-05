@@ -362,6 +362,12 @@ fn write_batch(
     batch: &arrow_array::RecordBatch,
     compression: Compression,
 ) -> anyhow::Result<Vec<u8>> {
+    if batch.num_columns() == 0 {
+        return Err(anyhow!(
+            "{} rows have no fields; parquet needs at least one column",
+            batch.num_rows()
+        ));
+    }
     let schema = batch.schema();
     let codec = match compression {
         Compression::None => ParquetCompression::UNCOMPRESSED,
@@ -619,6 +625,18 @@ mod tests {
         let rows: Vec<_> = (0..100).map(|i| serde_json::json!({"id": i})).collect();
         let body = encode_rows(&rows, Compression::None).unwrap();
         assert!(decode_rows(body, Some(64)).is_err());
+    }
+
+    #[test]
+    fn a_batch_of_only_empty_objects_fails_instead_of_writing_no_rows() {
+        let rows = vec![serde_json::json!({}), serde_json::json!({})];
+        assert!(encode_rows(&rows, Compression::None).is_err());
+        assert!(buffer(&rows).encode(Compression::None).is_err());
+        let mixed = vec![serde_json::json!({}), serde_json::json!({"id": 1})];
+        assert_eq!(
+            decoded(buffer(&mixed).encode(Compression::None).unwrap()).len(),
+            2
+        );
     }
 
     fn buffer(rows: &[serde_json::Value]) -> RowBuffer {
