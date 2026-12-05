@@ -397,6 +397,12 @@ pub(crate) const PACK_FORMAT_KEY: &str = "mqb.pack.format";
 pub(crate) const NDJSON: &str = "application/x-ndjson";
 /// CSV text whose first record names the columns.
 pub(crate) const CSV: &str = "text/csv";
+/// An Arrow IPC stream: a schema and its record batches.
+#[cfg_attr(
+    not(any(feature = "arrow", feature = "object-store")),
+    allow(dead_code)
+)]
+pub(crate) const ARROW_STREAM: &str = "application/vnd.apache.arrow.stream";
 
 /// Whether a message is a block of `format`, ignoring the media type's parameters.
 pub(crate) fn is_block(message: &CanonicalMessage, format: &str) -> bool {

@@ -139,6 +139,12 @@ Either way a row whose sequence number was drawn before the round can still comm
 range: the gap described under the cursor column below. The ranges in flight hold
 about five batches of rows in memory, so with wide rows keep `batch_size` moderate.
 
+Pages and ranges are read with binary `COPY (SELECT …) TO STDOUT`, as DuckDB reads Postgres,
+which takes about a third less CPU than row by row; the JSON is the same. These reads run on a
+second pool, so the source holds more connections than `max_connections` (see Pool below). A
+server that can't write binary `COPY`, such as some Postgres-compatible ones, is read row by
+row, with a warning at start.
+
 Each row becomes one message whose payload is a JSON object with one field per column:
 
 ```json
@@ -397,7 +403,9 @@ unchanged, and the copy exits non-zero.
   to plain text when the server offers no TLS.
 - **Pool.** Endpoints with the same URL share one pool of at most `max_connections` (10)
   connections. Raise it when a route's `concurrency` is higher, and set `shared: false` to
-  give an endpoint a pool of its own.
+  give an endpoint a pool of its own. On PostgreSQL, `bulk_copy` and the `cursor_column`
+  source also open a pool of their own for `COPY`, with the same settings but at most
+  `max_connections` (5) connections: count it in when the server limits connections.
 
 ## Database notes
 

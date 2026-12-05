@@ -211,7 +211,10 @@ async fn test_sqlx_cursor_reader_range_reads_keep_order_and_rewind_on_nack() {
     // away, so one range holds nearly every row and has to be cut.
     for (table, ts) in [
         ("events", "i / 3 * 7"),
-        ("skewed", "CASE i WHEN 0 THEN -9223372036854775808 WHEN 1999 THEN 1 << 50 ELSE i / 3 * 7 END"),
+        (
+            "skewed",
+            "CASE i WHEN 0 THEN -9223372036854775808 WHEN 1999 THEN 1 << 50 ELSE i / 3 * 7 END",
+        ),
     ] {
         for sql in [
             format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY, ts INTEGER)"),

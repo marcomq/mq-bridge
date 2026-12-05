@@ -3681,6 +3681,7 @@ dependencies = [
  "anyhow",
  "arc-swap",
  "arrow-array",
+ "arrow-ipc",
  "arrow-json",
  "arrow-schema",
  "async-channel",

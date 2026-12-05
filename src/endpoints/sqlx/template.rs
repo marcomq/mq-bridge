@@ -244,7 +244,9 @@ pub(super) fn parse_template_with(
                 out.push_str(text);
                 continue;
             }
-            Piece::Unclosed(rest) => bail!("Malformed token in insert_query: unclosed '${{' near '{rest}'"),
+            Piece::Unclosed(rest) => {
+                bail!("Malformed token in insert_query: unclosed '${{' near '{rest}'")
+            }
             Piece::Token { inner, .. } => inner,
         };
         let (prefix, name) = inner.split_once(':').ok_or_else(|| {

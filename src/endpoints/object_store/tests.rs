@@ -1459,6 +1459,45 @@ async fn object_bytes(store: &dyn ObjectStore, key: &str) -> Vec<u8> {
 
 #[cfg(feature = "parquet")]
 #[tokio::test]
+async fn parquet_takes_an_arrow_block_and_writes_its_rows() {
+    use crate::support::pack::{ARROW_STREAM, PACK_COUNT_KEY, PACK_FORMAT_KEY};
+    use arrow_schema::{DataType, Field, Schema};
+    let dir = tempfile::tempdir().unwrap();
+    let config = ObjectStoreConfig {
+        url: format!("file://{}", dir.path().display()),
+        format: FileFormat::Parquet,
+        date_partition: Some(false),
+        polling_interval_ms: Some(1),
+        ..Default::default()
+    };
+    let publisher = ObjectStorePublisher::new(&config).await.unwrap();
+    assert!(publisher.accepts_packed(ARROW_STREAM).is_accept());
+    assert!(!test_publisher(Arc::new(InMemory::new())).accepts_packed(ARROW_STREAM).is_accept());
+
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int16, true)]));
+    let ids = Arc::new(arrow_array::Int16Array::from(vec![Some(1), None]));
+    let batch = arrow_array::RecordBatch::try_new(Arc::clone(&schema), vec![ids]).unwrap();
+    let mut writer = arrow_ipc::writer::StreamWriter::try_new(Vec::new(), &schema).unwrap();
+    writer.write(&batch).unwrap();
+    writer.finish().unwrap();
+    let mut block = CanonicalMessage::new(writer.into_inner().unwrap(), None);
+    block.set_metadata(PACK_FORMAT_KEY, ARROW_STREAM);
+    block.set_metadata(PACK_COUNT_KEY, "2");
+    publisher.send_batch(vec![block]).await.unwrap();
+    publisher.flush().await.unwrap();
+
+    let mut consumer = ObjectStoreConsumer::new(&config).await.unwrap();
+    let batch = consumer.receive_batch(10).await.unwrap();
+    let read: Vec<serde_json::Value> = batch
+        .messages
+        .iter()
+        .map(|m| serde_json::from_slice(&m.payload).unwrap())
+        .collect();
+    assert_eq!(read, [serde_json::json!({"id": 1}), serde_json::json!({"id": null})]);
+}
+
+#[cfg(feature = "parquet")]
+#[tokio::test]
 async fn parquet_round_trips_typed_rows_for_every_codec() {
     let rows = [
         serde_json::json!({"id": 1, "name": "alice", "score": 1.5, "active": true}),
@@ -1629,6 +1668,79 @@ async fn parquet_sink_fails_only_non_object_rows() {
         crate::support::parquet::decode_rows(object_bytes(store.as_ref(), &keys[0]).await, None)
             .unwrap();
     assert_eq!(rows.len(), 2);
+}
+
+/// An Arrow block from a sqlx cursor, positioned by its `id` column.
+#[cfg(feature = "parquet")]
+fn sqlx_arrow_block(ids: &[i64]) -> CanonicalMessage {
+    use crate::support::pack::{ARROW_STREAM, PACK_COUNT_KEY, PACK_FORMAT_KEY};
+    use crate::support::source_ranges::{BLOCK_COLUMN_KEY, BLOCK_END_KEY};
+    use arrow_schema::{DataType, Field, Schema};
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let column = Arc::new(arrow_array::Int64Array::from(ids.to_vec()));
+    let batch = arrow_array::RecordBatch::try_new(Arc::clone(&schema), vec![column]).unwrap();
+    let mut writer = arrow_ipc::writer::StreamWriter::try_new(Vec::new(), &schema).unwrap();
+    writer.write(&batch).unwrap();
+    writer.finish().unwrap();
+    let mut block = CanonicalMessage::new(writer.into_inner().unwrap(), None);
+    block.set_metadata(PACK_FORMAT_KEY, ARROW_STREAM);
+    block.set_metadata(PACK_COUNT_KEY, ids.len().to_string());
+    block.set_metadata("mqb.src.sqlx_table", "t");
+    block.set_metadata("mqb.src.sqlx_cursor", ids[0].to_string());
+    block.set_metadata(BLOCK_END_KEY, ids[ids.len() - 1].to_string());
+    block.set_metadata(BLOCK_COLUMN_KEY, "id");
+    block
+}
+
+/// A block is one object named by its first and last position. A replay whose block starts
+/// inside a written object writes only the rows after it, so no row is in two objects.
+#[cfg(feature = "parquet")]
+#[tokio::test]
+async fn parquet_names_an_arrow_block_by_its_range_and_a_replay_writes_only_new_rows() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let parquet_publisher = || {
+        let mut publisher = test_publisher(store.clone());
+        publisher.format = FileFormat::Parquet;
+        publisher.extension = "parquet".to_string();
+        publisher.name_by = NameBy::SourcePosition;
+        publisher
+    };
+    let publisher = parquet_publisher();
+    assert!(publisher
+        .accepts_packed(crate::support::pack::ARROW_STREAM)
+        .is_accept());
+    assert!(!publisher
+        .accepts_packed(crate::support::pack::NDJSON)
+        .is_accept());
+    publisher.send_batch(vec![sqlx_arrow_block(&[1, 3, 4])]).await.unwrap();
+    parquet_publisher()
+        .send_batch(vec![sqlx_arrow_block(&[3, 4, 7, 8])])
+        .await
+        .unwrap();
+
+    let name = |start: u64, end: u64| {
+        let source = SourcePartition {
+            topic: "sqlx-t".into(),
+            partition: 0,
+        };
+        format!("data/{}", finalized_name(&source, start, end, "parquet").unwrap())
+    };
+    assert_eq!(keys(store.as_ref()).await, vec![name(1, 4), name(7, 8)]);
+
+    let mut consumer =
+        ObjectStoreConsumer::from_store(store, ObjPath::from("data"), FileFormat::Parquet, None, None);
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let batch = consumer.receive_batch(10).await.unwrap();
+        for message in &batch.messages {
+            let row: serde_json::Value = serde_json::from_slice(&message.payload).unwrap();
+            ids.push(row["id"].as_i64().unwrap());
+        }
+        (batch.commit)(vec![MessageDisposition::Ack; batch.messages.len()])
+            .await
+            .unwrap();
+    }
+    assert_eq!(ids, [1, 3, 4, 7, 8]);
 }
 
 #[cfg(feature = "parquet")]

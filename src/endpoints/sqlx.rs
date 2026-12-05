@@ -18,7 +18,7 @@ use anyhow::{Context, anyhow};
 use async_trait::async_trait;
 use sqlx::any::AnyPoolOptions;
 #[cfg(feature = "sqlx")]
-use sqlx::postgres::{PgPool, PgPoolCopyExt, PgPoolOptions};
+use sqlx::postgres::{PgPool, PgPoolCopyExt};
 use sqlx::{AnyPool, AssertSqlSafe, Column, Row};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -42,7 +42,11 @@ fn install_sqlx_drivers() {
     }
 }
 
+#[cfg(all(feature = "arrow", feature = "sqlx"))]
+mod arrow;
 mod columns;
+#[cfg(feature = "sqlx")]
+mod copy;
 mod cursor;
 #[cfg(feature = "dedup")]
 mod dedup;
@@ -235,10 +239,9 @@ fn sqlite_url_creating_missing_file(url: &str) -> Option<String> {
     Some(format!("{url}{separator}mode=rwc"))
 }
 
-async fn create_sqlx_pool(config: &SqlxConfig) -> anyhow::Result<AnyPool> {
-    let url = build_sqlx_url_with_tls(config)?;
-    let mut pool_options = AnyPoolOptions::new();
-
+/// The pool settings of `config`, shared by the `Any` pool and the native Postgres pools.
+fn pool_options<DB: sqlx::Database>(config: &SqlxConfig) -> sqlx::pool::PoolOptions<DB> {
+    let mut pool_options = sqlx::pool::PoolOptions::<DB>::new();
     if let Some(max_conn) = config.max_connections {
         pool_options = pool_options.max_connections(max_conn);
     }
@@ -257,7 +260,12 @@ async fn create_sqlx_pool(config: &SqlxConfig) -> anyhow::Result<AnyPool> {
     // sqlx defaults this to true, which pings the server on every acquire — a second round-trip
     // per batch. Dead connections instead surface as a query error, which the route already
     // reconnects on.
-    pool_options = pool_options.test_before_acquire(config.test_before_acquire.unwrap_or(false));
+    pool_options.test_before_acquire(config.test_before_acquire.unwrap_or(false))
+}
+
+async fn create_sqlx_pool(config: &SqlxConfig) -> anyhow::Result<AnyPool> {
+    let url = build_sqlx_url_with_tls(config)?;
+    let pool_options: AnyPoolOptions = pool_options(config);
 
     // The pool retries a refused connection silently until `acquire_timeout`; one direct
     // attempt first reports why the server cannot be reached.
@@ -361,13 +369,21 @@ async fn open_copy_pool(_config: &SqlxConfig) -> anyhow::Result<CopyPool> {
 #[cfg(feature = "sqlx")]
 async fn open_copy_pool(config: &SqlxConfig) -> anyhow::Result<CopyPool> {
     let url = build_sqlx_url_with_tls(config)?;
-    PgPoolOptions::new()
+    pool_options(config)
         .max_connections(config.max_connections.unwrap_or(5))
-        // Match `create_sqlx_pool`: no liveness ping per acquire.
-        .test_before_acquire(config.test_before_acquire.unwrap_or(false))
         .connect(&url)
         .await
         .context("bulk_copy: failed to open native PostgreSQL pool")
+}
+
+/// A native Postgres pool that connects on first use, for reads with binary `COPY`.
+#[cfg(feature = "sqlx")]
+fn lazy_copy_pool(config: &SqlxConfig) -> anyhow::Result<CopyPool> {
+    let url = build_sqlx_url_with_tls(config)?;
+    pool_options(config)
+        .max_connections(config.max_connections.unwrap_or(5))
+        .connect_lazy(&url)
+        .context("failed to configure the native PostgreSQL pool for binary COPY reads")
 }
 
 /// Appends one value in the PostgreSQL COPY *text* format, `\N` for NULL.

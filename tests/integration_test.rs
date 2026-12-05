@@ -267,6 +267,15 @@ async fn test_sqlx_auto_columns_changing_bind_types() {
     }
 }
 
+#[cfg(all(feature = "sqlx", feature = "parquet"))]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires docker compose"]
+async fn test_sqlx_cursor_arrow_blocks() {
+    if should_run("sqlx") || should_run("postgres") {
+        integration::postgres::test_postgres_cursor_arrow_blocks().await;
+    }
+}
+
 #[cfg(feature = "sqlx")]
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires docker compose"]

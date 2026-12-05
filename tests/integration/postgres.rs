@@ -565,3 +565,211 @@ pub async fn test_postgres_status() {
     })
     .await;
 }
+
+/// A reader whose sink takes Arrow blocks sends each batch as one block, typed by the columns'
+/// database types: NULL stays NULL, `numeric` stays exact as text, timestamps are microseconds
+/// with infinity at the extremes. A timestamp cursor still pages, and a table with an array
+/// column stays on rows.
+#[cfg(feature = "parquet")]
+pub async fn test_postgres_cursor_arrow_blocks() {
+    use arrow_array::Array;
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::{
+        Date32Type, Float64Type, Int16Type, Int32Type, Int64Type, Time64MicrosecondType,
+        TimestampMicrosecondType,
+    };
+    use arrow_schema::{DataType, TimeUnit};
+    use mq_bridge::traits::{MessageConsumer, MessageDisposition, PackSupport};
+    use sqlx::AnyPool;
+
+    const ARROW: &str = "application/vnd.apache.arrow.stream";
+    let accept_arrow = |format: &str| {
+        if format == ARROW {
+            PackSupport::Accept
+        } else {
+            PackSupport::Unsupported("test".into())
+        }
+    };
+    let config = |table: &str, cursor: &str| mq_bridge::models::SqlxConfig {
+        url: DATABASE_URL.to_string(),
+        table: table.to_string(),
+        cursor_column: Some(cursor.to_string()),
+        ..Default::default()
+    };
+
+    setup_logging();
+    run_test_with_docker(DOCKER_COMPOSE_FILE, || async {
+        sqlx::any::install_default_drivers();
+        let pool = AnyPool::connect(DATABASE_URL).await.unwrap();
+        for sql in [
+            "DROP TABLE IF EXISTS typed_rows",
+            "DROP TABLE IF EXISTS typed_arrays",
+            "CREATE TABLE typed_rows (id BIGINT PRIMARY KEY, small SMALLINT, n INTEGER, \
+             ratio DOUBLE PRECISION, amount NUMERIC(30,10), name TEXT, flag BOOLEAN, \
+             doc JSONB, raw BYTEA, ts TIMESTAMPTZ, d DATE, t TIME)",
+            "INSERT INTO typed_rows VALUES \
+             (1, 7, 70000, 0.5, 12345678901234567890.0123456789, 'a', true, '{\"k\": [1, 2]}', \
+              '\\x0102', '2024-01-02 03:04:05.123456+00', '2024-01-02', '03:04:05.000001'), \
+             (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'infinity', 'infinity', NULL), \
+             (3, -1, -2, -0.25, -1, '', false, 'null', '\\x', '-infinity', '1969-12-31', '00:00')",
+            "CREATE TABLE typed_arrays (id BIGINT PRIMARY KEY, tags TEXT[])",
+            "INSERT INTO typed_arrays VALUES (1, ARRAY['a']), (2, NULL)",
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+
+        let mut reader =
+            mq_bridge::endpoints::sqlx::SqlxCursorReader::new(&config("typed_rows", "id"))
+                .await
+                .unwrap();
+        reader.offer_packed(&accept_arrow);
+        let batch = reader.receive_batch(10).await.unwrap();
+        assert_eq!(batch.messages.len(), 1, "one block for the batch");
+        let block = &batch.messages[0];
+        assert_eq!(block.get_metadata("mqb.pack.format"), Some(ARROW));
+        assert_eq!(block.get_metadata("mqb.pack.count"), Some("3"));
+        let mut stream =
+            arrow_ipc::reader::StreamReader::try_new(&block.payload[..], None).unwrap();
+        let rows = stream.next().unwrap().unwrap();
+        assert!(stream.next().is_none());
+
+        let types: Vec<_> = rows
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.data_type().clone())
+            .collect();
+        assert_eq!(
+            types,
+            [
+                DataType::Int64,
+                DataType::Int16,
+                DataType::Int32,
+                DataType::Float64,
+                DataType::Utf8,
+                DataType::Utf8,
+                DataType::Boolean,
+                DataType::Utf8,
+                DataType::Binary,
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                DataType::Date32,
+                DataType::Time64(TimeUnit::Microsecond),
+            ]
+        );
+        let doc = rows.schema().field(7).clone();
+        assert_eq!(
+            doc.metadata()
+                .get("ARROW:extension:name")
+                .map(String::as_str),
+            Some("arrow.json")
+        );
+
+        let col = |name: &str| rows.column_by_name(name).unwrap().clone();
+        assert_eq!(col("id").as_primitive::<Int64Type>().values(), &[1, 2, 3]);
+        let small = col("small");
+        let small = small.as_primitive::<Int16Type>();
+        assert_eq!(
+            (small.value(0), small.is_null(1), small.value(2)),
+            (7, true, -1)
+        );
+        assert_eq!(col("n").as_primitive::<Int32Type>().value(0), 70000);
+        assert_eq!(col("ratio").as_primitive::<Float64Type>().value(2), -0.25);
+        let amount = col("amount");
+        let amount = amount.as_string::<i32>();
+        assert_eq!(amount.value(0), "12345678901234567890.0123456789");
+        assert!(amount.is_null(1));
+        let name = col("name");
+        let name = name.as_string::<i32>();
+        assert!(name.is_null(1) && name.is_valid(2) && name.value(2).is_empty());
+        let docs = col("doc");
+        let docs = docs.as_string::<i32>();
+        assert_eq!(docs.value(0), r#"{"k": [1, 2]}"#);
+        assert!(docs.is_null(1), "SQL NULL is not JSON null");
+        assert_eq!(docs.value(2), "null");
+        let raw = col("raw");
+        let raw = raw.as_binary::<i32>();
+        assert_eq!(
+            (raw.value(0), raw.is_null(1), raw.value(2)),
+            (&[1u8, 2][..], true, &[][..])
+        );
+        let ts = col("ts");
+        let ts = ts.as_primitive::<TimestampMicrosecondType>();
+        assert_eq!(ts.values(), &[1_704_164_645_123_456, i64::MAX, i64::MIN]);
+        let d = col("d");
+        let d = d.as_primitive::<Date32Type>();
+        assert_eq!(d.values(), &[19_724, i32::MAX, -1]);
+        let t = col("t");
+        let t = t.as_primitive::<Time64MicrosecondType>();
+        assert_eq!(
+            (t.value(0), t.is_null(1), t.value(2)),
+            (11_045_000_001, true, 0)
+        );
+
+        (batch.commit)(vec![MessageDisposition::Ack]).await.unwrap();
+        let drained = reader.receive_batch(10).await.unwrap();
+        assert!(
+            drained.messages.is_empty(),
+            "the block's commit settles all its rows"
+        );
+
+        // With source metadata, a block names its first and last row and the column of each.
+        let mut reader = mq_bridge::endpoints::sqlx::SqlxCursorReader::new_with_source_metadata(
+            &config("typed_rows", "id"),
+            true,
+        )
+        .await
+        .unwrap();
+        reader.offer_packed(&accept_arrow);
+        let batch = reader.receive_batch(10).await.unwrap();
+        let block = &batch.messages[0];
+        assert_eq!(block.get_metadata("mqb.src.sqlx_table"), Some("typed_rows"));
+        assert_eq!(block.get_metadata("mqb.src.sqlx_cursor"), Some("1"));
+        assert_eq!(block.get_metadata("mqb.src.block_end"), Some("3"));
+        assert_eq!(block.get_metadata("mqb.src.block_column"), Some("id"));
+
+        // A timestamp cursor reads its compared form from an extra column, not the block.
+        let mut reader =
+            mq_bridge::endpoints::sqlx::SqlxCursorReader::new(&config("typed_rows", "ts"))
+                .await
+                .unwrap();
+        reader.offer_packed(&accept_arrow);
+        let mut seen = 0;
+        loop {
+            let batch = reader.receive_batch(1).await.unwrap();
+            if batch.messages.is_empty() {
+                break;
+            }
+            let rows =
+                arrow_ipc::reader::StreamReader::try_new(&batch.messages[0].payload[..], None)
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(
+                rows.num_columns(),
+                12,
+                "the cursor column stays out of the block"
+            );
+            seen += rows.num_rows();
+            (batch.commit)(vec![MessageDisposition::Ack]).await.unwrap();
+        }
+        assert_eq!(seen, 3, "every row paged once by the timestamp cursor");
+
+        let mut reader =
+            mq_bridge::endpoints::sqlx::SqlxCursorReader::new(&config("typed_arrays", "id"))
+                .await
+                .unwrap();
+        reader.offer_packed(&accept_arrow);
+        let batch = reader.receive_batch(10).await.unwrap();
+        assert_eq!(
+            batch.messages.len(),
+            2,
+            "a table with an array column stays on rows"
+        );
+        assert!(batch.messages[0].get_metadata("mqb.pack.format").is_none());
+    })
+    .await;
+}

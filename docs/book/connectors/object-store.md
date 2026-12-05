@@ -297,6 +297,18 @@ and text in the same column sends the whole batch through `serde_json` instead, 
 the last digit of long decimal numbers (17 significant digits) in every row of that batch. Build
 with the `float-roundtrip` feature if such values must stay bit-exact.
 
+From a Postgres `sqlx` cursor source, a `parquet` sink takes the rows as Arrow blocks, and the
+columns keep their database types, as the ADBC driver maps them. `int2`, `int4` and `int8` become
+16-, 32- and 64-bit integers, and `float4`/`float8` become floats. Timestamps become microsecond
+timestamps, UTC for `timestamptz`, with `±infinity` as the largest and smallest value. `date`
+becomes a date and `time` a time, and `bytea` becomes binary. `numeric`, `json`/`jsonb`, `uuid`
+and other types become text with the database's exact value. A column that is NULL in every row
+keeps its type, and SQL NULL stays distinct from a JSON `null`. Named by source position, each
+block becomes one object covering its first to last cursor value; a replay writes only the rows
+no object holds yet. A table with an array column, or a sink that is wrapped in a middleware
+that handles rows one by one, reads one message per row instead, with the column types taken
+from the values.
+
 ## Reading (source)
 
 New objects are discovered by polling (`polling_interval_ms`, default 1000). Objects are
