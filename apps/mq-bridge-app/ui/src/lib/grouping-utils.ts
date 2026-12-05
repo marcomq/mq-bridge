@@ -1,5 +1,6 @@
 import { getEndpointType } from "./endpoint-utils";
 import { formatEndpointTypeLabel } from "./endpoint-metadata";
+import { parseUrlDefaultHttp } from "./utils";
 
 export type GroupTreeLeafBase<Kind extends string> = {
   kind: Kind;
@@ -87,7 +88,7 @@ export function sanitizeHttpRootUrl(rawUrl: string) {
   const value = String(rawUrl || "").trim();
   if (!value) return "";
   try {
-    const parsed = new URL(value);
+    const parsed = parseUrlDefaultHttp(value);
     parsed.username = "";
     parsed.password = "";
     parsed.pathname = "";
@@ -107,7 +108,7 @@ export function parseHttpPath(rawUrl: string, rawPath: string) {
   if (!trimmedUrl) return "";
 
   try {
-    const parsed = new URL(trimmedUrl);
+    const parsed = parseUrlDefaultHttp(trimmedUrl);
     return `${parsed.pathname || "/"}${parsed.search || ""}`;
   } catch {
     const slashIndex = trimmedUrl.indexOf("/");

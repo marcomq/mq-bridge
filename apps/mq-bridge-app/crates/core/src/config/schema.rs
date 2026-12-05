@@ -5,7 +5,7 @@ use super::*;
 /// Generates the application schema with the app's route defaults rather than
 /// the library's.
 pub fn app_config_schema() -> serde_json::Value {
-    // Built-in endpoints such as `pulsar` declare their schema only once registered.
+    // Built-in endpoints such as `meilisearch` declare their schema only once registered.
     if let Err(error) = crate::plugins::register_builtin_endpoints() {
         tracing::warn!("built-in endpoints are missing from the schema: {error:#}");
     }

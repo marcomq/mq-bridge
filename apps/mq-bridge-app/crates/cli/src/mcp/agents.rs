@@ -102,18 +102,15 @@ pub(super) fn agent_spool_endpoint(dir: &Path, sending: bool) -> Result<Endpoint
 
 /// Whether a listener is actually running on `inbox`.
 ///
-/// `dir_spool` holds its `CONSUMER` lock only while a draining consumer is open,
-/// but a crashed listener leaves the file behind — so the lock's *owner* is the
-/// question, not the file's existence. `get_owner` reports a dead owner as free
-/// and clears the lock, exactly as the next `dir_spool` start would.
-///
-/// That cleanup is the one write behind `server_info`'s `read_only_hint`: it only
-/// ever removes a lock whose owner is gone, which no caller can still be relying
-/// on, and pidlock offers no liveness read without it.
+/// `dir_spool` holds an OS lock on its `CONSUMER` file while a draining consumer is
+/// open. The file outlives it, so the lock is the question, not the file's existence.
 pub(super) fn consumer_alive(inbox: &Path) -> bool {
-    pidlock::Pidlock::new_validated(inbox.join("CONSUMER"))
-        .map(|lock| !matches!(lock.get_owner(), Ok(None)))
-        .unwrap_or(false)
+    std::fs::File::open(inbox.join("CONSUMER")).is_ok_and(|file| {
+        matches!(
+            file.try_lock_shared(),
+            Err(std::fs::TryLockError::WouldBlock)
+        )
+    })
 }
 
 /// Every agent that has an inbox, whether its listener is currently running, and

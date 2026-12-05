@@ -673,7 +673,7 @@ async fn test_all_performance_pipeline() {
             integration::ibm_mq::test_ibm_mq_performance_pipeline().await;
         }
     }
-    #[cfg(feature = "zeromq")]
+    #[cfg(any(feature = "zeromq", feature = "zeromq-omq"))]
     {
         if should_run("zeromq") {
             println!("\n\n>>> Starting ZeroMQ Performance Pipeline Test...");

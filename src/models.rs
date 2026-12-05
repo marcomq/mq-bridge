@@ -1683,18 +1683,15 @@ pub enum SpoolDone {
 ///
 /// Neither is supported by the endpoint's design: two producers seeded from the same
 /// highest sequence number overwrite each other's chunks, and two draining consumers each
-/// deliver every chunk they win the race to read. So each role takes a pid lock on its own
-/// file — `producer_file` or `consumer_file` — created when the endpoint opens and removed
-/// when it closes. A producer and a consumer sharing a directory do not conflict:
-/// that is the whole point of the endpoint.
+/// deliver every chunk they win the race to read. So each role takes an OS file lock on its
+/// own file — `producer_file` or `consumer_file` — while the endpoint is open. A producer and
+/// a consumer sharing a directory do not conflict: that is the whole point of the endpoint.
 ///
 /// The locks say "someone is running", not "production is finished" — several producers
 /// may fill one spool in turn, and `done_file` is what marks the end of that.
 ///
-/// A lock whose owner is no longer running is broken and retaken, so a crash does not
-/// wedge a restart. That check is by process id, which is only meaningful on the machine
-/// and in the pid namespace that wrote it: a spool shared between hosts or containers can
-/// have a live holder's lock broken by a second starter that cannot see its process.
+/// The OS releases the lock when its process exits, so a crash does not wedge a restart.
+/// Containers on one host share it; across hosts it needs a filesystem with file locks.
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -2239,7 +2236,7 @@ pub struct ZeroMqConfig {
     /// canonical messages and a REQ publisher always decodes one, whatever `format` is set to.
     #[serde(default)]
     pub format: ZeroMqFormat,
-    /// Backend: `try_omq` (default, prefer `omq` and fall back to `zmq`), `zmq` (the `zeromq` crate) or `omq` (the `omq-tokio` backend). `omq` needs the `zeromq-omq` build feature.
+    /// Backend: `try_omq` (default, prefer `omq` and fall back to `zmq`), `zmq` (the `zeromq` crate) or `omq` (the `omq-tokio` backend). `omq` needs the `zeromq-omq` build feature, `zmq` the `zeromq` feature, which `full` leaves out.
     #[serde(default)]
     pub backend: ZeroMqBackend,
     /// (REQ publisher only) Timeout in ms for one request/reply exchange before it is reported as failed. Defaults to 30000.

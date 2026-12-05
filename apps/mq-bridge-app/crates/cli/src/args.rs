@@ -24,7 +24,7 @@ pub(super) struct Args {
     /// Path to a native plugin library to load at startup (repeatable).
     ///
     /// It adds an endpoint, and maybe a middleware, under its own name. To replace
-    /// a built-in one (pulsar, meilisearch), set `MQB_PLUGIN_OVERRIDE=<name>`.
+    /// a built-in one (e.g. meilisearch), set `MQB_PLUGIN_OVERRIDE=<name>`.
     /// The config's `plugins:` list works too; a change needs a restart.
     #[arg(long = "plugin", value_name = "PATH", global = true)]
     pub(crate) plugins: Vec<String>,

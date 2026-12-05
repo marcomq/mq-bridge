@@ -217,8 +217,7 @@ virtualenv that calls `load_installed_plugin` — which is why the search covers
 
 ### Replacing an endpoint `mqb` already has
 
-Some endpoints are compiled into `mqb` itself — Pulsar is a separate crate
-linked into the `full` build, and `meilisearch`, `typesense`, `elasticsearch`,
+Some endpoints are compiled into `mqb` itself — `meilisearch`, `typesense`, `elasticsearch`,
 `qdrant`, `openai_chat` and `openai_embeddings` are built on `http_bulk` — and a registered factory is found before the search
 above ever runs. The built-in copy therefore wins by default,
 so one binary behaves the same wherever it runs.
@@ -1134,10 +1133,6 @@ or per run:
 ```console
 mq-bridge-app --plugin ./libmq_bridge_pulsar.so --config mq-bridge.yaml
 ```
-
-Both forms need a build of the app without Pulsar compiled in; the released
-`mqb` has it built in and refuses the library, see
-[Replacing an endpoint `mqb` already has](#replacing-an-endpoint-mqb-already-has).
 
 Paths go through the app's usual `${VAR}` expansion, which is what keeps a
 config portable across machines that install libraries in different places.

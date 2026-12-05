@@ -69,10 +69,8 @@ pub fn make_listen_address(endpoint: &mut mq_bridge::models::Endpoint) -> anyhow
 
 /// The extension endpoints compiled into this build, for the unsupported-scheme error.
 fn extension_schemes() -> String {
-    let mut names = Vec::new();
-    if cfg!(feature = "pulsar") {
-        names.push("pulsar".to_string());
-    }
+    #[cfg_attr(not(feature = "http-bulk"), allow(unused_mut))]
+    let mut names: Vec<String> = Vec::new();
     #[cfg(feature = "http-bulk")]
     for name in mq_bridge::endpoints::http_bulk::preset_names() {
         // As a scheme, which cannot hold `_`.

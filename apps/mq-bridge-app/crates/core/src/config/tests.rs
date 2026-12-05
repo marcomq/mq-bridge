@@ -369,27 +369,6 @@ fn a_config_file_gets_the_app_route_defaults_but_keeps_written_values() {
     assert_eq!(options("pinned").batch_size, 512);
 }
 
-#[test]
-#[cfg(feature = "pulsar")]
-fn app_schema_includes_the_built_in_pulsar_endpoint() {
-    let schema = app_config_schema();
-    assert_eq!(
-        schema.pointer("/$defs/PulsarConfig/required/0"),
-        Some(&serde_json::json!("url"))
-    );
-    assert_eq!(
-        schema.pointer("/$defs/PulsarConfig/additionalProperties"),
-        Some(&serde_json::json!(false))
-    );
-    assert!(
-        schema["$defs"]["Endpoint"]["oneOf"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|variant| variant["required"] == serde_json::json!(["pulsar"]))
-    );
-}
-
 /// A preset registered under a built-in name (`elasticsearch`) must not add a second variant.
 #[test]
 #[cfg(feature = "http-bulk")]

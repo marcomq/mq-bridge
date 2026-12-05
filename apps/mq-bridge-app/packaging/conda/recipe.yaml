@@ -50,8 +50,6 @@ requirements:
     - cargo-bundle-licenses
     - cmake
     - ninja
-    # protoc, required by the `pulsar` build script on every platform.
-    - libprotobuf
     - if: unix
       then: pkg-config
   host:
