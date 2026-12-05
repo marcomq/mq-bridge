@@ -55,7 +55,7 @@
 //! | named endpoints | `ENDPOINT_REF_REGISTRY` (`config/registry.rs`) | name → endpoint for `ref:`, see [`register_endpoint`] |
 //! | ref overlay | `ENDPOINT_REF_OVERLAY` (`config/registry.rs`, thread-local) | see [`with_endpoint_overrides`] |
 //! | display names | `ROUTE_DISPLAY_NAMES` (`names.rs`) | key → name shown in logs and errors |
-//! | read positions | `RUN_POSITIONS` (`send.rs`, task-local) | per run: where a source without a checkpoint resumes after a reconnect |
+//! | read positions | `RUN_POSITIONS` (`reconnect.rs`, task-local) | per run: where a source without a checkpoint resumes after a reconnect |
 //! | per-route status | [`RouteHandle`] | health, outcome, dropped messages, sends in flight |
 //!
 //! [`Route::run`] does not register the route; only [`Route::deploy`] does.
@@ -65,7 +65,8 @@
 //! | File | Does |
 //! |---|---|
 //! | `reconnect.rs`, `run.rs`, `senders.rs` | reconnect loop; run loop and reader; `Inline` and `Pool` senders |
-//! | `send.rs`, `commit.rs`, `flush_gate.rs` | one batch: send, failure policy, ordered or concurrent commit, deferred commits |
+//! | `send.rs`, `order.rs` | one batch: send and failure policy; publish order for an ordered sink |
+//! | `commit.rs`, `flush_gate.rs` | ordered or concurrent commit; deferred commits |
 //! | `options.rs`, `handle.rs` | settings of a run; its handle and outcome |
 //! | `hooks.rs`, `names.rs` | connect hooks; display names |
 //!
@@ -102,6 +103,7 @@ mod handle;
 mod hooks;
 mod names;
 mod options;
+mod order;
 mod reconnect;
 mod run;
 mod send;
@@ -110,11 +112,13 @@ mod senders;
 use commit::*;
 use flush_gate::FlushGate;
 use names::*;
+use order::*;
+#[cfg(test)]
+use reconnect::{STABLE_RUN, forward_buffered_ready};
 use run::*;
 use send::*;
 use senders::Senders;
 
-pub(crate) use commit::{OrderTicket, PublishTurn, TURN, send_in_turn, with_publish_turn};
 #[cfg(feature = "config")]
 pub use config::*;
 use handle::OutcomeGuard;
@@ -128,7 +132,12 @@ pub(crate) use hooks::{
 pub(crate) use names::route_display_name;
 pub use names::set_route_display_name;
 pub use options::{DeliveryGuarantee, RouteOptions};
-pub(crate) use send::{RUN_POSITIONS, RunPositions, TransientPublishFailurePolicy};
+#[cfg(test)]
+pub(crate) use order::with_publish_turn;
+pub(crate) use order::{OrderTicket, PublishTurn, TURN, send_in_turn};
+#[cfg(any(feature = "sqlite", feature = "sqlx"))]
+pub(crate) use reconnect::{RUN_POSITIONS, RunPositions};
+pub(crate) use send::TransientPublishFailurePolicy;
 
 // Re-export extensions for backward compatibility and internal usage
 pub use crate::extensions::{

@@ -18,6 +18,7 @@ src/route/handle.rs
 src/route/hooks.rs
 src/route/names.rs
 src/route/options.rs
+src/route/order.rs
 src/route/reconnect.rs
 src/route/run.rs
 src/route/send.rs

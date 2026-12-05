@@ -6,6 +6,34 @@
 //! Who sends the batches the run loop reads: [`Inline`] at `concurrency: 1`, [`Pool`] above.
 
 use super::*;
+use std::ops::ControlFlow;
+
+/// How many messages a runner may process before it must cooperatively yield.
+///
+/// The route loops drive `async-channel` recv/send, which complete synchronously
+/// on a hot in-memory pipeline and don't count against tokio's cooperative
+/// budget. Without an explicit yield a busy route can starve other tasks (other
+/// routes, the drain side, shutdown) — but yielding every batch costs a full
+/// scheduler round-trip per iteration, which dominates throughput at small batch
+/// sizes. Amortizing the yield over this many processed messages keeps the time
+/// between yields bounded while making the cost negligible.
+///
+/// Set to 128 to match tokio's automatic cooperative-scheduling budget, so this
+/// manual yield fires at the same cadence tokio uses for its own resources. Only
+/// affects `batch_size` smaller than this (larger batches already exceed it in a
+/// single iteration and yield once per batch regardless).
+const YIELD_EVERY_MSGS: usize = 128;
+
+type SendTaskOutput = (anyhow::Result<()>, JoinSet<()>, BatchScratch);
+
+/// Closes the work channel when its worker exits, however it exits.
+struct CloseOnDrop<T>(async_channel::Receiver<T>);
+
+impl<T> Drop for CloseOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
 
 type Work = (
     Vec<crate::CanonicalMessage>,
@@ -67,12 +95,12 @@ impl<'a> Senders<'a> {
         }
     }
 
-    /// Hands a batch to a sender, waiting while all are busy. `Some` ends the run with it.
+    /// Hands a batch to a sender, waiting while all are busy. `Break` ends the run with it.
     pub(super) async fn send(
         &mut self,
         messages: Vec<crate::CanonicalMessage>,
         commit: BatchCommitFunc,
-    ) -> Option<anyhow::Result<RunEnd>> {
+    ) -> ControlFlow<anyhow::Result<RunEnd>> {
         match self {
             Senders::Inline(inline) => inline.send(messages, commit).await,
             Senders::Pool(pool) => pool.send(messages, commit).await,
@@ -118,7 +146,7 @@ impl<'a> Inline<'a> {
         &mut self,
         messages: Vec<crate::CanonicalMessage>,
         commit: BatchCommitFunc,
-    ) -> Option<anyhow::Result<RunEnd>> {
+    ) -> ControlFlow<anyhow::Result<RunEnd>> {
         if let Some(mut task) = self.sending.take() {
             // A route error while the send ahead runs still lets it finish.
             let mut ending = Ok(());
@@ -134,14 +162,14 @@ impl<'a> Inline<'a> {
             if let Err(err) = settled {
                 // Read but not sent: it goes back.
                 let _ = commit(vec![MessageDisposition::Nack; messages.len()]).await;
-                return Some(Err(err));
+                return ControlFlow::Break(Err(err));
             }
         }
         let (tasks, scratch) = self.parts.take().expect("returned by the last send");
         self.cooperative.count(messages.len());
         let context = &self.run.send_context;
         self.sending = Some(spawn_send(context, messages, commit, tasks, scratch));
-        None
+        ControlFlow::Continue(())
     }
 
     async fn failed(&mut self) -> anyhow::Error {
@@ -256,7 +284,7 @@ impl<'a> Pool<'a> {
         &mut self,
         messages: Vec<crate::CanonicalMessage>,
         commit: BatchCommitFunc,
-    ) -> Option<anyhow::Result<RunEnd>> {
+    ) -> ControlFlow<anyhow::Result<RunEnd>> {
         let ticket = self.ordered.then(|| {
             let (release, next_prev) = tokio::sync::oneshot::channel();
             let prev = self.prev_publish.replace(next_prev);
@@ -272,10 +300,10 @@ impl<'a> Pool<'a> {
             warn!("Work channel closed, cannot process more messages concurrently. Shutting down.");
             // Nacked in `close`, after the batches queued ahead of it.
             self.leftover = Some(closed.into_inner());
-            return Some(Ok(RunEnd::Stopped));
+            return ControlFlow::Break(Ok(RunEnd::Stopped));
         }
         self.cooperative.after(count).await;
-        None
+        ControlFlow::Continue(())
     }
 
     async fn failed(&mut self) -> anyhow::Error {
@@ -374,4 +402,51 @@ async fn worker(
     while let Some(res) = commit_tasks.join_next().await {
         report_join_result(res, "Commit task");
     }
+}
+
+/// Yields to other tasks once every [`YIELD_EVERY_MSGS`] messages.
+#[derive(Default)]
+struct Cooperative(usize);
+
+impl Cooperative {
+    fn count(&mut self, messages: usize) {
+        self.0 += messages;
+    }
+
+    async fn yield_if_due(&mut self) {
+        if self.0 >= YIELD_EVERY_MSGS {
+            self.0 = 0;
+            tokio::task::yield_now().await;
+        }
+    }
+
+    async fn after(&mut self, messages: usize) {
+        self.count(messages);
+        self.yield_if_due().await;
+    }
+}
+
+/// Sends one batch in its own task and hands the commit tasks and scratch back.
+fn spawn_send(
+    context: &Arc<SendContext>,
+    messages: Vec<crate::CanonicalMessage>,
+    commit: BatchCommitFunc,
+    mut commit_tasks: JoinSet<()>,
+    mut scratch: BatchScratch,
+) -> JoinHandle<SendTaskOutput> {
+    let context = Arc::clone(context);
+    tokio::spawn(async move {
+        // Sends never overlap, so no ticket is needed.
+        let result = send_batch_and_commit(
+            &context,
+            messages,
+            commit,
+            &mut commit_tasks,
+            &mut scratch,
+            0,
+            &mut None,
+        )
+        .await;
+        (result, commit_tasks, scratch)
+    })
 }

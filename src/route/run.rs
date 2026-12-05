@@ -26,6 +26,7 @@
 
 use super::*;
 use crate::traits::PackSupport;
+use std::ops::ControlFlow;
 
 /// How a run stopped reading without an error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,43 +60,12 @@ impl RouteParts {
         mut self,
         name: &str,
         options: &RouteOptions,
-        signals: RunSignals,
+        mut signals: RunSignals,
     ) -> anyhow::Result<bool> {
         self.consumer.set_exit_on_empty(options.exit_on_empty);
-        let publisher = &self.publisher;
-        // The answer the source got; an `Accept` to any format it asked for stays.
-        let answer = std::cell::RefCell::new(None);
-        self.consumer.offer_packed(&|format| {
-            let support = publisher.accepts_packed(format);
-            let mut answer = answer.borrow_mut();
-            if !answer.as_ref().is_some_and(PackSupport::is_accept) {
-                *answer = Some(support.clone());
-            }
-            support
-        });
-        // Only a source that wanted to pack asked; a decline it can fix is worth an info line.
-        match answer.into_inner() {
-            Some(PackSupport::Disabled(why)) => {
-                tracing::info!(route = %name, "Route reads one message per record: {why}")
-            }
-            Some(PackSupport::Unsupported(why)) => {
-                tracing::debug!(route = %name, "Route reads one message per record: {why}")
-            }
-            _ => {}
-        }
-        let (publisher, consumer) = (&self.publisher, self.consumer.as_ref());
-        if let Err(err) = run_publisher_connect_hook(name, publisher).await {
-            run_publisher_disconnect_hook(name, publisher, DisconnectOutcome::Failed).await;
-            return Err(err);
-        }
-        if let Err(err) = run_consumer_connect_hook(name, consumer).await {
-            run_consumer_disconnect_hook(name, consumer).await;
-            run_publisher_disconnect_hook(name, publisher, DisconnectOutcome::Failed).await;
-            return Err(err);
-        }
-        let mut signals = signals;
+        negotiate_packing(name, self.consumer.as_mut(), &self.publisher);
+        self.connect(name).await?;
         let ordered_commits = self.consumer.commit_requires_order();
-        let mut consumer = self.consumer;
         let holding = Senders::holding(options);
         let setup = RunSetup::new(
             self.publisher,
@@ -106,6 +76,7 @@ impl RouteParts {
             &mut signals,
         )
         .await;
+        let mut consumer = self.consumer;
         let mut senders = Senders::start(&setup, name, options);
         let mut reader = Reader::new(&mut *consumer, name, options, &setup);
         let mut idle = false;
@@ -116,13 +87,13 @@ impl RouteParts {
                 err = senders.failed() => break Err(err),
                 _ = signals.shutdown_rx.recv() => {
                     let name = route_display_name(name);
-                    info!("Shutdown signal received in the setup loop of route '{name}'.");
+                    info!("Shutdown signal received in the run loop of route '{name}'.");
                     break Ok(RunEnd::Stopped);
                 }
                 _ = pause_after_empty_batch(options.empty_batch_delay_ms), if idle => idle = false,
                 read = reader.next(), if !idle => match read {
                     Read::Batch(messages, commit) => {
-                        if let Some(end) = senders.send(messages, commit).await {
+                        if let ControlFlow::Break(end) = senders.send(messages, commit).await {
                             break end;
                         }
                     }
@@ -136,6 +107,49 @@ impl RouteParts {
         // The reconnect loop and `run_until_err` take `true` for a stopped run.
         let end = setup.finish(name, &*consumer, result).await;
         end.map(|end| end == RunEnd::Stopped)
+    }
+
+    /// Runs both connect hooks. When one fails, the disconnect hooks of both run.
+    async fn connect(&self, name: &str) -> anyhow::Result<()> {
+        let (publisher, consumer) = (&self.publisher, self.consumer.as_ref());
+        if let Err(err) = run_publisher_connect_hook(name, publisher).await {
+            run_publisher_disconnect_hook(name, publisher, DisconnectOutcome::Failed).await;
+            return Err(err);
+        }
+        if let Err(err) = run_consumer_connect_hook(name, consumer).await {
+            run_consumer_disconnect_hook(name, consumer).await;
+            run_publisher_disconnect_hook(name, publisher, DisconnectOutcome::Failed).await;
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+/// Lets a source that can pack records ask whether the sink takes them packed.
+fn negotiate_packing(
+    name: &str,
+    consumer: &mut dyn MessageConsumer,
+    publisher: &Arc<dyn MessagePublisher>,
+) {
+    // The answer the source got; an `Accept` to any format it asked for stays.
+    let answer = std::cell::RefCell::new(None);
+    consumer.offer_packed(&|format| {
+        let support = publisher.accepts_packed(format);
+        let mut answer = answer.borrow_mut();
+        if !answer.as_ref().is_some_and(PackSupport::is_accept) {
+            *answer = Some(support.clone());
+        }
+        support
+    });
+    // Only a source that wanted to pack asked; a decline it can fix is worth an info line.
+    match answer.into_inner() {
+        Some(PackSupport::Disabled(why)) => {
+            tracing::info!(route = %name, "Route reads one message per record: {why}")
+        }
+        Some(PackSupport::Unsupported(why)) => {
+            tracing::debug!(route = %name, "Route reads one message per record: {why}")
+        }
+        _ => {}
     }
 }
 
@@ -323,5 +337,37 @@ impl OutputPolicy {
             )),
             (result, _) => result,
         }
+    }
+}
+
+/// Reads the next batch, first waiting for room to commit it when commits are ordered.
+/// A permit left in `permit` by a cancelled or empty read is reused.
+async fn receive_with_permit(
+    consumer: &mut dyn MessageConsumer,
+    batch_size: usize,
+    semaphore: Option<&Arc<tokio::sync::Semaphore>>,
+    permit: &mut Option<tokio::sync::OwnedSemaphorePermit>,
+    flush_gate: Option<&FlushGate>,
+) -> Result<crate::traits::ReceivedBatch, ConsumerError> {
+    if permit.is_none() {
+        if let Some(sem) = semaphore {
+            *permit = Arc::clone(sem).try_acquire_owned().ok();
+            if permit.is_none() {
+                // Out of room: what is held at the gate may be what the reader waits on.
+                if let Some(gate) = flush_gate {
+                    gate.nudge();
+                }
+                *permit = acquire_commit_permit(semaphore).await;
+            }
+        }
+    }
+    consumer.receive_batch(batch_size).await
+}
+
+async fn pause_after_empty_batch(delay_ms: u64) {
+    if delay_ms > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+    } else {
+        tokio::task::yield_now().await;
     }
 }

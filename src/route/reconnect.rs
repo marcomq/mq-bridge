@@ -8,6 +8,27 @@
 
 use super::*;
 
+/// How many reconnects in a row a route with `exit_on_empty` may make before it is
+/// declared failed, once it has delivered something. A drain job that keeps failing on
+/// the same pass never reaches the empty batch it exits on. A drain that has delivered
+/// nothing does not reconnect at all: see [`drain_gives_up`]. A continuous route has no
+/// bound: coming back after an outage is the whole point.
+pub(super) const DRAIN_MAX_RECONNECT_ATTEMPTS: usize = 10;
+
+/// How long a connection has to stay up before the route counts as recovered: the flap
+/// counter resets and the health cell goes back to healthy. Until then a reconnect keeps
+/// the last error visible, so a route that only ever connects and immediately fails is
+/// never reported healthy on the strength of the connect alone.
+pub(super) const STABLE_RUN: std::time::Duration = std::time::Duration::from_secs(30);
+
+tokio::task_local! {
+    pub(crate) static RUN_POSITIONS: RunPositions;
+}
+
+/// Read positions of sources without a durable checkpoint, kept for one route run so a
+/// reconnect continues where it was instead of starting over.
+pub(crate) type RunPositions = Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>;
+
 impl RouteOptions {
     /// Runs a route on a consumer and a publisher made in code, without a configuration.
     /// `connect` makes both: once at the start, and again after each failure that a reconnect
@@ -63,17 +84,9 @@ impl RouteOptions {
         F: Future<Output = anyhow::Result<bool>> + Send + 'static,
     {
         let startup_timeout = std::time::Duration::from_millis(self.startup_timeout_ms);
-        let reconnect_interval = tokio::time::Duration::from_millis(self.reconnect_interval_ms);
         let (shutdown_tx, shutdown_rx) = bounded(1);
         let (ready_tx, ready_rx) = bounded(1);
         let shown = Arc::new(route_display_name(name_str));
-        let name = name_str.to_string();
-        let shown_loop = Arc::clone(&shown);
-        // Errors embed the route name (`[route:…]`); print the display name there too.
-        let show = {
-            let shown = Arc::clone(&shown);
-            move |text: String| show_route_name(text, &name, &shown)
-        };
 
         // Live health cell shared with the returned `RouteHandle`. Starts unhealthy
         // ("connecting") and is flipped to healthy once the route reports ready, back
@@ -84,180 +97,32 @@ impl RouteOptions {
             error: Some("connecting".to_string()),
             ..Default::default()
         }));
-        let status_loop = Arc::clone(&status);
         // Terminal outcome cell, published by `OutcomeGuard` as the task exits.
         let outcome = Arc::new(RwLock::new(None::<RouteOutcome>));
         // Tally of discarded messages, published alongside the terminal outcome.
         let drops = Arc::new(RwLock::new(DropReport::default()));
         let sends = Arc::new(PendingSends::new(self.concurrency));
-        let sends_loop = Arc::clone(&sends);
-        let mut outcome_guard = OutcomeGuard {
-            outcome: Arc::clone(&outcome),
+        let reconnects = Reconnects {
+            name: name_str.to_string(),
+            shown: Arc::clone(&shown),
             status: Arc::clone(&status),
             drops: Arc::clone(&drops),
-            resolved: None,
+            sends: Arc::clone(&sends),
+            outcome: OutcomeGuard {
+                outcome: Arc::clone(&outcome),
+                status: Arc::clone(&status),
+                drops,
+                resolved: None,
+            },
+            ready_tx,
+            startup_notified: false,
+            consecutive_failures: 0,
+            single_attempt,
+            exit_on_empty: self.exit_on_empty,
+            is_authentication_failure,
+            reconnect_interval: tokio::time::Duration::from_millis(self.reconnect_interval_ms),
         };
-
-        let exit_on_empty = self.exit_on_empty;
-        let stops_drain = move |e: &anyhow::Error| exit_on_empty && is_authentication_failure(e);
-        let handle = tokio::spawn(async move {
-            // The startup `ready` channel is consumed once by `run()`; only the first
-            // (re)connect needs to notify it.
-            let mut startup_notified = false;
-            // Reconnects since the route last ran stably. A route that reconnects on a loop is
-            // flapping; reporting it healthy the moment it connects again would hide that.
-            let mut consecutive_failures = 0usize;
-            let run_positions = RunPositions::default();
-            'reconnect: loop {
-                // Per attempt, so this loop and the attempt never race for the same signal,
-                // and every (re)connection reports ready.
-                let (internal_shutdown_tx, internal_shutdown_rx) = bounded(1);
-                let (iter_ready_tx, iter_ready_rx) = bounded(1);
-
-                let run = attempt(RunSignals {
-                    shutdown_rx: internal_shutdown_rx,
-                    ready_tx: Some(iter_ready_tx),
-                    drops: Some(Arc::clone(&drops)),
-                    sends: Some(Arc::clone(&sends_loop)),
-                });
-                let mut run_task =
-                    tokio::spawn(RUN_POSITIONS.scope(Arc::clone(&run_positions), run));
-                let mut connecting = StopConnecting(Some(run_task.abort_handle()));
-
-                loop {
-                    select! {
-                        _ = shutdown_rx.recv() => {
-                            info!("Shutdown signal received for route '{}'.", shown_loop);
-                            let _ = internal_shutdown_tx.send(()).await;
-                            // It may have completed or failed before it saw the signal.
-                            let pass = Pass::from(run_task.await, &stops_drain);
-                            forward_buffered_ready(&mut startup_notified, &iter_ready_rx, &ready_tx).await;
-                            outcome_guard.set(match pass {
-                                Pass::Completed { .. } => RouteOutcome::Completed,
-                                Pass::Failed { why, .. } => {
-                                    set_health(&status_loop, Some(show(why)));
-                                    RouteOutcome::Failed
-                                }
-                                Pass::Died { why, panicked: true } => {
-                                    set_health(&status_loop, Some(format!("route task panicked: {why}")));
-                                    RouteOutcome::Failed
-                                }
-                                Pass::Lost | Pass::Died { .. } => RouteOutcome::Stopped,
-                            });
-                            break 'reconnect;
-                        }
-                        // A pass that stays up this long has recovered. Connecting doesn't count.
-                        _ = tokio::time::sleep(STABLE_RUN), if consecutive_failures > 0 && connecting.0.is_none() => {
-                            consecutive_failures = 0;
-                            set_health(&status_loop, None);
-                        }
-                        Ok(_) = iter_ready_rx.recv() => {
-                            connecting.0 = None;
-                            // Connected isn't healthy while every pass still fails: the stable
-                            // timer above clears the last error.
-                            if consecutive_failures == 0 {
-                                set_health(&status_loop, None);
-                            }
-                            if !startup_notified {
-                                let _ = ready_tx.send(()).await;
-                                startup_notified = true;
-                            }
-                        }
-                        res = &mut run_task => {
-                            forward_buffered_ready(&mut startup_notified, &iter_ready_rx, &ready_tx).await;
-                            // A drain that can't get past the same failure never reaches its
-                            // empty batch; a continuous route reconnects indefinitely.
-                            let delivered_anything = || sends_loop.delivered.load(Ordering::Relaxed);
-                            match Pass::from(res, &stops_drain) {
-                                Pass::Completed { end_of_stream: false } => {
-                                    info!("Route '{}' completed gracefully. Shutting down.", shown_loop);
-                                    outcome_guard.set(RouteOutcome::Completed);
-                                    break 'reconnect;
-                                }
-                                Pass::Completed { end_of_stream: true } => {
-                                    info!("Route '{}' completed: end of stream. Shutting down.", shown_loop);
-                                    outcome_guard.set(RouteOutcome::Completed);
-                                    break 'reconnect;
-                                }
-                                Pass::Lost if !single_attempt => break,
-                                Pass::Lost => {
-                                    outcome_guard.set(RouteOutcome::Failed);
-                                    error!("Route '{}' lost its connection; a `load_mode` output does not reconnect, its load was rolled back.", shown_loop);
-                                    break 'reconnect;
-                                }
-                                Pass::Failed { why, permanent } => {
-                                    let why = show(why);
-                                    set_health(&status_loop, Some(why.clone()));
-                                    consecutive_failures += 1;
-                                    let permanent = permanent || single_attempt;
-                                    let delivered = delivered_anything();
-                                    if !permanent && exit_on_empty && drain_gives_up(delivered, consecutive_failures) {
-                                        outcome_guard.set(RouteOutcome::Failed);
-                                        if delivered {
-                                            error!(
-                                                "Route '{}' failed {} times in a row while draining; giving up. Last error: {}",
-                                                shown_loop, consecutive_failures, why
-                                            );
-                                        } else {
-                                            error!(
-                                                "Route '{}' failed before it delivered anything; a drain does not wait for an endpoint to become available. Error: {}",
-                                                shown_loop, why
-                                            );
-                                        }
-                                        break 'reconnect;
-                                    }
-                                    if permanent {
-                                        outcome_guard.set(RouteOutcome::Failed);
-                                        error!("Route '{}' failed with a permanent error: {}. Shutting down.", shown_loop, why);
-                                        break 'reconnect;
-                                    }
-                                    warn!(
-                                        "Route '{}' failed: {}. Reconnecting in {}ms...",
-                                        shown_loop,
-                                        why,
-                                        reconnect_interval.as_millis()
-                                    );
-                                }
-                                Pass::Died { why, .. } => {
-                                    set_health(&status_loop, Some(format!("route task panicked: {why}")));
-                                    consecutive_failures += 1;
-                                    if single_attempt {
-                                        outcome_guard.set(RouteOutcome::Failed);
-                                        error!("Route '{}' task panicked; a `load_mode` output does not reconnect, its load was rolled back. Error: {}", shown_loop, why);
-                                        break 'reconnect;
-                                    }
-                                    if exit_on_empty && drain_gives_up(delivered_anything(), consecutive_failures) {
-                                        outcome_guard.set(RouteOutcome::Failed);
-                                        error!(
-                                            "Route '{}' panicked {} times in a row while draining; giving up. Last error: {}",
-                                            shown_loop, consecutive_failures, why
-                                        );
-                                        break 'reconnect;
-                                    }
-                                    error!(
-                                        "Route '{}' task panicked: {}. Reconnecting in {}ms...",
-                                        shown_loop,
-                                        why,
-                                        reconnect_interval.as_millis()
-                                    );
-                                }
-                            }
-                            if !reconnect_interval.is_zero() {
-                                select! {
-                                    _ = tokio::time::sleep(reconnect_interval) => {}
-                                    _ = shutdown_rx.recv() => {
-                                        info!("Shutdown signal received for route '{}'.", shown_loop);
-                                        outcome_guard.set(RouteOutcome::Stopped);
-                                        break 'reconnect;
-                                    }
-                                }
-                            }
-                            break;
-                        }
-                    }
-                }
-            }
-        });
+        let handle = tokio::spawn(reconnects.run(shutdown_rx, attempt));
 
         let started = tokio::time::timeout(startup_timeout, ready_rx.recv()).await;
         if let Ok(Ok(_)) = started {
@@ -269,49 +134,287 @@ impl RouteOptions {
                 sends: Some(sends),
             });
         }
-        // The startup failure itself stays inside the reconnect loop, so
-        // surface the cause it recorded rather than a bare timeout.
-        // "connecting" is the initial marker, not a recorded failure.
-        //
         // Read before aborting: the abort drops `OutcomeGuard`, which replaces
         // the recorded cause with its panicked-or-aborted fallback as soon as
         // the task is polled. Under load that lands first and the real reason
         // — an unusable filter expression, say — is lost.
-        let cause = recover_read_lock(&status, "route_handle_status")
-            .error
-            .clone()
-            .filter(|e| e != "connecting")
-            .map(|e| format!(": {e}"))
-            .unwrap_or_default();
+        let cause = startup_cause(&status);
         handle.abort();
-        Err(match started {
-            // Every `ready_tx` was dropped: the route task ended without ever
-            // signalling ready. That returns immediately, so calling it a timeout
-            // sends the reader after a stall that never happened.
-            Ok(Err(_)) => {
-                let terminal = *recover_read_lock(&outcome, "route_handle_outcome");
-                anyhow::anyhow!(
-                    "Route '{}' failed to start: ended before it signalled ready (outcome: {}){}",
-                    shown,
-                    terminal.map_or("unknown", |o| match o {
-                        RouteOutcome::Completed => "completed",
-                        RouteOutcome::Stopped => "stopped",
-                        RouteOutcome::Failed => "failed",
-                    }),
-                    cause
-                )
-            }
-            _ => anyhow::anyhow!(
-                "Route '{}' failed to start: did not become ready within {}ms{}",
-                shown,
-                startup_timeout.as_millis(),
-                if cause.is_empty() {
-                    ": an endpoint was still connecting and had reported no error"
-                } else {
-                    cause.as_str()
+        // Every `ready_tx` was dropped: the route task ended without ever
+        // signalling ready. That returns immediately, so calling it a timeout
+        // sends the reader after a stall that never happened.
+        let ended_early = matches!(started, Ok(Err(_)));
+        Err(startup_error(
+            &shown,
+            ended_early,
+            &outcome,
+            startup_timeout,
+            cause,
+        ))
+    }
+}
+
+/// The startup failure itself stays inside the reconnect loop, so surface the cause it
+/// recorded rather than a bare timeout. "connecting" is the initial marker, not a failure.
+fn startup_cause(status: &RwLock<EndpointStatus>) -> String {
+    recover_read_lock(status, "route_handle_status")
+        .error
+        .clone()
+        .filter(|e| e != "connecting")
+        .map(|e| format!(": {e}"))
+        .unwrap_or_default()
+}
+
+fn startup_error(
+    shown: &str,
+    ended_early: bool,
+    outcome: &RwLock<Option<RouteOutcome>>,
+    startup_timeout: std::time::Duration,
+    cause: String,
+) -> anyhow::Error {
+    if ended_early {
+        let terminal = *recover_read_lock(outcome, "route_handle_outcome");
+        return anyhow::anyhow!(
+            "Route '{}' failed to start: ended before it signalled ready (outcome: {}){}",
+            shown,
+            terminal.map_or("unknown", |o| match o {
+                RouteOutcome::Completed => "completed",
+                RouteOutcome::Stopped => "stopped",
+                RouteOutcome::Failed => "failed",
+            }),
+            cause
+        );
+    }
+    anyhow::anyhow!(
+        "Route '{}' failed to start: did not become ready within {}ms{}",
+        shown,
+        startup_timeout.as_millis(),
+        if cause.is_empty() {
+            ": an endpoint was still connecting and had reported no error"
+        } else {
+            cause.as_str()
+        }
+    )
+}
+
+/// The reconnect loop of one route: one attempt per connection, and the route's health and
+/// outcome as they end.
+struct Reconnects {
+    name: String,
+    /// The display name, for logs and errors.
+    shown: Arc<String>,
+    status: Arc<RwLock<EndpointStatus>>,
+    drops: Arc<RwLock<DropReport>>,
+    sends: Arc<PendingSends>,
+    outcome: OutcomeGuard,
+    /// The startup `ready` channel is consumed once by `run()`; only the first
+    /// (re)connect needs to notify it.
+    ready_tx: Sender<()>,
+    startup_notified: bool,
+    /// Reconnects since the route last ran stably. A route that reconnects on a loop is
+    /// flapping; reporting it healthy the moment it connects again would hide that.
+    consecutive_failures: usize,
+    single_attempt: bool,
+    exit_on_empty: bool,
+    is_authentication_failure: fn(&anyhow::Error) -> bool,
+    reconnect_interval: tokio::time::Duration,
+}
+
+/// What the reconnect loop does once a connection's run ended.
+enum Next {
+    Stop(RouteOutcome),
+    Reconnect,
+    ReconnectAfterInterval,
+}
+
+impl Reconnects {
+    async fn run<F>(
+        mut self,
+        shutdown_rx: async_channel::Receiver<()>,
+        attempt: impl Fn(RunSignals) -> F,
+    ) where
+        F: Future<Output = anyhow::Result<bool>> + Send + 'static,
+    {
+        let run_positions = RunPositions::default();
+        loop {
+            // Per attempt, so this loop and the attempt never race for the same signal,
+            // and every (re)connection reports ready.
+            let (stop_tx, stop_rx) = bounded(1);
+            let (ready_tx, ready_rx) = bounded(1);
+            let run = attempt(RunSignals {
+                shutdown_rx: stop_rx,
+                ready_tx: Some(ready_tx),
+                drops: Some(Arc::clone(&self.drops)),
+                sends: Some(Arc::clone(&self.sends)),
+            });
+            let run_task = tokio::spawn(RUN_POSITIONS.scope(Arc::clone(&run_positions), run));
+            match self
+                .watch(run_task, &shutdown_rx, &stop_tx, &ready_rx)
+                .await
+            {
+                Next::Stop(outcome) => {
+                    self.outcome.set(outcome);
+                    return;
                 }
-            ),
-        })
+                Next::Reconnect => continue,
+                Next::ReconnectAfterInterval if self.reconnect_interval.is_zero() => continue,
+                Next::ReconnectAfterInterval => {}
+            }
+            select! {
+                _ = tokio::time::sleep(self.reconnect_interval) => {}
+                _ = shutdown_rx.recv() => {
+                    info!("Shutdown signal received for route '{}'.", self.shown);
+                    self.outcome.set(RouteOutcome::Stopped);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Watches one attempt until it ends or the route is shut down.
+    async fn watch(
+        &mut self,
+        mut run_task: JoinHandle<anyhow::Result<bool>>,
+        shutdown_rx: &async_channel::Receiver<()>,
+        stop_tx: &Sender<()>,
+        ready_rx: &async_channel::Receiver<()>,
+    ) -> Next {
+        let mut connecting = StopConnecting(Some(run_task.abort_handle()));
+        loop {
+            select! {
+                _ = shutdown_rx.recv() => {
+                    info!("Shutdown signal received for route '{}'.", self.shown);
+                    let _ = stop_tx.send(()).await;
+                    // It may have completed or failed before it saw the signal.
+                    let pass = self.pass(run_task.await);
+                    forward_buffered_ready(&mut self.startup_notified, ready_rx, &self.ready_tx).await;
+                    return Next::Stop(self.stopped(pass));
+                }
+                // A pass that stays up this long has recovered. Connecting doesn't count.
+                _ = tokio::time::sleep(STABLE_RUN), if self.consecutive_failures > 0 && connecting.0.is_none() => {
+                    self.consecutive_failures = 0;
+                    set_health(&self.status, None);
+                }
+                Ok(_) = ready_rx.recv() => {
+                    connecting.0 = None;
+                    // Connected isn't healthy while every pass still fails: the stable
+                    // timer above clears the last error.
+                    if self.consecutive_failures == 0 {
+                        set_health(&self.status, None);
+                    }
+                    if !self.startup_notified {
+                        let _ = self.ready_tx.send(()).await;
+                        self.startup_notified = true;
+                    }
+                }
+                res = &mut run_task => {
+                    forward_buffered_ready(&mut self.startup_notified, ready_rx, &self.ready_tx).await;
+                    let pass = self.pass(res);
+                    return self.ended(pass);
+                }
+            }
+        }
+    }
+
+    fn pass(&self, res: Result<anyhow::Result<bool>, tokio::task::JoinError>) -> Pass {
+        let stops_drain =
+            |e: &anyhow::Error| self.exit_on_empty && (self.is_authentication_failure)(e);
+        Pass::from(res, &stops_drain)
+    }
+
+    /// Errors embed the route name (`[route:…]`); print the display name there too.
+    fn show(&self, text: String) -> String {
+        show_route_name(text, &self.name, &self.shown)
+    }
+
+    /// The outcome of an attempt that a shutdown ended.
+    fn stopped(&self, pass: Pass) -> RouteOutcome {
+        match pass {
+            Pass::Completed { .. } => RouteOutcome::Completed,
+            Pass::Failed { why, .. } => {
+                set_health(&self.status, Some(self.show(why)));
+                RouteOutcome::Failed
+            }
+            Pass::Died {
+                why,
+                panicked: true,
+            } => {
+                set_health(&self.status, Some(format!("route task panicked: {why}")));
+                RouteOutcome::Failed
+            }
+            Pass::Lost | Pass::Died { .. } => RouteOutcome::Stopped,
+        }
+    }
+
+    /// Decides after an attempt ended by itself: stop, or reconnect.
+    fn ended(&mut self, pass: Pass) -> Next {
+        let shown = &self.shown;
+        let interval = self.reconnect_interval.as_millis();
+        // A drain that can't get past the same failure never reaches its
+        // empty batch; a continuous route reconnects indefinitely.
+        let delivered_anything = self.sends.delivered.load(Ordering::Relaxed);
+        match pass {
+            Pass::Completed { end_of_stream } => {
+                let how = match end_of_stream {
+                    true => "completed: end of stream",
+                    false => "completed gracefully",
+                };
+                info!("Route '{shown}' {how}. Shutting down.");
+                Next::Stop(RouteOutcome::Completed)
+            }
+            Pass::Lost if !self.single_attempt => Next::Reconnect,
+            Pass::Lost => {
+                error!(
+                    "Route '{shown}' lost its connection; a `load_mode` output does not reconnect, its load was rolled back."
+                );
+                Next::Stop(RouteOutcome::Failed)
+            }
+            Pass::Failed { why, permanent } => {
+                let why = self.show(why);
+                set_health(&self.status, Some(why.clone()));
+                self.consecutive_failures += 1;
+                let failures = self.consecutive_failures;
+                let permanent = permanent || self.single_attempt;
+                if !permanent && self.exit_on_empty && drain_gives_up(delivered_anything, failures)
+                {
+                    if delivered_anything {
+                        error!(
+                            "Route '{shown}' failed {failures} times in a row while draining; giving up. Last error: {why}"
+                        );
+                    } else {
+                        error!(
+                            "Route '{shown}' failed before it delivered anything; a drain does not wait for an endpoint to become available. Error: {why}"
+                        );
+                    }
+                    return Next::Stop(RouteOutcome::Failed);
+                }
+                if permanent {
+                    error!("Route '{shown}' failed with a permanent error: {why}. Shutting down.");
+                    return Next::Stop(RouteOutcome::Failed);
+                }
+                warn!("Route '{shown}' failed: {why}. Reconnecting in {interval}ms...");
+                Next::ReconnectAfterInterval
+            }
+            Pass::Died { why, .. } => {
+                set_health(&self.status, Some(format!("route task panicked: {why}")));
+                self.consecutive_failures += 1;
+                let failures = self.consecutive_failures;
+                if self.single_attempt {
+                    error!(
+                        "Route '{shown}' task panicked; a `load_mode` output does not reconnect, its load was rolled back. Error: {why}"
+                    );
+                    return Next::Stop(RouteOutcome::Failed);
+                }
+                if self.exit_on_empty && drain_gives_up(delivered_anything, failures) {
+                    error!(
+                        "Route '{shown}' panicked {failures} times in a row while draining; giving up. Last error: {why}"
+                    );
+                    return Next::Stop(RouteOutcome::Failed);
+                }
+                error!("Route '{shown}' task panicked: {why}. Reconnecting in {interval}ms...");
+                Next::ReconnectAfterInterval
+            }
+        }
     }
 }
 
@@ -378,5 +481,30 @@ impl Drop for StopConnecting {
         if let Some(attempt) = &self.0 {
             attempt.abort();
         }
+    }
+}
+
+/// Whether a failed drain pass ends the route. A drain copies what is there and does not
+/// wait for an endpoint to appear, so a failure before anything was delivered is final.
+pub(super) fn drain_gives_up(delivered_anything: bool, consecutive_failures: usize) -> bool {
+    !delivered_anything || consecutive_failures >= DRAIN_MAX_RECONNECT_ATTEMPTS
+}
+
+/// Forward a ready signal the run task already emitted but the reconnect loop
+/// never observed.
+///
+/// The inner task signals ready onto a `bounded(1)` channel *before* its consume
+/// loop, so the signal sits buffered. A drain over a small source can then reach
+/// its terminal within the same scheduling window, leaving `select!` with two
+/// ready branches and free to pick the terminal one at random. Without this, a
+/// route that ran to completion is reported to `run()` as one that never started.
+pub(super) async fn forward_buffered_ready(
+    startup_notified: &mut bool,
+    iter_ready_rx: &async_channel::Receiver<()>,
+    ready_tx: &Sender<()>,
+) {
+    if !*startup_notified && iter_ready_rx.try_recv().is_ok() {
+        let _ = ready_tx.send(()).await;
+        *startup_notified = true;
     }
 }

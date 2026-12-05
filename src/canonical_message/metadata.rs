@@ -3,6 +3,19 @@
 //  Licensed under MIT OR Apache-2.0, see LICENSE file for more details
 //  git clone https://github.com/marcomq/mq-bridge
 
+//! [`Metadata`]: the string pairs of a message, in one buffer.
+//!
+//! What each operation costs, for a message with `n` pairs:
+//!
+//! | Operation | Allocates | Work |
+//! |---|---|---|
+//! | `get`, `contains_key`, `iter`, `len` | never | walks up to `n` entries |
+//! | `insert` of a new key | the buffer on the first pair (at least 256 bytes), later only when it grows | walks `n` entries |
+//! | `insert` of an existing key, `remove` | the old value as a `String`, which they return | walks and rewrites the buffer |
+//! | `extend` with more than 64 pairs | a `HashMap` of the pairs after the 64th | linear instead of `n²` |
+//!
+//! A message without metadata allocates nothing.
+
 use serde::de::{MapAccess, Visitor};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -10,7 +23,8 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 
-/// Common keys, stored as a one-byte [`Tag`] instead of text.
+/// Keys most routes set. Stored as a one-byte [`Tag`], such an entry has no key text and no key
+/// length, and a lookup compares one byte instead of the text.
 const KNOWN: [&str; 9] = [
     super::CORRELATION_ID_KEY,
     super::ORIGINAL_ID_KEY,
@@ -26,13 +40,13 @@ const KNOWN: [&str; 9] = [
 /// String key/value pairs of a message, stored one after another in one buffer, so a message
 /// with a few entries needs one allocation.
 ///
-/// Each entry is laid out as follows (lengths are `usize` in native byte order):
+/// Each entry is laid out as follows (lengths are `u32` in native byte order):
 ///
 /// | Part | Size | Present |
 /// |---|---|---|
 /// | `Tag` | 1 byte | always |
-/// | key length, key | `usize` + n bytes | only for `Tag::CUSTOM` |
-/// | value length, value | `usize` + n bytes | always |
+/// | key length, key | 4 + n bytes | only for `Tag::CUSTOM` |
+/// | value length, value | 4 + n bytes | always |
 ///
 /// `write_entry` is the only writer and `read_entry` the only reader of this layout.
 #[derive(Clone, Default)]
@@ -81,7 +95,8 @@ fn text(bytes: &[u8]) -> &str {
 
 fn write_entry(buffer: &mut Vec<u8>, tag: Tag, key: &str, value: &str) {
     fn sized(buffer: &mut Vec<u8>, text: &str) {
-        buffer.extend_from_slice(&text.len().to_ne_bytes());
+        let len = u32::try_from(text.len()).expect("a metadata text under 4 GiB");
+        buffer.extend_from_slice(&len.to_ne_bytes());
         buffer.extend_from_slice(text.as_bytes());
     }
     buffer.push(tag.0);
@@ -95,7 +110,7 @@ fn write_entry(buffer: &mut Vec<u8>, tag: Tag, key: &str, value: &str) {
 fn read_entry<'a>(rest: &mut &'a [u8]) -> Option<Entry<'a>> {
     fn sized<'a>(rest: &mut &'a [u8]) -> &'a [u8] {
         let (len, tail) = rest.split_first_chunk().expect("a length");
-        let (data, tail) = tail.split_at(usize::from_ne_bytes(*len));
+        let (data, tail) = tail.split_at(u32::from_ne_bytes(*len) as usize);
         *rest = tail;
         data
     }
@@ -152,7 +167,7 @@ impl Metadata {
         previous
     }
 
-    /// Adds a pair whose key isn't there yet.
+    /// Adds a pair whose key isn't there yet. The first pair allocates the buffer.
     fn push(&mut self, key: &str, value: &str) {
         if self.0.is_empty() {
             self.reserve(1);
@@ -186,9 +201,10 @@ impl Metadata {
         Entries(&self.0)
     }
 
-    /// Makes room for this many pairs of average size, and at least for a typical message.
+    /// Makes room for this many pairs of average size (40 bytes: tag, two lengths, 31 bytes of
+    /// text), and at least for a typical message.
     pub(crate) fn reserve(&mut self, additional: usize) {
-        self.0.reserve(additional.saturating_mul(48).max(256));
+        self.0.reserve(additional.saturating_mul(40).max(256));
     }
 
     /// Keeps only the pairs for which `keep` returns true.
