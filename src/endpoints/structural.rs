@@ -12,6 +12,7 @@
 //! See `docs/REFERENCE.md` for fields, defaults and examples.
 
 pub mod fanout;
+mod legs;
 pub mod null;
 pub mod reader;
 pub mod request;

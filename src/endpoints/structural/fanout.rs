@@ -1,3 +1,4 @@
+use super::legs;
 use crate::CanonicalMessage;
 use crate::traits::{BoxFuture, EndpointStatus, MessagePublisher, PublisherError, Sent, SentBatch};
 use async_trait::async_trait;
@@ -52,30 +53,11 @@ impl FanoutPublisher {
 #[async_trait]
 impl MessagePublisher for FanoutPublisher {
     fn on_connect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
-        Some(Box::pin(async move {
-            for publisher in &self.publishers {
-                if let Some(hook) = publisher.on_connect_hook() {
-                    hook.await?;
-                }
-            }
-            Ok(())
-        }))
+        legs::connect(self.publishers.iter())
     }
 
     fn on_disconnect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
-        Some(Box::pin(async move {
-            // Every destination gets torn down even if an earlier one fails, so one bad leg
-            // cannot skip another's durable teardown. The first error is reported.
-            let mut first_error = None;
-            for publisher in &self.publishers {
-                if let Some(hook) = publisher.on_disconnect_hook() {
-                    if let Err(e) = hook.await {
-                        first_error.get_or_insert(e);
-                    }
-                }
-            }
-            first_error.map_or(Ok(()), Err)
-        }))
+        legs::disconnect(self.publishers.iter())
     }
 
     async fn send(&self, message: CanonicalMessage) -> Result<Sent, PublisherError> {
@@ -198,22 +180,16 @@ impl MessagePublisher for FanoutPublisher {
         }
     }
 
-    /// Ordered if any leg is: a fanout is only as order-tolerant as its strictest sink.
     fn requires_ordered_publish(&self) -> bool {
-        self.publishers.iter().any(|p| p.requires_ordered_publish())
+        legs::ordered(self.publishers.iter())
     }
 
-    /// The shortest interval of any leg: one flush covers every leg.
     fn deferred_commit_interval(&self) -> Option<std::time::Duration> {
-        self.publishers
-            .iter()
-            .filter_map(|p| p.deferred_commit_interval())
-            .min()
+        legs::deferred_commit_interval(self.publishers.iter())
     }
 
     async fn flush(&self) -> anyhow::Result<()> {
-        futures::future::try_join_all(self.publishers.iter().map(|p| p.flush())).await?;
-        Ok(())
+        legs::flush(self.publishers.iter()).await
     }
 
     fn as_any(&self) -> &dyn Any {

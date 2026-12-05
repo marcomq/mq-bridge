@@ -10,7 +10,7 @@
 //! batches in source order, because the order is enforced at the marker instead of the route.
 
 use super::buffer::merge_commits;
-use super::served_by_plugin;
+use super::plugin_fallback::served_by_plugin;
 use crate::CanonicalMessage;
 use crate::errors::InvalidConfig;
 use crate::extensions::get_middleware_factory;

@@ -282,8 +282,14 @@ pub(super) fn map_responses_to_dispositions(
     for (message, error) in failed {
         *failed_ids.entry(message.message_id).or_insert(false) |= redeliver(error);
     }
+    let mut responses = responses.unwrap_or_default();
+    // A single message is answered by its batch's last response, whatever id that carries.
+    if len == 1
+        && let Some(response) = responses.pop()
+    {
+        return vec![MessageDisposition::Reply(response)];
+    }
     // Responses usually come in message order; only others are looked up by id.
-    let responses = responses.unwrap_or_default();
     let aligned = responses.len() == len
         && (responses.iter().zip(message_ids)).all(|(r, id)| r.message_id == *id);
     let (mut in_order, mut by_id) = if aligned {
@@ -353,4 +359,10 @@ pub(super) fn test_map_responses_to_dispositions_logic() {
     let dlq_dispositions =
         map_responses_to_dispositions(&ids, None, &dlq_failed, &request_ids, true);
     assert!(matches!(dlq_dispositions[1], MessageDisposition::Nack));
+
+    // A handler may answer a single request with a message of its own id.
+    let mut answer = CanonicalMessage::from("answer");
+    answer.message_id = 99;
+    let single = map_responses_to_dispositions(&[1], Some(vec![answer]), &[], &request_ids, false);
+    assert!(matches!(&single[0], MessageDisposition::Reply(r) if r.message_id == 99));
 }
