@@ -363,13 +363,10 @@ Tail a live Kafka topic and keep the last 20 messages for inspection:
 ## Performance
 
 The interface costs **one round-trip, not a per-row tax**: a route started through
-`start_route` moves data at the rate the `copy` CLI does, and what separates them is
-a fixed **~72 ms** of route startup and completion polling — 0.426 s against the CLI's
-0.354 s on the same 1M-row dataset in the same session. Most of that is the measuring
-client asking `route_status` every 50 ms, so completion is noticed up to one poll
-late; the two tool calls bracketing the job cost ~0.05 ms each at p50. The gap is
-fixed, so it shrinks to nothing as a proportion as the dataset grows — and it is more
-visible than it used to be only because the job itself got ~2.6x faster.
+`start_route` moves data at the rate the `copy` CLI does: 0.216 s against the CLI's
+0.223 s on the same 1M-row dataset (mq-bridge 2.0.0, Apple M5). The measuring client
+asks `route_status` every 50 ms, so completion is noticed up to one poll late; the two
+tool calls bracketing the job cost ~0.02 ms each at p50.
 
 {{#include ../../apps/mq-bridge-app/benches/etl/README.md:mcp_results}}
 

@@ -730,6 +730,17 @@ impl ObjectStorePublisher {
             let mut segment_start = run.start;
             let mut segment_end = None;
             let mut body = ObjectBody::default();
+            let mut segment = Vec::new();
+            // A body that fails to encode (only empty objects, say) fails its own messages.
+            let mut finish = |start, end, body, segment: &mut Vec<_>, failed: &mut FailedMessages| {
+                match self.encode_object_body(body) {
+                    Ok(body) => objects.push((run.source.clone(), start, end, body)),
+                    Err(error) => failed.extend(segment.drain(..).map(|message| {
+                        (message, PublisherError::NonRetryable(anyhow!("{error:#}")))
+                    })),
+                }
+                segment.clear();
+            };
             // Positions in a run are consecutive; a block spans several.
             let mut next = run.start;
             for mut message in run.messages {
@@ -741,11 +752,17 @@ impl ObjectStorePublisher {
                 match body.push(&message, &self.format, &self.delimiter, &self.csv) {
                     Ok(()) => {
                         segment_end = Some(last);
+                        segment.push(message);
                     }
                     Err(error) => {
                         if let Some(end) = segment_end.take() {
-                            let body = self.encode_object_body(std::mem::take(&mut body))?;
-                            objects.push((run.source.clone(), segment_start, end, body));
+                            finish(
+                                segment_start,
+                                end,
+                                std::mem::take(&mut body),
+                                &mut segment,
+                                &mut failed,
+                            );
                         }
                         // `take` above emptied the body, and it can only be non-empty when
                         // `segment_end` was set, so there is nothing left to discard here.
@@ -755,8 +772,7 @@ impl ObjectStorePublisher {
                 }
             }
             if let Some(end) = segment_end {
-                let body = self.encode_object_body(body)?;
-                objects.push((run.source, segment_start, end, body));
+                finish(segment_start, end, body, &mut segment, &mut failed);
             }
         }
         Ok((objects, failed))

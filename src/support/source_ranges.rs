@@ -368,22 +368,41 @@ impl CoveredRanges {
         for (source, offsets) in grouped {
             let mut current: Option<SourceRun> = None;
             for (offset, (end, message)) in offsets {
-                if let Some(run) = current.as_mut() {
-                    if offset == run.end.saturating_add(1) {
+                // A message that starts inside a block before it keeps only the rows after it.
+                let parts = match &current {
+                    Some(run) if offset <= run.end && end <= run.end => {
+                        warn!(
+                            source = ?source,
+                            offset,
+                            "idempotent sink dropped a message whose positions an earlier \
+                             block of the batch already holds"
+                        );
+                        continue;
+                    }
+                    Some(run) if offset <= run.end => {
+                        let seen = run.end;
+                        split_block(message, &|position| position <= seen)?
+                    }
+                    _ => vec![(offset, end, message)],
+                };
+                for (offset, end, message) in parts {
+                    if let Some(run) = current.as_mut()
+                        && offset == run.end.saturating_add(1)
+                    {
                         run.end = end;
                         run.messages.push(message);
                         continue;
                     }
+                    if let Some(run) = current.take() {
+                        runs.push(run);
+                    }
+                    current = Some(SourceRun {
+                        source: source.clone(),
+                        start: offset,
+                        end,
+                        messages: vec![message],
+                    });
                 }
-                if let Some(run) = current.take() {
-                    runs.push(run);
-                }
-                current = Some(SourceRun {
-                    source: source.clone(),
-                    start: offset,
-                    end,
-                    messages: vec![message],
-                });
             }
             if let Some(run) = current {
                 runs.push(run);
@@ -666,6 +685,24 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+
+        let runs = CoveredRanges::default()
+            .uncovered_runs(vec![
+                sqlx_block("t", &[10, 12, 15]),
+                sqlx_block("t", &[12, 15, 16, 18]),
+                sqlx_message("t", 15),
+            ])
+            .unwrap();
+        let parts: Vec<_> = (runs.iter())
+            .map(|run| {
+                (
+                    run.start,
+                    run.end,
+                    run.messages.iter().map(block_ids).collect(),
+                )
+            })
+            .collect::<Vec<(u64, u64, Vec<Vec<i64>>)>>();
+        assert_eq!(parts, [(10, 18, vec![vec![10, 12, 15], vec![16, 18]])]);
 
         let mut covered = CoveredRanges::default();
         covered.insert(source, 11, 13).unwrap();

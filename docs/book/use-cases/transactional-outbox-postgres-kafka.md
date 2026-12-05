@@ -135,7 +135,7 @@ docker compose up -d --wait
 ./test.sh
 ```
 
-The stack is Postgres 16, Apache Kafka 3.9.0 and mq-bridge-app 0.4.18. `./test.sh` commits one
+The stack is Postgres 16, Apache Kafka 3.9.0 and mq-bridge-app. `./test.sh` commits one
 transaction, rolls one back, deletes the outbox rows, restarts the relay and checks what is on the
 topic; it runs in CI. The example's README shows the same steps by hand.
 

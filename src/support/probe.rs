@@ -26,6 +26,23 @@ pub fn count(name: &str) -> u64 {
     hits.iter().find(|(n, _)| *n == name).map_or(0, |(_, c)| *c)
 }
 
+#[cfg(feature = "test-utils")]
+static NOTES: std::sync::Mutex<Vec<(&str, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// Records what one pass through `name` was about, so a test can tell its own from others'.
+#[cfg(feature = "test-utils")]
+pub fn note(name: &'static str, detail: String) {
+    let mut notes = NOTES.lock().unwrap_or_else(|e| e.into_inner());
+    notes.push((name, detail));
+}
+
+/// Whether a pass through `name` was noted with a detail containing `needle`.
+#[cfg(feature = "test-utils")]
+pub fn noted(name: &str, needle: &str) -> bool {
+    let notes = NOTES.lock().unwrap_or_else(|e| e.into_inner());
+    notes.iter().any(|(n, d)| *n == name && d.contains(needle))
+}
+
 /// Marks a fast/slow path decision, e.g. `probe!("file.decode.parallel")`.
 #[allow(unused_macros)]
 macro_rules! probe {

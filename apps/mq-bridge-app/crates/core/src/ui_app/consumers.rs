@@ -653,19 +653,15 @@ impl UiApp {
     ) -> Option<ConsumerStatusSnapshot> {
         let name = consumer.name.clone();
 
-        let tracked = {
-            let runtime_key = consumer_runtime_key(consumer);
-            self.ui_handles
-                .read()
-                .await
-                .get(&runtime_key)
-                .map(|handle| {
-                    (
-                        handle.status(),
-                        handle.outcome().map(RouteOutcomeSnapshot::from),
-                    )
-                })
-        };
+        // Held until the probe below has dropped its consumer, so a start waits for it:
+        // the probe must not hold a source only one consumer can open (a listening socket).
+        let handles = self.ui_handles.read().await;
+        let tracked = handles.get(&consumer_runtime_key(consumer)).map(|handle| {
+            (
+                handle.status(),
+                handle.outcome().map(RouteOutcomeSnapshot::from),
+            )
+        });
 
         let running = match &tracked {
             Some((_, outcome)) => outcome.is_none(),

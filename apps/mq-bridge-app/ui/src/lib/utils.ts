@@ -112,7 +112,7 @@ export function normalizeConsumerResponse(response: unknown): { headers: Record<
 
 // Without a scheme, `new URL("host:1234")` reads "host:" as the scheme and "1234" as the path.
 export function parseUrlDefaultHttp(value: string) {
-  return new URL(value.includes("://") ? value : `http://${value}`);
+  return new URL(/^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//.test(value) ? value : `http://${value}`);
 }
 
 function sanitizeUrlHost(rawUrl: string) {
@@ -124,7 +124,7 @@ function sanitizeUrlHost(rawUrl: string) {
     parsed.password = "";
     return parsed.host;
   } catch {
-    return value.replace(/^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//, "");
+    return value.replace(/^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//, "").replace(/^[^/?#]*@/, "");
   }
 }
 

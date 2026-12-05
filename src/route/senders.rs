@@ -151,11 +151,13 @@ impl<'a> Inline<'a> {
             // A route error while the send ahead runs still lets it finish.
             let mut ending = Ok(());
             let joined = select! {
-                joined = &mut task => joined,
+                // An error queued before the send resumes is taken before the next send starts.
+                biased;
                 Ok(err) = self.run.err_rx.recv() => {
                     ending = Err(err);
                     task.await
                 }
+                joined = &mut task => joined,
             };
             let settled = self.settle(joined, ending);
             self.cooperative.yield_if_due().await;

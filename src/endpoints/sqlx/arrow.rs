@@ -7,7 +7,7 @@
 //! read it. A column's Postgres type decides its Arrow type, as the ADBC driver maps them;
 //! `numeric` and types without an Arrow match stay exact as text.
 
-use super::copy::{CursorField, be, fields};
+use super::copy::{CursorField, be, cursor_name, fields};
 use super::cursor::ReadColumn;
 use crate::CanonicalMessage;
 use crate::support::pack::{ARROW_STREAM, PACK_COUNT_KEY, PACK_FORMAT_KEY};
@@ -71,14 +71,14 @@ pub(super) fn pg_typed_read(columns: &[ReadColumn], cursor_column: &str) -> Opti
     if columns.iter().any(|c| c.render.is_pg_text()) {
         return None;
     }
-    let cursor = cursor_column.trim_matches('"');
+    let cursor = cursor_name(cursor_column);
     let mut parts = Vec::with_capacity(columns.len() + 1);
     let mut fields = Vec::with_capacity(columns.len());
     let mut cursor_at = None;
     for (index, column) in columns.iter().enumerate() {
         let (expr, data_type) = pg_column(&column.typname, &column.ident)?;
         let part = aliased(&expr, &column.ident);
-        if column.name == cursor || column.name == cursor.to_lowercase() {
+        if column.name == cursor {
             cursor_at = Some((index, part != column.part, column));
         }
         let mut field = Field::new(&column.name, data_type, true);
@@ -169,6 +169,12 @@ impl Column {
             }
             return Ok(());
         };
+        let offset_room = |used: usize| {
+            if used + v.len() > i32::MAX as usize {
+                anyhow::bail!("the block's values pass 2 GiB; lower the batch size")
+            }
+            Ok(())
+        };
         match self {
             Self::Bool(b) => b.append_value(be::<1>(v)?[0] != 0),
             Self::I16(b) => b.append_value(i16::from_be_bytes(be(v)?)),
@@ -176,17 +182,35 @@ impl Column {
             Self::I64(b) => b.append_value(i64::from_be_bytes(be(v)?)),
             Self::F32(b) => b.append_value(f32::from_be_bytes(be(v)?)),
             Self::F64(b) => b.append_value(f64::from_be_bytes(be(v)?)),
-            Self::Text(b) => b.append_value(std::str::from_utf8(v)?),
-            Self::Binary(b) => b.append_value(v),
+            Self::Text(b) => {
+                offset_room(b.values_slice().len())?;
+                b.append_value(std::str::from_utf8(v)?)
+            }
+            Self::Binary(b) => {
+                offset_room(b.values_slice().len())?;
+                b.append_value(v)
+            }
             Self::Timestamp(b, _) => b.append_value(match i64::from_be_bytes(be(v)?) {
                 micros @ (i64::MAX | i64::MIN) => micros,
-                micros => micros + PG_EPOCH_MICROS,
+                micros => micros
+                    .checked_add(PG_EPOCH_MICROS)
+                    .filter(|m| !matches!(*m, i64::MAX | i64::MIN))
+                    .ok_or_else(|| anyhow::anyhow!("timestamp {micros} is out of Arrow's range"))?,
             }),
             Self::Date(b) => b.append_value(match i32::from_be_bytes(be(v)?) {
                 days @ (i32::MAX | i32::MIN) => days,
-                days => days + PG_EPOCH_DAYS,
+                days => days
+                    .checked_add(PG_EPOCH_DAYS)
+                    .filter(|d| !matches!(*d, i32::MAX | i32::MIN))
+                    .ok_or_else(|| anyhow::anyhow!("date {days} is out of Arrow's range"))?,
             }),
-            Self::Time(b) => b.append_value(i64::from_be_bytes(be(v)?)),
+            Self::Time(b) => {
+                let micros = i64::from_be_bytes(be(v)?);
+                if !(0..86_400_000_000).contains(&micros) {
+                    anyhow::bail!("time 24:00:00 has no Arrow Time64 value");
+                }
+                b.append_value(micros)
+            }
         }
         Ok(())
     }

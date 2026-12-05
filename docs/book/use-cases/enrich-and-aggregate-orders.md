@@ -120,7 +120,7 @@ curl -sS http://localhost:8080/orders -H 'Content-Type: application/json' \
 docker compose exec postgres psql -U app -d app -c 'SELECT id, amount, customer, history FROM orders_enriched'
 ```
 
-The stack is Postgres 16 and mq-bridge-app 1.0.1. `./test.sh` posts five orders with a restart
+The stack is Postgres 16 and mq-bridge-app. `./test.sh` posts five orders with a restart
 of the bridge in between and checks that the totals continue, that the outlier is in
 `orders_review`, and that an unknown customer is stored without customer data; it runs in CI.
 

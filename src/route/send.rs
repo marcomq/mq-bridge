@@ -74,8 +74,12 @@ pub(super) fn report_commit_failure(err_tx: &Sender<anyhow::Error>, err: anyhow:
         return;
     }
     error!("Commit failed: {}", err);
+    #[cfg(feature = "test-utils")]
+    let detail = err.to_string();
     report_route_error(err_tx, err, "Could not send commit error to main task");
     crate::support::probe::probe!("route.commit_failure_reported");
+    #[cfg(feature = "test-utils")]
+    crate::support::probe::note("route.commit_failure_reported", detail);
 }
 
 pub(super) fn report_route_error(

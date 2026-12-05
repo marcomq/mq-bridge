@@ -41,7 +41,7 @@ up in one of the four streams. `docker compose down -v` removes everything.
 | File | Purpose |
 | :--- | :--- |
 | [`routes.yaml`](routes.yaml) | The route: `http` input, `lookup` with `openai_chat`, `switch` to `redis_streams` |
-| [`docker-compose.yml`](docker-compose.yml) | Redis 8.8, Ollama 0.12.3, mq-bridge-app 1.0.1 |
+| [`docker-compose.yml`](docker-compose.yml) | Redis 8.8, Ollama 0.12.3, mq-bridge-app |
 | [`tickets.jsonl`](tickets.jsonl) | Six sample tickets |
 
 ## Use a hosted model

@@ -2059,3 +2059,23 @@ async fn a_rolling_route_writes_every_row_in_fewer_objects_than_batches() {
     }
     assert_eq!(rows, 100);
 }
+
+#[cfg(feature = "parquet")]
+#[test]
+fn a_run_of_empty_objects_fails_only_its_own_messages() {
+    let mut publisher = test_publisher(Arc::new(InMemory::new()));
+    publisher.format = FileFormat::Parquet;
+    let empty = |offset| {
+        let mut message = kafka_message(offset);
+        message.payload = b"{}".to_vec().into();
+        message.set_metadata("mqb.src.kafka_partition", "1");
+        message
+    };
+    let runs = CoveredRanges::default()
+        .uncovered_runs(vec![kafka_message(0), empty(0), empty(1)])
+        .unwrap();
+    let (objects, failed) = publisher.encode_runs(runs).unwrap();
+    assert_eq!(objects.len(), 1);
+    assert_eq!(objects[0].0.partition, 0);
+    assert_eq!(failed.len(), 2);
+}

@@ -176,12 +176,14 @@ fn resolved_plugin_paths(
             (!path.is_empty()).then_some(path)
         })
         .map(|path| {
+            // A config's paths were expanded when it loaded, so a reference still in one came
+            // from a substituted value and stays as written if it names nothing.
             let expanded = crate::env_refs::expand(path, |key| {
                 std::env::var(key)
                     .ok()
                     .or_else(|| env_vars.get(key).cloned())
             })
-            .with_context(|| format!("failed to resolve plugin `{path}`"))?;
+            .unwrap_or_else(|_| path.to_string());
             std::fs::canonicalize(&expanded)
                 .with_context(|| format!("failed to resolve plugin `{path}`"))
         })
@@ -388,6 +390,21 @@ mod tests {
             format!("{error:#}").contains("/nonexistent/libnope.so"),
             "{error:#}"
         );
+    }
+
+    #[test]
+    fn an_unset_reference_in_a_path_stays_as_written() {
+        let dir = std::env::temp_dir().join(format!("mqb-plugin-ref-{}", std::process::id()));
+        let plugin = dir.join("${MQB_TEST_SURELY_UNSET}.so");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&plugin, b"").unwrap();
+
+        let paths =
+            canonical_plugin_paths(&[plugin.to_string_lossy().into_owned()], &HashMap::new())
+                .unwrap();
+
+        assert_eq!(paths, HashSet::from([plugin.canonicalize().unwrap()]));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

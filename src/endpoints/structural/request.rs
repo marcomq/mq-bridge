@@ -244,7 +244,9 @@ impl MessagePublisher for RequestForwardPublisher {
     }
 
     async fn flush(&self) -> anyhow::Result<()> {
-        legs::flush(self.legs().into_iter()).await
+        // In order: what the request leg flushes may still be forwarded.
+        self.request.flush().await?;
+        self.forward.flush().await
     }
 
     fn as_any(&self) -> &dyn Any {

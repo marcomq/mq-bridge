@@ -621,10 +621,20 @@ pub async fn test_postgres_cursor_arrow_blocks() {
                 .unwrap();
         }
 
-        let mut reader =
-            mq_bridge::endpoints::sqlx::SqlxCursorReader::new(&config("typed_rows", "id"))
-                .await
-                .unwrap();
+        // A checkpoint of this run's own, so the fresh reader below resumes from this ack only.
+        let resumed = mq_bridge::models::SqlxConfig {
+            cursor_id: Some(format!(
+                "arrow-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            )),
+            ..config("typed_rows", "id")
+        };
+        let mut reader = mq_bridge::endpoints::sqlx::SqlxCursorReader::new(&resumed)
+            .await
+            .unwrap();
         reader.offer_packed(&accept_arrow);
         let batch = reader.receive_batch(10).await.unwrap();
         assert_eq!(batch.messages.len(), 1, "one block for the batch");
@@ -709,10 +719,15 @@ pub async fn test_postgres_cursor_arrow_blocks() {
         );
 
         (batch.commit)(vec![MessageDisposition::Ack]).await.unwrap();
+        drop(reader);
+        let mut reader = mq_bridge::endpoints::sqlx::SqlxCursorReader::new(&resumed)
+            .await
+            .unwrap();
+        reader.offer_packed(&accept_arrow);
         let drained = reader.receive_batch(10).await.unwrap();
         assert!(
             drained.messages.is_empty(),
-            "the block's commit settles all its rows"
+            "the block's commit checkpoints past row 3"
         );
 
         // With source metadata, a block names its first and last row and the column of each.

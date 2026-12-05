@@ -23,7 +23,7 @@ services:
     build:
       context: .
       args:
-        MQB_IMAGE: ${MQB_IMAGE:-ghcr.io/marcomq/mq-bridge-app:1.2.0}
+        MQB_IMAGE: ${MQB_IMAGE:-ghcr.io/marcomq/mq-bridge-app:2.0.0}
     command: ["--config", "/config/routes.yaml"]
     volumes: ["./routes.yaml:/config/routes.yaml:ro", "state:/app"]
     depends_on:

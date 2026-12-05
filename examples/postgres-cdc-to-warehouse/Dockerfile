@@ -1,6 +1,6 @@
 # mq-bridge-app with the Redpanda Connect and faucet plugins from their release archives.
 # MQB_IMAGE: the app image to take the binary from (CI passes the one it built).
-ARG MQB_IMAGE=ghcr.io/marcomq/mq-bridge-app:1.2.0
+ARG MQB_IMAGE=ghcr.io/marcomq/mq-bridge-app:2.0.0
 FROM ${MQB_IMAGE} AS app
 
 FROM ubuntu:24.04 AS plugins

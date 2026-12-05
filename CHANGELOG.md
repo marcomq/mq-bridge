@@ -157,7 +157,9 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
 - **A batch that doesn't reach a `parallel` marker no longer counts as sending while it waits for
   the batch ahead,** so a slow predecessor doesn't make the route report a stalled send.
 - **`lookup.found` is `false` when an entry was skipped** because a middleware on its `from`
-  dropped the request; it is `true` only when every entry found a result.
+  dropped the request; it is `true` only when every entry found a result. A skipped entry
+  leaves its own `lookup.<into>.found` as it was, and when every entry is skipped,
+  `lookup.found` stays as it was too.
 - **A route task that panics during shutdown shows the panic in the route's status,** not only
   as a failed outcome. A panic on a `load_mode` route no longer logs "while draining", and a
   commit that fails after a failed send is logged as a warning instead of at debug level.
@@ -170,6 +172,9 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
   `llm_agent`, ...) appeared a second time in `Endpoint`, so a strict validator rejected valid
   configs. `--schema` now includes the built-in endpoints, such as Pulsar (0.3.0, with its own
   schema).
+- **App: a consumer that listens, such as a `unix://` IPC socket, starts at boot again.** A status
+  check opened a second consumer of the same source while the route started, so the route found
+  the socket in use and started only after a 5-second retry. A start now waits for that check.
 
 ## 1.7.1
 

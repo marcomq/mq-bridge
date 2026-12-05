@@ -176,10 +176,10 @@ Route.from_config({
 
 | Job | mq-bridge | Baseline |
 | :--- | ---: | :--- |
-| Postgres → JSONL, 100k rows | **197,628 rows/s** | Meltano `tap-postgres` → `target-jsonl`: 16,330 rows/s (**~12x**) |
-| CSV → JSONL, 1M mixed-type rows | **3,134,796 rows/s**, ~29 MiB RAM | Meltano `tap-csv` → `target-jsonl`: 9,771 rows/s, ~444 MiB RAM (**~321x**) |
-| CSV → JSONL, 1M rows, typing `transform` | **1,594,896 rows/s** | Redpanda Connect, Bloblang `mapping`: 81,893 rows/s (**~19.5x**) |
-| Kafka → file, 1M rows | **878,105 rows/s** | Sea Streamer: 492,465 rows/s (**~1.8x**) |
+| Postgres → JSONL, 1M rows | **1,024,590 rows/s** | Meltano `tap-postgres` → `target-jsonl`: 14,792 rows/s (**~69x**) |
+| CSV → JSONL, 1M mixed-type rows | **4,484,304 rows/s**, ~31 MiB RAM | Meltano `tap-csv` → `target-jsonl`: 16,933 rows/s, ~1.1 GiB RAM (**~265x**) |
+| CSV → JSONL, 1M rows, typing `transform` | **2,433,090 rows/s** | Redpanda Connect, Bloblang `mapping`: 113,700 rows/s (**~21x**) |
+| Kafka → file, 1M rows | **1,326,455 rows/s** | Sea Streamer: 724,480 rows/s (**~1.8x**) |
 
 Every baseline, command and caveat is in the [ETL benchmark harness](https://github.com/marcomq/mq-bridge/blob/main/apps/mq-bridge-app/benches/etl/README.md). mq-bridge's HTTP path is also listed on the third-party [http-arena.com](https://www.http-arena.com/#sort=rps:-1&q=python) leaderboard, which updates live, so rankings shift over time.
 

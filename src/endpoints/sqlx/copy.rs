@@ -36,6 +36,14 @@ impl CursorField {
     }
 }
 
+/// The column name Postgres reads `cursor_column` as: a quoted name as written, else lowercased.
+pub(super) fn cursor_name(cursor_column: &str) -> String {
+    match cursor_column.strip_prefix('"').and_then(|c| c.strip_suffix('"')) {
+        Some(quoted) => quoted.replace("\"\"", "\""),
+        None => cursor_column.to_ascii_lowercase(),
+    }
+}
+
 /// The fields of a binary `COPY` tuple after its field count: each a value, or `None` for NULL.
 pub(super) fn fields(tuple: &[u8]) -> impl Iterator<Item = anyhow::Result<Option<&[u8]>>> {
     let mut rest = tuple;
@@ -161,10 +169,8 @@ pub(super) fn json_rows(
     columns: &[ReadColumn],
     cursor_column: &str,
 ) -> Option<(CursorField, JsonRows)> {
-    let cursor = cursor_column.trim_matches('"');
-    let index = columns
-        .iter()
-        .position(|c| c.name == cursor || c.name == cursor.to_lowercase())?;
+    let cursor = cursor_name(cursor_column);
+    let index = columns.iter().position(|c| c.name == cursor)?;
     let width = match Binary::of(&columns[index]) {
         Binary::Int2 => Some(2),
         Binary::Int4 => Some(4),
@@ -335,5 +341,16 @@ mod tests {
         assert_eq!(cursor.width, None);
         assert!(json_rows(&[column("f", "float8", "\"f\"", native)], "f").is_none());
         assert!(json_rows(&[ts], "other").is_none());
+    }
+
+    #[test]
+    fn a_cursor_column_is_named_as_postgres_reads_it() {
+        let native = ColumnRender::Native;
+        let columns = [
+            column("id", "int4", "\"id\"", native),
+            column("ID", "int8", "\"ID\"", native),
+        ];
+        assert_eq!(json_rows(&columns, "ID").unwrap().0.index, 0);
+        assert_eq!(json_rows(&columns, "\"ID\"").unwrap().0.index, 1);
     }
 }

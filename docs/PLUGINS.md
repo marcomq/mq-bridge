@@ -241,7 +241,7 @@ file at all, and two routes in one process cannot use different versions of the
 same endpoint.
 
 **`--plugin` and `plugins:` cannot replace a built-in endpoint.** They load a
-library next to what is already registered, so naming a library for `pulsar` or
+library next to what is already registered, so naming a library for
 `meilisearch` stops `mqb` at startup with `` `meilisearch` … is already
 registered by another factory ``, with or without `MQB_PLUGIN_OVERRIDE`. The
 override only takes a library found on the [search path](#installing-a-plugin-by-name).

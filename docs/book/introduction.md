@@ -49,7 +49,7 @@ mqb copy \
 
 The **scheme selects the endpoint** and **query parameters configure it**, so any source→sink
 pair is just one URL each. And it's quick: in benchmarks a 1,000,000-row Postgres → JSONL job
-sustained **413,907 rows/s** at **~55 MiB peak RSS** (mq-bridge 0.4.20) — see
+sustained **1,024,590 rows/s** at **~69–79 MiB peak RSS** (mq-bridge 2.0.0, Apple M5) — see
 [Performance tuning](operations/tuning.md) for the full table and the conditions each row
 was measured under.
 

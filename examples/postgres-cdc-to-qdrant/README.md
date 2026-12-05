@@ -44,7 +44,7 @@ deletes only, so the points stay in Qdrant until you delete them or recreate the
 | File | Purpose |
 | :--- | :--- |
 | [`routes.yaml`](routes.yaml) | The route: `postgres_cdc` input, `lookup` to the embeddings API, `http_bulk` output to Qdrant |
-| [`docker-compose.yml`](docker-compose.yml) | Postgres 16, Qdrant 1.19.0, Ollama 0.12.3, mq-bridge-app 0.4.18 |
+| [`docker-compose.yml`](docker-compose.yml) | Postgres 16, Qdrant 1.19.0, Ollama 0.12.3, mq-bridge-app |
 | [`init.sql`](init.sql) | The `docs` table, its publication and three rows |
 | [`search.sh`](search.sh) | Embeds a query and asks Qdrant for the nearest points |
 

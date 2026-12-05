@@ -44,6 +44,6 @@ after the first start. `./test.sh` waits for the slot, then checks a commit, a r
 | File | Purpose |
 | :--- | :--- |
 | [`routes.yaml`](routes.yaml) | The route: `postgres_cdc` input, `kafka` output keyed by `aggregate_id` |
-| [`docker-compose.yml`](docker-compose.yml) | Postgres 16, Apache Kafka 3.9.0 (KRaft), mq-bridge-app 0.4.18 |
+| [`docker-compose.yml`](docker-compose.yml) | Postgres 16, Apache Kafka 3.9.0 (KRaft), mq-bridge-app |
 | [`init.sql`](init.sql) | The `orders` and `outbox` tables and an insert-only publication |
 | [`consume.sh`](consume.sh) | Reads the topic from the beginning with the Kafka console consumer |

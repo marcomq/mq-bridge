@@ -214,7 +214,7 @@ docker compose up -d
 ```
 
 The stack is Postgres 16, Qdrant 1.19.0, Ollama 0.12.3 with a local 384-dimension model, and
-mq-bridge-app 0.4.18. `./test.sh` checks the backfill, an insert, an update, a delete, a restart
+mq-bridge-app. `./test.sh` checks the backfill, an insert, an update, a delete, a restart
 and a semantic search; it runs in CI.
 
 ## Failure semantics
