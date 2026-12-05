@@ -373,13 +373,16 @@ SQL_WRITE = {1: 2_000, 128: 100_000, 1024: 300_000}
 Case = collections.namedtuple("Case", "name part shape build batch rows concurrency lost")
 
 
-def cases():
+def cases(batches=None, concurrencies=None):
+    """`batches` and `concurrencies` replace each case's own, for runs outside the standard set."""
     def add(part, name, build, sizes, shapes=("narrow", "wide"), concurrency=(1,), lost=0):
+        if batches:
+            sizes = {b: sizes.get(b, NARROW) for b in batches}
         for shape in shapes:
             for batch, rows in sizes.items():
-                if shape == "wide" and batch != 1024:
+                if shape == "wide" and batch < 1024:
                     continue
-                for c in concurrency:
+                for c in concurrencies or concurrency:
                     label = f"{name} ({shape})" if len(shapes) > 1 else name
                     yield Case(label, part, shape, build, batch, min(rows, WIDE if shape == "wide" else rows),
                                c, lost)
@@ -503,7 +506,7 @@ def measure(args):
     bins = dict(b.split("=", 1) for b in args.bin or [DEFAULT_BIN])
     # The runs use another working directory. A bare name is still looked up in PATH.
     bins = {label: os.path.abspath(path) if "/" in path else path for label, path in bins.items()}
-    chosen = [c for c in cases() if c.part in args.part and re.search(args.only, f"{c.name} b{c.batch}")]
+    chosen = [c for c in cases(args.batch, args.concurrency) if c.part in args.part and re.search(args.only, f"{c.name} b{c.batch}")]
     warmup = args.mode == "time" and not args.no_warmup
     rounds = args.rounds if args.mode == "time" else 1
     rng, started, failed, checked = random.Random(args.seed), time.time(), set(), set()
@@ -550,19 +553,30 @@ def load(mode):
     if path.exists():
         with open(path) as f:
             for r in csv.DictReader(f):
-                groups[r["part"], r["case"], int(r["batch"]), int(r["concurrency"]), r["bin"]].append(r)
+                key = r["part"], r["case"], int(r["batch"]), int(r["concurrency"]), r["bin"], int(r["rows"])
+                groups[key].append(r)
     return groups
 
 
 def summary(_args):
-    timed, fixed = load("time"), load("fixed")
-    if not timed:
-        print(f"no timed results in {RESULTS} (trial.csv and fixed.csv alone aren't summarised)")
+    """One table per part and result file, `fixed.csv` only without timed ones. A trial row count
+    gets rows of its own."""
+    fixed = {key[:5]: rows for key, rows in load("fixed").items()}
+    files = [(mode, timed) for mode in ("time", "trial") if (timed := load(mode))]
+    if not files and fixed:
+        files = [("fixed", load("fixed"))]
+    if not files:
+        print(f"no results in {RESULTS}")
+    for mode, timed in files:
+        summarise(mode, timed, fixed)
+
+
+def summarise(mode, timed, fixed):
     for part in dict.fromkeys(key[0] for key in timed):
-        print(f"\n### {part}\n\n| Case | Batch | Conc. | Build | Rows | Median s (min–max) | SD | Rows/s | CPU s "
+        print(f"\n### {part} ({mode}.csv)\n\n| Case | Batch | Conc. | Build | Rows | Median s (min–max) | SD | Rows/s | CPU s "
               "| 16 rows, ms | Peak RSS MiB | Runs |\n|---|--:|--:|---|--:|---|--:|--:|--:|--:|--:|--:|")
         for key in sorted(k for k in timed if k[0] == part):
-            _, name, batch, concurrency, label = key
+            _, name, batch, concurrency, label, _ = key
             good = [r for r in timed[key] if not r["error"]]
             if not good:
                 print(f"| {name} | {batch} | {concurrency} | {label} | failed: {timed[key][0]['error'][:80]} |")
@@ -572,7 +586,7 @@ def summary(_args):
             spread = statistics.stdev(seconds) / median if len(seconds) > 1 else 0
             cpu = statistics.median(float(r["user_s"]) + float(r["sys_s"]) for r in good)
             rss = statistics.median(int(r["max_rss"]) for r in good) / 2**20
-            start = next((f"{float(r['seconds']) * 1000:.0f}" for r in fixed.get(key, []) if not r["error"]), "–")
+            start = next((f"{float(r['seconds']) * 1000:.0f}" for r in fixed.get(key[:5], []) if not r["error"]), "–")
             rows = int(good[0]["rows"])
             noisy = " (noisy)" if spread > 0.1 else ""
             print(f"| {name} | {batch} | {concurrency} | {label} | {rows:,} | {median:.3f} "
@@ -592,6 +606,8 @@ def main():
     parser.add_argument("--timeout", type=float, default=60, help="seconds per run")
     parser.add_argument("--budget", type=float, default=3600, help="seconds in total")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--batch", type=int, nargs="+", help="batch sizes instead of each case's own")
+    parser.add_argument("--concurrency", type=int, nargs="+", help="concurrencies instead of each case's own")
     args = parser.parse_args()
     {"data": lambda _: generate(), "summary": summary}.get(args.mode, measure)(args)
 

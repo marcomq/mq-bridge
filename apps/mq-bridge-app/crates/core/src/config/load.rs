@@ -34,48 +34,70 @@ pub(super) fn expand_variables(
     content: &str,
     format: config::FileFormat,
 ) -> Result<String, anyhow::Error> {
-    let inline_env_vars = extract_inline_env_vars(content, format);
-    // `$$` reaches the engine as is (`$$NOW`, `$${…}`); shellexpand would make it `$`.
-    let expanded: Vec<String> = split_literal_double_dollars(content)
-        .into_iter()
-        .map(|part| {
-            shellexpand::env_with_context_no_errors(part, |key| {
-                std::env::var(key)
-                    .ok()
-                    .or_else(|| inline_env_vars.get(key).cloned())
-            })
-            .into_owned()
-        })
-        .collect();
-    Ok(expanded.join("$$"))
+    let inline_env_vars = resolve_inline_env_vars(&extract_inline_env_vars(content, format));
+    crate::env_refs::expand(content, |key| {
+        env_or_process_secret(key).or_else(|| inline_env_vars.get(key).cloned())
+    })
 }
 
-/// Splits at each `$$` outside a `${…}` reference, so `${NAME:-a$$b}` stays whole.
-pub(super) fn split_literal_double_dollars(content: &str) -> Vec<&str> {
-    let bytes = content.as_bytes();
-    let (mut parts, mut start, mut depth, mut i) = (Vec::new(), 0, 0usize, 0);
-    while i < bytes.len() {
-        if depth == 0 && bytes[i..].starts_with(b"$$") {
-            parts.push(&content[start..i]);
-            i += 2;
-            start = i;
-            continue;
+/// `env_vars` values with their own references expanded, against the environment
+/// and each other. Inside a cycle the other keys of the cycle count as unset, so a
+/// value gets its `:-` default or stays as written, whichever key is read first.
+fn resolve_inline_env_vars(raw: &HashMap<String, String>) -> HashMap<String, String> {
+    // The inline keys each value names where the environment doesn't answer first.
+    let names = |value: &str| {
+        let found = std::cell::RefCell::new(Vec::new());
+        let _ = crate::env_refs::expand(value, |name| {
+            if env_or_process_secret(name).is_none() && raw.contains_key(name) {
+                found.borrow_mut().push(name.to_string());
+            }
+            None
+        });
+        found.into_inner()
+    };
+    let refs: HashMap<&str, Vec<String>> = (raw.iter())
+        .map(|(key, value)| (key.as_str(), names(value)))
+        .collect();
+    let reaches = |from: &str, to: &str| {
+        let (mut stack, mut seen) = (vec![from], HashSet::new());
+        while let Some(key) = stack.pop() {
+            for next in refs.get(key).into_iter().flatten() {
+                if next == to {
+                    return true;
+                }
+                if seen.insert(next.as_str()) {
+                    stack.push(next);
+                }
+            }
         }
-        if bytes[i..].starts_with(b"${") {
-            depth += 1;
-            i += 2;
-            continue;
+        false
+    };
+    fn resolve(
+        key: &str,
+        raw: &HashMap<String, String>,
+        in_cycle: &dyn Fn(&str, &str) -> bool,
+        done: &std::cell::RefCell<HashMap<String, Option<String>>>,
+    ) -> Option<String> {
+        let value = raw.get(key)?;
+        if let Some(done) = done.borrow().get(key) {
+            return done.clone();
         }
-        match bytes[i] {
-            b'}' if depth > 0 => depth -= 1,
-            // An unclosed reference must not swallow the `$$` on later lines.
-            b'\n' => depth = 0,
-            _ => {}
-        }
-        i += 1;
+        let expanded = crate::env_refs::expand(value, |name| {
+            env_or_process_secret(name)
+                .or_else(|| (!in_cycle(key, name)).then(|| resolve(name, raw, in_cycle, done))?)
+        })
+        .ok();
+        done.borrow_mut().insert(key.to_string(), expanded.clone());
+        expanded
     }
-    parts.push(&content[start..]);
-    parts
+    let in_cycle = |key: &str, name: &str| reaches(key, name) && reaches(name, key);
+    let done = std::cell::RefCell::default();
+    raw.iter()
+        .map(|(key, value)| {
+            let resolved = resolve(key, raw, &in_cycle, &done).unwrap_or_else(|| value.clone());
+            (key.clone(), resolved)
+        })
+        .collect()
 }
 
 // New helper function to create a config source from a string.
@@ -318,9 +340,7 @@ pub(super) fn load_config_internal(
         }
     }
 
-    let env_vars: HashMap<String, String> = std::env::vars_os()
-        .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
-        .collect();
+    let env_vars = env_and_process_secrets();
     let builder = if use_env_overrides {
         // Consumers/publishers are lists, so the env source can't index into them.
         let env_source = env_vars
@@ -363,6 +383,7 @@ pub(super) fn load_config_internal(
         .collect();
     config.apply_stored_secrets(&stored_secrets, !use_env_overrides);
     config.migrate_legacy_routes();
+    config.check_unique_consumer_names()?;
     Ok((config, persistent_file))
 }
 

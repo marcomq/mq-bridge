@@ -133,7 +133,7 @@ output:
       aws_sigv4: { region: eu-central-1, service: es }
     upsert:
       path: /products/_bulk
-      action: '{"index":{"_id":"${payload:id}"}}'
+      action: '{"index":{"_id":"%{payload:id}"}}'
       result:
         items: { path: /items, error: /index/error/reason }
 ```
@@ -193,7 +193,7 @@ output:
     url: http://localhost:7700
     headers:
       Authorization: Bearer <api key>
-    operation: "${metadata:postgres.operation}"
+    operation: "%{metadata:postgres.operation}"
     upsert:
       path: /indexes/books/documents?primaryKey=id
       result: &task
@@ -226,7 +226,7 @@ so shape the message with a [`transform`](../cookbook/transform.md) first.
 output:
   http_bulk:
     url: http://localhost:6333
-    operation: "${metadata:postgres.operation}"
+    operation: "%{metadata:postgres.operation}"
     upsert:
       method: PUT
       path: /collections/books/points?wait=true
@@ -250,7 +250,7 @@ output:
     url: http://localhost:5984
     headers:
       Authorization: Basic <base64 of user:password>
-    operation: "${payload:op}"
+    operation: "%{payload:op}"
     upsert:
       path: /books/_bulk_docs
       format: json_array
@@ -262,7 +262,7 @@ output:
       path: /books/_bulk_docs
       id_field: _id
       envelope: '{"docs": {ids}}'
-      line: '{"_id": {id}, "_rev": "${payload:_rev}", "_deleted": true}'
+      line: '{"_id": {id}, "_rev": "%{payload:_rev}", "_deleted": true}'
       result:
         items:
           error: /reason
@@ -483,7 +483,7 @@ output:
             query:
               path: /books/_mget
               format: json_array
-              request: '{"_id":"${payload:isbn}"}'
+              request: '{"_id":"%{payload:isbn}"}'
               envelope: '{"docs":{requests}}'
               responses: /docs
               value: /_source
@@ -493,15 +493,15 @@ output:
     url: http://localhost:9200
     upsert:
       path: /orders/_bulk
-      action: '{"index":{"_id":"${payload:id}"}}'
+      action: '{"index":{"_id":"%{payload:id}"}}'
 ```
 
 Two more shapes, as the `query` section alone:
 
 | Target | `query` |
 | --- | --- |
-| Elasticsearch `_msearch` | `path: /books/_msearch`, `request:` two lines, `{}` and `{"query":{"term":{"isbn":"${payload:isbn}"}},"size":1}`, `responses: /responses`, `value: /hits/hits/0/_source`, `error: /error/reason` |
-| Qdrant batch search | `path: /collections/books/points/search/batch`, `format: json_array`, `request: '{"vector":${payload:vector \| raw},"limit":3}'`, `envelope: '{"searches":{requests}}'`, `responses: /result` |
+| Elasticsearch `_msearch` | `path: /books/_msearch`, `request:` two lines, `{}` and `{"query":{"term":{"isbn":"%{payload:isbn}"}},"size":1}`, `responses: /responses`, `value: /hits/hits/0/_source`, `error: /error/reason` |
+| Qdrant batch search | `path: /collections/books/points/search/batch`, `format: json_array`, `request: '{"vector":%{payload:vector \| raw},"limit":3}'`, `envelope: '{"searches":{requests}}'`, `responses: /result` |
 
 These three shapes were run against a stub server only, not against
 Elasticsearch or Qdrant.
@@ -525,7 +525,7 @@ output:
       path: /v1/messages
       format: json_array
       per_message: true
-      request: '{"model":"claude-haiku-4-5","max_tokens":1024,"stream":true,"messages":[{"role":"user","content":"${payload:text}"}]}'
+      request: '{"model":"claude-haiku-4-5","max_tokens":1024,"stream":true,"messages":[{"role":"user","content":"%{payload:text}"}]}'
       value: /delta/text
       stop_reason: /delta/stop_reason
       error: /error/message
@@ -576,9 +576,9 @@ output:
 | `method` | `POST` | HTTP method |
 | `format` | `ndjson` | `ndjson` (one document per line) or `json_array` |
 | `content_type` | by format | `application/x-ndjson` or `application/json` |
-| `action` | none | `ndjson` only: a line sent before each document, e.g. `{"index":{"_id":"${payload:id}"}}`. Values taken from the message are JSON-escaped. |
+| `action` | none | `ndjson` only: a line sent before each document, e.g. `{"index":{"_id":"%{payload:id}"}}`. Values taken from the message are JSON-escaped. |
 | `envelope` | none | `json_array` only: the body around the array; `{documents}` marks where the array goes |
-| `document` | none | Template around each document; `{document}` marks where the payload goes, e.g. `{"doc":{document},"doc_as_upsert":true}`. Without `{document}` the template is the whole document and the payload need not be JSON, e.g. `{"data":"${message:payload \| base64}"}`. Values taken from the message are JSON-escaped. |
+| `document` | none | Template around each document; `{document}` marks where the payload goes, e.g. `{"doc":{document},"doc_as_upsert":true}`. Without `{document}` the template is the whole document and the payload need not be JSON, e.g. `{"data":"%{message:payload \| base64}"}`. Values taken from the message are JSON-escaped. |
 | `result` | HTTP status | See below |
 | `split_on_reject` | `false` | Without `result`: a request the target refuses with 400, 409, 413 or 422 is sent again in halves until the refused documents stand alone |
 | `max_documents` | none | Most documents in one request, for an API that limits the count rather than the size |
@@ -655,7 +655,7 @@ output:
 | `id_field` | `id` | Top-level payload field holding the id (a string or a number) |
 | `max_ids` | 1000 | Most ids in one request |
 | `envelope` | none | The body around the id array; `{ids}` marks where the array goes |
-| `line` | none | Template per id; `{id}` is replaced by the id as JSON (`7` or `"a"`), and values such as `${payload:_rev}` are JSON-escaped. Alone it gives one body line per id; with `envelope` each line is one array entry, and one that is no JSON fails only its message; with `{ids}` each line, percent-encoded, is one list entry |
+| `line` | none | Template per id; `{id}` is replaced by the id as JSON (`7` or `"a"`), and values such as `%{payload:_rev}` are JSON-escaped. Alone it gives one body line per id; with `envelope` each line is one array entry, and one that is no JSON fails only its message; with `{ids}` each line, percent-encoded, is one list entry |
 | `result` | HTTP status | See below |
 
 `result` takes at most one of:

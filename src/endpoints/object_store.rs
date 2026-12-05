@@ -247,6 +247,9 @@ impl ObjectBody {
     ) -> anyhow::Result<()> {
         #[cfg(feature = "parquet")]
         if *format == FileFormat::Parquet {
+            if crate::support::pack::is_block(msg, crate::support::pack::NDJSON) {
+                return self.rows.push_lines(&msg.payload);
+            }
             return self.rows.push(&msg.payload);
         }
         if *format == FileFormat::Csv {
@@ -855,6 +858,21 @@ impl MessagePublisher for ObjectStorePublisher {
     // and `next_key` now hands out strictly increasing keys, but it allocates them inside
     // `send_batch`, so at concurrency > 1 that order is worker arrival, not source order.
     // Ordered cloud export needs the key allocated while the batches are still sequenced.
+
+    /// A Parquet body collects NDJSON rows, so it takes a block's lines as they are.
+    fn accepts_packed(&self, format: &str) -> crate::traits::PackSupport {
+        use crate::traits::PackSupport::{Accept, Disabled, Unsupported};
+        if !cfg!(feature = "parquet")
+            || format != crate::support::pack::NDJSON
+            || self.format != FileFormat::Parquet
+        {
+            return Unsupported("object_store takes NDJSON blocks only when it writes Parquet".into());
+        }
+        if self.name_by == NameBy::SourcePosition {
+            return Disabled("object_store names its objects by source position".into());
+        }
+        Accept
+    }
 
     fn as_any(&self) -> &dyn Any {
         self

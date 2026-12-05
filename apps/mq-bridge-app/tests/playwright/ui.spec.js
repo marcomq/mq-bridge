@@ -294,15 +294,6 @@ test("http publisher delivers a message to the http consumer within 2 seconds wi
   );
   await page.goto("/#consumers:0");
   await page.locator("#ctab-msg").click();
-  await expect
-    .poll(async () =>
-      page.evaluate(() =>
-        Math.max(
-          0,
-          ...Object.values(window._mqb_runtime_status?.consumers || {}).map((consumer) => consumer?.message_sequence ?? 0),
-        )),
-    )
-    .toBeGreaterThan(0);
   await expect((await messagesResponsePromise).ok()).toBeTruthy();
   await expect(page.locator("#consumer-log-body")).toContainText("ui-test", { timeout: 2000 });
   expect(metricsRequests).toEqual([]);

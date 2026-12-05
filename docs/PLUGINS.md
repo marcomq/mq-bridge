@@ -217,8 +217,7 @@ virtualenv that calls `load_installed_plugin` — which is why the search covers
 
 ### Replacing an endpoint `mqb` already has
 
-Some endpoints are compiled into `mqb` itself — Pulsar is a separate crate
-linked into the `full` build, and `meilisearch`, `typesense`, `elasticsearch`,
+Some endpoints are compiled into `mqb` itself — `meilisearch`, `typesense`, `elasticsearch`,
 `qdrant`, `openai_chat` and `openai_embeddings` are built on `http_bulk` — and a registered factory is found before the search
 above ever runs. The built-in copy therefore wins by default,
 so one binary behaves the same wherever it runs.
@@ -439,7 +438,7 @@ Things most endpoints need, so a plugin doesn't write them itself:
   delete_values)` maps a change record's operation name onto `Upsert`, `Delete`
   or `Truncate`, for a sink fed by a CDC source.
 - **`mq_bridge::support::interpolation::CompiledTemplate`.** Compiles a
-  `${metadata:…}` or `${payload:…}` config value once and renders it per message,
+  `%{metadata:…}` or `%{payload:…}` config value once and renders it per message,
   for a field such as a routed index name or a change operation.
 - **`mq_bridge::checkpoint`.** `parse_checkpoint_store` and `build_external_store`
   turn a `checkpoint_store` spec into a store for a source's read position. The
@@ -738,6 +737,19 @@ Since ABI 1.4 two more bits answer `requires_full_replay` and `replays_from_star
 such a sink only starts behind such an input; see
 [Sinks that replace their target](DELIVERY.md#sinks-that-replace-their-target). An older
 plugin sets neither bit.
+
+### Running above a `parallel` marker
+
+A middleware may sit above a [`parallel`](REFERENCE.md#parallel) marker, where several batches
+pass it at once, only if it keeps no state across batches. It says so with a top-level schema
+annotation, which crosses the plugin boundary unchanged:
+
+```json
+{ "type": "object", "x-mqb-parallel": true, "properties": { "...": {} } }
+```
+
+A middleware linked into the program can override
+`CustomMiddlewareFactory::can_run_in_parallel` instead, which receives its `config`.
 
 ### Asking for a batch size
 
@@ -1121,10 +1133,6 @@ or per run:
 ```console
 mq-bridge-app --plugin ./libmq_bridge_pulsar.so --config mq-bridge.yaml
 ```
-
-Both forms need a build of the app without Pulsar compiled in; the released
-`mqb` has it built in and refuses the library, see
-[Replacing an endpoint `mqb` already has](#replacing-an-endpoint-mqb-already-has).
 
 Paths go through the app's usual `${VAR}` expansion, which is what keeps a
 config portable across machines that install libraries in different places.

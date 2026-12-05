@@ -111,3 +111,60 @@ In 1.x, `enable_nack` was `false` for `memory://` and `true` for IPC (`ipc://`, 
 Set `enable_nack: false` to get the 1.x behaviour of `memory://` back. In Rust, use
 `MemoryConfig::new(topic, capacity).with_enable_nack(false)`. This now turns it off for IPC too.
 `with_smart_defaults` still exists, but returns the config unchanged.
+
+## The MongoDB sink keeps your metadata key `type`
+
+With `format: json` or `format: text`, 1.x stored `type: json` or `type: text` in a wrapped
+document's `metadata` and replaced a `type` set by the message. 2.0 stores this tag in the
+document field `payload_format`, next to `payload`, and keeps your `type`. Queries that filtered
+on `metadata.type` must use `payload_format` instead.
+Documents written by 1.x keep their `type` and are read as before.
+
+## App: environment references
+
+The app expands `${NAME}`, `${NAME:-default}`, `${env:NAME}` and `${env:NAME:-default}` in config
+files, `mqb copy` URIs and plugin paths, as before. Two things changed:
+
+- A bare `$NAME` is no longer expanded. Write `${NAME}` instead. A `$` followed by a name,
+  such as `$user` in a SQL query, now stays as written.
+- A variable that is unset and has no default stops the start with an error that names it. In
+  1.x, a config kept the text `${NAME}`, and the error only showed when connecting. Set the
+  variable, or give a default: `${NAME:-}` for an empty one. This also applies to comments.
+
+The app now also expands an env reference with a filter (`${env:KEY | base64}`, `| raw`,
+`| json_array`), which 1.x left to the engine. Message templates such as `${payload:id}`, `$$` and
+`$${…}` are left to the engine, as before.
+
+## Library: templates read no environment variables
+
+In 1.x the library replaced `${env:VAR}` in `static` bodies and other templates. In 2.0 a template
+keeps `${env:VAR}` as written. The app is unchanged for you: it expands `${env:VAR}` when it loads
+a config. If you call the library or the Python/Node bindings directly, read the variable in your
+own code and pass the value in the config. An `encryption` key still takes `${env:VAR}`.
+
+## Message templates: `%{payload:id}`
+
+The docs now write message templates as `%{payload:id}`. `${payload:id}` keeps working, so
+nothing has to change. Switch when a tool in front of mq-bridge, such as Docker Compose, would
+otherwise expand `${…}` itself. Two kinds of text that were plain before are now read as
+templates: `%{payload:…}`, `%{metadata:…}`, `%{message:…}` or `%{gen:…}`, and `%%{`, which
+becomes `%{`.
+
+## App: config routes run under their configured name
+
+1.x ran every route of the app's config mode as `ui_collector_route_<hex id>`. 2.0 runs it under
+its configured name, which must be unique in the config. Only if a route started outside the
+config (over MCP, say) already holds the name does it run as `<name>#2`, `#3`, …, and the defaults
+follow that name. Defaults named after the route change with it, and nothing is migrated:
+
+| Default | 1.x name | 2.0 name |
+|---|---|---|
+| Deduplication store | `mqb_dedup_ui_collector_route_<hex>` | `mqb_dedup_<route>` |
+| Aggregate store | `mqb_aggregate_ui_collector_route_<hex>` | `mqb_aggregate_<route>` |
+| Redis stream, IBM MQ queue, Meilisearch index without a name | the internal name | the route name |
+| Pulsar subscription | `mq-bridge-ui_collector_route_<hex>` | `mq-bridge-<route>` |
+| MQTT client id | derived from the internal name | derived from the route name |
+
+To keep existing state, set these explicitly to the old name before upgrading; the 1.x startup log
+prints it (`Route 'x' runs as 'ui_collector_route_…'`). Otherwise a deduplication store starts
+empty, an aggregate starts over, and a broker subscription starts at its initial position.

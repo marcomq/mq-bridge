@@ -26,7 +26,7 @@ of a batch leave together again, 40 messages as one embeddings request:
 output:
   request:
     to:
-      openai_embeddings: { model: text-embedding-3-small, input: "${payload:text}" }
+      openai_embeddings: { model: text-embedding-3-small, input: "%{payload:text}" }
       middlewares:
         - buffer: { max_messages: 500, max_delay_ms: 0 }
     forward_to: { file: { path: "vectors.jsonl", format: payload } }
@@ -51,7 +51,7 @@ output:
             url: "http://localhost:11434"      # Ollama; leave out for api.openai.com
             model: llama3.2
             system: "Answer with one word: positive, negative or neutral."
-            prompt: "${payload:text}"
+            prompt: "%{payload:text}"
         into: sentiment
   kafka: { topic: "reviews.scored", url: "localhost:9092" }
 ```
@@ -69,7 +69,7 @@ output:
             api_key: "${env:OPENAI_API_KEY}"
             model: gpt-4o-mini
             json: true
-            prompt: 'Extract {"city": string, "urgent": boolean} as JSON from: ${payload:text}'
+            prompt: 'Extract {"city": string, "urgent": boolean} as JSON from: %{payload:text}'
             options: { temperature: 0 }
         into: extracted
   kafka: { topic: "tickets.extracted", url: "localhost:9092" }
@@ -119,7 +119,7 @@ reviews_scored:
               api_key: "${env:OPENAI_API_KEY}"
               model: gpt-4o-mini
               system: "Answer with one word: positive, negative or neutral."
-              prompt: "${payload:text}"
+              prompt: "%{payload:text}"
               messages_per_request: 20
               options: { temperature: 0 }
           into: sentiment
@@ -181,9 +181,9 @@ On the command line it is one more parameter:
   as `response_format`. For a server that refuses it, set another in `options`,
   e.g. `response_format: { type: text }`; `json_object` is replaced by the
   schema. Only Ollama was called with this schema.
-- **A plain-text payload:** use `${message:payload}`, which sends the payload
+- **A plain-text payload:** use `%{message:payload}`, which sends the payload
   as text, with invalid UTF-8 bytes replaced. `${payload}` and fields such as
-  `${payload:text}` need a JSON payload; for plain text they render empty.
+  `%{payload:text}` need a JSON payload; for plain text they render empty.
 - **No metrics per bundle.** An answer carries no mark of the bundle it came
   from. With `DEBUG` logging, each non-streaming response logs its
   `prompt_tokens` and, if the server reports them, `cached_tokens` and
@@ -299,7 +299,7 @@ output:
           openai_embeddings:
             api_key: "${env:OPENAI_API_KEY}"
             model: text-embedding-3-small
-            input: "${payload:title}: ${payload:body}"
+            input: "%{payload:title}: %{payload:body}"
         into: vector
   qdrant: { url: "http://localhost:6333", collection: docs }
 ```
@@ -335,7 +335,7 @@ output:
         api_key: "${env:OPENAI_API_KEY}"
         model: gpt-5-mini
         system: "Answer from the documentation only."
-        prompt: "${payload:question}"
+        prompt: "%{payload:question}"
         mcp_servers:
           - name: docs
             url: https://developers.openai.com/mcp
@@ -405,7 +405,7 @@ output:
         url: http://localhost:11434           # Ollama
         model: qwen3:8b
         system: "Answer from the order system only."
-        prompt: "${payload:question}"
+        prompt: "%{payload:question}"
         max_rounds: 8
         tools:
           - name: get_order
@@ -471,7 +471,7 @@ output:
         auth:
           aws_sigv4: { region: us-west-2, service: bedrock }
         model: openai.gpt-oss-20b-1:0
-        prompt: "Summarise: ${payload:text}"
+        prompt: "Summarise: %{payload:text}"
     forward_to: { file: { path: "summaries.jsonl", format: payload } }
 ```
 
@@ -492,7 +492,7 @@ use mq_bridge::models::Endpoint;
 
 let llm: Endpoint = OpenAiChatConfig {
     model: "gpt-4o-mini".into(),
-    prompt: "Summarise: ${payload:text}".into(),
+    prompt: "Summarise: %{payload:text}".into(),
     ..Default::default()
 }
 .into();
@@ -541,7 +541,7 @@ output:
       path: /v1/messages
       format: json_array
       per_message: true
-      request: '{"model":"claude-haiku-4-5","max_tokens":256,"messages":[{"role":"user","content":"${payload:text}"}]}'
+      request: '{"model":"claude-haiku-4-5","max_tokens":256,"messages":[{"role":"user","content":"%{payload:text}"}]}'
       value: /content/0/text
       error: /error/message
 ```

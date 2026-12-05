@@ -14,7 +14,7 @@ use serde_json::Value;
 #[derive(Debug, Default)]
 pub(crate) struct CompiledSchema {
     pub(crate) ty: Option<Ty>,
-    nullable: bool,
+    pub(crate) nullable: bool,
     pub(crate) properties: Vec<(String, CompiledSchema)>,
     pub(crate) required: Vec<String>,
     pub(crate) default: Option<Value>,

@@ -193,6 +193,104 @@ sql: "AS $$ BEGIN END $$"
 }
 
 #[test]
+fn process_secrets_fill_references_the_environment_leaves_open() {
+    let _lock = env_lock();
+    let _env = EnvVarsGuard::capture(["MQB__TEST_PROCESS_SECRET".to_string()]);
+    unsafe { std::env::remove_var("MQB__TEST_PROCESS_SECRET") };
+    set_process_secret("MQB__TEST_PROCESS_SECRET".into(), "from-store".into());
+    let content = "password: \"${MQB__TEST_PROCESS_SECRET}\"\n";
+    let expanded = expand_variables(content, config::FileFormat::Yaml).unwrap();
+    assert!(expanded.contains("\"from-store\""), "{expanded}");
+
+    unsafe { std::env::set_var("MQB__TEST_PROCESS_SECRET", "from-env") };
+    let expanded = expand_variables(content, config::FileFormat::Yaml).unwrap();
+    assert!(expanded.contains("\"from-env\""), "{expanded}");
+
+    unsafe { std::env::remove_var("MQB__TEST_PROCESS_SECRET") };
+    remove_process_secret("MQB__TEST_PROCESS_SECRET");
+    assert!(expand_variables(content, config::FileFormat::Yaml).is_err());
+}
+
+#[test]
+fn two_consumers_may_not_share_a_name() {
+    let consumer = |name: &str| serde_json::json!({ "name": name, "endpoint": { "null": null } });
+    let config: AppConfig = serde_json::from_value(serde_json::json!({
+        "consumers": [consumer("orders"), consumer(" orders "), consumer("")]
+    }))
+    .unwrap();
+    let err = config
+        .check_unique_consumer_names()
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("'orders'"), "{err}");
+
+    let config: AppConfig = serde_json::from_value(serde_json::json!({
+        "consumers": [consumer("orders"), consumer(""), consumer("")]
+    }))
+    .unwrap();
+    config.check_unique_consumer_names().unwrap();
+
+    // A migrated route gets a free name even next to a consumer named with spaces.
+    let mut config: AppConfig = serde_json::from_value(serde_json::json!({
+        "consumers": [consumer(" orders ")],
+        "routes": { "orders": { "input": { "null": null }, "output": { "null": null } } }
+    }))
+    .unwrap();
+    config.migrate_legacy_routes();
+    config.check_unique_consumer_names().unwrap();
+}
+
+#[test]
+fn inline_env_vars_may_name_each_other() {
+    let content = r#"
+env_vars:
+  host: "db"
+  dbUrl: "postgres://${host}/app"
+  ping: "${pong}"
+  pong: "${ping}"
+url: "${dbUrl}"
+loop: "${ping}"
+"#;
+    let expanded = expand_variables(content, config::FileFormat::Yaml).unwrap();
+    assert!(
+        expanded.contains(r#"url: "postgres://db/app""#),
+        "{expanded}"
+    );
+    assert!(expanded.contains(r#"loop: "${pong}""#), "{expanded}");
+}
+
+#[test]
+fn an_env_vars_cycle_with_defaults_resolves_the_same_from_either_key() {
+    let content = r#"
+env_vars:
+  ping: "${pong:-d}"
+  pong: "${ping:-e}"
+a: "${ping}"
+b: "${pong}"
+"#;
+    for _ in 0..20 {
+        let expanded = expand_variables(content, config::FileFormat::Yaml).unwrap();
+        assert!(expanded.contains(r#"a: "d""#), "{expanded}");
+        assert!(expanded.contains(r#"b: "e""#), "{expanded}");
+    }
+}
+
+#[test]
+fn variable_expansion_keeps_bare_names_and_refuses_an_unset_variable() {
+    let content =
+        "query: \"SELECT * FROM t WHERE owner = $user\"\nkey: \"${env:MQB_TEST_UNSET_KEY}\"\n";
+    let err = expand_variables(content, config::FileFormat::Yaml)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("`MQB_TEST_UNSET_KEY`"), "{err}");
+
+    let content =
+        "query: \"SELECT * FROM t WHERE owner = $user\"\nkey: \"${env:MQB_TEST_UNSET_KEY:-k}\"\n";
+    let expanded = expand_variables(content, config::FileFormat::Yaml).unwrap();
+    assert!(expanded.contains("owner = $user") && expanded.contains("key: \"k\""));
+}
+
+#[test]
 fn test_config_expands_placeholders_from_inline_env_vars() {
     let yaml_config = r#"
 env_vars:
@@ -271,25 +369,23 @@ fn a_config_file_gets_the_app_route_defaults_but_keeps_written_values() {
     assert_eq!(options("pinned").batch_size, 512);
 }
 
+/// A preset registered under a built-in name (`elasticsearch`) must not add a second variant.
 #[test]
-#[cfg(feature = "pulsar")]
-fn app_schema_includes_the_built_in_pulsar_endpoint() {
+#[cfg(feature = "http-bulk")]
+fn app_schema_lists_each_endpoint_name_once() {
+    crate::plugins::register_builtin_endpoints().unwrap();
     let schema = app_config_schema();
-    assert_eq!(
-        schema.pointer("/$defs/PulsarConfig/required/0"),
-        Some(&serde_json::json!("url"))
-    );
-    assert_eq!(
-        schema.pointer("/$defs/PulsarConfig/additionalProperties"),
-        Some(&serde_json::json!(false))
-    );
-    assert!(
-        schema["$defs"]["Endpoint"]["oneOf"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|variant| variant["required"] == serde_json::json!(["pulsar"]))
-    );
+    let mut names: Vec<_> = schema["$defs"]["Endpoint"]["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|variant| variant["required"].get(0).and_then(|n| n.as_str()))
+        .collect();
+    let all = names.len();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), all);
+    assert!(names.contains(&"elasticsearch"));
 }
 
 /// A plugin's schema has to reach the UI the same way Pulsar's does, or the

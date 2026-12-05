@@ -38,7 +38,7 @@ services:
             -d '{"vectors": {"size": 384, "distance": "Cosine"}}'
 
   mq-bridge:
-    image: ghcr.io/marcomq/mq-bridge-app:0.4.18
+    image: ${MQB_IMAGE:-ghcr.io/marcomq/mq-bridge-app:0.4.18}
     command: ["--config", "/config/routes.yaml"]
     volumes: ["./routes.yaml:/config/routes.yaml:ro", "state:/app"]
     depends_on:

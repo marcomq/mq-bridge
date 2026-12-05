@@ -3,6 +3,19 @@
 //  Licensed under MIT OR Apache-2.0, see LICENSE file for more details
 //  git clone https://github.com/marcomq/mq-bridge
 
+//! [`Metadata`]: the string pairs of a message, in one buffer.
+//!
+//! What each operation costs, for a message with `n` pairs:
+//!
+//! | Operation | Allocates | Work |
+//! |---|---|---|
+//! | `get`, `contains_key`, `iter`, `len` | never | walks up to `n` entries |
+//! | `insert` of a new key | the buffer on the first pair (at least 256 bytes), later only when it grows | walks `n` entries |
+//! | `insert` of an existing key, `remove` | the old value as a `String`, which they return | walks and rewrites the buffer |
+//! | `extend` with more than 64 pairs | a `HashMap` of the pairs after the 64th | linear instead of `n²` |
+//!
+//! A message without metadata allocates nothing.
+
 use serde::de::{MapAccess, Visitor};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -10,7 +23,8 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 
-/// Common keys, stored as a number instead of text: their position here plus one.
+/// Keys most routes set. Stored as a one-byte [`Tag`], such an entry has no key text and no key
+/// length, and a lookup compares one byte instead of the text.
 const KNOWN: [&str; 9] = [
     super::CORRELATION_ID_KEY,
     super::ORIGINAL_ID_KEY,
@@ -22,50 +36,106 @@ const KNOWN: [&str; 9] = [
     "http_path",
     "http_query",
 ];
-/// Marks a pair whose key isn't in `KNOWN`. Any number of pairs can have this marker,
-/// each is followed by its own key as text.
-const CUSTOM_KEY: u8 = 0;
 
-/// String key/value pairs of a message, stored one after another in one buffer.
-// Known key:  number of the key | value length | value
-// Custom key: CUSTOM_KEY | key length | key | value length | value
+/// String key/value pairs of a message, stored one after another in one buffer, so a message
+/// with a few entries needs one allocation.
+///
+/// Each entry is laid out as follows (lengths are `u32` in native byte order):
+///
+/// | Part | Size | Present |
+/// |---|---|---|
+/// | `Tag` | 1 byte | always |
+/// | key length, key | 4 + n bytes | only for `Tag::CUSTOM` |
+/// | value length, value | 4 + n bytes | always |
+///
+/// `write_entry` is the only writer and `read_entry` the only reader of this layout.
 #[derive(Clone, Default)]
 pub struct Metadata(Vec<u8>);
 
-fn key_id(key: &str) -> u8 {
-    KNOWN
-        .iter()
-        .position(|known| *known == key)
-        .map_or(CUSTOM_KEY, |index| index as u8 + 1)
+/// The first byte of an entry: which known key it is, or that its key follows as text.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Tag(u8);
+
+impl Tag {
+    /// The key isn't in [`KNOWN`] and follows as text. Any number of entries can have it.
+    const CUSTOM: Tag = Tag(0);
+
+    fn of(key: &str) -> Tag {
+        let index = KNOWN.iter().position(|known| *known == key);
+        index.map_or(Tag::CUSTOM, |index| Tag(index as u8 + 1))
+    }
+
+    fn known_key(self) -> &'static str {
+        KNOWN[usize::from(self.0) - 1]
+    }
+}
+
+/// One decoded entry. Key and value stay bytes until they are needed as text.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Entry<'a> {
+    tag: Tag,
+    key: &'a [u8],
+    value: &'a [u8],
+}
+
+impl<'a> Entry<'a> {
+    fn is(&self, tag: Tag, key: &str) -> bool {
+        // The tag is enough for a known key; custom keys share one, so compare their text.
+        self.tag == tag && (tag != Tag::CUSTOM || self.key == key.as_bytes())
+    }
+
+    fn texts(&self) -> (&'a str, &'a str) {
+        (text(self.key), text(self.value))
+    }
 }
 
 fn text(bytes: &[u8]) -> &str {
     std::str::from_utf8(bytes).expect("only whole strings are stored")
 }
 
-fn take<'a>(rest: &mut &'a [u8]) -> &'a [u8] {
-    let (len, tail) = rest.split_first_chunk().expect("a length");
-    let (data, tail) = tail.split_at(usize::from_ne_bytes(*len));
-    *rest = tail;
-    data
+fn write_entry(buffer: &mut Vec<u8>, tag: Tag, key: &str, value: &str) {
+    fn sized(buffer: &mut Vec<u8>, text: &str) {
+        let len = u32::try_from(text.len()).expect("a metadata text under 4 GiB");
+        buffer.extend_from_slice(&len.to_ne_bytes());
+        buffer.extend_from_slice(text.as_bytes());
+    }
+    buffer.push(tag.0);
+    if tag == Tag::CUSTOM {
+        sized(buffer, key);
+    }
+    sized(buffer, value);
 }
 
-type Pair<'a> = (u8, &'a [u8], &'a [u8]);
+/// Reads the entry at the start of `rest` and moves `rest` past it.
+fn read_entry<'a>(rest: &mut &'a [u8]) -> Option<Entry<'a>> {
+    fn sized<'a>(rest: &mut &'a [u8]) -> &'a [u8] {
+        let (len, tail) = rest.split_first_chunk().expect("a length");
+        let (data, tail) = tail.split_at(u32::from_ne_bytes(*len) as usize);
+        *rest = tail;
+        data
+    }
+    let (&tag, tail) = rest.split_first()?;
+    *rest = tail;
+    let tag = Tag(tag);
+    let key = match tag {
+        Tag::CUSTOM => sized(rest),
+        known => known.known_key().as_bytes(),
+    };
+    Some(Entry {
+        tag,
+        key,
+        value: sized(rest),
+    })
+}
 
-/// Yields the number, the text and the value of each key.
-pub struct Pairs<'a>(&'a [u8]);
+/// The entries of a buffer, in the order they were written.
+pub struct Entries<'a>(&'a [u8]);
 
-impl<'a> Iterator for Pairs<'a> {
-    type Item = Pair<'a>;
+impl<'a> Iterator for Entries<'a> {
+    type Item = (&'a str, &'a str);
 
     fn next(&mut self) -> Option<Self::Item> {
-        let (&id, rest) = self.0.split_first()?;
-        self.0 = rest;
-        let key = match id {
-            CUSTOM_KEY => take(&mut self.0), // the text after the marker
-            known => KNOWN[usize::from(known) - 1].as_bytes(),
-        };
-        Some((id, key, take(&mut self.0)))
+        read_entry(&mut self.0).map(|entry| entry.texts())
     }
 }
 
@@ -75,16 +145,19 @@ impl Metadata {
     }
 
     pub fn get(&self, key: &str) -> Option<&str> {
-        let id = key_id(key);
-        // The number is enough to find a known key. All custom keys share one, so compare their text.
-        Pairs(&self.0)
-            .find(|&(other, name, _)| other == id && (id != CUSTOM_KEY || name == key.as_bytes()))
-            .map(|(_, _, value)| text(value))
+        if self.0.is_empty() {
+            return None;
+        }
+        let tag = Tag::of(key);
+        let mut entries = self.entries();
+        entries
+            .find(|entry| entry.is(tag, key))
+            .map(|entry| text(entry.value))
     }
 
-    fn push_text(&mut self, text: &str) {
-        self.0.extend_from_slice(&text.len().to_ne_bytes());
-        self.0.extend_from_slice(text.as_bytes());
+    fn entries(&self) -> impl Iterator<Item = Entry<'_>> {
+        let mut rest = self.0.as_slice();
+        std::iter::from_fn(move || read_entry(&mut rest))
     }
 
     /// Sets the value of `key`, returning the value it had.
@@ -94,17 +167,12 @@ impl Metadata {
         previous
     }
 
-    /// Adds a pair whose key isn't there yet.
+    /// Adds a pair whose key isn't there yet. The first pair allocates the buffer.
     fn push(&mut self, key: &str, value: &str) {
         if self.0.is_empty() {
             self.reserve(1);
         }
-        let id = key_id(key);
-        self.0.push(id);
-        if id == CUSTOM_KEY {
-            self.push_text(key);
-        }
-        self.push_text(value);
+        write_entry(&mut self.0, Tag::of(key), key, value);
     }
 
     pub fn remove(&mut self, key: &str) -> Option<String> {
@@ -118,7 +186,7 @@ impl Metadata {
     }
 
     pub fn len(&self) -> usize {
-        Pairs(&self.0).count()
+        self.entries().count()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -129,13 +197,14 @@ impl Metadata {
         self.0.clear();
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
-        Pairs(&self.0).map(|(_, key, value)| (text(key), text(value)))
+    pub fn iter(&self) -> Entries<'_> {
+        Entries(&self.0)
     }
 
-    /// Makes room for this many pairs of average size, and at least for a typical message.
+    /// Makes room for this many pairs of average size (40 bytes: tag, two lengths, 31 bytes of
+    /// text), and at least for a typical message.
     pub(crate) fn reserve(&mut self, additional: usize) {
-        self.0.reserve(additional.saturating_mul(48).max(256));
+        self.0.reserve(additional.saturating_mul(40).max(256));
     }
 
     /// Keeps only the pairs for which `keep` returns true.
@@ -144,9 +213,10 @@ impl Metadata {
         let mut buffer = std::mem::take(&mut self.0);
         let (mut start, mut kept) = (0, 0);
         while start < buffer.len() {
-            let mut pairs = Pairs(&buffer[start..]);
-            let keep = (pairs.next()).is_some_and(|(_, k, v)| keep(text(k), text(v)));
-            let end = buffer.len() - pairs.0.len();
+            let mut rest = &buffer[start..];
+            let entry = read_entry(&mut rest).map(|entry| entry.texts());
+            let keep = entry.is_some_and(|(key, value)| keep(key, value));
+            let end = buffer.len() - rest.len();
             if keep {
                 buffer.copy_within(start..end, kept);
                 kept += end - start;
@@ -160,10 +230,10 @@ impl Metadata {
 
 impl<'a> IntoIterator for &'a Metadata {
     type Item = (&'a str, &'a str);
-    type IntoIter = std::iter::Map<Pairs<'a>, fn(Pair<'a>) -> Self::Item>;
+    type IntoIter = Entries<'a>;
 
     fn into_iter(self) -> Self::IntoIter {
-        Pairs(&self.0).map(|(_, key, value)| (text(key), text(value)))
+        Entries(&self.0)
     }
 }
 
@@ -210,7 +280,7 @@ impl From<Metadata> for HashMap<String, String> {
 /// The order of the pairs doesn't matter.
 impl PartialEq for Metadata {
     fn eq(&self, other: &Self) -> bool {
-        let [mut left, mut right] = [self, other].map(|m| Pairs(&m.0).collect::<Vec<_>>());
+        let [mut left, mut right] = [self, other].map(|m| m.entries().collect::<Vec<_>>());
         left.sort_unstable();
         right.sort_unstable();
         left == right

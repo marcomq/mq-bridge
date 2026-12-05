@@ -285,7 +285,7 @@ impl HttpPublisher {
         });
         let mut response_metadata = Metadata::new();
         response_metadata.reserve(response.headers().len() + 2);
-        response_metadata.insert(HTTP_VERSION, format!("{:?}", response.version()));
+        response_metadata.insert(HTTP_VERSION, super::http_version_str(response.version()));
         let mut content_encoding = None;
         for (key, value) in response.headers() {
             if let Ok(value_str) = value.to_str() {

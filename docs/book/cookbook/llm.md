@@ -28,7 +28,7 @@ tickets_triage:
               model: gpt-4o-mini
               json: true
               system: 'Answer as JSON: {"urgent": boolean, "topic": string}'
-              prompt: "${payload:subject}\n\n${payload:body}"
+              prompt: "%{payload:subject}\n\n%{payload:body}"
               options: { temperature: 0 }
           into: triage
       - retry: { max_attempts: 5 }
@@ -62,7 +62,7 @@ articles_summarise:
         openai_chat:
           url: "http://localhost:11434"
           model: llama3.2
-          prompt: "Summarise in one sentence: ${payload:text}"
+          prompt: "Summarise in one sentence: %{payload:text}"
       forward_to: { file: { path: "summaries.jsonl", format: payload } }
 ```
 
@@ -97,7 +97,7 @@ reviews_scored:
               api_key: "${env:OPENAI_API_KEY}"
               model: gpt-4o-mini
               system: "Answer with one word: positive, negative or neutral."
-              prompt: "${payload:text}"
+              prompt: "%{payload:text}"
               messages_per_request: 20
           into: sentiment
       - retry: { max_attempts: 5 }
@@ -138,7 +138,7 @@ docs_to_qdrant:
             openai_embeddings:
               url: "http://localhost:11434"
               model: all-minilm
-              input: "${payload:title}: ${payload:body}"
+              input: "%{payload:title}: %{payload:body}"
           into: vector
       - retry: { max_attempts: 5 }
     qdrant: { url: "http://localhost:6333", collection: docs }
@@ -158,7 +158,7 @@ use mq_bridge::models::Endpoint;
 
 let llm: Endpoint = OpenAiChatConfig {
     model: "gpt-4o-mini".into(),
-    prompt: "Summarise: ${payload:text}".into(),
+    prompt: "Summarise: %{payload:text}".into(),
     api_key: std::env::var("OPENAI_API_KEY").ok(),
     ..Default::default()
 }

@@ -42,7 +42,7 @@ pub mod sqlite;
 pub mod tls_helpers;
 #[cfg(feature = "websocket")]
 pub mod websocket;
-#[cfg(feature = "zeromq")]
+#[cfg(any(feature = "zeromq", feature = "zeromq-omq"))]
 pub mod zeromq;
 
 pub mod file;

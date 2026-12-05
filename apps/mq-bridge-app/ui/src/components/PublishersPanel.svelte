@@ -52,7 +52,13 @@
     updatePublisherPayload,
     updatePublisherRequestField,
   } from "../lib/publishers-view";
-  import { registerDismissOnOutsideClick, startSidebarResize as beginSidebarResize } from "../lib/sidebar-ui";
+  import {
+    groupDisplayLabel,
+    registerDismissOnOutsideClick,
+    startSidebarResize as beginSidebarResize,
+    isLastSibling,
+    treeGuideStyle,
+  } from "../lib/sidebar-ui";
   import { handleActionKey, getLabel } from "../lib/utils";
   import { getAppState } from "../lib/app-shell";
   import { alertDialog } from "../lib/dialogs";
@@ -79,7 +85,16 @@
   const responsePaneVisible = $derived($publishersPanelState.responseVisible && $publishersPanelState.activeSubtab !== "definition");
 
   type VisibleTreeRow =
-    | { kind: "group"; id: string; label: string; depth: number; expanded: boolean; endpointType?: string; tooltip?: string }
+    | {
+        kind: "group";
+        id: string;
+        label: string;
+        depth: number;
+        expanded: boolean;
+        endpointType?: string;
+        tooltip?: string;
+        leafCount: number;
+      }
     | { kind: "publisher"; id: string; label: string; depth: number; endpointType: string; publisherIndex: number; tooltip?: string };
 
   function collectDefaultExpanded(nodes: PublisherTreeNode[], depth = 0, acc = new Set<string>()) {
@@ -137,6 +152,10 @@
       || node.children.some((child) => subtreeHasMatch(child, query));
   }
 
+  function countLeaves(nodes: PublisherTreeNode[]): number {
+    return nodes.reduce((sum, node) => sum + (node.kind === "group" ? countLeaves(node.children) : 1), 0);
+  }
+
   function flattenTree(nodes: PublisherTreeNode[], depth = 0): VisibleTreeRow[] {
     const rows: VisibleTreeRow[] = [];
     const isFiltering = filterText.trim().length > 0;
@@ -151,6 +170,7 @@
           expanded,
           endpointType: node.endpointType,
           tooltip: node.tooltip,
+          leafCount: countLeaves(node.children),
         });
         if (expanded) {
           rows.push(...flattenTree(node.children, depth + 1));
@@ -392,12 +412,19 @@
               onclick={() => toggleGroup(row.id)}
               onkeydown={(event: KeyboardEvent) => handleActionKey(event, () => toggleGroup(row.id))}
             >
-              <span class="tree-guide" aria-hidden="true" style={`width:${row.depth * 14}px;`}></span>
+              <span
+                class="tree-guide"
+                class:tree-guide--branch={row.depth > 0}
+                class:tree-guide--last={row.depth > 0 && isLastSibling(visibleTreeRows, i)}
+                aria-hidden="true"
+                style={treeGuideStyle(row.depth)}
+              ></span>
+              <span class="tree-caret">{row.expanded ? "▾" : "▸"}</span>
               {#if row.depth === 0 && row.endpointType}
                 <span class={`proto-badge proto-${row.endpointType.toLowerCase()}`}>{row.endpointType}</span>
               {/if}
-              <span class="tree-caret">{row.expanded ? "▾" : "▸"}</span>
-              <span class="item-name">{row.label}</span>
+              <span class="item-name">{groupDisplayLabel(row.label, row.depth === 0 ? row.endpointType : undefined)}</span>
+              <span class="group-count" title={`${row.leafCount} publishers`}>{row.leafCount}</span>
             </button>
           {:else}
             <button
@@ -408,8 +435,15 @@
               title={row.tooltip}
               onclick={() => openPublisher(row.publisherIndex)}
             >
-              <span class="tree-guide" aria-hidden="true" style={`width:${row.depth * 14}px;`}></span>
+              <span
+                class="tree-guide"
+                class:tree-guide--branch={row.depth > 0}
+                class:tree-guide--last={row.depth > 0 && isLastSibling(visibleTreeRows, i)}
+                aria-hidden="true"
+                style={treeGuideStyle(row.depth)}
+              ></span>
               {#if row.depth === 0}
+                <span class="tree-caret" aria-hidden="true"></span>
                 <span class={`proto-badge proto-${row.endpointType.toLowerCase()}`}>{row.endpointType}</span>
               {/if}
               <span class="item-name">{getLabel(row)}</span>

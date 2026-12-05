@@ -12,6 +12,44 @@ pub struct SecretReferenceSummary {
     pub publishers: HashMap<String, Vec<String>>,
 }
 
+/// Secrets a host loaded for this process, such as the desktop app from the OS key
+/// store. Config loading reads them after the environment, so a set variable wins.
+/// Kept here instead of in the environment, which is not safe to change while
+/// other threads run and which child processes inherit.
+static PROCESS_SECRETS: std::sync::LazyLock<
+    std::sync::RwLock<HashMap<String, zeroize::Zeroizing<String>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+pub fn set_process_secret(key: String, value: String) {
+    let mut secrets = PROCESS_SECRETS.write().unwrap_or_else(|e| e.into_inner());
+    secrets.insert(key, zeroize::Zeroizing::new(value));
+}
+
+pub fn remove_process_secret(key: &str) {
+    let mut secrets = PROCESS_SECRETS.write().unwrap_or_else(|e| e.into_inner());
+    secrets.remove(key);
+}
+
+/// An environment variable, else a process secret of that name.
+pub(crate) fn env_or_process_secret(key: &str) -> Option<String> {
+    std::env::var(key).ok().or_else(|| {
+        let secrets = PROCESS_SECRETS.read().unwrap_or_else(|e| e.into_inner());
+        secrets.get(key).map(|value| value.to_string())
+    })
+}
+
+/// The environment plus every process secret whose name it does not set.
+pub(super) fn env_and_process_secrets() -> HashMap<String, String> {
+    let mut vars: HashMap<String, String> = std::env::vars_os()
+        .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+        .collect();
+    let secrets = PROCESS_SECRETS.read().unwrap_or_else(|e| e.into_inner());
+    for (key, value) in secrets.iter() {
+        vars.entry(key.clone()).or_insert_with(|| value.to_string());
+    }
+    vars
+}
+
 pub trait SecretStore: Send + Sync {
     fn store(&self, secrets: &HashMap<String, String>) -> Result<()>;
 
@@ -43,7 +81,7 @@ pub(super) fn quote_env_value(value: &str) -> String {
 /// Writes `contents` to `path` atomically and, on Unix, owner-only: the file is
 /// built beside the target and renamed over it, so a crash mid-write cannot
 /// leave a truncated config or secret file behind.
-pub(super) fn write_private_file(path: &Path, contents: &[u8]) -> Result<()> {
+pub fn write_private_file(path: &Path, contents: &[u8]) -> Result<()> {
     use std::io::Write;
 
     let directory = path

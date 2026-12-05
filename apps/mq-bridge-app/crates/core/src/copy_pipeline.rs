@@ -436,41 +436,16 @@ fn redact_credentials(value: &mut serde_json::Value, key: Option<&str>, parent: 
     }
 }
 
-/// Expands `${VAR}` and `$VAR` in a copy URI from the environment.
+/// Expands `${VAR}` and `${VAR:-default}` (also with `env:`) in a copy URI, see [`crate::env_refs`].
 ///
 /// This is what keeps a password out of both the shell history and `argv`:
 /// single-quoted, `postgres://${PGUSER}:${PGPASSWORD}@host/db` never carries the
 /// secret on the command line, where any user on the box could read it from
-/// `/proc/<pid>/cmdline`. Config files already expand the same way.
-///
-/// An undefined variable is an error rather than a literal — the config path
-/// tolerates those, but here a typo would otherwise be sent as the password and
-/// fail as an authentication error somewhere far from its cause. A literal `$`
-/// in a URI must be written `%24`.
+/// `/proc/<pid>/cmdline`. An undefined variable is an error, so a typo isn't sent
+/// as the password. A bare `$` and message templates such as `${payload:id}` stay as written.
 pub fn expand_uri_variables(uri: &str) -> anyhow::Result<String> {
-    let mut missing = Vec::new();
-    let expanded = shellexpand::env_with_context_no_errors(uri, |key| {
-        std::env::var(key).ok().or_else(|| {
-            missing.push(key.to_string());
-            Some(String::new())
-        })
-    })
-    .into_owned();
-
-    // `${payload:id}` is a message template the engine fills in, not a variable.
-    if let Some(template) = missing.iter().find(|name| name.contains(':')) {
-        bail!(
-            "`${{{template}}}` in endpoint URI is a message template, not an environment variable; \
-             write it as `$%7B{template}%7D` so it reaches the endpoint unexpanded"
-        );
-    }
-    if !missing.is_empty() {
-        bail!(
-            "undefined environment variable `{}` in endpoint URI (write a literal `$` as `%24`)",
-            missing.join("`, `")
-        );
-    }
-    Ok(expanded)
+    crate::env_refs::expand(uri, |key| std::env::var(key).ok())
+        .map_err(|error| anyhow::anyhow!("{error} in endpoint URI"))
 }
 
 /// Replaces the credentials in a copy URI with `***` so it can be logged.

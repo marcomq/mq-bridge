@@ -46,6 +46,22 @@ pub fn is_redelivery(msg: &CanonicalMessage) -> bool {
     msg.has_metadata(RETRY_ATTEMPT_KEY)
 }
 
+/// Rows delivered for the first time. With `packed`, a packed message counts the rows it
+/// holds; without, the metadata lookup per message is skipped.
+pub fn first_delivery_rows(msgs: &[CanonicalMessage], packed: bool) -> u64 {
+    let first = msgs.iter().filter(|msg| !is_redelivery(msg));
+    if !packed {
+        return first.count() as u64;
+    }
+    first
+        .map(|msg| {
+            msg.get_metadata(mq_bridge::canonical_message::PACK_COUNT_KEY)
+                .and_then(|count| count.parse().ok())
+                .unwrap_or(1)
+        })
+        .sum()
+}
+
 /// Counts and optionally captures a route's messages, forwarding or acking
 /// each batch untouched via [`Handler::observe`](mq_bridge::traits::Handler::observe).
 pub struct CountingObserver {
@@ -53,6 +69,8 @@ pub struct CountingObserver {
     pub capture: Option<MessageCapture>,
     pub source_key: String,
     pub passthrough: mq_bridge::Passthrough,
+    /// Set once the route said packed messages will come (see `accepts_packed`).
+    pub packed: AtomicBool,
 }
 
 #[async_trait::async_trait]
@@ -68,14 +86,24 @@ impl mq_bridge::traits::Handler for CountingObserver {
     }
 
     fn observe(&self, msgs: &[CanonicalMessage]) -> Option<mq_bridge::Passthrough> {
-        let first_deliveries = msgs.iter().filter(|msg| !is_redelivery(msg)).count();
-        self.counter
-            .fetch_add(first_deliveries as u64, Ordering::Relaxed);
+        self.counter.fetch_add(
+            first_delivery_rows(msgs, self.packed.load(Ordering::Relaxed)),
+            Ordering::Relaxed,
+        );
         if let Some(capture) = &self.capture {
             msgs.iter()
                 .for_each(|msg| capture.push(&self.source_key, msg.clone()));
         }
         Some(self.passthrough)
+    }
+
+    fn accepts_packed(&self, _format: &str) -> mq_bridge::traits::PackSupport {
+        let accepts = self.capture.is_none();
+        self.packed.store(accepts, Ordering::Relaxed);
+        match accepts {
+            true => mq_bridge::traits::PackSupport::Accept,
+            false => mq_bridge::traits::PackSupport::Disabled("message capture is on".into()),
+        }
     }
 }
 
@@ -397,6 +425,32 @@ impl MessageCapture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counting_observer_counts_block_rows_and_takes_blocks_only_without_capture() {
+        use mq_bridge::traits::Handler;
+        let mut block = CanonicalMessage::from("{}\n{}\n{}");
+        block.set_metadata(mq_bridge::canonical_message::PACK_COUNT_KEY, "3");
+        let mut observer = CountingObserver {
+            counter: Arc::new(AtomicU64::new(0)),
+            capture: None,
+            source_key: "r".into(),
+            passthrough: mq_bridge::Passthrough::Forward,
+            packed: AtomicBool::new(false),
+        };
+        let batch = [block, CanonicalMessage::from("{}")];
+        observer.observe(&batch);
+        assert_eq!(
+            observer.counter.load(Ordering::Relaxed),
+            2,
+            "no blocks promised"
+        );
+        assert!(observer.accepts_packed("text/csv").is_accept());
+        observer.observe(&batch);
+        assert_eq!(observer.counter.load(Ordering::Relaxed), 6);
+        observer.capture = Some(MessageCapture::open("counting_observer_blocks"));
+        assert!(!observer.accepts_packed("text/csv").is_accept());
+    }
 
     #[test]
     fn next_route_metric_sample_starts_with_zero_throughput() {

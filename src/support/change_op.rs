@@ -21,7 +21,7 @@ pub enum ChangeOp {
 
 impl ChangeOp {
     /// Classifies a message's operation value, as rendered from a template such
-    /// as `${metadata:postgres.operation}`. Matching ignores ASCII case. A
+    /// as `%{metadata:postgres.operation}`. Matching ignores ASCII case. A
     /// missing or unknown value is an upsert, so a snapshot row is still written.
     pub fn classify<S: AsRef<str>>(operation: Option<&str>, delete_values: &[S]) -> Self {
         let Some(operation) = operation else {

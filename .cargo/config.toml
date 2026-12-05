@@ -10,7 +10,8 @@
 # every app build, so this belongs at the root.
 CMAKE_ARGS = "-DCMAKE_POLICY_VERSION_MINIMUM=3.5"
 # Bundled SQLite (sqlx) with `exp`, `ln`, `pow` etc., e.g. for decaying averages in a lookup.
-LIBSQLITE3_FLAGS = "SQLITE_ENABLE_MATH_FUNCTIONS"
+# MEMSTATUS=0 (recommended by SQLite): no global mutex around every malloc and free.
+LIBSQLITE3_FLAGS = "SQLITE_ENABLE_MATH_FUNCTIONS SQLITE_DEFAULT_MEMSTATUS=0"
 
 # Pinned explicitly so a --manifest-path build of the app workspace still writes
 # here instead of defaulting to apps/mq-bridge-app/target. One target dir for the

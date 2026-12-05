@@ -61,7 +61,7 @@ docs_to_qdrant:
           qdrant: &qdrant
             url: "http://qdrant:6333"
             collection: docs
-            operation: "${metadata:postgres.operation}"
+            operation: "%{metadata:postgres.operation}"
       # Inserts and updates. Output middlewares run bottom-up.
       default:
         middlewares:
@@ -78,7 +78,7 @@ docs_to_qdrant:
                 openai_embeddings:
                   url: "http://ollama:11434"
                   model: all-minilm
-                  input: "${payload:body}"
+                  input: "%{payload:body}"
               into: vector
           - retry: { max_attempts: 5 }
         qdrant: *qdrant
@@ -127,7 +127,7 @@ docs_to_qdrant:
         delete:
           http_bulk: &qdrant
             url: "http://qdrant:6333"
-            operation: "${metadata:postgres.operation}"
+            operation: "%{metadata:postgres.operation}"
             upsert:
               method: PUT
               path: /collections/docs/points?wait=true
@@ -177,7 +177,7 @@ by hand also needs `http`:
 
 ```toml
 [dependencies]
-mq-bridge = { version = "1", features = ["postgres-cdc", "http-bulk", "yaml"] }
+mq-bridge = { version = "2", features = ["postgres-cdc", "http-bulk", "yaml"] }
 tokio = { version = "1", features = ["full"] }
 anyhow = "1"
 ```

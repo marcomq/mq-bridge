@@ -6,8 +6,92 @@ All notable changes to `mq-bridge`. Newest first.
 
 See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
 
+### Breaking changes
+
+- **`default-features = false` now leaves only the core.** Configurations, endpoints and
+  middlewares are behind the new feature `config`, which is on by default. Every endpoint and
+  middleware feature, `plugin`, `yaml`, `schema` and `test-utils` turn it on too, so applications
+  that use `plugin` don't have to change anything. Without `config`, the core has about
+  11,200 lines instead of 38,500 and 65 crates instead of 99, because `url` and four other
+  crates are only needed with `config`. `UriSchema::config_from_uri` needs the feature `url`.
+- **rdkafka moves to 0.40,** and the re-export `mq_bridge::rdkafka` with it. Code that uses
+  its own `rdkafka = "0.39"` next to these types must move to 0.40 as well. The bundled
+  librdkafka stays at 2.16.0, so `link-dynamic` still needs librdkafka 2.16.0 or newer.
+- **`enable_nack` now defaults to `true` for `memory://` too,** as it already did for IPC. A
+  nacked message, or one that was received but never committed, is redelivered instead of dropped.
+  If a requester is still waiting for the answer, it gets the error at once and the message isn't
+  redelivered; this now also applies if `enable_nack: true` is set explicitly. The queue keeps a
+  copy of each message until its batch is committed; `enable_nack: false` turns this off.
+- **Message metadata has its own type, `Metadata`, instead of `HashMap<String, String>`.**
+  It keeps all entries in one buffer, so a few small entries usually need one allocation instead
+  of two per entry plus one for the map. Common keys such as `correlation_id` and `http_path` are
+  stored as a number.
+- **`set_metadata`, `with_metadata_kv`, `with_type_key` and `extend_metadata` take
+  `impl AsRef<str>` instead of `impl Into<String>`,** so borrowed text is no longer copied into a
+  `String` first. Calls with `&str` and `String` keep working; see the migration guide for the rest.
+- **App: config routes run under their configured name** instead of
+  `ui_collector_route_<hex>`. Defaults named after the route (dedup and aggregate stores, Redis
+  stream, IBM MQ queue, Meilisearch index, Pulsar subscription, MQTT client id) change with it,
+  so state kept under the old name isn't found any more. See the migration guide.
+- **App: consumer names must be unique.** A config with two consumers of the same name is refused
+  when it loads and when the UI saves it. Before, the second ran as `name#2`, and after a restart
+  without the first one it took over the first one's dedup state and subscription. Routes written
+  under `routes:` are still renamed `name_1` when they turn into consumers.
+- **App (desktop): secrets from the OS key store no longer go into the process environment.**
+  They are kept in memory and read when the config loads, so child processes don't inherit them.
+  A set environment variable of the same name still wins.
+- **App: environment references are stricter.** Config files, `mqb copy` URIs and plugin
+  paths expand `${NAME}`, `${NAME:-default}`, `${env:NAME}` and `${env:NAME:-default}`. A bare
+  `$NAME` is no longer expanded, so `$user` in a SQL query stays as written, and a variable that
+  is unset and has no default stops the start with an error that names it, instead of staying
+  in the config as text. The app now also expands `${env:NAME | base64}`, `| raw` and `| json_array`.
+- **App: Pulsar is no longer compiled in.** Its build needed `protoc`, so a plain
+  `cargo install mq-bridge-app` failed without it. Install the plugin instead
+  (`brew install marcomq/tap/mq-bridge-pulsar` or `conda install -c marcomq mq-bridge-pulsar`);
+  routes and `pulsar://` URIs work unchanged once it is installed.
+- **`full` and `portable` no longer include the `zmq` ZeroMQ backend (`zeromq` feature).**
+  ZeroMQ runs on `omq` (`zeromq-omq`), which the default `backend: try_omq` already chose. A config
+  with `backend: zmq` needs a build with the `zeromq` feature. The `basic` sets of the Node and C
+  bindings switch to `zeromq-omq` too.
+- **`dir_spool` claims are OS file locks** instead of pid files (the `pidlock` crate is gone).
+  The OS releases a lock when its process exits, so a crash no longer depends on a pid check,
+  and containers on one host exclude each other. `PRODUCER` and `CONSUMER` now stay in the
+  directory after the endpoint closes; a file nobody has locked is free.
+- **The `avro` feature is removed.** It only pulled in `apache-avro`; no code used it. Avro over
+  Redpanda Connect (`connect_avro`) is unaffected.
+- **Templates no longer read environment variables.** `${env:VAR}` in a template
+  (`static` body and others) stays as written, so a message can't reveal a variable it wasn't
+  given. The app still expands `${env:VAR}` when it loads a config; library and binding users pass
+  the value themselves. An `encryption` key still accepts `${env:VAR}`, because the config names the
+  variable explicitly. A test now checks that `src/` reads only these and the documented
+  `MQB_`/`MQ_BRIDGE_` settings.
+- **The MongoDB sink no longer overwrites the metadata key `type`.** It used to store
+  `type: json` or `type: text` there, replacing a user's own `type`. The tag is now the
+  document field `payload_format`, next to `payload`. Documents written by 1.x keep their `type` and are read as before.
+
 ### Added
 
+- **Message templates are written `%{payload:id}`.** `${payload:id}` still works, so no config
+  has to change; the docs and examples use the new form, which Docker Compose, Spring and shell
+  tools don't try to expand. `%%{…}` writes a literal `%{…}`, like `$${…}` does for `${…}`. A
+  `%{…}` without a `namespace:`, such as `LIKE '%{a}'`, stays plain text. One scanner now reads
+  the tokens of templates, `sqlx` and `clickhouse` queries and lookup queries.
+- **Packed batches: a CSV source hands a schema-only `transform` whole blocks of records.**
+  `transform` writes each cell straight into typed JSON instead of building a JSON object per row:
+  CSV -> schema -> JSONL 16 to 32 % faster with 30 to 45 % less CPU and memory. It happens on its
+  own when the chain allows it: a `file` CSV input without `source_metadata` or a consumer group,
+  and a `raw` `file` sink behind `transform` with only `retry`, `timeout`, `delay`, `limiter` or
+  `metrics` around it. The output is byte for byte the same. A custom endpoint or handler opts in
+  with `MessagePublisher::accepts_packed`, `MessageConsumer::offer_packed` and
+  `Handler::accepts_packed`; the defaults change nothing. They answer with `PackSupport`
+  (`Accept`, `Disabled(reason)` or `Unsupported(reason)`), and the route logs once at start why
+  a source that could pack doesn't: at info when the config turns it off, else at debug.
+- **`EndpointCapabilities::answers`:** whether an input sends the route's reply back to its caller,
+  as a `response` output needs (`docs/CAPABILITIES.md`).
+- **Python: `Caller.acall()` for asyncio.** `await caller.acall(path=key)` returns the answer
+  without blocking the event loop or needing one thread per call. With 1,024 concurrent
+  lookups on Postgres it reached ~150k calls/s, against ~45k for 1,024 threads calling
+  `call()`.
 - **`CanonicalMessage` has `get_correlation_id`, `set_correlation_id`, `get_original_id` and
   `set_original_id`.** The original id uses the new metadata key `mq_bridge.original_id`. Setting
   it doesn't change `message_id`.
@@ -19,41 +103,73 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
   publisher, and is called again when the route reconnects.
 - **A `custom` middleware can run above the `parallel` marker** if its factory returns `true` from the
   new `CustomMiddlewareFactory::can_run_in_parallel`. The default is `false`, so existing middlewares
-  are still refused there. Middlewares from plugins can't use it yet.
+  are still refused there. A plugin declares it with `"x-mqb-parallel": true` at the top of its
+  middleware schema.
 - **The `object_store` sink can collect several batches into one object** with `roll_interval_ms`
   and `roll_bytes` (default 64 MiB). It needs `name_by: write_time`; the source is committed only
   after the object is written. Off by default.
 
 ### Changed
 
+- **A `lookup` request dropped by a middleware on `from` skips that entry.** A `filter` (or
+  `transform`, or a plugin middleware) on `from` that drops a request used to fail the message
+  with "it must be request-capable"; now the entry's field and `found` flag stay as they were,
+  as in Redpanda Connect's `branch`.
+- **SQLite reads are about twice as fast.** The bundled SQLite is built with
+  `SQLITE_DEFAULT_MEMSTATUS=0`, as SQLite recommends, so allocating and freeing a value no longer
+  takes a global mutex (SQLite -> JSONL, 1M rows: 2.9 s -> 1.3 s). Builds from this repository,
+  its CI and the app's Docker image get it through `LIBSQLITE3_FLAGS`; a crate that depends on
+  `mq-bridge` sets the same variable to get it.
+- **SQLite and Postgres cursor reads use several connections at once.** With an integer
+  `cursor_column` and more than four ranges of rows left, the source reads four cursor ranges in
+  parallel and hands them out in order: SQLite -> JSONL 36 to 43 % faster (1M rows: 1.29 s ->
+  0.83 s), Postgres -> JSONL 21 to 78 % faster (1M rows: 2.51 s -> 1.59 s; batch 1: 5.99 s ->
+  1.32 s), for more CPU and memory (about five batches of rows in flight). Postgres starts such a round only while no
+  transaction is open on the server; otherwise it reads keyset pages as before, and asks again
+  after twice as many keys each time it finds one open. No row can commit behind a range when
+  the table's `xmin` is readable and the cursor values grow with each insert (a sequence or
+  identity column); without a readable `xmin` (a view, some Postgres-compatible servers), rows
+  that commit out of cursor order can be skipped, as with keyset pages.
+- **SQL cursor reads encode each row as it arrives**, so the driver reads ahead while a row is
+  encoded and each row is freed at once: 6 to 16 % faster on SQLite and Postgres -> JSONL, with
+  about a quarter less memory.
 - **`transform` with a `schema` is faster on objects whose keys repeat the previous one's order**
   (up to a quarter on 30 columns): it remembers where each key was found. Any order works as long
   as it repeats; only keys in a new order in every row are about 2 % slower.
-- **Breaking: `default-features = false` now leaves only the core.** Configurations, endpoints and
-  middlewares are behind the new feature `config`, which is on by default. Every endpoint and
-  middleware feature, `plugin`, `yaml`, `schema` and `test-utils` turn it on too, so applications
-  that use `plugin` don't have to change anything. Without `config`, the core has about
-  11,200 lines instead of 38,500 and 65 crates instead of 99, because `url` and four other
-  crates are only needed with `config`. `UriSchema::config_from_uri` needs the feature `url`.
-- **Breaking: `enable_nack` now defaults to `true` for `memory://` too,** as it already did for IPC. A
-  nacked message, or one that was received but never committed, is redelivered instead of dropped.
-  If a requester is still waiting for the answer, it gets the error at once and the message isn't
-  redelivered; this now also applies if `enable_nack: true` is set explicitly. The queue keeps a
-  copy of each message until its batch is committed; `enable_nack: false` turns this off.
-- **Breaking: message metadata has its own type, `Metadata`, instead of `HashMap<String, String>`.**
-  It keeps all entries in one buffer, so a few small entries usually need one allocation instead
-  of two per entry plus one for the map. Common keys such as `correlation_id` and `http_path` are
-  stored as a number.
-- **Breaking: `set_metadata`, `with_metadata_kv`, `with_type_key` and `extend_metadata` take
-  `impl AsRef<str>` instead of `impl Into<String>`,** so borrowed text is no longer copied into a
-  `String` first. Calls with `&str` and `String` keep working; see the migration guide for the rest.
+- **CSV -> `transform` (schema) -> Parquet in `object_store` takes blocks of rows**, as the JSONL file
+  sink already does: about 15 % less CPU with the same output; less memory at batch 1024, more at 32768.
 - **The `file` sink copies less.** Each batch goes straight into one buffer, which is written in parts of
   about 1 MiB. Without CSV, records no longer get a buffer of their own first. The same applies to
   records in `object_store`.
 
 ### Fixed
 
+- **A Parquet batch of only empty objects (`{}`) fails instead of being lost.** The sink wrote
+  an object without rows and acked the batch. `{}` next to a row with fields is still kept.
 - **If `connect` panics before it returns, the route reconnects instead of ending.**
+- **An ordered sink behind a `parallel` output marker keeps the batch order when a batch
+  doesn't reach the marker,** for example because a handler only acks it. Its turn let the next
+  batch go at once, which could then overtake a batch that was still sending.
+- **A `file` tail notices a replaced file** (rotation by rename) on Unix, even when the new file is
+  already longer than the read position, and reads it from the start. Before, only a shorter file
+  was noticed, and a longer one was read from the middle. A replaced or truncated CSV file's first
+  line is read as its header again, not as a record.
+- **A batch that doesn't reach a `parallel` marker no longer counts as sending while it waits for
+  the batch ahead,** so a slow predecessor doesn't make the route report a stalled send.
+- **`lookup.found` is `false` when an entry was skipped** because a middleware on its `from`
+  dropped the request; it is `true` only when every entry found a result.
+- **A route task that panics during shutdown shows the panic in the route's status,** not only
+  as a failed outcome. A panic on a `load_mode` route no longer logs "while draining", and a
+  commit that fails after a failed send is logged as a warning instead of at debug level.
+- **App: starting a consumer whose save failed no longer starts its old saved configuration,**
+  and Start starts the consumer it was clicked for, even if another one is selected while the
+  save runs. A consumer that fails to start no longer keeps its route name.
+- **App: `env_vars` that name each other in a cycle with `:-` defaults** resolve to the same
+  values on every load: inside the cycle the other keys count as unset.
+- **App: the config schema lists each endpoint once.** The `http_bulk` presets (`elasticsearch`,
+  `llm_agent`, ...) appeared a second time in `Endpoint`, so a strict validator rejected valid
+  configs. `--schema` now includes the built-in endpoints, such as Pulsar (0.3.0, with its own
+  schema).
 
 ## 1.7.1
 

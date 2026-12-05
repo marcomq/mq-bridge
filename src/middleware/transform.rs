@@ -82,23 +82,22 @@ pub(crate) fn bench_apply(
 /// message rather than by the far larger error pair.
 type Transformed = Result<CanonicalMessage, Box<(CanonicalMessage, TransformError)>>;
 
+fn apply_one(compiled: &Compiled, mut message: CanonicalMessage) -> Transformed {
+    match compiled.transform(&mut message) {
+        Ok(()) => Ok(message),
+        Err(error) => match compiled.handle_failure(&mut message, error) {
+            Ok(()) => Ok(message),
+            Err(error) => Err(Box::new((message, error))),
+        },
+    }
+}
+
 /// Transforms a whole batch, spreading the work over cores when it is big enough.
 /// Outcomes come back in input order.
-async fn apply_batch(
-    compiled: &Arc<Compiled>,
-    messages: Vec<CanonicalMessage>,
-) -> Vec<Transformed> {
+async fn apply_batch(compiled: &Arc<Compiled>, messages: Vec<CanonicalMessage>) -> Vec<Transformed> {
     let compiled = Arc::clone(compiled);
-    crate::support::parallel::map_messages(messages, move |mut message| {
-        match compiled.transform(&mut message) {
-            Ok(()) => Ok(message),
-            Err(error) => match compiled.handle_failure(&mut message, error) {
-                Ok(()) => Ok(message),
-                Err(error) => Err(Box::new((message, error))),
-            },
-        }
-    })
-    .await
+    crate::support::parallel::map_messages(messages, move |message| apply_one(&compiled, message))
+        .await
 }
 
 // --- Publisher attach point ---
@@ -119,8 +118,36 @@ impl TransformPublisher {
         })
     }
 
-    async fn apply_to_batch(&self, messages: Vec<CanonicalMessage>) -> Vec<Transformed> {
-        apply_batch(&self.compiled, messages).await
+    /// Turns each `text/csv` block into an NDJSON block, or into its transformed rows (with
+    /// the block's `message_id`) when a record needs the row path. Blocks run in parallel.
+    #[cfg(feature = "file")]
+    async fn apply_to_blocks(&self, messages: Vec<CanonicalMessage>) -> Vec<Transformed> {
+        use crate::support::pack::{NDJSON, PACK_COUNT_KEY, PACK_FORMAT_KEY};
+        let compiled = Arc::clone(&self.compiled);
+        let chunks = messages.len();
+        let parts = crate::support::parallel::map_messages_in(messages, chunks, move |block| {
+            let Some((header, spans)) = crate::codec::csv::csv_block_parts(&block) else {
+                return vec![apply_one(&compiled, block)];
+            };
+            if let Some(body) = compiled.transform_csv(&header, &block.payload, &spans) {
+                crate::support::probe::probe!("transform.csv_block.typed");
+                let mut out = CanonicalMessage::new(body, Some(block.message_id));
+                out.set_metadata(PACK_COUNT_KEY, spans.len().to_string());
+                out.set_metadata(PACK_FORMAT_KEY, NDJSON);
+                return vec![Ok(out)];
+            }
+            crate::support::probe::probe!("transform.csv_block.rows");
+            (spans.iter())
+                .filter_map(|&(start, end, _)| {
+                    let mut row =
+                        crate::codec::csv::decode_csv_row(&header, &block.payload[start..end])?;
+                    row.message_id = block.message_id;
+                    Some(apply_one(&compiled, row))
+                })
+                .collect()
+        })
+        .await;
+        parts.into_iter().flatten().collect()
     }
 }
 
@@ -136,7 +163,15 @@ impl MessagePublisher for TransformPublisher {
 
         // Split across cores: an ordered sink serializes this whole call, so route
         // concurrency cannot overlap it and the batch itself is what has to parallelise.
-        let outcomes = self.apply_to_batch(messages).await;
+        #[cfg(feature = "file")]
+        let outcomes = match (messages.iter())
+            .any(|m| crate::support::pack::is_block(m, crate::support::pack::CSV))
+        {
+            true => self.apply_to_blocks(messages).await,
+            false => apply_batch(&self.compiled, messages).await,
+        };
+        #[cfg(not(feature = "file"))]
+        let outcomes = apply_batch(&self.compiled, messages).await;
 
         let mut forwarded = Vec::with_capacity(outcomes.len());
         let mut failed: Vec<(CanonicalMessage, PublisherError)> = Vec::new();
@@ -180,7 +215,7 @@ impl MessagePublisher for TransformPublisher {
         let outcomes = if self.compiled.is_noop() {
             requests.iter().cloned().map(|r| Ok(Some(r))).collect()
         } else {
-            self.apply_to_batch(requests.to_vec())
+            apply_batch(&self.compiled, requests.to_vec())
                 .await
                 .into_iter()
                 .map(|outcome| outcome.map(Some).map_err(|rejected| rejected.1.into()))
@@ -193,6 +228,20 @@ impl MessagePublisher for TransformPublisher {
 
     fn takes_publish_turn(&self) -> bool {
         self.inner.takes_publish_turn()
+    }
+
+    /// A schema-only transform writes `text/csv` blocks as NDJSON blocks for a sink that
+    /// takes those.
+    fn accepts_packed(&self, format: &str) -> crate::traits::PackSupport {
+        use crate::traits::PackSupport::{Disabled, Unsupported};
+        if !cfg!(feature = "file") || format != crate::support::pack::CSV {
+            return Unsupported("transform turns text/csv blocks only".into());
+        }
+        let inner = self.inner.accepts_packed(crate::support::pack::NDJSON);
+        if !self.compiled.is_schema_only() {
+            return Disabled("transform does more than apply a schema".into()).and(inner);
+        }
+        inner
     }
 
     fn as_any(&self) -> &dyn Any {

@@ -783,10 +783,10 @@ fn every_middleware_variant_is_accepted_by_name() {
 
 #[test]
 fn string_middlewares_take_the_raw_query() {
-    let ep = endpoint_from_uri("null:|id?${payload:order_id}|filter?amount%20%3E%20100|otel")
+    let ep = endpoint_from_uri("null:|id?%{payload:order_id}|filter?amount%20%3E%20100|otel")
         .expect("uri should parse");
     let v = serde_json::to_value(&ep).unwrap();
-    assert_eq!(v["middlewares"][0]["id"], "${payload:order_id}");
+    assert_eq!(v["middlewares"][0]["id"], "%{payload:order_id}");
     assert_eq!(v["middlewares"][1]["filter"], "amount > 100");
     assert!(v["middlewares"][2].get("otel").is_some(), "got: {v}");
 }
@@ -838,31 +838,6 @@ fn undeclared_registered_middleware_keeps_params_as_strings() {
     };
     assert_eq!(built_name, name);
     assert_eq!(config, serde_json::json!({ "id": "0123" }));
-}
-
-// A scheme naming a registered endpoint builds `custom`, so `copy` can
-// address an extension or `--plugin` endpoint the URI parser knows nothing
-// about. `pulsar` is compiled in, so registering it is enough to exercise it.
-#[test]
-#[cfg(feature = "pulsar")]
-fn registered_endpoint_scheme_builds_a_custom_endpoint() {
-    crate::plugins::register_builtin_endpoints().unwrap();
-
-    let endpoint = endpoint_from_uri(
-        "pulsar://localhost:6650?topic=persistent://public/default/orders&subscription=workers",
-    )
-    .unwrap();
-
-    let EndpointType::Custom { name, config } = endpoint.endpoint_type else {
-        panic!(
-            "expected a custom endpoint, got {:?}",
-            endpoint.endpoint_type
-        );
-    };
-    assert_eq!(name, "pulsar");
-    assert_eq!(config["url"], "pulsar://localhost:6650");
-    assert_eq!(config["topic"], "persistent://public/default/orders");
-    assert_eq!(config["subscription"], "workers");
 }
 
 /// A named endpoint's key and config, as a route file writes them.
@@ -1006,7 +981,6 @@ fn every_registered_extension_is_named_in_the_scheme_error() {
     let schemes = super::extension_schemes();
 
     for name in [
-        "pulsar",
         "meilisearch",
         "typesense",
         "elasticsearch",
@@ -1026,17 +1000,25 @@ fn every_registered_extension_is_named_in_the_scheme_error() {
     }
 }
 
-#[test]
-#[cfg(feature = "pulsar")]
-fn registered_endpoint_url_preserves_a_trailing_slash() {
-    crate::plugins::register_builtin_endpoints().unwrap();
+#[derive(Debug)]
+struct SchemalessFactory;
 
-    let endpoint = endpoint_from_uri("pulsar://localhost:6650/?topic=orders").unwrap();
+impl mq_bridge::traits::CustomEndpointFactory for SchemalessFactory {}
+
+// Without a declared schema, the whole URL is the `url`, trailing slash included.
+#[test]
+fn registered_endpoint_url_preserves_a_trailing_slash() {
+    let _ = mq_bridge::extensions::register_endpoint_factory(
+        "slashtest",
+        std::sync::Arc::new(SchemalessFactory),
+    );
+
+    let endpoint = endpoint_from_uri("slashtest://localhost:6650/?topic=orders").unwrap();
 
     let EndpointType::Custom { config, .. } = endpoint.endpoint_type else {
         panic!("expected a custom endpoint");
     };
-    assert_eq!(config["url"], "pulsar://localhost:6650/");
+    assert_eq!(config["url"], "slashtest://localhost:6650/");
 }
 
 // An unregistered scheme still fails fast rather than becoming a `custom`

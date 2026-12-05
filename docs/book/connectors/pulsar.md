@@ -2,7 +2,14 @@
 
 Pulsar is an input and an output. The endpoint lives in its own repository,
 [mq-bridge-pulsar](https://github.com/marcomq/mq-bridge-pulsar), so the core library carries no
-Pulsar dependency. `mqb` has it built in; the library and the bindings load it as a plugin.
+Pulsar dependency. `mqb`, the library and the bindings all load it as a plugin:
+
+```bash
+brew install marcomq/tap/mq-bridge-pulsar
+conda install -c marcomq mq-bridge-pulsar
+```
+
+An installed plugin is found by name, so a route or `copy` needs no `--plugin` entry.
 
 ## Configure
 
@@ -44,12 +51,9 @@ mqb copy 'pulsar://localhost:6650?topic=orders&subscription=export&initial_posit
 ## Outside `mqb`
 
 ```bash
-brew install marcomq/tap/mq-bridge-pulsar
-conda install -c marcomq mq-bridge-pulsar
 pip install mq-bridge mq-bridge-pulsar     # then: mq_bridge_pulsar.register()
 npm install mq-bridge mq-bridge-pulsar     # then: import { register } from "mq-bridge-pulsar"
 ```
 
 From Rust, add the `mq-bridge-pulsar` crate and call `mq_bridge_pulsar::register()?` before any
-route starts; building it needs `protoc` on `PATH`. Do not pass the library to `mqb --plugin`:
-the name is already registered there, see [Native plugins](../extending/plugins.md).
+route starts; building it needs `protoc` on `PATH`.

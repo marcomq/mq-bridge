@@ -1152,6 +1152,16 @@ export interface PulsarConfig {
   url: string;
   topic?: string;
   subscription?: string;
+  auth?: Record<string, never>;
+  tls?: Record<string, never>;
+  initial_position?: "latest" | "earliest";
+  subscription_type?: "exclusive" | "shared" | "failover" | "key_shared";
+  receiver_queue_size?: number;
+  dead_letter?: Record<string, never>;
+  compression?: "lz4" | "zlib" | "zstd" | "snappy";
+  batch_size?: number;
+  batch_byte_size?: number;
+  partition_key?: string;
 }
 
 export interface ConsumerStatusSnapshot {

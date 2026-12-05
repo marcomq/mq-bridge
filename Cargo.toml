@@ -60,7 +60,7 @@ exit = "warn"
 collapsible_if = "allow"
 
 [workspace.package]
-version = "1.7.1"
+version = "2.0.0"
 
 [workspace.dependencies]
 anyhow = "1.0"
@@ -157,8 +157,6 @@ rustls-native-certs = { version = "0.8", optional = true }
 metrics = { version = "0.24", optional = true }
 # Tracing: API only; the host installs the SDK and exporter.
 opentelemetry = { version = "0.33", optional = true, default-features = false, features = ["trace"] }
-# Avro payloads with a Confluent Schema Registry.
-apache-avro = { version = "0.23", optional = true }
 
 # Storage for Deduplication
 sled = { version = "0.34", optional = true }
@@ -174,10 +172,7 @@ tracing-subscriber = { version = "0.3", features = ["json", "env-filter"], optio
 # --- Optional Endpoint Dependencies ---
 
 # Kafka
-rdkafka = { version = "0.39", default-features = false, features = ["tokio"], optional = true }
-# Unused in code: lifts the bundled librdkafka to 2.16.0 for its security fixes while rdkafka
-# stays at 0.39 (0.40 changes the `mq_bridge::rdkafka` re-export; planned for 2.0).
-rdkafka-sys = { version = "4.11", default-features = false, optional = true }
+rdkafka = { version = "0.40", default-features = false, features = ["tokio"], optional = true }
 
 # AMQP (RabbitMQ).
 # Drop lapin's defaults so the crypto provider remains wired through
@@ -301,11 +296,6 @@ percent-encoding = { version = "2.3", optional = true }
 pgwire-replication = { version = "0.5", optional = true, default-features = false, features = ["tls-rustls", "scram", "md5"] }
 byteorder = { version = "1.5", optional = true }
 
-# dir_spool PRODUCER/CONSUMER locks: a pid file whose owner is checked for liveness, so a
-# crashed endpoint's lock is broken rather than wedging the next start. Pulls `nix` (unix)
-# or `windows` (Windows) for that one process-existence check.
-pidlock = { version = "0.2.2", optional = true }
-
 # Generate JSON schema
 schemars = { version = "1.2", optional = true }
 
@@ -329,7 +319,7 @@ middleware = ["metrics", "otel", "dedup", "compression", "encryption", "filter",
 # on ~19% of 17-significant-digit doubles (e.g. a Postgres `double precision` value
 # moved through a JSON payload). Enable if bit-exact float round-tripping matters.
 float-roundtrip = ["serde_json/float_roundtrip"]
-full-common = ["file", "dir-spool", "middleware", "yaml", "plugin", "mongodb", "kafka", "amqp", "nats", "mqtt", "http", "aws", "zeromq", "zeromq-omq", "redis-streams", "sled", "grpc", "sqlx", "clickhouse", "http-bulk", "llm-agent", "websocket", "postgres-cdc", "object-store", "parquet", "avro", "rustls-aws-lc"]
+full-common = ["file", "dir-spool", "middleware", "yaml", "plugin", "mongodb", "kafka", "amqp", "nats", "mqtt", "http", "aws", "zeromq-omq", "redis-streams", "sled", "grpc", "sqlx", "clickhouse", "http-bulk", "llm-agent", "websocket", "postgres-cdc", "object-store", "parquet", "rustls-aws-lc"]
 
 # ibm-mq (dlopen) is safe to include: it needs no IBM SDK at build, and at
 # runtime the client is loaded lazily only when an ibm-mq endpoint is opened
@@ -372,7 +362,7 @@ vendored-protoc = ["dep:protoc-bin-vendored"]
 # kafka (librdkafka), sqlx (libsqlite3-sys), grpc (protoc), ibm-mq/ibm-mq-static
 # (IBM C client). postgres-cdc is excluded too: its wire protocol is pure Rust
 # but it pulls in sqlx (C).
-portable = ["file", "dir-spool", "metrics", "otel", "dedup", "yaml", "plugin", "mongodb", "amqp", "nats", "mqtt", "http", "aws", "zeromq", "zeromq-omq", "redis-streams", "clickhouse", "http-bulk", "websocket", "object-store", "rustls-aws-lc"]
+portable = ["file", "dir-spool", "metrics", "otel", "dedup", "yaml", "plugin", "mongodb", "amqp", "nats", "mqtt", "http", "aws", "zeromq-omq", "redis-streams", "clickhouse", "http-bulk", "websocket", "object-store", "rustls-aws-lc"]
 
 # Functionality features
 # YAML config files for Route/Publisher::from_file and deploy_file; JSON works without it.
@@ -394,8 +384,6 @@ zen = ["config", "dep:zen-expression", "dep:rust_decimal"]
 metrics = ["config", "dep:metrics"]
 # Per-message spans (`otel` middleware); inert until the host calls `otel::enable()`.
 otel = ["config", "dep:opentelemetry"]
-# Confluent-framed Avro (`avro` middleware); schemas come from the registry over HTTP.
-avro = ["config", "dep:apache-avro", "dep:reqwest"]
 # Load endpoints from native plugin libraries at runtime (`mq_bridge::plugin`).
 # The endpoint itself lives in its own crate and package; see docs/PLUGINS.md.
 plugin = ["config", "plugin-host"]
@@ -417,7 +405,7 @@ rustls-ring    = ["rustls/ring",       "tokio-rustls?/ring",       "hyper-rustls
 # `prefer-post-quantum` (X25519MLKEM768) is aws-lc-rs only — `ring` cannot do PQ —
 # so it lives here, not on `rustls-ring`. It was part of rustls' default features
 # that `default-features = false` above strips, so we re-add it explicitly.
-rustls-aws-lc  = ["rustls/aws_lc_rs",  "rustls/prefer-post-quantum", "tokio-rustls?/aws_lc_rs",  "hyper-rustls?/aws-lc-rs",  "lapin?/rustls--aws_lc_rs", "lapin?/rustls-native-certs"]
+rustls-aws-lc  = ["rustls/aws_lc_rs",  "rustls/prefer-post-quantum", "tokio-rustls?/aws_lc_rs",  "hyper-rustls?/aws-lc-rs",  "lapin?/rustls--aws_lc_rs", "lapin?/rustls-native-certs", "mongodb?/rustls-tls-aws-lc"]
 
 # Generate Schema file
 schema = ["config", "dep:schemars"]
@@ -430,8 +418,8 @@ url = ["dep:url", "dep:percent-encoding"]
 # `file` endpoint (CSV/JSONL/raw files); `object-store` reuses its codecs.
 file = ["config", "dep:libc"]
 # `dir_spool` endpoint: crash-safe directory FIFO queue.
-dir-spool = ["config", "dep:pidlock"]
-kafka = ["config", "rdkafka", "dep:rdkafka-sys", "rdkafka/libz-static"]
+dir-spool = ["config"]
+kafka = ["config", "rdkafka", "rdkafka/libz-static"]
 # TLS and SASL for the bundled librdkafka, which has neither without OpenSSL. Compiles
 # OpenSSL from source: needs perl and make, and adds minutes to a clean build.
 kafka-ssl = ["kafka", "rdkafka/ssl-vendored"]
@@ -559,7 +547,7 @@ required-features = ["test-utils"]
 libc = { version = "0.2", optional = true }
 
 [target.'cfg(windows)'.dependencies.rdkafka]
-version = "0.39"
+version = "0.40"
 default-features = false
 features = ["cmake-build", "tokio"]
 optional = true

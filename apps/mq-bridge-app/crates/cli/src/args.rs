@@ -21,15 +21,11 @@ pub(super) struct Args {
     #[arg(long)]
     pub(crate) config_str: Option<String>,
 
-    /// Path to a native plugin library to load before starting (repeatable).
+    /// Path to a native plugin library to load at startup (repeatable).
     ///
-    /// The plugin registers an endpoint — and possibly a middleware — under its
-    /// own name, usable in routes like any built-in one. It cannot replace an
-    /// endpoint this binary already has (pulsar, meilisearch): install the
-    /// plugin and set `MQB_PLUGIN_OVERRIDE=<name>` instead. Also loadable from the
-    /// config file's `plugins:` list. Either way the paths are read only at
-    /// startup: changing them needs a restart, and the UI rejects a config that
-    /// asks for a different set.
+    /// It adds an endpoint, and maybe a middleware, under its own name. To replace
+    /// a built-in one (e.g. meilisearch), set `MQB_PLUGIN_OVERRIDE=<name>`.
+    /// The config's `plugins:` list works too; a change needs a restart.
     #[arg(long = "plugin", value_name = "PATH", global = true)]
     pub(crate) plugins: Vec<String>,
 
@@ -39,16 +35,14 @@ pub(super) struct Args {
 
     /// When to colorize log output: `auto` (default), `always` or `never`.
     ///
-    /// `auto` colors a terminal but writes plain text to a pipe or file, so a
-    /// redirected log does not collect escape sequences. Also honors `NO_COLOR`.
+    /// `auto` colors only a terminal and honors `NO_COLOR`.
     #[arg(long, value_enum, value_name = "WHEN", default_value_t = ColorChoice::Auto, global = true)]
     pub(crate) color: ColorChoice,
 
     /// Start the web UI on the default port without asking.
     ///
-    /// Only relevant when no config file sets `ui_addr`: that case asks for
-    /// confirmation on a terminal and starts nothing anywhere else, so an
-    /// unattended run never opens the port by itself.
+    /// Without it, a config without `ui_addr` asks on a terminal and starts no UI
+    /// elsewhere.
     #[arg(long)]
     pub(crate) ui: bool,
 
@@ -56,24 +50,22 @@ pub(super) struct Args {
     #[arg(long, conflicts_with = "ui")]
     pub(crate) no_ui: bool,
 
-    /// Serve the Prometheus endpoint on ADDR (default `127.0.0.1:9090`).
+    /// Serve Prometheus metrics on ADDR (default `127.0.0.1:9090`).
     ///
-    /// Overrides `metrics_addr` from the config. Use `0.0.0.0:<port>` to allow
-    /// scraping from another host.
+    /// Overrides the config's `metrics_addr`. `0.0.0.0:<port>` allows other hosts.
     #[arg(long, value_name = "ADDR", conflicts_with = "no_metrics")]
     pub(crate) metrics_addr: Option<String>,
 
-    /// Do not serve the Prometheus endpoint on its own port.
+    /// Do not serve Prometheus metrics on their own port.
     ///
-    /// Metrics are still collected, and still reachable at `/metrics` on the
-    /// web UI when that is running.
+    /// They stay reachable at `/metrics` on the web UI.
     #[arg(long)]
     pub(crate) no_metrics: bool,
 
-    /// Run every enabled route with `exit_on_empty` and exit once all have drained.
+    /// Run every enabled route until its source is empty, then exit.
     ///
-    /// The config-file counterpart of `copy --drain`; the file is not changed.
-    /// Implies `--no-ui`, and exits non-zero if any route fails or does not start.
+    /// `copy --drain` for a config file. Implies `--no-ui`; exits non-zero if a
+    /// route fails or does not start.
     #[arg(long, conflicts_with = "ui")]
     pub(crate) drain: bool,
 
@@ -90,11 +82,7 @@ pub(super) enum ColorChoice {
 }
 
 impl ColorChoice {
-    /// Whether to emit SGR escapes, given whether the log writer is a terminal
-    /// and whether the environment asked for no color.
-    ///
-    /// `NO_COLOR` applies only under `auto`: an explicit `--color always` is a
-    /// direct instruction and outranks the environment.
+    /// Whether to emit SGR escapes. `NO_COLOR` applies only under `auto`.
     pub(crate) fn enabled(self, writer_is_terminal: bool, no_color: bool) -> bool {
         match self {
             Self::Always => true,
@@ -113,28 +101,19 @@ pub(super) fn no_color_requested() -> bool {
 pub(super) enum Command {
     /// Copy data from one endpoint to another as a headless one-route job.
     ///
-    /// With `--drain` the job exits once the source is empty; otherwise it runs
-    /// as a continuous bridge until Ctrl-C. No web UI is started.
+    /// Runs until Ctrl-C, or with `--drain` until the source is empty.
     Copy(CopyArgs),
 
     /// Run as an MCP (Model Context Protocol) server exposing the bridge as tools.
     ///
-    /// A universal, protocol-agnostic message/data bridge driven from natural
-    /// language: publish messages to any endpoint and run routes between any two
-    /// endpoints, all supplied ad hoc as endpoint JSON. No web UI is started.
+    /// Publish to any endpoint and run routes between any two, given as endpoint JSON.
     Mcp(McpArgs),
 
     /// Wait for mail in this machine's agent inbox, write it out, and exit.
     ///
-    /// The inbox is `$MQB_AGENTS_DIR/<NAME>` (default `~/.mqb-agents/<NAME>`) —
-    /// the same mailbox the MCP server's `agent_listen` and `agent_send` tools
-    /// use, so an agent with no MCP client can join in with one command.
-    ///
-    /// The inbox is held for the whole wait, so a second listener on the same
-    /// name is refused rather than quietly splitting the mail.
-    ///
-    /// Exiting *is* the notification: run it as a background job and its
-    /// completion is what tells the agent mail arrived.
+    /// The inbox is `$MQB_AGENTS_DIR/<NAME>` (default `~/.mqb-agents/<NAME>`), the
+    /// one the MCP tools `agent_listen` and `agent_send` use. A second listener on
+    /// the same name is refused. Run it in the background: its exit is the notice.
     AgentListen(AgentListenArgs),
 
     /// Print a copyable, self-contained command for the loaded YAML/JSON config.
@@ -174,8 +153,7 @@ pub(super) struct AgentListenArgs {
     #[arg(long, value_name = "TARGET")]
     pub(crate) to: Option<String>,
 
-    /// Log what the listen is doing. Without it only warnings and errors are
-    /// logged.
+    /// Log what the listen is doing; otherwise only warnings and errors.
     #[arg(short, long)]
     pub(crate) verbose: bool,
 }
@@ -191,13 +169,9 @@ pub(super) struct McpArgs {
     #[arg(long)]
     pub(crate) bind: Option<String>,
 
-    /// Publish this process's sanitized status to the same-user local status
-    /// registry (on by default).
+    /// Publish this process's sanitized status to the local status registry (default).
     ///
-    /// Bare `--report-to-ui` is a no-op kept for MCP client configurations
-    /// written by older `mcp install` runs, which baked the flag in while
-    /// reporting was still opt-in. Use `--report-to-ui=false` or
-    /// `--no-report-to-ui` to turn publication off.
+    /// A bare `--report-to-ui` from older `mcp install` runs changes nothing.
     #[arg(
         long,
         global = true,
@@ -212,12 +186,9 @@ pub(super) struct McpArgs {
     #[arg(long, global = true, conflicts_with = "report_to_ui")]
     pub(crate) no_report_to_ui: bool,
 
-    /// Offer the agent bus: the `agent_listen` and `agent_send` tools for
-    /// messaging other agents on this machine. Off by default — without it
-    /// neither tool is registered.
+    /// Offer the `agent_listen` and `agent_send` tools to message other agents here.
     ///
-    /// Even with the flag, this server's own inbox stays closed until
-    /// `agent_listen` is called.
+    /// The inbox stays closed until `agent_listen` is called.
     #[arg(long)]
     pub(crate) agent_bus: bool,
 
@@ -274,16 +245,12 @@ pub(super) enum McpAction {
 
 #[derive(clap::Args, Debug)]
 pub(super) struct CopyArgs {
-    /// Source endpoint URI. The scheme selects the endpoint and query params set
-    /// its config, e.g. `postgres://user:pass@host/db?table=src&sslmode=disable`,
+    /// Source endpoint URI, e.g. `postgres://user:pass@host/db?table=src`,
     /// `nats://host:4222?subject=orders` or `file:///path/to/file?format=json`.
     ///
-    /// Append `|`-separated middlewares to wrap the endpoint, applied in order:
-    /// `...?table=src|retry?max_attempts=5|metrics`. Middleware params are that
-    /// middleware's config fields. A literal `|` inside the URI must be written
-    /// as `%7C`.
-    ///
-    /// `mqb list` shows every scheme and middleware, `mqb describe <name>` its params.
+    /// Middlewares follow after `|`: `...?table=src|retry?max_attempts=5|metrics`;
+    /// write a literal `|` as `%7C`. `mqb list` shows every scheme and middleware,
+    /// `mqb describe <name>` its params.
     #[arg(
         long,
         value_name = "SOURCE",
@@ -330,8 +297,7 @@ pub(super) struct CopyArgs {
 
     /// Stop after N rows reached the destination; with `--filter`, N matching rows.
     ///
-    /// The copy ends there, with or without `--drain`. Meant for a preview: a
-    /// queue source may have handed out a few more messages than were copied.
+    /// Meant for a preview: a queue source may have handed out a few more.
     #[arg(long, value_name = "N", conflicts_with = "resume")]
     pub(crate) limit: Option<u64>,
 
@@ -349,33 +315,23 @@ pub(super) struct CopyArgs {
     #[arg(long, conflicts_with = "resume")]
     pub(crate) no_resume: bool,
 
-    /// Exit once the source yields an empty batch (drain-then-exit). Without it,
-    /// `copy` keeps running like a continuous bridge until Ctrl-C.
+    /// Exit once the source is empty. Without it, `copy` runs until Ctrl-C.
     ///
-    /// A drain does not wait for an endpoint: it fails on the first error while
-    /// nothing has been delivered yet.
+    /// Fails on the first error while nothing has been delivered yet.
     #[arg(long)]
     pub(crate) drain: bool,
 
-    /// Wait up to SECS for the source to produce something (long polling).
+    /// Wait up to SECS for the first message, then drain (implies `--drain`).
     ///
-    /// Implies `--drain`: the job still drains and exits, this only governs how
-    /// long it looks for the first message. It returns as soon as one arrives,
-    /// so this is a ceiling, not a delay. `0` waits not at all, which is plain
-    /// `--drain`.
-    ///
-    /// Use it when another process fills the source: a drain that starts too
-    /// early sees an empty source and exits reporting nothing to do.
+    /// Goes on as soon as one arrives; `0` is plain `--drain`. Use it when another
+    /// process is still filling the source.
     #[arg(long, value_name = "SECS")]
     pub(crate) wait: Option<u64>,
 
-    /// Load a SQL destination as one unit, committed when the copy completes:
-    /// `atomic_append` adds the rows, `replace` first deletes the old ones.
-    /// MongoDB takes `replace`: a staging collection swapped in at the end.
+    /// Load the destination as one unit, committed when the copy completes:
+    /// `atomic_append` adds rows, `replace` swaps the old ones out (MongoDB: `replace`).
     ///
-    /// Readers keep seeing the old rows until then, and a failed or interrupted
-    /// copy leaves the table unchanged. Implies `--drain`; the same as
-    /// `?load_mode=` on the destination URI.
+    /// A failed copy leaves it unchanged. Implies `--drain`; same as `?load_mode=`.
     #[arg(
         long,
         value_name = "MODE",
@@ -392,11 +348,9 @@ pub(super) struct CopyArgs {
     #[arg(long)]
     pub(crate) batch_size: Option<usize>,
 
-    /// Log what the copy is doing: endpoints, connections, shutdown. Without it
-    /// only warnings and errors are logged.
+    /// Log endpoints, connections and shutdown; otherwise only warnings and errors.
     ///
-    /// The `copied …` summary prints either way — it goes to stdout directly
-    /// rather than through the logger. `RUST_LOG` still wins when set.
+    /// The `copied …` summary prints either way. `RUST_LOG` wins when set.
     #[arg(short, long)]
     pub(crate) verbose: bool,
 }
@@ -406,17 +360,12 @@ pub(super) struct CopyArgs {
 pub(super) enum StopWhen {
     /// What `copy` does: the source running dry, or Ctrl-C without `--drain`.
     SourceDrained,
-    /// What `agent-listen` does: the first message to arrive. The route runs as a
-    /// continuous bridge, so the source is never let go of while waiting and an
-    /// exclusive claim (`dir_spool`) stays held throughout. Anything that lands
-    /// after the decision to stop simply waits for the next run.
+    /// What `agent-listen` does: the first message to arrive. The source, and a
+    /// `dir_spool` claim, stay held while waiting.
     FirstMessage,
 }
 
-/// Whether this copy is drain-then-exit.
-///
-/// `--wait` is long polling over a drain: it governs only how long we look for
-/// the first message, so it implies `--drain` rather than competing with it.
+/// Whether this copy is drain-then-exit (`--wait` and `--load-mode` imply it).
 pub(super) fn drains(args: &CopyArgs) -> bool {
     args.drain || args.wait.is_some() || args.load_mode.is_some()
 }

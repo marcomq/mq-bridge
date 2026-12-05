@@ -359,6 +359,104 @@ impl Compiled {
         Some(result.map(|()| out))
     }
 
+    /// Whether only a schema runs, on the fast path that [`Self::transform_csv`] mirrors.
+    pub(super) fn is_schema_only(&self) -> bool {
+        matches!(self.strategy, Strategy::Walk) && self.schema.is_some()
+    }
+
+    /// Writes the records of a CSV block as NDJSON straight from their cells, byte for byte
+    /// as `transform_fast` writes each decoded row. `None` when any record needs more than
+    /// that path's shortcuts; the caller then hands the block on as rows, which report errors.
+    #[cfg(feature = "file")]
+    pub(super) fn transform_csv(
+        &self,
+        header: &crate::codec::csv::CsvHeader,
+        payload: &[u8],
+        spans: &[crate::codec::format::RecordSpan],
+    ) -> Option<Vec<u8>> {
+        enum Cell<'a> {
+            /// Not declared: `walk_members` copies the span.
+            Copy,
+            Pass(&'a CompiledSchema),
+            Content(&'a CompiledSchema),
+            Coerce(&'a CompiledSchema),
+        }
+        let schema = self.schema.as_ref().filter(|schema| {
+            self.is_schema_only()
+                && !self.sort_keys
+                && schema.is_walkable()
+                && matches!(schema.ty, None | Some(Ty::Object))
+        })?;
+        let names = header.column_names();
+        let present = |name: &String| names.contains(name);
+        if !schema.required.iter().all(present)
+            || (self.opts.apply_defaults
+                && (schema.properties.iter())
+                    .any(|(name, sub)| sub.default.is_some() && !present(name)))
+        {
+            return None;
+        }
+        let mut columns = Vec::with_capacity(names.len());
+        for (i, name) in names.iter().enumerate() {
+            // `walk_object` borrows keys, so one that needs escaping takes the general path.
+            if name.bytes().any(|b| b == b'"' || b == b'\\' || b < 0x20) {
+                return None;
+            }
+            let key = format!("{}\"{name}\":", if i == 0 { "{" } else { "," });
+            // The order of `rewrite`: an empty string first, then each shortcut.
+            let cell = match schema
+                .properties
+                .binary_search_by(|(declared, _)| declared.cmp(name))
+            {
+                Err(_) => Cell::Copy,
+                Ok(at) => match &schema.properties[at].1 {
+                    sub if sub.is_passthrough("\"\"") => Cell::Pass(sub),
+                    sub if sub.is_plain_content_decode("\"\"") => Cell::Content(sub),
+                    sub => Cell::Coerce(sub),
+                },
+            };
+            columns.push((key, cell));
+        }
+        let mut out = Vec::with_capacity(payload.len() + payload.len() / 2);
+        let mut scratch = Vec::new();
+        for &(start, end, _) in spans {
+            let record = std::str::from_utf8(&payload[start..end]).ok()?;
+            if !out.is_empty() {
+                out.push(b'\n');
+            }
+            let written = header.for_each_cell(record.as_bytes(), &mut scratch, |i, raw| {
+                let (key, cell) = &columns[i];
+                out.extend_from_slice(key.as_bytes());
+                let raw_str = || std::str::from_utf8(raw).expect("cells of a UTF-8 record");
+                match cell {
+                    Cell::Copy => out.extend_from_slice(raw),
+                    // `apply` reads it as null: kept if nullable, else a default or an error.
+                    Cell::Pass(sub) | Cell::Content(sub) | Cell::Coerce(sub)
+                        if self.opts.coerce_empty_as_null && raw == b"\"\"" =>
+                    {
+                        if !sub.nullable {
+                            return false;
+                        }
+                        out.extend_from_slice(b"null");
+                    }
+                    Cell::Pass(_) => out.extend_from_slice(raw),
+                    Cell::Content(_) => {
+                        return write_decoded_content(raw_str(), &[], &mut out).is_ok();
+                    }
+                    Cell::Coerce(sub) => {
+                        return sub.coerce_scalar_raw(raw_str(), self.opts, &mut out);
+                    }
+                }
+                true
+            });
+            if !written {
+                return None;
+            }
+            out.push(b'}');
+        }
+        Some(out)
+    }
+
     /// Writes `raw`, the verbatim JSON span of the member at `crumb`, to `out` as `apply`
     /// would leave it. `crumb` joins `crumbs` only past the shortcuts, which cannot fail.
     fn rewrite<'a>(
@@ -514,7 +612,13 @@ impl Compiled {
                 return None;
             }
         }
-        let present = |name: &str| keys.as_ref().is_none_or(|keys| keys.contains(name));
+        let present = |name: &str| match &keys {
+            Some(keys) => keys.contains(name),
+            None => schema
+                .properties
+                .binary_search_by(|(declared, _)| declared.as_str().cmp(name))
+                .is_ok(),
+        };
 
         let defaults: Vec<(&'a str, &'a CompiledSchema, &'a Value)> = if self.opts.apply_defaults {
             schema

@@ -43,7 +43,7 @@ impl SqlLookup {
         let (_, mut sources) = parse_insert_template(&query.token, driver_name)?;
         let source = sources
             .pop()
-            .ok_or_else(|| anyhow!("lookup_query: `IN (…)` holds no ${{…}} token"))?;
+            .ok_or_else(|| anyhow!("lookup_query: `IN (…)` holds no %{{…}} token"))?;
         Ok(Self::List { query, source })
     }
 }

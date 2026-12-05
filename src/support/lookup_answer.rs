@@ -77,8 +77,7 @@ pub(crate) async fn lookup_through(
                 forwarded.push(request);
                 None
             }
-            // As when `send` drops it: the lookup gets no response.
-            Ok(None) => Some(answer_of(Sent::Ack)),
+            Ok(None) => Some(Err(PublisherError::NonRetryable(Skipped.into()))),
             Err(e) => Some(Err(e)),
         })
         .collect();
@@ -89,6 +88,24 @@ pub(crate) async fn lookup_through(
         .into_iter()
         .map(|slot| slot.unwrap_or_else(|| answers.next().expect("one answer per request")))
         .collect()
+}
+
+/// A middleware on a lookup's `from` dropped the request. The lookup leaves the message as it
+/// was, as Redpanda Connect's `branch` does when `request_map` deletes the request.
+#[derive(Debug)]
+struct Skipped;
+
+impl std::fmt::Display for Skipped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("lookup: a middleware on `from` dropped the request")
+    }
+}
+
+impl std::error::Error for Skipped {}
+
+/// Whether the request for this answer was dropped on its way to `from`.
+pub(crate) fn is_skipped<T>(answer: &Result<T, PublisherError>) -> bool {
+    matches!(answer, Err(PublisherError::NonRetryable(e)) if e.is::<Skipped>())
 }
 
 /// What a lookup reads from one answer of `from`; `None` when it found nothing.

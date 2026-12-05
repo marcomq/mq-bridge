@@ -27,7 +27,6 @@ pub(crate) fn record_quotes(
 /// Splits a buffer into record spans on `delimiter`, dropping a trailing empty
 /// remainder and a stray `\r` before a `\n` delimiter (mirrors the file reader). With
 /// `csv`, a delimiter inside a quoted field is data, as it is for the file reader.
-#[cfg(feature = "object-store")]
 pub(crate) fn split_records(
     data: &[u8],
     delimiter: &[u8],

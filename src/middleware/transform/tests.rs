@@ -480,6 +480,16 @@ fn test_required_without_default_is_rejected() {
 }
 
 #[test]
+fn test_required_outside_properties_is_checked_on_an_empty_object() {
+    let cfg = compiled(json!({ "schema": { "type": "object", "required": ["id"] } }));
+
+    let error = run(&cfg, json!({})).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::MissingRequired);
+    assert_eq!(error.path, "$.id");
+    assert_eq!(run(&cfg, json!({ "id": 1 })).unwrap(), json!({ "id": 1 }));
+}
+
+#[test]
 fn test_nullable_accepts_null_in_both_spellings() {
     for schema in [
         json!({ "type": "object", "properties": { "note": { "type": "string", "nullable": true } } }),

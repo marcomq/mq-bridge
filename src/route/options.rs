@@ -149,12 +149,18 @@ impl RouteOptions {
     pub const MAX_BATCH_SIZE: usize = 100_000_000;
     /// Largest `concurrency` a route accepts; each unit is a worker task.
     pub const MAX_CONCURRENCY: usize = 1_000_000;
-    /// `batch_size * concurrency` above which [`Self::in_flight_warning`] reports.
+    /// Messages in flight above which [`Self::in_flight_warning`] reports.
     pub const IN_FLIGHT_WARN_THRESHOLD: usize = 100_000_000;
 
-    /// Warns when the route may hold more messages in memory than is usually intended.
+    /// Warns when the route may hold more messages in memory than is usually intended. A
+    /// sequential route holds the batch being sent and the one read ahead; a concurrent one
+    /// holds one batch per worker, a full work queue and the batch waiting to enter it.
     pub fn in_flight_warning(&self) -> Option<String> {
-        let in_flight = self.batch_size.saturating_mul(self.concurrency);
+        let batches = match self.concurrency {
+            0 | 1 => 2,
+            n => n.saturating_mul(2).saturating_add(1),
+        };
+        let in_flight = self.batch_size.saturating_mul(batches);
         (in_flight > Self::IN_FLIGHT_WARN_THRESHOLD).then(|| {
             format!(
                 "batch_size {} with concurrency {} lets {in_flight} messages or more be in memory \

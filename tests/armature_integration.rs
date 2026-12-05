@@ -1,6 +1,42 @@
 use std::env;
 use std::fs;
+use std::path::Path;
 use std::process::Command;
+
+fn replace_optional(content: &str, from: &str, to: &str, source_path: &Path) -> String {
+    let count = content.matches(from).count();
+    if count == 0 {
+        println!("No patch target {from:?} in {source_path:?} (already API-compatible), skipping");
+        return content.to_string();
+    }
+    println!("Patching {count} occurrence(s) of {from:?} in {source_path:?}");
+    content.replacen(from, to, count)
+}
+
+/// Adapts Armature to the 2.0 `Metadata` type: `get` returns `&str` and iteration
+/// yields `&str`, so `from_canonical` works on a `HashMap` copy instead.
+fn patch_metadata_access(project_dir: &Path) {
+    let source_path = project_dir.join("src/mq_bridge.rs");
+    let content = fs::read_to_string(&source_path).expect("Failed to read mq_bridge.rs");
+    let patches = [
+        (
+            "pub fn from_canonical(canonical: CanonicalMessage, default_topic: &str) -> Message {\n",
+            "pub fn from_canonical(canonical: CanonicalMessage, default_topic: &str) -> Message {\n    \
+             struct Legacy<P> { metadata: HashMap<String, String>, payload: P }\n    \
+             let canonical = Legacy { metadata: canonical.metadata.into(), payload: canonical.payload };\n",
+        ),
+        ("Some(&\"test-topic\".to_string())", "Some(\"test-topic\")"),
+        (
+            "canonical.metadata.get(\"key\"), Some(&\"value\".to_string())",
+            "canonical.metadata.get(\"key\"), Some(\"value\")",
+        ),
+        ("Some(&\"corr-123\".to_string())", "Some(\"corr-123\")"),
+    ];
+    let patched = patches.iter().fold(content, |text, (from, to)| {
+        replace_optional(&text, from, to, &source_path)
+    });
+    fs::write(&source_path, patched).expect("Failed to write patched mq_bridge.rs");
+}
 
 #[test]
 #[ignore = "Requires git, internet access, and takes time. Runs downstream integration tests."]
@@ -112,6 +148,7 @@ fn armature_messaging_test() {
         .status()
         .expect("Failed to execute cargo add");
     assert!(status.success(), "Failed to patch mq-bridge dependency");
+    patch_metadata_access(&project_dir);
 
     println!(
         "Running armature-messaging tests in {:?} using {}...",

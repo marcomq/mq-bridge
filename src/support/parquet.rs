@@ -115,6 +115,30 @@ impl RowBuffer {
         Ok(())
     }
 
+    /// Adds each line of an NDJSON block as a row. If one fails, none of the block stays;
+    /// kinds its earlier rows added stay noted, which only costs the batch the fast path.
+    pub(crate) fn push_lines(&mut self, block: &[u8]) -> anyhow::Result<()> {
+        let (bytes, rows, sampled) = (self.ndjson.len(), self.rows, self.sample.is_some());
+        let kinds: Vec<u8> = self.fields.iter().map(|(_, kinds)| *kinds).collect();
+        let pushed = block
+            .split(|b| *b == b'\n')
+            .filter(|line| !line.trim_ascii().is_empty())
+            .try_for_each(|line| self.push(line));
+        if pushed.is_err() {
+            self.ndjson.truncate(bytes);
+            self.rows = rows;
+            // A kind a rejected line recorded must not reach the schema.
+            self.fields.truncate(kinds.len());
+            for ((_, now), before) in self.fields.iter_mut().zip(kinds) {
+                *now = before;
+            }
+            if !sampled {
+                self.sample = None;
+            }
+        }
+        pushed
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.rows == 0
     }
@@ -338,6 +362,12 @@ fn write_batch(
     batch: &arrow_array::RecordBatch,
     compression: Compression,
 ) -> anyhow::Result<Vec<u8>> {
+    if batch.num_columns() == 0 {
+        return Err(anyhow!(
+            "{} rows have no fields; parquet needs at least one column",
+            batch.num_rows()
+        ));
+    }
     let schema = batch.schema();
     let codec = match compression {
         Compression::None => ParquetCompression::UNCOMPRESSED,
@@ -597,6 +627,18 @@ mod tests {
         assert!(decode_rows(body, Some(64)).is_err());
     }
 
+    #[test]
+    fn a_batch_of_only_empty_objects_fails_instead_of_writing_no_rows() {
+        let rows = vec![serde_json::json!({}), serde_json::json!({})];
+        assert!(encode_rows(&rows, Compression::None).is_err());
+        assert!(buffer(&rows).encode(Compression::None).is_err());
+        let mixed = vec![serde_json::json!({}), serde_json::json!({"id": 1})];
+        assert_eq!(
+            decoded(buffer(&mixed).encode(Compression::None).unwrap()).len(),
+            2
+        );
+    }
+
     fn buffer(rows: &[serde_json::Value]) -> RowBuffer {
         let mut buffer = RowBuffer::default();
         for row in rows {
@@ -611,6 +653,41 @@ mod tests {
             .iter()
             .map(|msg| serde_json::from_slice(&msg.payload).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn a_block_writes_what_its_rows_write_and_a_bad_line_leaves_none() {
+        let rows: Vec<_> = (0..SAMPLE_ROWS as i64 + 10)
+            .map(|i| serde_json::json!({"id": i, "name": format!("n{i}")}))
+            .collect();
+        let block: Vec<u8> = rows
+            .iter()
+            .flat_map(|row| [serde_json::to_vec(row).unwrap(), b"\n".to_vec()])
+            .flatten()
+            .collect();
+        let mut packed = RowBuffer::default();
+        packed.push_lines(&block[..block.len() - 1]).unwrap();
+        let mut bad = block.clone();
+        bad.extend_from_slice(b"[1]\n");
+        assert!(packed.push_lines(&bad).is_err());
+        assert_eq!(packed.rows, rows.len());
+        assert_eq!(
+            packed.encode(Compression::None).unwrap(),
+            buffer(&rows).encode(Compression::None).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_rejected_block_leaves_no_kind_behind() {
+        let mut rows = vec![serde_json::json!({"n": 1}); SAMPLE_ROWS - 1];
+        let mut packed = buffer(&rows);
+        assert!(packed.push_lines(b"{\"n\":1.5}\n[1]").is_err());
+        for row in [serde_json::json!({"n": 1}), serde_json::json!({"n": 12.5})] {
+            packed.push(&serde_json::to_vec(&row).unwrap()).unwrap();
+            rows.push(row);
+        }
+        let body = packed.encode(Compression::None).unwrap();
+        assert_eq!(decoded(body).last(), rows.last());
     }
 
     #[test]

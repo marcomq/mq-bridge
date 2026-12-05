@@ -171,3 +171,50 @@ fn a_single_empty_field_is_quoted_or_rejected() {
     };
     assert!(csv_encode_row(&[String::new()], b"\n", unquoted).is_err());
 }
+
+/// A block reads back as the header and records it was packed from, in any syntax, and a
+/// record that wouldn't is refused.
+#[test]
+fn csv_blocks_read_back_as_their_records() {
+    for syntax in [
+        CsvSyntax::default(),
+        CsvSyntax {
+            separator: b';',
+            quote: Some(b'\''),
+        },
+        CsvSyntax {
+            separator: b'\t',
+            quote: None,
+        },
+    ] {
+        let dialect = CsvDialect::fixed(syntax);
+        let sep = syntax.separator as char;
+        let (header, _) = CsvHeader::establish(&dialect, format!("a{sep}b").as_bytes());
+        let quoted = match syntax.quote {
+            Some(q) => format!("{q}x{sep}\ny{q}", q = q as char),
+            None => "xy".to_string(),
+        };
+        let records = [format!("1{sep}{quoted}"), String::new(), format!("2{sep}z")];
+        let buf = records.concat();
+        let mut spans = Vec::new();
+        let mut at = 0;
+        for record in &records {
+            spans.push((at, at + record.len(), 0));
+            at += record.len();
+        }
+        let block = csv_block(&header, buf.as_bytes(), &spans).unwrap();
+        assert_eq!(block.get_metadata("mqb.pack.count"), Some("2"));
+        let (read, spans) = csv_block_parts(&block).unwrap();
+        assert_eq!(read.column_names(), ["a", "b"]);
+        let read: Vec<&[u8]> = spans
+            .iter()
+            .map(|&(s, e, _)| &block.payload[s..e])
+            .collect();
+        assert_eq!(
+            read,
+            [records[0].as_bytes(), records[2].as_bytes()],
+            "{syntax:?}"
+        );
+        assert!(csv_block(&header, b"1\r", &[(0, 2, 0)]).is_none());
+    }
+}

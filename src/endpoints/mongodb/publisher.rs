@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::models::SqlLoadMode;
+use crate::support::interpolation::has_token;
 use crate::support::lookup_batch::{self, ListQuery};
 use mongodb::options::UpdateModifications;
 
@@ -62,7 +63,7 @@ impl MongoDbPublisher {
         let id_template = config
             .id_field
             .as_deref()
-            .filter(|value| value.contains("${"))
+            .filter(|value| has_token(value))
             .map(|template| {
                 let compiled = CompiledTemplate::compile(template, None)
                     .context("invalid MongoDB `id_field` template")?;
@@ -77,7 +78,7 @@ impl MongoDbPublisher {
         let id_field = config
             .id_field
             .as_ref()
-            .filter(|value| !value.contains("${"))
+            .filter(|value| !has_token(value))
             .cloned();
         let collection_name = config
             .collection
@@ -1091,7 +1092,7 @@ pub(super) fn check_batch_pipeline(list: &ListQuery) -> anyhow::Result<()> {
         };
         if CROSS_KEY_STAGES.contains(&name.as_str()) {
             anyhow::bail!(
-                "MongoDB `aggregate_query`: `{name}` would act on the whole batch, not per key. With `$in` the pipeline runs for many keys at once; drop `{name}`, or match the key directly (`\"{}\": \"${{payload:…}}\"`) to run once per message",
+                "MongoDB `aggregate_query`: `{name}` would act on the whole batch, not per key. With `$in` the pipeline runs for many keys at once; drop `{name}`, or match the key directly (`\"{}\": \"%{{payload:…}}\"`) to run once per message",
                 list.key
             );
         }

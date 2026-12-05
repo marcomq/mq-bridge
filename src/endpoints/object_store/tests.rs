@@ -2,7 +2,7 @@ use super::*;
 use crate::support::source_ranges::SourcePartition;
 use crate::traits::{MessageConsumer, MessagePublisher};
 use object_store::memory::InMemory;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Key an idempotent write lands on, derived rather than spelled out: the part-name
 /// format is pinned by the `source_ranges` tests, not by these.
@@ -230,11 +230,25 @@ impl ObjectStore for BarrierStore {
     }
 }
 
-/// Counts `list` calls, so a test can pin how often recovery scans the prefix.
-#[derive(Debug)]
+/// Counts `list` calls, so a test can pin how often recovery scans the prefix. Uploads
+/// fail while `failing_puts` is set.
+#[derive(Debug, Default)]
 struct CountingStore {
     inner: InMemory,
     lists: Arc<AtomicUsize>,
+    failing_puts: Arc<AtomicBool>,
+}
+
+impl CountingStore {
+    fn check_put(&self) -> object_store::Result<()> {
+        match self.failing_puts.load(Ordering::SeqCst) {
+            true => Err(object_store::Error::Generic {
+                store: "CountingStore",
+                source: "upload refused".into(),
+            }),
+            false => Ok(()),
+        }
+    }
 }
 
 impl std::fmt::Display for CountingStore {
@@ -251,6 +265,7 @@ impl ObjectStore for CountingStore {
         payload: PutPayload,
         opts: PutOptions,
     ) -> object_store::Result<object_store::PutResult> {
+        self.check_put()?;
         self.inner.put_opts(location, payload, opts).await
     }
 
@@ -259,6 +274,7 @@ impl ObjectStore for CountingStore {
         location: &ObjPath,
         opts: object_store::PutMultipartOptions,
     ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.check_put()?;
         self.inner.put_multipart_opts(location, opts).await
     }
 
@@ -514,8 +530,8 @@ async fn idempotent_objects_replay_in_source_order_when_written_concurrently() {
 async fn a_prefix_is_listed_once_per_publisher() {
     let lists = Arc::new(AtomicUsize::new(0));
     let store: Arc<dyn ObjectStore> = Arc::new(CountingStore {
-        inner: InMemory::new(),
         lists: lists.clone(),
+        ..Default::default()
     });
     let mut publisher = test_publisher(store.clone());
     publisher.name_by = NameBy::SourcePosition;
@@ -1839,22 +1855,22 @@ async fn rolling_writes_early_once_the_object_reaches_roll_bytes() {
 
 /// The rows of a failed upload were already acked to the route, so no later flush may
 /// release a commit: the route has to reconnect and read them again.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_failed_upload_fails_every_later_flush() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    let store = LocalFileSystem::new_with_prefix(dir.path()).unwrap();
+    let failing_puts = Arc::new(AtomicBool::new(false));
+    let store = CountingStore {
+        failing_puts: failing_puts.clone(),
+        ..Default::default()
+    };
     let publisher = rolling(Arc::new(store), usize::MAX);
-    let mode = |m| std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(m));
 
     publisher
         .send_batch(vec![json_msg(serde_json::json!({ "n": 0 }))])
         .await
         .unwrap();
-    mode(0o555).unwrap();
+    failing_puts.store(true, Ordering::SeqCst);
     let first = publisher.flush().await;
-    mode(0o755).unwrap();
+    failing_puts.store(false, Ordering::SeqCst);
     assert!(first.is_err());
 
     publisher

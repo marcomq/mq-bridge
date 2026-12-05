@@ -25,7 +25,7 @@ services:
         mongosh --quiet --host mongo /init.js
 
   mq-bridge:
-    image: ghcr.io/marcomq/mq-bridge-app:1.0.1
+    image: ${MQB_IMAGE:-ghcr.io/marcomq/mq-bridge-app:1.0.1}
     command: ["--config", "/config/routes.yaml"]
     volumes: ["./routes.yaml:/config/routes.yaml:ro"]
     depends_on:

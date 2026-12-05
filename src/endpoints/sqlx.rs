@@ -8,7 +8,7 @@ use crate::CanonicalMessage;
 use crate::canonical_message::tracing_support::LazyMessageIds;
 use crate::models::{CaRoots, SqlxConfig};
 use crate::support::cursor_batch::{CursorPosition, Unsettled};
-use crate::support::interpolation::pick_fields;
+use crate::support::interpolation::{Piece, pick_fields, pieces};
 use crate::support::lookup_batch::{self, ListQuery};
 use crate::traits::{
     BoxFuture, ConsumerError, EndpointStatus, MessageConsumer, MessageDisposition,
@@ -549,7 +549,7 @@ fn classify_sql_error(e: sqlx::Error) -> PublisherError {
         let error = sql_error_text(e);
         if mismatch {
             return PublisherError::NonRetryable(anyhow!(
-                "{error}; cast the value in the query, e.g. `CAST(${{payload:amount}} AS numeric)`, \
+                "{error}; cast the value in the query, e.g. `CAST(%{{payload:amount}} AS numeric)`, \
                  or use `columns: auto`, which casts every value to its column's type"
             ));
         }
@@ -646,7 +646,7 @@ fn extract_copy_columns(
         .collect();
     if columns.iter().any(|c| c.is_empty()) || columns.len() != token_count {
         return Err(anyhow!(
-            "bulk_copy: the column list ({} columns) must match the {} `${{...}}` value token(s), one token per column.",
+            "bulk_copy: the column list ({} columns) must match the {} `%{{...}}` value token(s), one token per column.",
             columns.len(),
             token_count
         ));
@@ -661,17 +661,14 @@ fn extract_copy_columns(
         .find(')')
         .map(|off| vopen + off)
         .ok_or_else(|| anyhow!("bulk_copy: unbalanced parentheses in the VALUES tuple."))?;
-    let mut residue = after[vopen + 1..vclose].to_string();
-    // Remove every ${...} token, then the remainder must be only commas/whitespace.
-    while let Some(s) = residue.find("${") {
-        match residue[s..].find('}') {
-            Some(e) => residue.replace_range(s..s + e + 1, ""),
-            None => break,
-        }
-    }
-    if residue.chars().any(|c| c != ',' && !c.is_whitespace()) {
+    let residue = pieces(&after[vopen + 1..vclose]).any(|piece| match piece {
+        Piece::Text(text) => text.chars().any(|c| c != ',' && !c.is_whitespace()),
+        Piece::Token { .. } => false,
+        Piece::Unclosed(_) => true,
+    });
+    if residue {
         return Err(anyhow!(
-            "bulk_copy requires every VALUES entry to be a single `${{...}}` token (no literals, expressions, or functions)."
+            "bulk_copy requires every VALUES entry to be a single `%{{...}}` token (no literals, expressions, or functions)."
         ));
     }
     if !after[vclose + 1..]
@@ -788,7 +785,7 @@ impl SqlxPublisher {
             });
         }
 
-        // Resolve the insert query and parse any `${metadata:...}`/`${payload:...}`
+        // Resolve the insert query and parse any `%{metadata:...}`/`%{payload:...}`
         // tokens into ordered value sources, rewriting them to positional placeholders.
         let driver_name = base.driver_name.as_str();
         let raw_insert_query = config
@@ -821,7 +818,7 @@ impl SqlxPublisher {
             }
             if column_sources.is_empty() {
                 return Err(anyhow!(
-                    "bulk_copy requires a token-based insert_query (e.g. INSERT INTO t (a, b) VALUES (${{payload:a}}, ${{payload:b}})); single-payload COPY is not supported."
+                    "bulk_copy requires a token-based insert_query (e.g. INSERT INTO t (a, b) VALUES (%{{payload:a}}, %{{payload:b}})); single-payload COPY is not supported."
                 ));
             }
             let (table, columns) = extract_copy_columns(&raw_insert_query, column_sources.len())?;
@@ -1133,7 +1130,7 @@ impl SqlxPublisher {
             None => ("", ""),
         };
 
-        // A token after the VALUES tuple (e.g. `ON CONFLICT … DO UPDATE SET v = ${payload:v}`)
+        // A token after the VALUES tuple (e.g. `ON CONFLICT … DO UPDATE SET v = %{payload:v}`)
         // was already rewritten to a placeholder by `parse_insert_template`, numbered for the
         // single-row query. The rebuild below renumbers only the row tuples, so the suffix
         // would keep a stale index and the bind count would not line up. Single-row `send()`

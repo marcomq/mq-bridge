@@ -38,7 +38,7 @@ The handler never sees the batch. It reads like a function that runs one query.
 
 ## Setting it up
 
-The route holds the batched query. `IN (${payload:path})` makes the
+The route holds the batched query. `IN (%{payload:path})` makes the
 [`lookup`](../engine/reference.md#lookup) answer the whole batch with one query and match the
 rows back to their messages by `path`:
 
@@ -55,7 +55,7 @@ input:
             url: "postgres://localhost/app"
             table: users
             max_connections: 8
-            lookup_query: "SELECT path, id, name, tier FROM users WHERE path IN (${payload:path})"
+            lookup_query: "SELECT path, id, name, tier FROM users WHERE path IN (%{payload:path})"
         into: $
     - parallel: { max_in_flight: 16 }
 "#, "users").await?;
@@ -71,7 +71,7 @@ use mq_bridge::models::{LookupMiddleware, SqlxConfig};
 use mq_bridge::Caller;
 
 let db = SqlxConfig::new("postgres://localhost/app", "users")
-    .with_lookup_query("SELECT path, id, name, tier FROM users WHERE path IN (${payload:path})")
+    .with_lookup_query("SELECT path, id, name, tier FROM users WHERE path IN (%{payload:path})")
     .with_max_connections(8);
 let users = Caller::builder("users")
     .with_lookup(LookupMiddleware::new(db).with_into("$"))

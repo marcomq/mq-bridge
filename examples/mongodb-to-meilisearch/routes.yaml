@@ -21,4 +21,4 @@ products_to_search:
       url: "http://meilisearch:7700"
       index: "products"
       primary_key: "id"
-      operation: "${metadata:mongodb.operation}"
+      operation: "%{metadata:mongodb.operation}"

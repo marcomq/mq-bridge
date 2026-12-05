@@ -32,7 +32,7 @@ use tracing::{info, instrument, trace, warn};
 pub(crate) use crate::codec::CsvDialect;
 use crate::codec::csv::{CsvHeader, csv_append_record, parse_delimiter};
 use crate::codec::format::{
-    RecordSpan, append_record, decode_records, parse_message, strip_leading_bom,
+    RecordSpan, append_record, decode_records, pack_records, parse_message, strip_leading_bom,
 };
 use crate::codec::framing::record_quotes;
 
@@ -981,6 +981,26 @@ impl MessagePublisher for FilePublisher {
         true
     }
 
+    /// `raw` writes each payload and the delimiter, so an NDJSON block comes out as its rows
+    /// would. Other formats write one record per message.
+    fn accepts_packed(&self, format: &str) -> crate::traits::PackSupport {
+        use crate::traits::PackSupport::{Accept, Disabled, Unsupported};
+        if format != crate::support::pack::NDJSON {
+            return Unsupported("the file sink takes NDJSON blocks only".into());
+        }
+        #[cfg(any(feature = "compression", feature = "encryption"))]
+        if self.is_member_mode() {
+            return Disabled("the file sink compresses or encrypts each message".into());
+        }
+        if !matches!(self.format, FileFormat::Raw) || self.delimiter != b"\n" {
+            return Disabled("the file sink takes blocks with `format: raw` and `\\n` only".into());
+        }
+        if self.name_by == NameBy::SourcePosition {
+            return Disabled("the file sink names its files by source position".into());
+        }
+        Accept
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -1310,6 +1330,12 @@ struct FileTailConsumer {
     /// final record without a trailing delimiter is a complete record to emit
     /// (the file is done), not a torn mid-write to withhold. Shared with the thread.
     drain_on_empty: Arc<AtomicBool>,
+    /// Tells a CSV reader thread, before it reads, how many records to pack per batch (0 for
+    /// rows). Sent by the first `receive_batch`, which knows the batch size. `None` when the
+    /// source can't pack.
+    decide_packing: Option<std::sync::mpsc::SyncSender<usize>>,
+    /// Set by `offer_packed`: the sink takes `text/csv` blocks.
+    packs: bool,
 }
 
 /// Returns the `compression` codec name if the file at `path` begins with that
@@ -1435,6 +1461,21 @@ fn read_until_bytes_sync<R: std::io::BufRead>(
     }
 }
 
+/// Which file a path pointed to, so a tail notices a rotated file that's already longer than
+/// its position. `None` on Windows, where the file index isn't stable API.
+fn file_identity(metadata: &std::fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_file_tail_task_sync(
     path: String,
@@ -1447,8 +1488,11 @@ fn run_file_tail_task_sync(
     ready: Arc<AtomicBool>,
     drain_on_empty: Arc<AtomicBool>,
     fatal_error_slot: Arc<StdMutex<Option<String>>>,
+    packing: std::sync::mpsc::Receiver<usize>,
 ) {
     let mut last_position: u64 = initial_offset;
+    let mut identity = None;
+    let mut pack = 0;
     let mut reader: Option<std::io::BufReader<std::fs::File>> = None;
     let mut current_sleep = std::time::Duration::from_millis(1);
     const MAX_SLEEP: std::time::Duration = std::time::Duration::from_millis(50);
@@ -1483,10 +1527,20 @@ fn run_file_tail_task_sync(
             let metadata = file.metadata().ok();
             stream = metadata.as_ref().is_some_and(|m| !m.file_type().is_file());
             if let Some(metadata) = metadata.filter(|_| !stream) {
-                if metadata.len() < last_position {
-                    tracing::warn!("File {} was truncated. Resetting position to 0.", path);
+                let id = file_identity(&metadata);
+                let replaced = identity.is_some() && id != identity;
+                if replaced || metadata.len() < last_position {
+                    if replaced {
+                        warn!("File {} was replaced. Reading the new one from the start.", path);
+                    } else {
+                        warn!("File {} was truncated. Resetting position to 0.", path);
+                    }
                     last_position = 0;
+                    // The file's first line is its header again.
+                    csv_header = matches!(format, FileFormat::Csv)
+                        .then(|| Arc::new(CsvHeader::unread(csv.clone())));
                 }
+                identity = id;
             }
 
             if stream {
@@ -1505,6 +1559,11 @@ fn run_file_tail_task_sync(
             if !initialized {
                 ready.store(true, Ordering::SeqCst);
                 initialized = true;
+                // Answered at once when the source can't pack: the sender is gone.
+                pack = packing.recv().unwrap_or(0);
+                if pack > 0 {
+                    info!(path = %path, "CSV source hands its sink text/csv blocks instead of rows");
+                }
             }
         }
 
@@ -1525,7 +1584,7 @@ fn run_file_tail_task_sync(
         let complete = stream || drain_on_empty.load(Ordering::SeqCst);
 
         if let Some(r) = reader.as_mut() {
-            for _ in 0..BATCH_SIZE {
+            for _ in 0..if pack > 0 { pack } else { BATCH_SIZE } {
                 // A slow writer must not hold back what has already arrived.
                 if stream && lines_read_in_batch > 0 && r.buffer().is_empty() {
                     break;
@@ -1600,13 +1659,18 @@ fn run_file_tail_task_sync(
             }
         }
 
-        let batch = decode_records(
-            &mut records_buf,
-            &spans,
-            &format,
-            &mut csv_header,
-            group_id.is_some(),
-        );
+        let packed = (pack > 0)
+            .then(|| pack_records(&records_buf, &spans, csv_header.as_deref()))
+            .flatten();
+        let batch = packed.unwrap_or_else(|| {
+            decode_records(
+                &mut records_buf,
+                &spans,
+                &format,
+                &mut csv_header,
+                group_id.is_some(),
+            )
+        });
 
         if !batch.is_empty() {
             if msg_tx.send_blocking(batch).is_err() {
@@ -2502,6 +2566,8 @@ impl FileConsumer {
             // Member (compressed/encrypted) readers decode framed members, not
             // delimiter-split lines, so the trailing-partial-line rule doesn't apply.
             drain_on_empty: Arc::new(AtomicBool::new(false)),
+            decide_packing: None,
+            packs: false,
         })))
     }
 
@@ -2548,10 +2614,14 @@ impl FileConsumer {
         }
 
         let path_clone = path.to_string();
+        // A block splits on `\n`, so another delimiter could cut a record holding one.
+        let packable =
+            matches!(format, FileFormat::Csv) && group_id.is_none() && delimiter == b"\n";
         let format_clone = format;
         let csv_clone = csv;
         let fatal_error: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
         let fatal_error_clone = fatal_error.clone();
+        let (decide_packing, packing) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
             run_file_tail_task_sync(
                 path_clone,
@@ -2564,6 +2634,7 @@ impl FileConsumer {
                 ready_clone,
                 drain_on_empty_clone,
                 fatal_error_clone,
+                packing,
             );
         });
 
@@ -2577,6 +2648,8 @@ impl FileConsumer {
             pending_eof: false,
             decode_error: Some(fatal_error),
             drain_on_empty,
+            decide_packing: packable.then_some(decide_packing),
+            packs: false,
         })))
     }
 
@@ -2622,6 +2695,17 @@ impl MessageConsumer for FileConsumer {
         Ok(batch)
     }
 
+    /// Packs CSV records into `text/csv` blocks when the sink takes them and nothing needs a
+    /// row of its own: no source metadata, no offsets to commit per row.
+    fn offer_packed(&mut self, accepts: &dyn Fn(&str) -> crate::traits::PackSupport) {
+        if let ConsumerBackend::Tail(c) = &mut self.backend {
+            c.packs = c.decide_packing.is_some()
+                && !self.source_metadata
+                && c.offset_file.is_none()
+                && accepts(crate::support::pack::CSV).is_accept();
+        }
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -2646,9 +2730,12 @@ impl FileConsumer {
         match &mut self.backend {
             ConsumerBackend::EventStore(c) => c.receive_batch(max_messages).await,
             ConsumerBackend::Tail(c) => {
+                if let Some(decide) = c.decide_packing.take() {
+                    let _ = decide.send(if c.packs { max_messages } else { 0 });
+                }
                 // A previous greedy fill saw the end-of-file marker trailing the
-                // data it returned; surface it now as an empty batch.
-                if c.pending_eof {
+                // data it returned; surface it as an empty batch once that data is served.
+                if c.pending_eof && c.buffer.is_empty() {
                     c.pending_eof = false;
                     return Ok(ReceivedBatch {
                         messages: Vec::new(),
@@ -2677,8 +2764,12 @@ impl FileConsumer {
                     }
                 }
 
+                // Blocks already hold a whole batch of records.
+                let blocks = (c.buffer.iter())
+                    .take_while(|m| crate::support::pack::is_block(m, crate::support::pack::CSV))
+                    .count();
                 // Greedily fill buffer from channel if more messages are available
-                while c.buffer.len() < max_messages {
+                while blocks == 0 && !c.pending_eof && c.buffer.len() < max_messages {
                     match c.msg_rx.try_recv() {
                         // Stop at the end-of-file marker; remember it so the next
                         // call surfaces the empty batch after this data is served.
@@ -2691,7 +2782,14 @@ impl FileConsumer {
                     }
                 }
 
-                let count = std::cmp::min(c.buffer.len(), max_messages);
+                // Rows and blocks never share a batch: the route counts a batch's rows by its first.
+                let count = if blocks > 0 {
+                    blocks
+                } else {
+                    (c.buffer.iter().take(max_messages))
+                        .take_while(|m| !crate::support::pack::is_block(m, crate::support::pack::CSV))
+                        .count()
+                };
                 let messages: Vec<_> = c.buffer.drain(0..count).collect();
 
                 let commit: crate::traits::BatchCommitFunc =
@@ -2742,8 +2840,8 @@ impl FileConsumer {
             }
             ConsumerBackend::Queue(c) => {
                 // A previous greedy fill saw the watcher's end-of-file marker
-                // after data; surface it now as an empty batch.
-                if c.pending_eof {
+                // after data; surface it as an empty batch once that data is served.
+                if c.pending_eof && c.buffer.lock().await.is_empty() {
                     c.pending_eof = false;
                     return Ok(ReceivedBatch {
                         messages: Vec::new(),
@@ -2765,7 +2863,7 @@ impl FileConsumer {
                 }
                 let mut buffer = c.buffer.lock().await;
 
-                while buffer.len() < max_messages {
+                while !c.pending_eof && buffer.len() < max_messages {
                     match c.msg_rx.try_recv() {
                         // Stop at the end-of-file marker; remember it so the next
                         // call surfaces the empty batch after this data is served.

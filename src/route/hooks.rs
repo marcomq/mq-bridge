@@ -39,12 +39,11 @@ pub(crate) async fn run_consumer_connect_hook(
     Ok(())
 }
 
-/// The outcome a runner's return value describes: `Ok(false)` is a natural end,
-/// `Ok(true)` a shutdown, `Err` a failure.
-pub(crate) fn disconnect_outcome(result: &anyhow::Result<bool>) -> DisconnectOutcome {
+/// The outcome a run's end describes.
+pub(super) fn disconnect_outcome(result: &anyhow::Result<RunEnd>) -> DisconnectOutcome {
     match result {
-        Ok(false) => DisconnectOutcome::Completed,
-        Ok(true) => DisconnectOutcome::Stopped,
+        Ok(RunEnd::Drained) => DisconnectOutcome::Completed,
+        Ok(RunEnd::Stopped) => DisconnectOutcome::Stopped,
         Err(_) => DisconnectOutcome::Failed,
     }
 }
