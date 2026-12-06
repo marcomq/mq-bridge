@@ -133,7 +133,7 @@ pub use config::*;
 use config::{check_load_mode, forget_caller, is_auth_failure, prepare_start, run_attempt};
 use handle::OutcomeGuard;
 pub(crate) use handle::{DropReport, PendingSends};
-pub use handle::{RouteHandle, RouteOutcome};
+pub use handle::{DroppedMessages, RouteHandle, RouteOutcome};
 use hooks::disconnect_outcome;
 pub(crate) use hooks::{
     publisher_disconnect_result, run_consumer_connect_hook, run_consumer_disconnect_hook,

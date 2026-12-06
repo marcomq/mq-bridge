@@ -140,6 +140,8 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
 - **The `object_store` sink can collect several batches into one object** with `roll_interval_ms`
   and `roll_bytes` (default 64 MiB). It needs `name_by: write_time`; the source is committed only
   after the object is written. Off by default.
+- **`RouteHandle::dropped`** says how many messages a route dropped after a permanent sink
+  rejection with no `dlq`, and how many of those a `transform` schema rejected as invalid data.
 
 ### Changed
 
@@ -218,6 +220,13 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
 - **App: a consumer that listens, such as a `unix://` IPC socket, starts at boot again.** A status
   check opened a second consumer of the same source while the route started, so the route found
   the socket in use and started only after a 5-second retry. A start now waits for that check.
+- **App: `mqb copy` uses the packed CSV blocks and Arrow blocks** as routes in a config do. Its row
+  counter around the source didn't pass the offer on, so every copy read one message per record.
+  With `--limit` a copy still reads single rows.
+- **App: `mqb copy` no longer counts rows the sink dropped as copied.** The error said
+  `3 of 4 rows` when only two arrived.
+- **App: a `transform` on the `copy` destination that rejects a row counts it as not copied,**
+  as one on the source does, instead of failing the copy. A row the sink refuses still fails it.
 
 ## 1.7.1
 

@@ -3886,3 +3886,146 @@ fn copy_load_mode_replaces_a_table_as_one_unit() {
     let conflicting = load("", &auto, &["--load-mode", "replace", "--resume"]);
     assert!(!conflicting.status.success(), "{conflicting:?}");
 }
+
+/// Runs a `--config` whose routes all drain, so the process exits by itself.
+fn run_config(dir: &TestDir, name: &str, yaml: &str) {
+    let config = dir.path().join(name);
+    std::fs::write(&config, yaml).expect("write config");
+    let output = cli()
+        .args(["--no-ui", "--no-metrics", "--config"])
+        .arg(&config)
+        .output()
+        .expect("run headless config");
+    assert_success(&output, name);
+}
+
+/// CSV typed by a schema goes to Parquet as Arrow blocks; reading the objects back
+/// must give the schema's types, with quoting and non-ASCII text intact.
+#[test]
+fn a_csv_copy_to_parquet_reads_back_with_the_schema_types() {
+    let dir = TestDir::new();
+    let source = dir.path().join("orders.csv");
+    std::fs::write(
+        &source,
+        "id,amount,active,name\n1,2.5,true,a\n2,7,false,\"b, quoted\"\n3,-1,true,ü\n",
+    )
+    .expect("seed CSV source");
+    let schema = dir.path().join("orders.schema.json");
+    std::fs::write(
+        &schema,
+        r#"{"type":"object","properties":{"id":{"type":"integer"},"amount":{"type":"number"},"active":{"type":"boolean"},"name":{"type":"string"}}}"#,
+    )
+    .expect("write schema");
+    let lake = dir.path().join("lake");
+    std::fs::create_dir(&lake).expect("create lake");
+    let back = dir.path().join("back.jsonl");
+
+    run_config(
+        &dir,
+        "to-parquet.yaml",
+        &format!(
+            "routes:\n  to_parquet:\n    exit_on_empty: true\n    input:\n      file: {{ path: '{}', format: csv }}\n      middlewares:\n        - transform: {{ schema_file: '{}' }}\n    output:\n      object_store: {{ url: 'file://{}', format: parquet }}\n",
+            source.display(),
+            schema.display(),
+            lake.display()
+        ),
+    );
+    run_config(
+        &dir,
+        "from-parquet.yaml",
+        &format!(
+            "routes:\n  from_parquet:\n    exit_on_empty: true\n    input:\n      object_store: {{ url: 'file://{}', format: parquet }}\n    output:\n      file: {{ path: '{}', format: raw }}\n",
+            lake.display(),
+            back.display()
+        ),
+    );
+
+    let mut rows = read_json_rows(&back);
+    rows.sort_by_key(|row| row["id"].as_i64());
+    assert_eq!(
+        rows,
+        vec![
+            serde_json::json!({"id": 1, "amount": 2.5, "active": true, "name": "a"}),
+            serde_json::json!({"id": 2, "amount": 7.0, "active": false, "name": "b, quoted"}),
+            serde_json::json!({"id": 3, "amount": -1.0, "active": true, "name": "ü"}),
+        ]
+    );
+}
+
+/// The spool's consumer claim is an OS file lock: a second consumer is refused while
+/// the first one runs, and takes over once the first is killed without cleaning up.
+#[test]
+fn a_spool_consumer_killed_with_sigkill_releases_its_claim() {
+    let dir = TestDir::new();
+    let spool = format!("spool://{}", dir.path().join("queue").display());
+    let seed = |name: &str, body: &[u8]| {
+        assert_success(
+            &copy(&raw_file_uri(&dir, name, body), &spool),
+            "fill the spool",
+        )
+    };
+    seed("first.txt", b"a\nb\n");
+
+    let first_out = dir.path().join("first.out");
+    let mut first = cli()
+        .args(["copy", &spool, &raw_uri(&first_out)])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("start the first consumer");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while read_rows(&first_out).len() < 2 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let second = copy(&spool, &raw_uri(dir.path().join("second.out")));
+    first.kill().expect("kill -9 the first consumer");
+    first.wait().expect("reap the first consumer");
+    assert_eq!(read_rows(&first_out), ["a", "b"]);
+    assert_failure_contains(&second, "a second consumer", "already held by a consumer");
+
+    seed("later.txt", b"c\n");
+    let third_out = dir.path().join("third.out");
+    assert_success(
+        &copy(&spool, &raw_uri(&third_out)),
+        "a consumer after kill -9",
+    );
+    assert_eq!(read_rows(&third_out), ["c"]);
+}
+
+/// A `transform` on the destination rejects a row the way one on the source does: it counts
+/// as not copied. A row the sink itself refuses fails the copy, and the count leaves it out.
+#[test]
+fn a_destination_transform_rejection_counts_as_not_copied_and_a_sink_refusal_fails() {
+    let dir = TestDir::new();
+    let source = dir.path().join("orders.csv");
+    std::fs::write(&source, "id,amount\n1,1\n2,-5\n3,abc\n4,4\n").expect("seed CSV source");
+    let schema = schema_file(&dir, "orders.schema.json", order_schema());
+    let csv = format!("file://{}?format=csv", source.display());
+
+    let rejected = copy(
+        &csv,
+        &format!("{}{schema}", raw_uri(dir.path().join("orders.jsonl"))),
+    );
+    assert_success(&rejected, "a destination transform rejecting one row");
+    assert!(
+        logged(&rejected).contains("copied 3 of 4 rows"),
+        "{}",
+        logged(&rejected)
+    );
+
+    let database = dir.path().join("orders.db");
+    sqlite_execute(
+        &database,
+        &[
+            "CREATE TABLE orders (id INTEGER PRIMARY KEY, amount REAL CHECK (amount >= 0), active INTEGER, tier TEXT)",
+        ],
+    );
+    let refused = copy(
+        &csv,
+        &format!(
+            "sqlite://{}?table=orders&columns=auto{schema}",
+            database.display()
+        ),
+    );
+    assert_failure_contains(&refused, "a sink refusing one row", "(2 of 4 rows)");
+}

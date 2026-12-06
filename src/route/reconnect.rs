@@ -110,7 +110,7 @@ impl RouteOptions {
             outcome: OutcomeGuard {
                 outcome: Arc::clone(&outcome),
                 status: Arc::clone(&status),
-                drops,
+                drops: Arc::clone(&drops),
                 resolved: None,
             },
             ready_tx,
@@ -131,6 +131,7 @@ impl RouteOptions {
                 status,
                 outcome,
                 sends: Some(sends),
+                drops: Some(drops),
             });
         }
         // Read before aborting: the abort drops `OutcomeGuard`, which replaces

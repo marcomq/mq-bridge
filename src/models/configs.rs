@@ -163,7 +163,7 @@ impl std::fmt::Debug for EncryptionConfig {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct DeduplicationMiddleware {
-    /// Store URL: `sled:///path` or `memory://[name]` (local), `mongodb://host/db[/collection]`, or `postgres|mysql|mariadb|sqlite://…[/table]` (shared).
+    /// Store URL: `sled:///path` or `memory://[name]` (local), `mongodb://host/db[/collection]`, or `postgres|mysql|mariadb://…[/table]` or `sqlite://…` (shared).
     #[serde(default)]
     pub store: Option<String>,
     /// Local Sled directory (legacy). Prefer `store`.
@@ -260,7 +260,7 @@ pub(super) fn default_lookup_concurrency() -> usize {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct AggregateMiddleware {
-    /// Store URL keeping the states: `postgres|sqlite://…[/table]` or `mongodb://host/db[/collection]`. Without it `consistency: single_writer` is required.
+    /// Store URL keeping the states: `postgres://…[/table]`, `sqlite://…` or `mongodb://host/db[/collection]`. Without it `consistency: single_writer` is required.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<String>,
     /// `shared` needs a `store`; `single_writer` is for one instance and works without one, in memory only.
@@ -2678,7 +2678,7 @@ pub struct SqlxConfig {
     /// (Publisher only) If true, automatically create the table and indexes if they don't exist. Defaults to false.
     #[serde(default)]
     pub auto_create_table: bool,
-    /// (Publisher only) PostgreSQL only. Bulk-load batches via `COPY FROM STDIN` (much faster than multi-row INSERT). Requires a token-based `insert_query`; no `ON CONFLICT`/`RETURNING`.
+    /// (Publisher only) PostgreSQL only. Bulk-load batches via `COPY FROM STDIN` (much faster than multi-row INSERT). Requires `columns: auto` or a token-based `insert_query`; no `ON CONFLICT`/`RETURNING`.
     #[serde(default)]
     pub bulk_copy: bool,
     /// (Publisher only, drain routes) `atomic_append` or `replace`: commit the whole drain at its end; readers see the old rows until then.

@@ -12,7 +12,7 @@ use mq_bridge::models::{
     Endpoint, EndpointType, FileConsumerMode, Middleware, MongoConsume, SqlLoadMode,
 };
 use mq_bridge::traits::{
-    BoxFuture, ConsumerError, CustomMiddlewareFactory, EndpointStatus, MessageConsumer,
+    BoxFuture, ConsumerError, CustomMiddlewareFactory, EndpointStatus, MessageConsumer, PackSupport,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -621,6 +621,19 @@ impl CustomMiddlewareFactory for CopyCounterFactory {
     }
 }
 
+/// Rows the messages hold: a packed block counts its records, any other message one.
+fn rows(messages: &[mq_bridge::CanonicalMessage]) -> u64 {
+    messages
+        .iter()
+        .map(|message| {
+            message
+                .get_metadata(mq_bridge::canonical_message::PACK_COUNT_KEY)
+                .and_then(|count| count.parse::<u64>().ok())
+                .map_or(1, |count| count.max(1))
+        })
+        .sum()
+}
+
 struct CountingConsumer {
     inner: Box<dyn MessageConsumer>,
     counter: Arc<AtomicU64>,
@@ -651,8 +664,15 @@ impl MessageConsumer for CountingConsumer {
         };
         let batch = self.inner.receive_batch(max_messages).await?;
         self.counter
-            .fetch_add(batch.messages.len() as u64, Ordering::Relaxed);
+            .fetch_add(rows(&batch.messages), Ordering::Relaxed);
         Ok(batch)
+    }
+
+    /// `--limit` counts single rows, so a limited copy keeps the source from packing.
+    fn offer_packed(&mut self, accepts: &dyn Fn(&str) -> PackSupport) {
+        if self.limit.is_none() {
+            self.inner.offer_packed(accepts);
+        }
     }
 
     fn set_exit_on_empty(&mut self, exit_on_empty: bool) {
@@ -661,6 +681,10 @@ impl MessageConsumer for CountingConsumer {
 
     fn commit_requires_order(&self) -> bool {
         self.inner.commit_requires_order()
+    }
+
+    fn receive_is_cancel_safe(&self) -> bool {
+        self.inner.receive_is_cancel_safe()
     }
 
     async fn status(&self) -> EndpointStatus {
@@ -685,6 +709,47 @@ mod tests {
 
     fn endpoint(endpoint_type: EndpointType) -> Endpoint {
         Endpoint::new(endpoint_type)
+    }
+
+    /// A source that packs: it records the offer and returns one block of three rows.
+    struct Packing(Arc<std::sync::atomic::AtomicBool>);
+
+    #[async_trait]
+    impl MessageConsumer for Packing {
+        async fn receive_batch(&mut self, _: usize) -> Result<ReceivedBatch, ConsumerError> {
+            let mut batch = ReceivedBatch::empty();
+            batch.messages.push(
+                mq_bridge::CanonicalMessage::new(b"1\n2\n3\n".to_vec(), None)
+                    .with_metadata_kv(mq_bridge::canonical_message::PACK_COUNT_KEY, "3"),
+            );
+            Ok(batch)
+        }
+        fn offer_packed(&mut self, accepts: &dyn Fn(&str) -> PackSupport) {
+            self.0
+                .store(accepts("text/csv").is_accept(), Ordering::Relaxed);
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    // The counter wraps every `copy` source, so it must pass the packing offer on and count
+    // a block's rows; with `--limit` it keeps the source on single rows.
+    #[tokio::test]
+    async fn the_copy_counter_lets_a_source_pack_and_counts_its_rows() {
+        for (limit, packs) in [(None, true), (Some(10), false)] {
+            let offered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let counter = Arc::new(AtomicU64::new(0));
+            let mut consumer = CountingConsumer {
+                inner: Box::new(Packing(Arc::clone(&offered))),
+                counter: Arc::clone(&counter),
+                limit,
+            };
+            consumer.offer_packed(&|_| PackSupport::Accept);
+            consumer.receive_batch(10).await.unwrap();
+            assert_eq!(offered.load(Ordering::Relaxed), packs, "limit {limit:?}");
+            assert_eq!(counter.load(Ordering::Relaxed), 3);
+        }
     }
 
     // The route-start log reaches journald, Docker logs and CI output, so the

@@ -168,3 +168,13 @@ follow that name. Defaults named after the route change with it, and nothing is 
 To keep existing state, set these explicitly to the old name before upgrading; the 1.x startup log
 prints it (`Route 'x' runs as 'ui_collector_route_…'`). Otherwise a deduplication store starts
 empty, an aggregate starts over, and a broker subscription starts at its initial position.
+
+A `sqlite://` store URL can't name a table, so for a deduplication or aggregate store in SQLite,
+rename the table instead while the app is stopped. If 2.0 already ran the route, drop the
+`mqb_dedup_<route>` table it created first:
+
+```sql
+ALTER TABLE mqb_dedup_ui_collector_route_<hex> RENAME TO mqb_dedup_<route>;
+```
+
+A `sled` deduplication store doesn't depend on the route name and needs nothing.

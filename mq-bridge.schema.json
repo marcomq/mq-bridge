@@ -887,7 +887,7 @@
       "type": "object",
       "properties": {
         "store": {
-          "description": "Store URL: `sled:///path` or `memory://[name]` (local), `mongodb://host/db[/collection]`, or `postgres|mysql|mariadb|sqlite://…[/table]` (shared).",
+          "description": "Store URL: `sled:///path` or `memory://[name]` (local), `mongodb://host/db[/collection]`, or `postgres|mysql|mariadb://…[/table]` or `sqlite://…` (shared).",
           "type": [
             "string",
             "null"
@@ -1029,7 +1029,7 @@
       "type": "object",
       "properties": {
         "store": {
-          "description": "Store URL keeping the states: `postgres|sqlite://…[/table]` or `mongodb://host/db[/collection]`. Without it `consistency: single_writer` is required.",
+          "description": "Store URL keeping the states: `postgres://…[/table]`, `sqlite://…` or `mongodb://host/db[/collection]`. Without it `consistency: single_writer` is required.",
           "type": [
             "string",
             "null"
@@ -4731,7 +4731,7 @@
           "default": false
         },
         "bulk_copy": {
-          "description": "(Publisher only) PostgreSQL only. Bulk-load batches via `COPY FROM STDIN` (much faster than multi-row INSERT). Requires a token-based `insert_query`; no `ON CONFLICT`/`RETURNING`.",
+          "description": "(Publisher only) PostgreSQL only. Bulk-load batches via `COPY FROM STDIN` (much faster than multi-row INSERT). Requires `columns: auto` or a token-based `insert_query`; no `ON CONFLICT`/`RETURNING`.",
           "type": "boolean",
           "default": false
         },
