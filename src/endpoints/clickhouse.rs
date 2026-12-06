@@ -590,8 +590,8 @@ impl ClickHousePublisher {
         }
     }
 
-    /// Inserts a batch's Arrow blocks as one `ArrowStream`, so ClickHouse makes one part per
-    /// batch as with rows. ClickHouse casts each Arrow column to the table's column type. If it
+    /// Inserts a batch's Arrow blocks as one `ArrowStream` per run of blocks with the same
+    /// schema (a stream has one), so ClickHouse makes one part per run. ClickHouse casts each Arrow column to the table's column type. If it
     /// refuses the data, the rows are halved until the refused ones stand alone, as with rows;
     /// a refused row fails as a one-row Arrow block.
     #[cfg(feature = "arrow")]
@@ -604,18 +604,26 @@ impl ClickHousePublisher {
         let query = format!("INSERT INTO {} FORMAT ArrowStream", self.table);
         let mut extra = vec![("query", query.as_str())];
         extra.extend_from_slice(self.insert_settings());
-        let count = batches.iter().map(|(_, b)| b.num_rows()).sum();
-        if count == 0 {
-            return Ok(SentBatch::Ack);
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut count = 0;
+        for (at, (_, batch)) in batches.iter().enumerate() {
+            match runs.last_mut() {
+                Some(run) if batches[at - 1].1.schema() == batch.schema() => {
+                    run.1 += batch.num_rows()
+                }
+                _ => runs.push((count, count + batch.num_rows())),
+            }
+            count += batch.num_rows();
         }
+        runs.retain(|(from, to)| from < to);
         let mut failed = Vec::new();
-        let mut parts = vec![(0, count)];
+        let mut parts: Vec<(usize, usize)> = runs.iter().rev().copied().collect();
         while let Some((from, to)) = parts.pop() {
             let body = arrow_rows(&batches, from, to).map_err(PublisherError::NonRetryable)?;
             let (retryable, text) = match self.client.post(body, &extra, true).await {
                 Ok(_) => continue,
                 Err(e) if refused_data(&e) && to - from > 1 => {
-                    if (from, to) == (0, count) {
+                    if runs.contains(&(from, to)) {
                         warn!(table = %self.table, error = %e, "ClickHouse refused a batch; looking for the rows it does not take");
                     }
                     let middle = from + (to - from) / 2;
@@ -800,15 +808,18 @@ impl MessagePublisher for ClickHousePublisher {
     }
 }
 
-/// Rows `from..to` of a batch's record batches, as one Arrow IPC stream.
+/// Rows `from..to` of a batch's record batches, which share one schema, as one Arrow IPC stream.
 #[cfg(feature = "arrow")]
 fn arrow_rows(
     batches: &[(u128, arrow_array::RecordBatch)],
     from: usize,
     to: usize,
 ) -> anyhow::Result<Vec<u8>> {
-    let mut writer = arrow_ipc::writer::StreamWriter::try_new(Vec::new(), &batches[0].1.schema())?;
-    for slice in crate::support::pack::arrow_slices(batches, from, to) {
+    let mut slices = crate::support::pack::arrow_slices(batches, from, to);
+    let first = slices.next().context("no rows to insert")?;
+    let mut writer = arrow_ipc::writer::StreamWriter::try_new(Vec::new(), &first.schema())?;
+    writer.write(&first)?;
+    for slice in slices {
         writer.write(&slice)?;
     }
     writer.finish()?;

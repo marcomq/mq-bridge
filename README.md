@@ -5,7 +5,7 @@
 <p align="center"><em>crossing streams · library</em></p>
 
 <p align="center">
-<strong>One fast Rust engine to move and reshape data between brokers, databases, files and HTTP. Try it in the CLI, ship it in your Rust, Python or Node.js service.</strong>
+<strong>One fast, lean Rust engine to move and reshape data between brokers, databases, files and HTTP. Try it in the CLI, ship it in your Rust, Python or Node.js service.</strong>
 </p>
 
 [![Crates.io](https://img.shields.io/crates/v/mq-bridge.svg)](https://crates.io/crates/mq-bridge)
@@ -35,6 +35,12 @@
 ## What is mq-bridge?
 
 `mq-bridge` is an asynchronous Rust library that moves messages and data between systems: Kafka, NATS, RabbitMQ, MQTT, MongoDB, PostgreSQL/MySQL/SQLite, Postgres CDC, ClickHouse, Redis Streams, HTTP, WebSocket, gRPC, ZeroMQ, AWS SQS/SNS, IBM MQ, cloud object storage, files, and in-memory channels. Every endpoint sits behind the same batch-shaped `receive_batch` / `send_batch` traits, so any source can feed any sink.
+
+Version 2.0 is built around three goals:
+
+*   **A minimal core.** Without features, the core is routes, batching, acks and commits on Tokio and serde: 64 lightweight crates in the whole dependency tree, a list CI checks on every pull request ([core manifest](scripts/ci/core-manifest.txt)). Every connector, format and middleware sits behind its own Cargo feature.
+*   **Maximum throughput, learned from DuckDB and Apache Arrow.** Records stay bytes and are parsed late, or not at all. Typed CSV, Parquet and Postgres data travel as column blocks in Arrow IPC instead of one message per row, buffers are reused, and large batches decode on all cores. On CSV → JSONL, mq-bridge reaches 4.5M rows/s, about 1.1x DuckDB on the same file with ~21x less memory ([benchmarks](#benchmarks)). Python sinks can take the same Arrow blocks straight into Polars or pandas.
+*   **Connectors as plugins, loaded at runtime.** An application built with only the `plugin` feature compiles none of the connectors. A prebuilt plugin such as `libmq_bridge_full` adds them when the process starts, under the same names, so the same YAML runs either way, while build time and binary size stay those of the lean core ([all built-in endpoints as one plugin](https://marcomq.github.io/mq-bridge/engine/plugins.html#all-built-in-endpoints-as-one-plugin)).
 
 A **route** connects one input to one output and shapes the data on the way: transform, filter, switch, fan out, enrich, retry, rate-limit, deduplicate, or answer a request, all by configuration. The engine is fast: a typing `transform` runs at ~2.7M rows/s, [~24x Redpanda Connect](#benchmarks) on the same job. Structural endpoints such as `switch`, `fanout` and `sequence` nest freely inside a route, and wrong delivery combinations fail when the route starts, not in production. Where configuration isn't enough, you add a handler in Rust, Python or Node.js. Batching, ack/nack, commit ordering and broker I/O stay in the Tokio-based core, so your code works with plain `CanonicalMessage`s and doesn't handle Kafka offsets or AMQP nacks.
 

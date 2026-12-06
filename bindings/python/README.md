@@ -360,11 +360,14 @@ class DataFrameSink:
     packed_formats = ["application/vnd.apache.arrow.stream"]
 
     def send_batch(self, messages):
-        for m in messages:   # m.metadata["mqb.pack.count"] is the block's row count
-            train_on(pl.read_ipc_stream(m.payload))   # pandas: pyarrow.ipc.open_stream(m.payload).read_all().to_pandas()
+        if messages[0].metadata.get("mqb.pack.format") == self.packed_formats[0]:
+            for m in messages:   # m.metadata["mqb.pack.count"] is the block's row count
+                train_on(pl.read_ipc_stream(m.payload))   # pandas: pyarrow.ipc.open_stream(m.payload).read_all().to_pandas()
+        else:
+            train_on(pl.DataFrame([m.json() for m in messages]))
 ```
 
-If no source in the route can write blocks, the sink gets one message per row, as without `packed_formats`. A failed `send_batch` fails the whole block.
+Rows still come one message each when no source in the route can write blocks, and for the first read of a CSV file, which holds its header. A batch holds either blocks or rows, never both. A failed `send_batch` fails the whole block.
 
 Each endpoint instance runs on its own thread and never sees concurrent calls, so it need not be thread-safe. Register before starting a route that names it; the registry is process-global and rejects a duplicate name, so use `unregister_endpoint(name)` / `unregister_middleware(name)` to release one once the routes using it have stopped.
 
