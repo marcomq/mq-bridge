@@ -341,7 +341,7 @@ impl<'a> CopyColumn<'a> {
             buf.push_str("\\N");
             return Ok(());
         }
-        let out_of_range = || format!("row {row} holds a date or time Postgres can't take");
+        let out_of_range = || "a row holds a date or time Postgres can't take".to_string();
         match self {
             Self::Bool(a) => buf.push(if a.value(row) { 't' } else { 'f' }),
             Self::I16(a) => _ = write!(buf, "{}", a.value(row)),

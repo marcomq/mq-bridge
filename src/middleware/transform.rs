@@ -173,6 +173,14 @@ impl MessagePublisher for TransformPublisher {
         if self.compiled.is_noop() {
             return self.inner.send_batch(messages).await;
         }
+        // A row the sink failed comes back from a retry as the Arrow block this sent.
+        #[cfg(all(feature = "file", feature = "arrow"))]
+        if self.arrow.load(std::sync::atomic::Ordering::Relaxed)
+            && (messages.iter())
+                .all(|m| crate::support::pack::is_block(m, crate::support::pack::ARROW_STREAM))
+        {
+            return self.inner.send_batch(messages).await;
+        }
 
         // Split across cores: an ordered sink serializes this whole call, so route
         // concurrency cannot overlap it and the batch itself is what has to parallelise.

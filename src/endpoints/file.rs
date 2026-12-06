@@ -910,10 +910,8 @@ impl MessagePublisher for FilePublisher {
 
         // Reopen per batch so external rotation/deletion (e.g. consumer delete mode) can't leave
         // us writing to a stale handle on a deleted inode. Costs some throughput for correctness.
-        // Length before the batch: a large batch is written in parts, so a failure can
-        // leave a partial prefix. Truncate back here on failure so the retry re-appends cleanly.
-        // `None` (stat failed) means no rollback point, so a failed batch is left as-is.
-        // Opened and measured in one blocking call: each one is a thread hand-off.
+        // Length before the batch, opened and measured in one blocking call: a failed batch is
+        // truncated back to it, so a retry appends cleanly. `None`: stat failed, no rollback.
         let path = self.path.clone();
         let (file, pre_len) = tokio::task::spawn_blocking(move || {
             let file = std::fs::OpenOptions::new()

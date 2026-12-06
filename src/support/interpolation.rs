@@ -31,7 +31,7 @@
 //! `${payload:id}` is the older spelling of `%{payload:id}` and still works. To emit a literal
 //! `%{…}` or `${…}`, write `%%{…}` or `$${…}` (a bare `%%` or `$$` is left untouched). A token
 //! whose namespace is not one of the above is emitted verbatim, and a `%{…}` without a
-//! `namespace:` is plain text, so existing bodies keep their meaning. See [`pieces`].
+//! `namespace:` is plain text, so existing bodies keep their meaning. See `pieces`.
 //!
 //! ## Escaping
 //!

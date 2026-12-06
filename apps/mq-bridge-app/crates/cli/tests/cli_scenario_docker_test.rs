@@ -898,17 +898,22 @@ mod postgres {
             }
         };
         wait_for(1, &mut child);
-        sql(
-            &compose,
-            &format!(
-                "INSERT INTO {table} SELECT g, 'during-' || g \
-                 FROM generate_series({}, {}) g",
-                SEEDED + 1,
-                SEEDED + DURING
-            ),
-        );
-        wait_for(SEEDED as usize / 4, &mut child);
-        signal(&child, "KILL");
+        // In the background: `docker exec` takes long enough for the snapshot to finish.
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                sql(
+                    &compose,
+                    &format!(
+                        "INSERT INTO {table} SELECT g, 'during-' || g \
+                         FROM generate_series({}, {}) g",
+                        SEEDED + 1,
+                        SEEDED + DURING
+                    ),
+                )
+            });
+            wait_for(SEEDED as usize / 4, &mut child);
+            signal(&child, "KILL");
+        });
         let _ = child.wait();
         let first_ids = ids(&first);
         assert!(

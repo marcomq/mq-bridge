@@ -878,49 +878,71 @@ impl AutoColumns {
         }
     }
 
-    /// Copies the rows; when Postgres refuses some, halves the rows until it finds them.
+    /// Copies the rows; when Postgres refuses some, halves the rows until it finds them, in
+    /// one transaction with a savepoint per part, so any other failure writes nothing.
     async fn send_arrow(
         &self,
         copy_pool: &CopyPool,
         blocks: Vec<CanonicalMessage>,
     ) -> Result<SentBatch, PublisherError> {
         use crate::support::pack::{arrow_row_block, read_arrow_blocks};
+        use sqlx::Acquire;
         let batches = read_arrow_blocks(blocks).map_err(PublisherError::NonRetryable)?;
         let count = batches.iter().map(|(_, b)| b.num_rows()).sum();
+        let copied = match self.arrow_copies(&batches, 0, count) {
+            Ok(copies) => copy_rows(copy_pool, &copies).await,
+            Err(e) => Err(e),
+        };
+        match copied {
+            Ok(()) => return Ok(SentBatch::Ack),
+            Err(PublisherError::NonRetryable(e)) if count > 1 => {
+                warn!(table = %self.table, error = %e, "A batch failed; looking for the rows that fail");
+            }
+            Err(PublisherError::NonRetryable(e)) => {
+                let failed = (0..count)
+                    .map(|at| {
+                        let row = arrow_row_block(&batches, at)?;
+                        Ok((row, PublisherError::NonRetryable(anyhow!("{e:#}"))))
+                    })
+                    .collect::<anyhow::Result<_>>()
+                    .map_err(PublisherError::NonRetryable)?;
+                return Ok(SentBatch::from_failures(failed));
+            }
+            Err(e) => return Err(e),
+        }
+        let retryable = |e: sqlx::Error| PublisherError::Retryable(anyhow!(e));
+        let mut tx = copy_pool.begin().await.map_err(retryable)?;
         let mut failed = Vec::new();
-        let mut parts = vec![(0, count)];
+        let middle = count / 2;
+        let mut parts = vec![(middle, count), (0, middle)];
         while let Some((from, to)) = parts.pop() {
             let copied = match self.arrow_copies(&batches, from, to) {
-                Ok(copies) => copy_rows(copy_pool, &copies).await,
+                Ok(copies) => {
+                    let mut step = tx.begin().await.map_err(retryable)?;
+                    match copy_rows_on(&mut step, &copies).await {
+                        Ok(()) => step.commit().await.map_err(retryable),
+                        Err(e) => {
+                            step.rollback().await.map_err(retryable)?;
+                            Err(e)
+                        }
+                    }
+                }
                 Err(e) => Err(e),
             };
-            let (retryable, error) = match copied {
-                Ok(()) => continue,
-                Err(PublisherError::NonRetryable(e)) if to - from > 1 => {
-                    if (from, to) == (0, count) {
-                        warn!(table = %self.table, error = %e, "A batch failed; looking for the rows that fail");
-                    }
+            match copied {
+                Ok(()) => {}
+                Err(PublisherError::NonRetryable(_)) if to - from > 1 => {
                     let middle = from + (to - from) / 2;
                     parts.extend([(middle, to), (from, middle)]);
-                    continue;
                 }
-                Err(PublisherError::NonRetryable(e)) => (false, e),
-                Err(e) if (from, to) == (0, count) => return Err(e),
-                Err(PublisherError::Retryable(e) | PublisherError::Connection(e)) => (true, e),
-            };
-            let text = format!("{error:#}");
-            for at in from..to {
-                let row = arrow_row_block(&batches, at).map_err(PublisherError::NonRetryable)?;
-                let error = anyhow!("{text}");
-                failed.push((
-                    row,
-                    match retryable {
-                        true => PublisherError::Retryable(error),
-                        false => PublisherError::NonRetryable(error),
-                    },
-                ));
+                Err(PublisherError::NonRetryable(e)) => {
+                    let row = arrow_row_block(&batches, from).map_err(PublisherError::NonRetryable)?;
+                    failed.push((row, PublisherError::NonRetryable(e)));
+                }
+                Err(e) => return Err(e),
             }
         }
+        tx.commit().await.map_err(retryable)?;
         Ok(SentBatch::from_failures(failed))
     }
 

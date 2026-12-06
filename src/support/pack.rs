@@ -461,8 +461,9 @@ pub(crate) fn arrow_slices(
 #[cfg_attr(not(any(feature = "sqlx", feature = "clickhouse")), allow(dead_code))]
 pub(crate) fn arrow_row_block(
     batches: &[(u128, arrow_array::RecordBatch)],
-    mut at: usize,
+    row: usize,
 ) -> Result<CanonicalMessage> {
+    let mut at = row;
     for (id, batch) in batches {
         if at < batch.num_rows() {
             let mut message = arrow_block(&batch.slice(at, 1))?;
@@ -471,7 +472,7 @@ pub(crate) fn arrow_row_block(
         }
         at -= batch.num_rows();
     }
-    bail!("row {at} is past the end of the batch")
+    bail!("row {row} is past the end of the batch")
 }
 
 /// Whether a message is a block of `format`, ignoring the media type's parameters.

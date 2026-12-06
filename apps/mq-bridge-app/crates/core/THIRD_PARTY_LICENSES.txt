@@ -124,6 +124,11 @@ apache-avro@0.22.0
 License: Apache-2.0
 Source: https://github.com/apache/avro-rs
 
+apple-native-keyring-store@1.0.3
+License: MIT OR Apache-2.0
+Source: https://github.com/open-source-cooperative/apple-native-keyring-store.git
+Copyright/attribution: Copyright (c) 2016 keyring Developers
+
 arc-swap@1.9.2
 License: MIT OR Apache-2.0
 Source: https://github.com/vorner/arc-swap
@@ -204,6 +209,12 @@ License: MIT OR Apache-2.0
 Source: https://github.com/rusticata/asn1-rs.git
 Copyright/attribution: Copyright (c) 2017 Pierre Chifflier
 
+async-broadcast@0.7.2
+License: MIT OR Apache-2.0
+Source: https://github.com/smol-rs/async-broadcast
+Copyright/attribution: Copyright 2020 Yoshua Wuyts
+Copyright/attribution: Copyright (c) 2020 Yoshua Wuyts
+
 async-channel@2.5.0
 License: Apache-2.0 OR MIT
 Source: https://github.com/smol-rs/async-channel
@@ -238,10 +249,22 @@ License: Apache-2.0
 Source: https://github.com/nats-io/nats.rs
 Copyright/attribution: Copyright 2019 The NATS Authors
 
+async-process@2.5.0
+License: Apache-2.0 OR MIT
+Source: https://github.com/smol-rs/async-process
+
+async-recursion@1.2.0
+License: MIT OR Apache-2.0
+Source: https://github.com/dcchut/async-recursion
+
 async-rs@0.8.13
 License: BSD-2-Clause
 Source: https://github.com/amqp-rs/async-rs
 Copyright/attribution: Copyright (c) 2025-2026, Marc-Antoine Perennou <Marc-Antoine@Perennou.com>
+
+async-signal@0.2.14
+License: Apache-2.0 OR MIT
+Source: https://github.com/smol-rs/async-signal
 
 async-task@4.7.1
 License: Apache-2.0 OR MIT
@@ -1107,6 +1130,21 @@ Source: https://github.com/hsivonen/encoding_rs
 Copyright/attribution: Copyright Mozilla Foundation
 Copyright/attribution: Copyright © WHATWG (Apple, Google, Mozilla, Microsoft).
 
+endi@1.1.1
+License: MIT
+Source: https://github.com/zeenix/endi
+
+enumflags2@0.7.12
+License: MIT OR Apache-2.0
+Source: https://github.com/meithecatte/enumflags2
+Copyright/attribution: Copyright 2017-2023 Maik Klein, Maja Kądziołka
+Copyright/attribution: Copyright (c) 2017-2023 Maik Klein, Maja Kądziołka
+
+enumflags2_derive@0.7.12
+License: MIT OR Apache-2.0
+Source: https://github.com/meithecatte/enumflags2
+Copyright/attribution: Copyright (c) 2017 Maik Klein
+
 equivalent@1.0.2
 License: Apache-2.0 OR MIT
 Source: https://github.com/indexmap-rs/equivalent
@@ -1793,9 +1831,14 @@ License: MIT OR Apache-2.0
 Source: https://github.com/pyfisch/keyboard-types
 Copyright/attribution: Copyright (c) 2017 Pyfisch
 
-keyring@3.6.3
+keyring@4.2.0
 License: MIT OR Apache-2.0
-Source: https://github.com/hwchen/keyring-rs.git
+Source: https://github.com/open-source-cooperative/keyring-rs
+Copyright/attribution: Copyright (c) 2016 keyring Developers
+
+keyring-core@1.1.0
+License: MIT OR Apache-2.0
+Source: https://github.com/open-source-cooperative/keyring-core.git
 Copyright/attribution: Copyright (c) 2016 keyring Developers
 
 lapin@4.12.0
@@ -2189,6 +2232,21 @@ nuid@0.5.0
 License: Apache-2.0
 Source: https://github.com/casualjim/rs-nuid.git
 
+num@0.4.3
+License: MIT OR Apache-2.0
+Source: https://github.com/rust-num/num
+Copyright/attribution: Copyright (c) 2014 The Rust Project Developers
+
+num-iter@0.1.46
+License: MIT OR Apache-2.0
+Source: https://github.com/rust-num/num-iter
+Copyright/attribution: Copyright (c) 2014 The Rust Project Developers
+
+num-rational@0.4.2
+License: MIT OR Apache-2.0
+Source: https://github.com/rust-num/num-rational
+Copyright/attribution: Copyright (c) 2014 The Rust Project Developers
+
 num_enum_derive@0.7.6
 License: BSD-3-Clause OR MIT OR Apache-2.0
 Source: https://github.com/illicitonion/num_enum
@@ -2412,6 +2470,10 @@ ordered-multimap@0.7.3
 License: MIT
 Source: https://github.com/sgodwincs/ordered-multimap-rs
 Copyright/attribution: Copyright (c) 2018 sgodwincs
+
+ordered-stream@0.2.0
+License: MIT OR Apache-2.0
+Source: https://github.com/danieldg/ordered-stream
 
 ouroboros_macro@0.18.5
 License: MIT OR Apache-2.0
@@ -3221,6 +3283,11 @@ License: MIT
 Source: https://gitlab.redox-os.org/redox-os/seahash
 Copyright/attribution: Copyright holders/authors: ticki <ticki@users.noreply.github.com>, Tom Almeida <tom@tommoa.me>
 
+secret-service@5.2.0
+License: MIT OR Apache-2.0
+Source: https://github.com/hwchen/secret-service-rs.git
+Copyright/attribution: Copyright (c) 2025 secret-service Developers
+
 security-framework-sys@2.17.0
 License: MIT OR Apache-2.0
 Source: https://github.com/kornelski/rust-security-framework
@@ -3946,6 +4013,11 @@ License: MIT OR Apache-2.0
 Source: https://github.com/BurntSushi/ucd-generate
 Copyright/attribution: Copyright (c) 2015 Andrew Gallant
 
+uds_windows@1.2.1
+License: MIT
+Source: https://github.com/haraldh/rust_uds_windows
+Copyright/attribution: Copyright (c) Microsoft Corporation. All rights reserved.
+
 unic-char-property@0.9.0
 License: MIT/Apache-2.0
 Source: https://github.com/open-i18n/rust-unic/
@@ -4213,6 +4285,11 @@ License: Apache-2.0 OR MIT
 Source: https://github.com/tauri-apps/tauri-plugin-vibrancy
 Copyright/attribution: Copyright (c) 2020-2022 Tauri Programme within The Commons Conservancy
 
+windows-native-keyring-store@1.1.0
+License: MIT OR Apache-2.0
+Source: https://github.com/open-source-cooperative/windows-native-keyring-store.git
+Copyright/attribution: Copyright (c) 2016 keyring Developers
+
 windows_aarch64_gnullvm@0.42.2
 License: MIT OR Apache-2.0
 Source: https://github.com/microsoft/windows-rs
@@ -4466,6 +4543,31 @@ License: ISC
 Source: https://github.com/paddor/omq.rs
 Copyright/attribution: Copyright (c) 2026 Patrik Wenger
 
+zbus@5.19.0
+License: MIT
+Source: https://github.com/z-galaxy/zbus/
+Copyright/attribution: Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
+
+zbus-secret-service-keyring-store@1.0.1
+License: MIT OR Apache-2.0
+Source: https://github.com/open-source-cooperative/zbus-secret-service-keyring-store.git
+Copyright/attribution: Copyright (c) 2016 keyring Developers
+
+zbus_macros@5.19.0
+License: MIT
+Source: https://github.com/z-galaxy/zbus/
+Copyright/attribution: Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
+
+zbus_names@4.3.5
+License: MIT
+Source: https://github.com/z-galaxy/zbus/
+Copyright/attribution: Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
+
+zcheapstr@1.4.0
+License: MIT
+Source: https://github.com/z-galaxy/zcheapstr/
+Copyright/attribution: Copyright (c) 2026 Zeeshan Ali Khan & zcheapstr contributors
+
 zen-expression@2.1.2
 License: MIT
 Source: https://github.com/gorules/zen.git
@@ -4560,6 +4662,20 @@ zstd@0.14.0
 License: BSD-3-Clause
 Source: https://github.com/gyscos/zstd-rs
 Copyright/attribution: Copyright (c) 2026, Alexandre Bury
+
+zvariant@5.15.1
+License: MIT
+Source: https://github.com/z-galaxy/zbus/
+Copyright/attribution: Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
+
+zvariant_derive@5.15.1
+License: MIT
+Source: https://github.com/z-galaxy/zbus/
+Copyright/attribution: Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
+
+zvariant_utils@4.2.0
+License: MIT
+Source: https://github.com/z-galaxy/zbus/
 
 ================================================================================
 EMBEDDED WEB UI COMPONENTS

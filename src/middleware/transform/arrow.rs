@@ -185,7 +185,7 @@ pub(super) fn transform_block(
                 kind,
                 nullable: declared
                     .filter(|_| compiled.opts.coerce_empty_as_null)
-                    .map(|sub| sub.nullable),
+                    .map(|sub| sub.nullable || sub.ty.is_none()),
                 builder: match kind {
                     Kind::Text | Kind::Json => Builder::Text(StringBuilder::with_capacity(rows, 0)),
                     Kind::Int => Builder::Int(Int64Builder::with_capacity(rows)),
