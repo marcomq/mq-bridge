@@ -285,16 +285,28 @@ pub(crate) fn resolve_endpoint(endpoint: &Endpoint, route_name: &str) -> anyhow:
 }
 
 /// Resolves an output like [`resolve_endpoint`], except that a `ref` to a registered
-/// publisher, with no endpoint of that name, stays as it is with its own middlewares.
+/// publisher, with no endpoint of that name, stays a `ref`, its middlewares outside the ones
+/// the publisher was built with. A publisher not built from an endpoint is refused: the route
+/// could not tell whether it retries or dead-letters.
 pub(crate) fn resolve_output(endpoint: &Endpoint, route_name: &str) -> anyhow::Result<Endpoint> {
-    match &endpoint.endpoint_type {
-        EndpointType::Ref(name)
-            if get_endpoint(name).is_none() && crate::publisher::get_publisher(name).is_some() =>
-        {
-            Ok(endpoint.clone())
-        }
-        _ => resolve_endpoint(endpoint, route_name),
-    }
+    let EndpointType::Ref(name) = &endpoint.endpoint_type else {
+        return resolve_endpoint(endpoint, route_name);
+    };
+    let publisher = match get_endpoint(name) {
+        None => crate::publisher::get_publisher(name),
+        Some(_) => None,
+    };
+    let Some(publisher) = publisher else {
+        return resolve_endpoint(endpoint, route_name);
+    };
+    let inner = publisher.middlewares().ok_or_else(|| {
+        anyhow::anyhow!(
+            "[route:{route_name}] publisher '{name}' was not built from an endpoint, so the route cannot tell whether it retries or dead-letters; register its endpoint with `register_endpoint` instead"
+        )
+    })?;
+    let mut resolved = endpoint.clone();
+    resolved.middlewares.extend_from_slice(inner);
+    Ok(resolved)
 }
 
 fn resolve_endpoint_recursive(
