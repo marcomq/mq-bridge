@@ -60,6 +60,10 @@ jobs:
       - name: Check downstream config-compat fixture
         run: cargo check -p grpc-config-compat
 
+      # Routes in a build without `config`, on endpoints and middlewares from factories.
+      - name: Test the core host
+        run: cargo test -p core-host
+
   # Every feature subset still gets its own `cargo check`, but sequentially in one
   # job: the matrix cost 8 runner slots at the moment integration-build's dependents
   # were starving, and none of this is on the critical path.

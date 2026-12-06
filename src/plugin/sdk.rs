@@ -72,12 +72,12 @@ use crate::support::plugin_abi::{
     MQB_DISPOSITION_NACK, MQB_DISPOSITION_REPLY, MQB_END_OF_STREAM, MQB_ERR_CONNECTION,
     MQB_ERR_INVALID_CONFIG, MQB_ERR_PANIC, MQB_ERR_PERMANENT, MQB_ERR_RETRYABLE,
     MQB_ERR_UNSUPPORTED, MQB_MESSAGE_DROPPED, MQB_MESSAGE_KEPT, MQB_MESSAGE_REPLACED,
-    MQB_MIDDLEWARE_RECEIVE, MQB_MIDDLEWARE_SEND, MQB_OK, MQB_OUTCOME_OK, MQB_OUTCOME_PERMANENT,
-    MQB_OUTCOME_RETRYABLE, MQB_PENDING, MQB_PLUGIN_ABI_MAJOR, MQB_PLUGIN_ABI_MINOR,
-    MQB_SCHEMA_ENDPOINT, MQB_SCHEMA_MIDDLEWARE, MqbBatchHandle, MqbBuffer, MqbCompletion,
-    MqbConsumerHandle, MqbFactoryHandle, MqbFilterHandle, MqbKeyValue, MqbMessage,
-    MqbMiddlewareHandle, MqbPluginVTable, MqbPublisherHandle, MqbResponsesHandle, MqbSlice,
-    MqbStatus,
+    MQB_MIDDLEWARE_DEAD_LETTERS, MQB_MIDDLEWARE_RECEIVE, MQB_MIDDLEWARE_RETRIES,
+    MQB_MIDDLEWARE_SEND, MQB_OK, MQB_OUTCOME_OK, MQB_OUTCOME_PERMANENT, MQB_OUTCOME_RETRYABLE,
+    MQB_PENDING, MQB_PLUGIN_ABI_MAJOR, MQB_PLUGIN_ABI_MINOR, MQB_SCHEMA_ENDPOINT,
+    MQB_SCHEMA_MIDDLEWARE, MqbBatchHandle, MqbBuffer, MqbCompletion, MqbConsumerHandle,
+    MqbFactoryHandle, MqbFilterHandle, MqbKeyValue, MqbMessage, MqbMiddlewareHandle,
+    MqbPluginVTable, MqbPublisherHandle, MqbResponsesHandle, MqbSlice, MqbStatus,
 };
 use crate::traits::{
     BatchCommitFunc, CustomEndpointFactory, CustomMiddlewareFactory, DisconnectOutcome,
@@ -2124,6 +2124,43 @@ struct WrapState {
     runtime: Arc<Runtime>,
 }
 
+/// Asks the wrapping middleware `W` whether it retries or dead-letters with this config.
+unsafe extern "C" fn wrap_middleware_delivery<W>(
+    _factory: MqbFactoryHandle,
+    config_json: MqbSlice,
+    out_flags: *mut u8,
+    err: *mut MqbBuffer,
+) -> MqbStatus
+where
+    W: CustomMiddlewareFactory + Default + 'static,
+{
+    // SAFETY (all blocks below): the host passes `err` and `out_flags` valid for the call
+    // (`out_flags` is checked for null) and `config_json` borrowed for the call.
+    guarded(err, || {
+        if out_flags.is_null() {
+            unsafe { set_error(err, "middleware_delivery called with no output slot") };
+            return MQB_ERR_PERMANENT;
+        }
+        let config = match unsafe { read_config(config_json) } {
+            Ok(config) => config,
+            Err(message) => {
+                unsafe { set_error(err, &message) };
+                return MQB_ERR_INVALID_CONFIG;
+            }
+        };
+        let middleware = W::default();
+        let mut flags = 0;
+        if middleware.retries(&config) {
+            flags |= MQB_MIDDLEWARE_RETRIES;
+        }
+        if middleware.dead_letters(&config) {
+            flags |= MQB_MIDDLEWARE_DEAD_LETTERS;
+        }
+        unsafe { *out_flags = flags };
+        MQB_OK
+    })
+}
+
 unsafe extern "C" fn wrap_middleware_create<W>(
     factory: MqbFactoryHandle,
     route_name: MqbSlice,
@@ -2455,6 +2492,7 @@ where
         middleware_wrap_consumer: no_wrap_consumer,
         middleware_wrap_publisher: no_wrap_publisher,
         middleware_apply_async: Some(middleware_apply_async),
+        middleware_delivery: None,
     })
 }
 
@@ -2479,6 +2517,7 @@ where
     table.0.middleware_wrap_consumer = middleware_wrap_consumer;
     table.0.middleware_wrap_publisher = middleware_wrap_publisher;
     table.0.middleware_apply_async = None;
+    table.0.middleware_delivery = Some(wrap_middleware_delivery::<W>);
     table
 }
 

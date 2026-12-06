@@ -281,9 +281,10 @@ mq-bridge = { version = "2", default-features = false, features = ["plugin"] }
 mq_bridge::plugin::load_endpoint_plugins("/opt/app/libmq_bridge_full.so")?;
 ```
 
-If the application doesn't need routes from a configuration, `plugin-host` (2.0 and later) makes
-it lighter. It can still load a plugin, create consumers and publishers through its factory,
-and run them with `RouteOptions::run`.
+If the application needs no typed endpoint configurations, `plugin-host` (2.0 and later) makes
+it lighter. Its routes run on the plugin's endpoints by name: `Endpoint::from_json(json!({"kafka":
+{..}}))` and `Route::new(..).run(..)` work as with `plugin`, see the
+[minimal host](https://marcomq.github.io/mq-bridge/tutorials/plugin-host.html).
 
 For an even smaller tree, pin `idna_adapter = "=1.0.0"` in the application's own
 `[dependencies]`. `url` then skips the ICU Unicode tables: 81 crates instead of 99

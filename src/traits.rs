@@ -976,6 +976,18 @@ pub trait CustomMiddlewareFactory: Send + Sync + std::fmt::Debug {
     fn can_run_in_parallel(&self, _config: &serde_json::Value) -> bool {
         schema_flag(self.config_schema(), "x-mqb-parallel").unwrap_or(false)
     }
+
+    /// Whether this middleware, on a route's output, retries failed sends as `retry` does.
+    /// The route then redelivers a batch that still fails instead of reconnecting.
+    fn retries(&self, _config: &serde_json::Value) -> bool {
+        false
+    }
+
+    /// Whether this middleware, on a route's output, dead-letters failed sends as `dlq` does.
+    /// The route then redelivers a message whose dead-lettering failed instead of dropping it.
+    fn dead_letters(&self, _config: &serde_json::Value) -> bool {
+        false
+    }
 }
 
 /// Default number of per-message sends kept in flight concurrently by

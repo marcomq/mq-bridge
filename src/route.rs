@@ -95,6 +95,7 @@ use tokio::{
 };
 use tracing::{debug, error, info, trace, warn};
 
+mod builder;
 mod commit;
 #[cfg(feature = "config")]
 mod config;
@@ -105,9 +106,13 @@ mod names;
 mod options;
 mod order;
 mod reconnect;
+mod registry;
 mod run;
 mod send;
 mod senders;
+mod start;
+#[cfg(not(feature = "config"))]
+mod untyped;
 
 use commit::*;
 use flush_gate::FlushGate;
@@ -119,8 +124,13 @@ use run::*;
 use send::*;
 use senders::Senders;
 
+pub use crate::models::Route;
+use crate::models::{Endpoint, EndpointType};
+use crate::traits::Handler;
 #[cfg(feature = "config")]
 pub use config::*;
+#[cfg(feature = "config")]
+use config::{check_load_mode, forget_caller, is_auth_failure, prepare_start, run_attempt};
 use handle::OutcomeGuard;
 pub(crate) use handle::{DropReport, PendingSends};
 pub use handle::{RouteHandle, RouteOutcome};
@@ -135,9 +145,18 @@ pub use options::{DeliveryGuarantee, RouteOptions};
 #[cfg(test)]
 pub(crate) use order::with_publish_turn;
 pub(crate) use order::{OrderTicket, PublishTurn, TURN, send_in_turn};
+#[cfg(test)]
+pub(crate) use reconnect::run_with_connect;
 #[cfg(any(feature = "sqlite", feature = "sqlx"))]
 pub(crate) use reconnect::{RUN_POSITIONS, RunPositions};
+pub(crate) use registry::resolve_endpoint;
+pub use registry::{
+    get_endpoint, get_route, list_routes, register_endpoint, route_outcome, route_status,
+    stop_all_routes, stop_route, unregister_endpoint, with_endpoint_overrides,
+};
 pub(crate) use send::TransientPublishFailurePolicy;
+#[cfg(not(feature = "config"))]
+use untyped::{check_load_mode, forget_caller, is_auth_failure, prepare_start, run_attempt};
 
 // Re-export extensions for backward compatibility and internal usage
 pub use crate::extensions::{

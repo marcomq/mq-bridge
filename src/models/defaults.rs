@@ -10,16 +10,6 @@
 
 use super::*;
 
-impl Default for Route {
-    fn default() -> Self {
-        Self {
-            input: Endpoint::null(),
-            output: Endpoint::null(),
-            options: RouteOptions::default(),
-        }
-    }
-}
-
 #[cfg(feature = "schema")]
 pub(crate) fn default_inline_response_fast_path_schema() -> Option<bool> {
     Some(true)
@@ -40,10 +30,6 @@ pub(crate) fn default_kafka_partitions_schema() -> Option<i32> {
 /// Partition count used when auto-creating a Kafka topic if none is configured.
 /// ordering is per-key (we key by message_id), not global across the topic if > 1
 pub const DEFAULT_KAFKA_PARTITIONS: i32 = 6;
-
-pub(crate) fn default_output_endpoint() -> Endpoint {
-    Endpoint::new(EndpointType::Null)
-}
 
 pub(crate) fn default_retry_attempts() -> usize {
     3

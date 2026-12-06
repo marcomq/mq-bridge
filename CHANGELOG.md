@@ -118,8 +118,11 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
   `MessageConsumer::receive_is_cancel_safe`. The default is `false`, so nothing changes for
   existing consumers.
 - **The feature `plugin-host` is `plugin` without `config`,** for a light host: 67 crates instead of 101.
-- **`RouteOptions::run` runs a route without a configuration.** A function creates the consumer and the
-  publisher, and is called again when the route reconnects.
+- **`Route` and `Endpoint` work without `config`.** There, every endpoint and middleware is `custom`:
+  a registered factory or a plugin serves it by name, and `{"kafka": {..}}` from YAML or JSON
+  becomes `custom` too. `Route::new(..).run(..)`, `deploy`, `ref` and handlers work as with
+  `config`. A middleware with no factory of its own name goes to the full plugin's
+  `builtin_middleware`. `Endpoint::from_json` reads an endpoint in the form a configuration file uses.
 - **A `custom` middleware can run above the `parallel` marker** if its factory returns `true` from the
   new `CustomMiddlewareFactory::can_run_in_parallel`. The default is `false`, so existing middlewares
   are still refused there. A plugin declares it with `"x-mqb-parallel": true` at the top of its

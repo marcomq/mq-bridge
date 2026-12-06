@@ -36,9 +36,10 @@ use crate::support::lookup_answer::lookup_through;
 use crate::support::plugin_abi::{
     MQB_END_OF_STREAM, MQB_ERR_CONNECTION, MQB_ERR_INVALID_CONFIG, MQB_ERR_PANIC,
     MQB_ERR_PERMANENT, MQB_ERR_UNSUPPORTED, MQB_MESSAGE_DROPPED, MQB_MESSAGE_KEPT,
-    MQB_MESSAGE_REPLACED, MQB_MIDDLEWARE_RECEIVE, MQB_MIDDLEWARE_SEND, MQB_OK, MQB_PENDING,
-    MqbBuffer, MqbCompletion, MqbConsumerHandle, MqbFilterHandle, MqbMessage,
-    MqbMiddlewareApplyAsync, MqbMiddlewareHandle, MqbPublisherHandle, MqbSlice, MqbStatus,
+    MQB_MESSAGE_REPLACED, MQB_MIDDLEWARE_DEAD_LETTERS, MQB_MIDDLEWARE_RECEIVE,
+    MQB_MIDDLEWARE_RETRIES, MQB_MIDDLEWARE_SEND, MQB_OK, MQB_PENDING, MqbBuffer, MqbCompletion,
+    MqbConsumerHandle, MqbFilterHandle, MqbMessage, MqbMiddlewareApplyAsync, MqbMiddlewareHandle,
+    MqbPublisherHandle, MqbSlice, MqbStatus,
 };
 use crate::traits::{
     BatchCommitFunc, BoxFuture, CustomMiddlewareFactory, EndpointStatus, MessageConsumer,
@@ -98,6 +99,35 @@ impl PluginMiddlewareFactory {
             spare: Mutex::default(),
         })
     }
+
+    /// The plugin's `MQB_MIDDLEWARE_*` answer for `config`; none when it predates 1.6 or fails.
+    fn delivery_flags(&self, config: &serde_json::Value) -> u8 {
+        let Some(hook) = self.plugin.table().middleware_delivery_hook() else {
+            return 0;
+        };
+        let config = config.to_string();
+        let mut flags = 0;
+        let mut error = MqbBuffer::EMPTY;
+        // SAFETY: the hook comes from the plugin's table, gated on its size; the factory
+        // handle lives as long as `self.plugin`, and both out-pointers are valid locals.
+        let status = unsafe {
+            hook(
+                self.plugin.factory(),
+                MqbSlice::from_str(&config),
+                &mut flags,
+                &mut error,
+            )
+        };
+        if status != MQB_OK {
+            tracing::warn!(
+                plugin = %self.plugin.name(),
+                error = %self.plugin.take_error(error),
+                "middleware plugin could not say whether it retries or dead-letters"
+            );
+            return 0;
+        }
+        flags
+    }
 }
 
 impl std::fmt::Debug for PluginMiddlewareFactory {
@@ -113,6 +143,14 @@ impl std::fmt::Debug for PluginMiddlewareFactory {
 impl CustomMiddlewareFactory for PluginMiddlewareFactory {
     fn config_schema(&self) -> Option<serde_json::Value> {
         self.plugin.info.middleware_schema()
+    }
+
+    fn retries(&self, config: &serde_json::Value) -> bool {
+        self.delivery_flags(config) & MQB_MIDDLEWARE_RETRIES != 0
+    }
+
+    fn dead_letters(&self, config: &serde_json::Value) -> bool {
+        self.delivery_flags(config) & MQB_MIDDLEWARE_DEAD_LETTERS != 0
     }
 
     async fn apply_consumer(

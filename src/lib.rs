@@ -199,6 +199,7 @@ pub mod command_handler;
 pub mod errors;
 pub mod event_handler;
 pub mod extensions;
+pub mod models;
 pub mod outcomes;
 #[cfg(feature = "plugin-host")]
 pub mod plugin;
@@ -215,10 +216,14 @@ pub mod type_handler;
 pub use anyhow;
 pub use canonical_message::{CanonicalMessage, MessageContext, Metadata};
 pub use errors::HandlerError;
+pub use models::Route;
 pub use outcomes::{Handled, Passthrough, Received, ReceivedBatch, Sent, SentBatch};
 pub use publisher::Publisher;
 pub use publisher::{get_publisher, list_publishers, register_publisher, unregister_publisher};
-pub use route::{RouteOutcome, set_route_display_name};
+pub use route::{
+    RouteOutcome, get_route, list_routes, register_endpoint, route_outcome, route_status,
+    set_route_display_name, stop_route, unregister_endpoint, with_endpoint_overrides,
+};
 
 // Re-export the underlying driver crate for each feature-gated endpoint, so
 // downstream code can depend on the exact same version mq-bridge builds against
@@ -271,19 +276,14 @@ with_config! {
     pub mod endpoints;
     pub mod event_store;
     pub mod middleware;
-    pub mod models;
     pub mod stream_caller;
 
     pub use bridge::Bridge;
     pub use caller::{CallFields, Caller, CallerBuilder};
     pub use config_file::deploy_file;
-    pub use models::Route;
     pub use stream_caller::{StreamCaller, StreamCancel, StreamEnd, StreamReply, StreamToken};
     pub use endpoints::memory::get_or_create_channel;
-    pub use route::{
-        DeployedTopology, Topology, TopologyError, get_route, list_routes, register_endpoint,
-        route_outcome, route_status, stop_route, unregister_endpoint, with_endpoint_overrides,
-    };
+    pub use route::{DeployedTopology, Topology, TopologyError};
 
     pub mod consumer {
         pub use crate::middleware::apply_middlewares_to_consumer as apply_middlewares;

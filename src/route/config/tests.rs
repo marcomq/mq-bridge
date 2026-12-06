@@ -34,6 +34,8 @@ async fn a_rejected_source_position_file_sink_leaves_no_directory_behind() {
 use super::checks::endpoint_tree_has_buffer;
 use super::*;
 use crate::endpoints::backends::is_authentication_failure;
+use crate::endpoints::create_consumer_from_route;
+use crate::traits::HandlerError;
 
 #[test]
 fn authentication_failures_are_told_apart_from_unreachable_hosts() {
@@ -856,7 +858,7 @@ async fn a_failing_handler_behind_retry_is_redelivered_with_growing_pauses() {
 }
 
 #[tokio::test]
-async fn options_run_parts_made_in_code_and_connect_again_after_a_failure() {
+async fn a_route_runs_parts_made_in_code_and_connects_again_after_a_failure() {
     use crate::endpoints::memory::{MemoryConsumer, MemoryPublisher};
     for concurrency in [1, 4] {
         let topic = |end| format!("finished_parts_{concurrency}_{end}");
@@ -867,22 +869,21 @@ async fn options_run_parts_made_in_code_and_connect_again_after_a_failure() {
         let options = RouteOptions::default()
             .with_concurrency(concurrency)
             .with_reconnect_interval_ms(10);
-        let handle = options
-            .run("finished_parts", move || {
-                let attempt = counted.fetch_add(1, Ordering::SeqCst);
-                assert_ne!(attempt, 1, "a panic before the future exists");
-                let (from, to) = (from.clone(), to.clone());
-                async move {
-                    anyhow::ensure!(attempt != 0, "connection refused");
-                    let consumer: Box<dyn MessageConsumer> =
-                        Box::new(MemoryConsumer::new_local(&from, 10));
-                    let publisher: Arc<dyn MessagePublisher> =
-                        Arc::new(MemoryPublisher::new_local(&to, 10));
-                    Ok((consumer, publisher))
-                }
-            })
-            .await
-            .unwrap();
+        let handle = crate::route::run_with_connect("finished_parts", &options, move || {
+            let attempt = counted.fetch_add(1, Ordering::SeqCst);
+            assert_ne!(attempt, 1, "a panic before the future exists");
+            let (from, to) = (from.clone(), to.clone());
+            async move {
+                anyhow::ensure!(attempt != 0, "connection refused");
+                let consumer: Box<dyn MessageConsumer> =
+                    Box::new(MemoryConsumer::new_local(&from, 10));
+                let publisher: Arc<dyn MessagePublisher> =
+                    Arc::new(MemoryPublisher::new_local(&to, 10));
+                Ok((consumer, publisher))
+            }
+        })
+        .await
+        .unwrap();
         crate::get_or_create_channel(&MemoryConfig::new(input, Some(10)))
             .send_message("x".into())
             .await
@@ -910,7 +911,11 @@ async fn a_hanging_connection_ends_with_a_failed_start() {
         }
     };
     let options = RouteOptions::default();
-    assert!(options.run("hanging_start", connect).await.is_err());
+    assert!(
+        crate::route::run_with_connect("hanging_start", &options, connect)
+            .await
+            .is_err()
+    );
     let stopped = tokio::time::timeout(Duration::from_secs(1), stopped.recv()).await;
     assert_eq!(stopped, Ok(None), "the connection is still running");
 }
@@ -939,9 +944,9 @@ async fn a_route_is_not_healthy_while_its_reconnect_hangs() {
             Ok(parts)
         }
     };
-    let handle = (RouteOptions::default()
-        .run("hanging_reconnect", connect)
-        .await)
+    let options = RouteOptions::default();
+    let handle = crate::route::run_with_connect("hanging_reconnect", &options, connect)
+        .await
         .unwrap();
     tokio::time::sleep(STABLE_RUN * 2).await;
     let status = handle.status();
@@ -965,7 +970,10 @@ async fn run_until_err_checks_the_options() {
 async fn options_without_a_configuration_refuse_a_required_delivery() {
     let options = RouteOptions::default().with_required_delivery(DeliveryGuarantee::AtLeastOnce);
     let connect = || async { Err(anyhow::anyhow!("must not connect")) };
-    let error = options.run("finished_parts", connect).await.err().unwrap();
+    let error = crate::route::run_with_connect("finished_parts", &options, connect)
+        .await
+        .err()
+        .unwrap();
     assert!(error.to_string().contains("required_delivery"), "{error}");
 }
 
@@ -5363,18 +5371,17 @@ async fn shutdown_does_not_wait_for_the_empty_batch_pause() {
         let mut options = RouteOptions::default().with_concurrency(concurrency);
         options.empty_batch_delay_ms = 10_000;
         let to = format!("empty_pause_{concurrency}");
-        let handle = options
-            .run("empty_pause", move || {
-                let to = to.clone();
-                async move {
-                    let consumer: Box<dyn MessageConsumer> = Box::new(Empty);
-                    let publisher: Arc<dyn MessagePublisher> =
-                        Arc::new(MemoryPublisher::new_local(&to, 10));
-                    Ok((consumer, publisher))
-                }
-            })
-            .await
-            .unwrap();
+        let handle = crate::route::run_with_connect("empty_pause", &options, move || {
+            let to = to.clone();
+            async move {
+                let consumer: Box<dyn MessageConsumer> = Box::new(Empty);
+                let publisher: Arc<dyn MessagePublisher> =
+                    Arc::new(MemoryPublisher::new_local(&to, 10));
+                Ok((consumer, publisher))
+            }
+        })
+        .await
+        .unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         let stopped = tokio::time::timeout(Duration::from_secs(1), async {
             handle.stop().await;
@@ -5403,15 +5410,15 @@ async fn a_panic_during_shutdown_shows_in_the_status() {
             self
         }
     }
-    let handle = RouteOptions::default()
-        .run("panic_on_shutdown", || async {
-            let consumer: Box<dyn MessageConsumer> = Box::new(PanicsOnDisconnect);
-            let publisher: Arc<dyn MessagePublisher> =
-                Arc::new(MemoryPublisher::new_local("panic_on_shutdown_out", 10));
-            Ok((consumer, publisher))
-        })
-        .await
-        .unwrap();
+    let options = RouteOptions::default();
+    let handle = crate::route::run_with_connect("panic_on_shutdown", &options, || async {
+        let consumer: Box<dyn MessageConsumer> = Box::new(PanicsOnDisconnect);
+        let publisher: Arc<dyn MessagePublisher> =
+            Arc::new(MemoryPublisher::new_local("panic_on_shutdown_out", 10));
+        Ok((consumer, publisher))
+    })
+    .await
+    .unwrap();
     handle.stop().await;
     tokio::time::timeout(Duration::from_secs(5), async {
         while handle.outcome().is_none() {

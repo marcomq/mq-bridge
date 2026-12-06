@@ -10,7 +10,7 @@
 use super::filter;
 use crate::canonical_message::MessageView;
 use crate::errors::InvalidConfig;
-use crate::extensions::get_middleware_factory;
+pub(super) use crate::extensions::custom_middleware_factory;
 use crate::models::Middleware;
 use crate::traits::CustomMiddlewareFactory;
 use anyhow::Result;
@@ -155,24 +155,3 @@ pub(super) fn missing_feature(middleware: &Middleware) -> String {
     format!("`{name}` needs the `{feature}` Cargo feature, which this build does not include")
 }
 
-/// Resolves a `custom` middleware name, loading an installed plugin that
-/// provides it when no factory is registered under the name yet.
-pub(super) fn custom_middleware_factory(name: &str) -> Result<Arc<dyn CustomMiddlewareFactory>> {
-    if let Some(factory) = get_middleware_factory(name) {
-        return Ok(factory);
-    }
-    #[cfg(feature = "plugin-host")]
-    {
-        crate::plugin::discover_middleware_plugin_or_scan(name)?;
-        if let Some(factory) = get_middleware_factory(name) {
-            return Ok(factory);
-        }
-    }
-    #[cfg(feature = "plugin-host")]
-    let hint = format!(": {}", crate::plugin::search_path_hint(name));
-    #[cfg(not(feature = "plugin-host"))]
-    let hint = String::new();
-    Err(anyhow::anyhow!(
-        "Custom middleware factory '{name}' not found{hint}"
-    ))
-}

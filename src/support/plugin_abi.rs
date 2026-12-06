@@ -85,7 +85,10 @@ pub const MQB_PLUGIN_ABI_MAJOR: u32 = 1;
 ///   whole inner endpoint instead of mapping messages ([`MQB_CAP_MIDDLEWARE_WRAP`]), and
 ///   [`MqbPluginVTable::middleware_apply_async`], a `middleware_apply` that writes its
 ///   verdicts into host buffers and completes inline or later ([`MQB_PENDING`]).
-pub const MQB_PLUGIN_ABI_MINOR: u32 = 5;
+/// * **1.6** appended [`MqbPluginVTable::middleware_delivery`], with which a middleware says
+///   that it retries or dead-letters failed sends ([`MQB_MIDDLEWARE_RETRIES`],
+///   [`MQB_MIDDLEWARE_DEAD_LETTERS`]).
+pub const MQB_PLUGIN_ABI_MINOR: u32 = 6;
 
 /// The route pass drained its input to the end.
 pub const MQB_DISCONNECT_COMPLETED: u32 = 0;
@@ -199,6 +202,14 @@ pub const MQB_DELIVERY_REQUIRES_FULL_REPLAY: u8 = 1 << 2;
 /// [`MqbPluginVTable::factory_delivery`] flag (ABI 1.4): a consumer built from the config
 /// reads the full data set from the start on every run.
 pub const MQB_DELIVERY_REPLAYS_FROM_START: u8 = 1 << 3;
+
+/// [`MqbPluginVTable::middleware_delivery`] flag (ABI 1.6): the middleware retries failed
+/// sends, so the route redelivers a batch that still fails instead of reconnecting.
+pub const MQB_MIDDLEWARE_RETRIES: u8 = 1 << 0;
+/// [`MqbPluginVTable::middleware_delivery`] flag (ABI 1.6): the middleware dead-letters
+/// failed sends, so the route redelivers a message whose dead-lettering failed instead of
+/// dropping it.
+pub const MQB_MIDDLEWARE_DEAD_LETTERS: u8 = 1 << 1;
 
 /// A borrowed, non-owning view of bytes. Lifetime is defined by whichever side
 /// produced it; see the crate-level ownership rules.
@@ -742,7 +753,22 @@ pub struct MqbPluginVTable {
     /// then. May be null, and [`MQB_ERR_UNSUPPORTED`] falls back to `middleware_apply`.
     /// Read it through [`MqbPluginVTable::middleware_apply_async_hook`].
     pub middleware_apply_async: MqbMiddlewareApplyAsync,
+
+    // --- Added in ABI 1.6. Read through `middleware_delivery_hook`.
+    /// Writes the `MQB_MIDDLEWARE_*` flags for a send-side middleware built from
+    /// `config_json`. May be null, which means no flag.
+    pub middleware_delivery: MqbMiddlewareDelivery,
 }
+
+/// Signature of [`MqbPluginVTable::middleware_delivery`], a nullable pointer.
+pub type MqbMiddlewareDelivery = Option<
+    unsafe extern "C" fn(
+        factory: MqbFactoryHandle,
+        config_json: MqbSlice,
+        out_flags: *mut u8,
+        err: *mut MqbBuffer,
+    ) -> MqbStatus,
+>;
 
 /// Signature of [`MqbPluginVTable::middleware_apply_async`], a nullable pointer.
 pub type MqbMiddlewareApplyAsync = Option<
@@ -1041,6 +1067,15 @@ impl MqbPluginVTable {
         }
         self.middleware_apply_async
     }
+
+    /// The 1.6 middleware-flags entry, or `None` when the plugin predates it or left it
+    /// null; its middleware then neither retries nor dead-letters for the route.
+    pub fn middleware_delivery_hook(&self) -> MqbMiddlewareDelivery {
+        if self.struct_size < MQB_VTABLE_SIZE_V1_6 {
+            return None;
+        }
+        self.middleware_delivery
+    }
 }
 
 /// Size of the **1.0** field set: 7 header words (`struct_size`, the packed
@@ -1090,6 +1125,10 @@ pub const MQB_VTABLE_SIZE_V1_4: usize = MQB_VTABLE_SIZE_V1_3 + core::mem::size_o
 /// [`MqbPluginVTable::middleware_apply_async`]. A feature gate like
 /// [`MQB_VTABLE_SIZE_V1_1`].
 pub const MQB_VTABLE_SIZE_V1_5: usize = MQB_VTABLE_SIZE_V1_4 + 3 * core::mem::size_of::<usize>();
+
+/// Size of the **1.6** field set: 1.5 plus [`MqbPluginVTable::middleware_delivery`]. A
+/// feature gate like [`MQB_VTABLE_SIZE_V1_1`].
+pub const MQB_VTABLE_SIZE_V1_6: usize = MQB_VTABLE_SIZE_V1_5 + core::mem::size_of::<usize>();
 
 /// Why a plugin was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1226,7 +1265,15 @@ mod tests {
             MQB_VTABLE_SIZE_V1_5,
             MQB_VTABLE_SIZE_V1_4 + 3 * size_of::<usize>()
         );
-        assert_eq!(size_of::<MqbPluginVTable>(), MQB_VTABLE_SIZE_V1_5);
+    }
+
+    #[test]
+    fn the_1_6_table_size_matches_the_declared_table() {
+        assert_eq!(
+            MQB_VTABLE_SIZE_V1_6,
+            MQB_VTABLE_SIZE_V1_5 + size_of::<usize>()
+        );
+        assert_eq!(size_of::<MqbPluginVTable>(), MQB_VTABLE_SIZE_V1_6);
     }
 
     #[test]
@@ -1261,6 +1308,25 @@ mod tests {
         assert!(table.middleware_apply_async_hook().is_some());
         table.struct_size = MQB_VTABLE_SIZE_V1_4;
         assert!(table.middleware_apply_async_hook().is_none());
+    }
+
+    #[test]
+    fn a_null_or_pre_1_6_middleware_delivery_is_no_hook() {
+        unsafe extern "C" fn delivery(
+            _: MqbFactoryHandle,
+            _: MqbSlice,
+            _: *mut u8,
+            _: *mut MqbBuffer,
+        ) -> MqbStatus {
+            MQB_OK
+        }
+        let mut table = stub_table();
+        table.struct_size = MQB_VTABLE_SIZE_V1_6;
+        assert!(table.middleware_delivery_hook().is_none());
+        table.middleware_delivery = Some(delivery);
+        assert!(table.middleware_delivery_hook().is_some());
+        table.struct_size = MQB_VTABLE_SIZE_V1_5;
+        assert!(table.middleware_delivery_hook().is_none());
     }
 
     #[test]
@@ -1680,6 +1746,7 @@ mod tests {
             middleware_wrap_consumer: wrap_consumer,
             middleware_wrap_publisher: wrap_publisher,
             middleware_apply_async: None,
+            middleware_delivery: None,
         }
     }
 }

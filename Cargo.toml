@@ -39,6 +39,7 @@ members = [
     "tests/fixtures/plugin-fixture-bad-abi",
     "tests/fixtures/plugin-fixture-middleware",
     "tests/fixtures/grpc-config-compat",
+    "tests/fixtures/core-host",
 ]
 # apps/mq-bridge-app is its own workspace with its own Cargo.lock; see its manifest.
 exclude = ["apps", "examples/test-without-a-broker"]

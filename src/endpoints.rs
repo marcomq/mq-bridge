@@ -73,18 +73,12 @@ use crate::models::{
     StreamBufferConfig, TransformErrorPolicy,
 };
 use crate::route::{get_endpoint, get_endpoint_factory};
+pub(crate) use crate::route::resolve_endpoint;
 use crate::traits::{BoxFuture, CustomEndpointFactory, MessageConsumer, MessagePublisher};
 use anyhow::{Context, Result, anyhow};
 use std::sync::Arc;
 
 impl Endpoint {
-    pub fn new(endpoint_type: EndpointType) -> Self {
-        Self {
-            middlewares: Vec::new(),
-            endpoint_type,
-            handler: None,
-        }
-    }
     /// Creates a new in-memory endpoint with the specified topic and capacity.
     ///
     /// # Examples
@@ -121,14 +115,6 @@ impl Endpoint {
             .iter()
             .any(|m| matches!(m, Middleware::Dlq(_)))
     }
-    pub fn add_middleware(mut self, middleware: Middleware) -> Self {
-        self.middlewares.push(middleware);
-        self
-    }
-    pub fn add_middlewares(mut self, mut middlewares: Vec<Middleware>) -> Self {
-        self.middlewares.append(&mut middlewares);
-        self
-    }
     ///
     /// Returns a reference to the in-memory channel associated with this Endpoint.
     /// This function will only succeed if the Endpoint is of type EndpointType::Memory.
@@ -139,9 +125,6 @@ impl Endpoint {
             EndpointType::Memory(cfg) => Ok(get_or_create_channel(cfg)),
             _ => Err(anyhow::anyhow!("channel() called on non-memory Endpoint")),
         }
-    }
-    pub fn null() -> Self {
-        Self::new(EndpointType::Null)
     }
 
     pub fn with_retry(mut self, retry: crate::models::RetryMiddleware) -> Self {
@@ -220,17 +203,6 @@ impl Endpoint {
                 .push(Middleware::Metrics(crate::models::MetricsMiddleware {}));
         }
         self
-    }
-
-    pub async fn create_consumer(
-        &self,
-        route_name: &str,
-    ) -> anyhow::Result<Box<dyn crate::traits::MessageConsumer>> {
-        crate::endpoints::create_consumer_from_route(route_name, self).await
-    }
-
-    pub async fn create_publisher(&self, _route_name: &str) -> anyhow::Result<crate::Publisher> {
-        crate::Publisher::new(self.clone()).await
     }
 
     pub fn check_consumer(
@@ -657,53 +629,6 @@ pub(crate) async fn pin_resume_position(route_name: &str, endpoint: &Endpoint) -
 
     let _ = &resolved;
     Ok(())
-}
-
-pub(crate) fn resolve_endpoint(endpoint: &Endpoint, route_name: &str) -> Result<Endpoint> {
-    let mut visited = std::collections::HashSet::new();
-    resolve_endpoint_recursive(endpoint, route_name, &mut visited)
-}
-
-fn resolve_endpoint_recursive(
-    endpoint: &Endpoint,
-    route_name: &str,
-    visited: &mut std::collections::HashSet<String>,
-) -> Result<Endpoint> {
-    const MAX_DEPTH: usize = 16;
-    if visited.len() > MAX_DEPTH {
-        return Err(anyhow!(
-            "Reference recursion depth exceeded limit of {}",
-            MAX_DEPTH
-        ));
-    }
-
-    if let EndpointType::Ref(name) = &endpoint.endpoint_type {
-        if !visited.insert(name.clone()) {
-            return Err(anyhow!(
-                "[route:{}] Circular reference detected for endpoint '{}'",
-                route_name,
-                name
-            ));
-        }
-
-        let referenced_endpoint = crate::route::get_endpoint(name).ok_or_else(|| {
-            anyhow!(
-                "[route:{}] Referenced endpoint '{}' not found",
-                route_name,
-                name
-            )
-        })?;
-
-        let mut resolved = resolve_endpoint_recursive(&referenced_endpoint, route_name, visited)?;
-        // Merge middlewares: The ref's middlewares should be outer (applied last in the rev() loop).
-        // Since apply_middlewares_to_consumer iterates in reverse, we prepend the ref's middlewares.
-        let mut new_middlewares = endpoint.middlewares.clone();
-        new_middlewares.extend(resolved.middlewares);
-        resolved.middlewares = new_middlewares;
-        Ok(resolved)
-    } else {
-        Ok(endpoint.clone())
-    }
 }
 
 /// Builds the consumer for a `postgres_cdc` endpoint, desugaring `capture_all` / `snapshot`
@@ -1560,37 +1485,7 @@ async fn run_http_inline_response_fast_path(
 /// Resolves a `custom` endpoint name, loading an installed plugin that provides
 /// it when no factory is registered under the name yet.
 fn custom_endpoint_factory(name: &str) -> Result<Arc<dyn CustomEndpointFactory>> {
-    if let Some(factory) = named_endpoint_factory(name) {
-        return Ok(factory);
-    }
-    if let Some(factory) = discover_custom_endpoint(name)? {
-        return Ok(factory);
-    }
-    Err(anyhow!(
-        "Custom endpoint factory '{name}' not found{}",
-        custom_endpoint_hint(name)
-    ))
-}
-
-#[cfg(feature = "plugin-host")]
-fn discover_custom_endpoint(name: &str) -> Result<Option<Arc<dyn CustomEndpointFactory>>> {
-    crate::plugin::discover_endpoint_plugin_or_scan(name)?;
-    Ok(get_endpoint_factory(name))
-}
-
-#[cfg(not(feature = "plugin-host"))]
-fn discover_custom_endpoint(_name: &str) -> Result<Option<Arc<dyn CustomEndpointFactory>>> {
-    Ok(None)
-}
-
-#[cfg(feature = "plugin-host")]
-fn custom_endpoint_hint(name: &str) -> String {
-    format!(": {}", crate::plugin::search_path_hint(name))
-}
-
-#[cfg(not(feature = "plugin-host"))]
-fn custom_endpoint_hint(_name: &str) -> String {
-    String::new()
+    crate::extensions::endpoint_factory_or_plugin(name, named_endpoint_factory(name))
 }
 
 /// The factory for a name: a registered one, else a named `http_bulk` endpoint such as `qdrant`.
@@ -1605,7 +1500,7 @@ pub(crate) fn named_endpoint_factory(name: &str) -> Option<Arc<dyn CustomEndpoin
 fn builtin_endpoint_factory(name: &str) -> Result<Option<Arc<dyn CustomEndpointFactory>>> {
     match named_endpoint_factory(name) {
         Some(factory) => Ok(Some(factory)),
-        None => discover_custom_endpoint(name),
+        None => crate::extensions::discover_endpoint_factory(name),
     }
 }
 

@@ -1,0 +1,17 @@
+[package]
+name = "core-host"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# A host built without `config`: routes whose endpoints and middlewares come from
+# registered factories. Not a default member; `cargo test -p core-host` keeps the
+# workspace's `test-utils` (and so `config`) out of this build.
+[dev-dependencies]
+mq-bridge = { path = "../../..", default-features = false, features = ["plugin-host"] }
+async-trait.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

@@ -79,18 +79,18 @@ and `test-utils` turn it on too. So an application that uses `plugin` doesn't ha
 anything. `plugin-sdk` and the TLS features (`rustls-*`) don't turn it on.
 
 **If you use `default-features = false` with none of the features that turn `config` on, and need
-`Route`, `Endpoint`, `Publisher::new`, `Bridge`, `Caller`, `StreamCaller`, `memory` or a
-middleware, add `config`.** This also applies to a plugin crate that only uses `plugin-sdk`.
+a typed endpoint configuration (`KafkaConfig`, ...), a built-in endpoint or middleware, `memory`,
+`Bridge`, `Caller` or `StreamCaller`, add `config`.** This also applies to a plugin crate that only uses `plugin-sdk`.
 
 The new feature `plugin-host` is `plugin` without `config`, for a light host. Like `config`, it
 doesn't exist in 1.x.
 
-Without `config`, these stay available: messages, traits, handlers, `Publisher::from`,
-`CheckpointStore` and `FileCheckpointStore`, the public helpers in `support` (except
+Without `config`, these stay available: messages, traits, handlers, `Route`, `Endpoint`,
+`Publisher::new` and `Publisher::from` with endpoints from factories or plugins (`custom`, `ref`,
+`null`), `CheckpointStore` and `FileCheckpointStore`, the public helpers in `support` (except
 `support::crypto`, which needs `encryption` and so `config`), and with `plugin-host`
 or `plugin-sdk` the plugin host (the SDK only with `plugin-sdk`). So a plugin crate that only needs these can keep its
-features. To run a route without a configuration, pass a function that creates a consumer and
-a publisher to `mq_bridge::route::RouteOptions::run`.
+features.
 
 `UriSchema::config_from_uri` needs the feature `url`, which `config` turns on. 1.x has this feature
 too, where it does nothing, so a plugin crate can use `features = ["url"]` with both versions.

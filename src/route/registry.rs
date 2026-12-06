@@ -189,7 +189,7 @@ impl Route {
 
     /// [`deploy`](Self::deploy), returning an id for [`stop_deployment`](Self::stop_deployment).
     pub(super) async fn deploy_tracked(&self, name: &str) -> anyhow::Result<u64> {
-        crate::caller::forget(name);
+        forget_caller(name);
         Self::stop(name).await;
 
         let handle = self.run(name).await?;
@@ -275,5 +275,53 @@ impl Route {
                 let _ = join_handle.await;
             }
         }
+    }
+}
+
+/// The endpoint a `ref` names, with the `ref`'s middlewares outside the referenced ones.
+pub(crate) fn resolve_endpoint(endpoint: &Endpoint, route_name: &str) -> anyhow::Result<Endpoint> {
+    let mut visited = std::collections::HashSet::new();
+    resolve_endpoint_recursive(endpoint, route_name, &mut visited)
+}
+
+fn resolve_endpoint_recursive(
+    endpoint: &Endpoint,
+    route_name: &str,
+    visited: &mut std::collections::HashSet<String>,
+) -> anyhow::Result<Endpoint> {
+    const MAX_DEPTH: usize = 16;
+    if visited.len() > MAX_DEPTH {
+        return Err(anyhow::anyhow!(
+            "Reference recursion depth exceeded limit of {}",
+            MAX_DEPTH
+        ));
+    }
+
+    if let EndpointType::Ref(name) = &endpoint.endpoint_type {
+        if !visited.insert(name.clone()) {
+            return Err(anyhow::anyhow!(
+                "[route:{}] Circular reference detected for endpoint '{}'",
+                route_name,
+                name
+            ));
+        }
+
+        let referenced_endpoint = get_endpoint(name).ok_or_else(|| {
+            anyhow::anyhow!(
+                "[route:{}] Referenced endpoint '{}' not found",
+                route_name,
+                name
+            )
+        })?;
+
+        let mut resolved = resolve_endpoint_recursive(&referenced_endpoint, route_name, visited)?;
+        // Merge middlewares: The ref's middlewares should be outer (applied last in the rev() loop).
+        // Since apply_middlewares_to_consumer iterates in reverse, we prepend the ref's middlewares.
+        let mut new_middlewares = endpoint.middlewares.clone();
+        new_middlewares.extend(resolved.middlewares);
+        resolved.middlewares = new_middlewares;
+        Ok(resolved)
+    } else {
+        Ok(endpoint.clone())
     }
 }
