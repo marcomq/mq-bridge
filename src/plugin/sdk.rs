@@ -1295,22 +1295,27 @@ unsafe extern "C" fn publisher_send_batch_in_turn(
             };
             return MQB_ERR_PERMANENT;
         };
+        // A send that timed out keeps running: the expiry stops it using the turn after that.
+        let expiry = super::turn::TurnExpiry::default();
         // SAFETY: the host passes `turn` valid for this call, and `from_abi` copies it.
-        let turn = unsafe { super::turn::Borrowed::from_abi(turn) };
+        let turn = unsafe { super::turn::Borrowed::from_abi(turn, expiry.clone()) };
         // SAFETY: the host passes `len` valid messages for this call; `send` copies them.
         let (ids, send) = unsafe { send(state, messages, len) };
         let send = crate::route::TURN.scope(std::cell::Cell::new(turn), send);
         // SAFETY: the host keeps the out slots valid until the completion runs.
-        start(&state.runtime, send, err, completion, move |sent| unsafe {
-            write_sent(
-                sent,
-                &ids,
-                out_outcomes,
-                out_result,
-                out_responses,
-                out_responses_len,
-                err,
-            )
+        start(&state.runtime, send, err, completion, move |sent| {
+            expiry.expire();
+            unsafe {
+                write_sent(
+                    sent,
+                    &ids,
+                    out_outcomes,
+                    out_result,
+                    out_responses,
+                    out_responses_len,
+                    err,
+                )
+            }
         })
     })
 }

@@ -761,10 +761,13 @@ and the host waits for the turn around the whole send, so the marker has no effe
 
 ### Retrying and dead-lettering
 
-When a send fails, the route decides from the output's middlewares what happens next: behind
-a `retry`, a batch that still fails is redelivered and the route goes on instead of
-reconnecting; behind a `dlq`, a message whose dead-lettering failed is redelivered instead
-of dropped. A middleware that retries or dead-letters says so through
+When a send fails, the route decides from the output's middlewares what happens next. When
+some messages of a batch fail transiently, behind a `retry` those are redelivered and the
+route goes on instead of reconnecting. When the whole send fails, `retry` changes nothing: a
+retryable failure nacks the batch and the route reconnects, and a non-retryable one is
+acknowledged and dropped. Behind a `dlq`, a message whose dead-lettering failed is
+redelivered instead of dropped. (An input that serves requests, such as HTTP, answers them
+with the error instead.) A middleware that retries or dead-letters says so through
 `CustomMiddlewareFactory::retries` and `dead_letters`, which receive its `config`. A plugin
 answers both through `middleware_delivery` (ABI 1.6) with the bits `MQB_MIDDLEWARE_RETRIES`
 and `MQB_MIDDLEWARE_DEAD_LETTERS`; the SDK fills it in for a `wrap_middleware:` entry. The

@@ -66,7 +66,9 @@ async fn main() -> mq_bridge::anyhow::Result<()> {
 - `Route` is the same as with `config`: `run`, `deploy`, `with_handler` and the `with_*`
   options work, and so do `middlewares` in the JSON, applied by the plugin. The exception
   is `with_required_delivery`: deriving a delivery guarantee needs `config`, so such a route
-  fails to start.
+  fails to start. A `metrics` middleware runs too, but the plugin forwards its samples to
+  the host, and a host without the `metrics` feature discards them. That feature turns on
+  `config` as well.
 - `exit_on_empty` ends the route once the topic is drained, so the program exits. Without it,
   the route keeps running until `stop()` on the handle `run` returns.
 - `"format": "json"` stores each payload as a document instead of bytes.

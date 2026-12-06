@@ -11,6 +11,8 @@ pub struct Publisher {
     publisher: std::sync::Arc<dyn traits::MessagePublisher>,
     runtime: Option<tokio::runtime::Handle>,
     label: std::sync::Arc<str>,
+    /// The middlewares of the endpoint it was built from; `None` when built from a bare publisher.
+    middlewares: Option<std::sync::Arc<[crate::models::Middleware]>>,
 }
 
 static PUBLISHER_REGISTRY: OnceLock<RwLock<HashMap<String, Publisher>>> = OnceLock::new();
@@ -19,10 +21,12 @@ impl Publisher {
     /// Creates a new publisher for the given endpoint configuration.
     pub async fn new(endpoint: crate::models::Endpoint) -> anyhow::Result<Self> {
         let publisher = crate::models::create_publisher("publisher", &endpoint).await?;
+        let middlewares = crate::route::resolve_output(&endpoint, "publisher")?.middlewares;
         Ok(Self {
             publisher,
             runtime: tokio::runtime::Handle::try_current().ok(),
             label: crate::models::endpoint_label(&endpoint).into(),
+            middlewares: Some(middlewares.into()),
         })
     }
 
@@ -114,6 +118,11 @@ impl Publisher {
             .map_err(|e| anyhow::anyhow!(e))
     }
 
+    /// The middlewares of the endpoint it was built from, `None` for a bare publisher.
+    pub(crate) fn middlewares(&self) -> Option<&[crate::models::Middleware]> {
+        self.middlewares.as_deref()
+    }
+
     pub fn inner(&self) -> std::sync::Arc<dyn traits::MessagePublisher> {
         self.publisher.clone()
     }
@@ -156,6 +165,7 @@ where
             publisher: std::sync::Arc::new(p),
             runtime: tokio::runtime::Handle::try_current().ok(),
             label: "publisher".into(),
+            middlewares: None,
         }
     }
 }

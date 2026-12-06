@@ -830,16 +830,26 @@ impl MessagePublisher for PluginPublisher {
         let publisher = Arc::clone(&self.publisher);
         let lent = (publisher.plugin.table().publish_turn_hooks())
             .and_then(|hooks| Some((hooks, super::turn::Lending::take()?)));
-        if let Some((hooks, lending)) = lent {
-            let entry = SendEntry::InTurn(hooks, Arc::clone(&lending));
-            let sent = send_async(Arc::clone(&publisher), messages, entry).await;
-            lending.give_back().await;
-            return sent.unwrap_or_else(|_| {
-                Err(PublisherError::NonRetryable(anyhow!(
-                    "the plugin answered MQB_ERR_UNSUPPORTED to publisher_send_batch_in_turn"
-                )))
-            });
-        }
+        let messages = match lent {
+            Some((hooks, lending)) => {
+                let entry = SendEntry::InTurn(hooks, Arc::clone(&lending));
+                let sent = send_async(Arc::clone(&publisher), messages, entry).await;
+                lending.give_back().await;
+                match sent {
+                    Ok(sent) => return sent,
+                    // It can't wait for the turn after all: wait here, as for a plugin before 1.6.
+                    Err(messages) => {
+                        if !super::turn::wait_here().await {
+                            return Err(PublisherError::Retryable(anyhow!(
+                                "An earlier batch failed; this one is not sent, to keep the output in source order"
+                            )));
+                        }
+                        messages
+                    }
+                }
+            }
+            None => messages,
+        };
         let messages = match publisher.async_hooks() {
             Some(hooks) => {
                 match send_async(Arc::clone(&publisher), messages, SendEntry::Async(hooks)).await {

@@ -9,7 +9,8 @@
 
 use std::cell::Cell;
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -25,6 +26,8 @@ pub(super) struct Lending {
     turn: Mutex<Option<Turn>>,
     /// The wait under way, which holds the turn until it ends.
     waiting: Mutex<Option<JoinHandle<()>>>,
+    /// Set once a wait ended without the turn, which went with it.
+    lost: AtomicBool,
     runtime: tokio::runtime::Handle,
 }
 
@@ -35,6 +38,7 @@ impl Lending {
         Some(Arc::new(Self {
             turn: Mutex::new(Some(turn)),
             waiting: Mutex::new(None),
+            lost: AtomicBool::new(false),
             runtime: tokio::runtime::Handle::current(),
         }))
     }
@@ -66,6 +70,18 @@ impl Lending {
     }
 }
 
+/// Waits here for the turn the current send carries, for a send the other side can't wait
+/// in. `false` once an earlier batch stopped the route.
+pub(super) async fn wait_here() -> bool {
+    let Some(mut turn) = TURN.try_with(Cell::take).ok().flatten() else {
+        return true;
+    };
+    turn.wait().await;
+    let failed = turn.failed();
+    let _ = TURN.try_with(|cell| cell.set(Some(turn)));
+    !failed
+}
+
 /// Starts the wait on the lending side's runtime and completes when the turn is here.
 unsafe extern "C" fn lent_wait(ctx: *mut c_void, completion: MqbCompletion) -> MqbStatus {
     let ctx = ctx.cast::<Lending>().cast_const();
@@ -75,28 +91,39 @@ unsafe extern "C" fn lent_wait(ctx: *mut c_void, completion: MqbCompletion) -> M
         Arc::increment_strong_count(ctx);
         Arc::from_raw(ctx)
     };
-    // A wait that is done, or a turn given back, finds no turn here: the caller has it.
+    // A wait that is done, or a turn given back, finds no turn here: the caller has it,
+    // unless a wait ended without it.
     let Some(mut turn) = lending
         .turn
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .take()
     else {
-        return MQB_OK;
+        return match lending.lost.load(Ordering::Acquire) {
+            true => MQB_ERR_RETRYABLE,
+            false => MQB_OK,
+        };
     };
     if turn.ready() {
         *lending.turn.lock().unwrap_or_else(|e| e.into_inner()) = Some(turn);
         return MQB_OK;
     }
-    let completion = SendCompletion(Some(completion));
+    let completion = SendCompletion {
+        completion: Some(completion),
+        lending: Arc::clone(&lending),
+    };
     let runtime = lending.runtime.clone();
-    let wait_lending = Arc::clone(&lending);
-    let wait = runtime.spawn(async move {
+    // Held until the handle is stored, so `give_back` cannot miss the wait.
+    let mut waiting = lending.waiting.lock().unwrap_or_else(|e| e.into_inner());
+    *waiting = Some(runtime.spawn(async move {
         turn.wait().await;
-        *wait_lending.turn.lock().unwrap_or_else(|e| e.into_inner()) = Some(turn);
+        *completion
+            .lending
+            .turn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(turn);
         completion.complete(MQB_OK);
-    });
-    *lending.waiting.lock().unwrap_or_else(|e| e.into_inner()) = Some(wait);
+    }));
     MQB_PENDING
 }
 
@@ -109,14 +136,17 @@ unsafe extern "C" fn lent_failed(ctx: *mut c_void) -> u8 {
 
 /// An [`MqbCompletion`] moved to the task that calls it. A task dropped before it ends, as
 /// on runtime shutdown, still completes, with [`MQB_ERR_RETRYABLE`]: the turn won't come.
-struct SendCompletion(Option<MqbCompletion>);
+struct SendCompletion {
+    completion: Option<MqbCompletion>,
+    lending: Arc<Lending>,
+}
 
 // SAFETY: the ABI lets a completion be called from any thread.
 unsafe impl Send for SendCompletion {}
 
 impl SendCompletion {
     fn complete(mut self, status: MqbStatus) {
-        if let Some(completion) = self.0.take() {
+        if let Some(completion) = self.completion.take() {
             // SAFETY: the other side's completion, called exactly once: `take` empties it.
             unsafe { (completion.callback)(completion.ctx, status) };
         }
@@ -125,10 +155,29 @@ impl SendCompletion {
 
 impl Drop for SendCompletion {
     fn drop(&mut self) {
-        if let Some(completion) = self.0.take() {
+        if let Some(completion) = self.completion.take() {
+            self.lending.lost.store(true, Ordering::Release);
             // SAFETY: as in `complete`.
             unsafe { (completion.callback)(completion.ctx, MQB_ERR_RETRYABLE) };
         }
+    }
+}
+
+/// Ends the use of a borrowed turn when its send completes. A send that timed out keeps
+/// running, but the other side's turn is gone once the completion was called.
+#[derive(Clone, Default)]
+pub(super) struct TurnExpiry(Arc<RwLock<bool>>);
+
+impl TurnExpiry {
+    /// Waits for a call into the other side's turn under way, then refuses any later one.
+    pub(super) fn expire(&self) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = true;
+    }
+
+    /// Runs `call` unless the turn expired; it stays valid until `call` returns.
+    fn call<T>(&self, call: impl FnOnce() -> T) -> Option<T> {
+        let expired = self.0.read().unwrap_or_else(|e| e.into_inner());
+        (!*expired).then(call)
     }
 }
 
@@ -136,6 +185,7 @@ impl Drop for SendCompletion {
 pub(super) struct Borrowed {
     turn: MqbPublishTurn,
     lost: bool,
+    expiry: TurnExpiry,
 }
 
 // SAFETY: the ABI lets both functions be called from any thread until the send completes,
@@ -143,16 +193,18 @@ pub(super) struct Borrowed {
 unsafe impl Send for Borrowed {}
 
 impl Borrowed {
-    /// The turn behind `turn`, or none for a null pointer.
+    /// The turn behind `turn`, or none for a null pointer. `expiry` must be expired
+    /// before the send's completion is called.
     ///
     /// # Safety
     /// A non-null `turn` must point to a valid [`MqbPublishTurn`] for this call.
-    pub(super) unsafe fn from_abi(turn: *const MqbPublishTurn) -> Option<Turn> {
+    pub(super) unsafe fn from_abi(turn: *const MqbPublishTurn, expiry: TurnExpiry) -> Option<Turn> {
         // SAFETY: checked for null; valid for this call, and copied out of it.
         let turn = unsafe { turn.as_ref() }?;
         Some(Turn::Lent(Box::new(Self {
             turn: *turn,
             lost: false,
+            expiry,
         })))
     }
 }
@@ -161,19 +213,26 @@ impl LentTurn for Borrowed {
     fn wait(&mut self) -> crate::traits::BoxFuture<'_, ()> {
         Box::pin(async move {
             let (done, reached) = oneshot::channel::<MqbStatus>();
-            let ctx = Box::into_raw(Box::new(done));
-            let completion = MqbCompletion {
-                callback: reached_turn,
-                ctx: ctx.cast(),
-            };
-            // SAFETY: the lending side's entry, called while its send is under way.
-            let status = unsafe { (self.turn.wait)(self.turn.ctx, completion) };
-            let status = if status == MQB_PENDING {
-                reached.await.unwrap_or(MQB_ERR_RETRYABLE)
-            } else {
-                // SAFETY: any status but MQB_PENDING means the completion is never called.
-                drop(unsafe { Box::from_raw(ctx) });
+            // The raw parts stay in this block, so the future remains `Send`.
+            let started = {
+                let ctx = Box::into_raw(Box::new(done));
+                let completion = MqbCompletion {
+                    callback: reached_turn,
+                    ctx: ctx.cast(),
+                };
+                // SAFETY: the lending side's entry; the expiry keeps it to while the send is
+                // under way.
+                let status =
+                    (self.expiry).call(|| unsafe { (self.turn.wait)(self.turn.ctx, completion) });
+                if status != Some(MQB_PENDING) {
+                    // SAFETY: any status but MQB_PENDING means the completion is never called.
+                    drop(unsafe { Box::from_raw(ctx) });
+                }
                 status
+            };
+            let status = match started {
+                Some(MQB_PENDING) => reached.await.unwrap_or(MQB_ERR_RETRYABLE),
+                status => status.unwrap_or(MQB_ERR_RETRYABLE),
             };
             self.lost |= status != MQB_OK;
         })
@@ -181,7 +240,10 @@ impl LentTurn for Borrowed {
 
     fn failed(&self) -> bool {
         // SAFETY: as in `wait`.
-        self.lost || unsafe { (self.turn.failed)(self.turn.ctx) != 0 }
+        self.lost
+            || (self.expiry)
+                .call(|| unsafe { (self.turn.failed)(self.turn.ctx) != 0 })
+                .unwrap_or(true)
     }
 }
 
