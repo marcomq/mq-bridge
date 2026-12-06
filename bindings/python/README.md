@@ -177,8 +177,8 @@ Route.from_config({
 | Job | mq-bridge | Baseline |
 | :--- | ---: | :--- |
 | Postgres → JSONL, 1M rows | **1,024,590 rows/s** | Meltano `tap-postgres` → `target-jsonl`: 14,792 rows/s (**~69x**) |
-| CSV → JSONL, 1M mixed-type rows | **4,484,304 rows/s**, ~31 MiB RAM | Meltano `tap-csv` → `target-jsonl`: 16,933 rows/s, ~1.1 GiB RAM (**~265x**) |
-| CSV → JSONL, 1M rows, typing `transform` | **2,717,391 rows/s** | Redpanda Connect, Bloblang `mapping`: 113,700 rows/s (**~24x**) |
+| CSV → JSONL, 1M mixed-type rows | **6,896,551 rows/s**, ~34 MiB RAM | Meltano `tap-csv` → `target-jsonl`: 16,933 rows/s, ~1.1 GiB RAM (**~407x**) |
+| CSV → JSONL, 1M rows, typing `transform` | **2,906,976 rows/s** | Redpanda Connect, Bloblang `mapping`: 113,700 rows/s (**~26x**) |
 | Kafka → file, 1M rows | **1,402,688 rows/s** | Sea Streamer: 724,480 rows/s (**~1.9x**) |
 
 Every baseline, command and caveat is in the [ETL benchmark harness](https://github.com/marcomq/mq-bridge/blob/main/apps/mq-bridge-app/benches/etl/README.md). mq-bridge's HTTP path is also listed on the third-party [http-arena.com](https://www.http-arena.com/#sort=rps:-1&q=python) leaderboard, which updates live, so rankings shift over time.

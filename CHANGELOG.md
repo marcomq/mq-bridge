@@ -136,8 +136,15 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
   as in Redpanda Connect's `branch`.
 - **Small batches to a `file` sink cost about a third less CPU.** A batch of up to 1 MiB in a
   format other than CSV is encoded first, then opened, written and (on failure) rolled back in
-  one blocking call instead of one per step. The file is still opened again for every batch, so
-  rotation and deleted files behave as before (JSONL -> JSONL, batch 1: 47 -> 32 us per message).
+  one blocking call instead of one per step (JSONL -> JSONL, batch 1: 47 -> 32 us per message).
+- **The `file` sink keeps its file open between batches.** Before each batch it checks that the
+  path still names the same file (device and inode), and opens it again after rotation, deletion
+  or replacement, so these behave as before. On Windows it still opens the file for every batch.
+  CSV -> JSONL, 1M rows: batch 128 about 85 % faster, batch 1024 about 25 % faster.
+- **The `file` source reads and decodes at the same time.** One thread reads and finds the record
+  ends, past the first record many at once with SIMD (CSV quotes included), while a second thread
+  decodes the batch before. CSV -> JSONL, 1M rows: 4.48M -> 6.90M rows/s with both changes, for
+  about 3 MiB more memory.
 - **SQLite reads are about twice as fast.** The bundled SQLite is built with
   `SQLITE_DEFAULT_MEMSTATUS=0`, as SQLite recommends, so allocating and freeing a value no longer
   takes a global mutex (SQLite -> JSONL, 1M rows: 2.9 s -> 1.3 s). Builds from this repository,

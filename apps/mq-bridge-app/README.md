@@ -119,7 +119,7 @@ Use Postman/Bruno when your main job is crafting and sharing API requests; use `
 
 ## Performance
 
-A CSV → JSONL conversion hit **4,484,304 rows/s** (mq-bridge 2.0.0, Apple M5) — ~1.1x DuckDB 2.0.1's all-core copy of the same file, with ~21x less memory. The same job **through an MCP tool call** ran at **4,636,207 rows/s**, level with the CLI: the MCP interface adds a small fixed request/response cost, not a per-row tax. It costs an agent a *flat* ~384 tokens regardless of row count, because the rows never enter the model's context.
+A CSV → JSONL conversion hit **6,896,551 rows/s** (mq-bridge 2.0.0, Apple M5) — ~1.7x DuckDB 2.0.1's all-core copy of the same file, with ~19x less memory. The same job **through an MCP tool call** ran at **6,179,126 rows/s**, close to the CLI: the MCP interface adds a small fixed request/response cost, not a per-row tax. It costs an agent a *flat* ~384 tokens regardless of row count, because the rows never enter the model's context.
 
 On a Kafka → file relay using mq-bridge-app's default file format and no transform,
 the same engine was **~1.9x faster than Sea Streamer** comparing both on the mimalloc
