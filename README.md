@@ -193,17 +193,17 @@ What you get from one engine, whichever language you call it from:
 **Prefer not to write code?** [`mq-bridge-app`](apps/mq-bridge-app) runs the exact same engine as a **standalone, zero-code ETL service** configured entirely by **YAML or environment variables**. It ships a **Postman-style UI** to build, send, and inspect messages against a route, and can **import Postman collections and AsyncAPI documents** to scaffold routes and endpoints. Everything about the app — install, CLI, UI, cookbook, tuning — is in the [📖 book](https://marcomq.github.io/mq-bridge/).
 
 ### When to use mq-bridge
-*   **Hybrid Messaging**: Connect systems speaking different protocols (e.g., MQTT to Kafka) without writing a custom adapter for every pair.
-*   **Batch-heavy Pipelines**: Increase throughput by moving messages in batches while keeping per-message ack/nack decisions.
-*   **Infrastructure Abstraction**: Write business logic against `CanonicalMessage`s and swap the underlying transport later.
-*   **Resilient Pipelines**: Apply retry, DLQ, deduplication, limiter, and cookie/session behavior consistently around endpoints.
-*   **Database Integration**: Combine databases with message brokers, for example by ingesting messages into SQL/MongoDB or forwarding outbox rows to a broker.
-*   **Sidecar / Gateway**: Run the bridge beside another service to ingest, filter, and route messages before they reach the core application.
+*   **Fast, lightweight data movement**: millions of rows per second between files, databases, CDC and brokers, in one binary or inside your service. No JVM, cluster or daemon.
+*   **Enrichment and calls on the hot path**: `lookup` enriches messages from SQL, MongoDB, HTTP or gRPC, with one query per batch where the query allows it; `request` / `response` and `Caller` do request/reply.
+*   **Pipelines by configuration**: transform, filter, switch, fanout, aggregate, retry, DLQ, dedup and [more](docs/REFERENCE.md) in YAML; code only for business logic.
+*   **Hybrid messaging**: connect systems that speak different protocols (e.g. MQTT to Kafka), different frameworks or even different programming languages.
+*   **Transport-independent code and tests**: write logic against `CanonicalMessage`s, swap the transport later, test without a broker.
 
 ### When NOT to use mq-bridge
-*   **Stateful Stream Processing**: For windowing, joins, or complex aggregations over time, dedicated stream processing engines are more suitable.
-*   **Domain Aggregate Management**: If you need a framework to manage the lifecycle, versioning, and replay of domain aggregates (Event Sourcing), use a specialized library. `mq-bridge` handles the *bus*, not the *entity*.
-*   **Protocol-Specific Power Features**: `mq-bridge` intentionally exposes a common subset: publish/consume, pub/sub where possible, request-reply where possible, batching, middleware, and ack/nack handling. If your application depends on highly specific broker features, using that broker's native client directly may be better.
+*   **Stateful stream processing**: for event-time windows, complex aggregations over time, watermarks or joins over large state, use a stream processing engine. 
+*   **Analytical queries**: mq-bridge moves and reshapes data; to query it, use DuckDB or your warehouse.
+*   **Domain aggregates / event sourcing**: `mq-bridge` handles the *bus*, not the *entity*.
+*   **Protocol-specific power features**: mq-bridge exposes a common subset of each broker. If you depend on one broker's special features, use its native client.
 
 ## Documentation
 

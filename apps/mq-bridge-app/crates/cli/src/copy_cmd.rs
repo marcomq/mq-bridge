@@ -158,8 +158,7 @@ pub(super) async fn run_copy(args: CopyArgs, stop_when: StopWhen) -> anyhow::Res
                 _ = sleep_until(wait_until) => info!("nothing arrived within the wait budget"),
                 _ = copy_interrupted() => info!("Shutdown requested; stopping listen"),
             }
-            let outcome = stop_and_settle(&handle).await;
-            return finish(outcome.or(Some(RouteOutcome::Stopped)), &handle);
+            return finish(stop_and_settle(&handle).await, &handle);
         }
 
         if !drain {
@@ -171,10 +170,8 @@ pub(super) async fn run_copy(args: CopyArgs, stop_when: StopWhen) -> anyhow::Res
             }
             // Through the same reporting as the drained branch: a bridge that dropped
             // rows did not run clean either, and a supervisor restarting it needs to
-            // hear that from the exit status. The fallback only guards against a
-            // route that outlasts `COPY_STOP_TIMEOUT` without resolving.
-            let outcome = stop_and_settle(&handle).await;
-            return finish(outcome.or(Some(RouteOutcome::Stopped)), &handle);
+            // hear that from the exit status.
+            return finish(stop_and_settle(&handle).await, &handle);
         }
 
         // One-shot: run until the source is drained, or abort on Ctrl-C.
@@ -505,7 +502,7 @@ impl Throughput {
     pub(crate) fn rows_display(&self) -> String {
         // Dropped rows count as not copied, like filtered ones. Dead-lettered rows left the
         // source like any other but did not reach the target; they are named on their own.
-        let reached = self.rows.saturating_sub(self.dropped.total);
+        let reached = self.rows.saturating_sub(self.dropped.rows);
         let rows = reached.saturating_sub(self.dead_lettered);
         let mut display = if self.read > reached {
             format!("{} of {} rows", grouped(rows), grouped(self.read))
@@ -600,7 +597,8 @@ pub(super) fn throughput(
 
 /// Maps a finished `copy` route to the process result: a route killed by a
 /// permanent error must not exit 0, or a cron/timer job reports success while having
-/// copied nothing. `None` means Ctrl-C interrupted the wait.
+/// copied nothing. `None` means the route did not end: Ctrl-C interrupted the wait, or
+/// it outlasted `COPY_STOP_TIMEOUT`.
 ///
 /// A route that reached its end can *also* have thrown data away, and that case
 /// does not arrive as `Failed`: a sink that rejects a message permanently with no
@@ -627,7 +625,10 @@ pub(super) fn copy_result(
     // A row a `transform` schema rejected before the sink counts as not copied, as on the
     // source side; any other cause, even a recovered transient fault, fails the copy: a
     // non-zero exit is the safe side when the alternative is calling a lossy copy a success.
-    let only_invalid = moved.dropped.total > 0 && moved.dropped.total == moved.dropped.invalid;
+    // Only a route that ended has replaced its status error with the drop report.
+    let only_invalid = outcome.is_some()
+        && moved.dropped.total > 0
+        && moved.dropped.total == moved.dropped.invalid;
     if let Some(cause) = error.filter(|_| !only_invalid) {
         anyhow::bail!(
             "copy did not deliver every row it read ({}): {cause}",
@@ -646,8 +647,7 @@ pub(super) fn copy_result(
     match outcome {
         Some(RouteOutcome::Stopped) => moved.report("stopped after copying"),
         Some(RouteOutcome::Completed) => moved.report("copied"),
-        // Ctrl-C before the drain finished: the rows already copied are the
-        // answer, reported the way the continuous branch reports a Ctrl-C.
+        // The route did not end: the rows already copied are the answer.
         None => moved.report("stopped after copying"),
         // Already returned above.
         Some(RouteOutcome::Failed) => {}
@@ -723,11 +723,13 @@ mod copy_result_tests {
     #[test]
     fn dropped_rows_are_not_counted_as_copied() {
         let mut lossy = moved(4);
-        lossy.dropped.total = 2;
+        lossy.dropped.total = 1;
+        lossy.dropped.rows = 2;
         assert_eq!(lossy.rows_display(), "2 of 4 rows");
         let only_invalid = super::mq_bridge::route::DroppedMessages {
             total: 1,
             invalid: 1,
+            rows: 1,
         };
         lossy.dropped = only_invalid;
         assert!(
@@ -738,6 +740,8 @@ mod copy_result_tests {
             )
             .is_ok()
         );
+        // A route that did not end still reports its own error, such as a pending send.
+        assert!(copy_result(None, Some("send pending".into()), &lossy).is_err());
         lossy.dropped.invalid = 0;
         assert!(
             copy_result(

@@ -11,6 +11,7 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -54,15 +55,21 @@ impl Lending {
 
     /// Gives the turn back to the current send once the other side is done with it. A wait
     /// the other side abandoned still holds the turn, so it ends first.
+    ///
+    /// Locks `waiting` before `turn`, as [`lent_wait`] does, so a wait it starts is never missed.
     pub(super) async fn give_back(&self) {
-        let waiting = self
-            .waiting
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some(waiting) = waiting {
-            let _ = waiting.await;
-        }
+        let waiting = {
+            let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+            match waiting.take() {
+                Some(handle) => handle,
+                None => return self.restore(),
+            }
+        };
+        let _ = waiting.await;
+        self.restore();
+    }
+
+    fn restore(&self) {
         let turn = self.turn.lock().unwrap_or_else(|e| e.into_inner()).take();
         if turn.is_some() {
             let _ = TURN.try_with(|cell| cell.set(turn));
@@ -91,30 +98,28 @@ unsafe extern "C" fn lent_wait(ctx: *mut c_void, completion: MqbCompletion) -> M
         Arc::increment_strong_count(ctx);
         Arc::from_raw(ctx)
     };
+    // Held until the turn is back or the handle stored, so `give_back` cannot miss either.
+    let mut waiting = lending.waiting.lock().unwrap_or_else(|e| e.into_inner());
+    let mut slot = lending.turn.lock().unwrap_or_else(|e| e.into_inner());
     // A wait that is done, or a turn given back, finds no turn here: the caller has it,
     // unless a wait ended without it.
-    let Some(mut turn) = lending
-        .turn
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-    else {
+    let Some(mut turn) = slot.take() else {
         return match lending.lost.load(Ordering::Acquire) {
             true => MQB_ERR_RETRYABLE,
             false => MQB_OK,
         };
     };
     if turn.ready() {
-        *lending.turn.lock().unwrap_or_else(|e| e.into_inner()) = Some(turn);
+        *slot = Some(turn);
         return MQB_OK;
     }
+    // The wait locks `turn` when it ends.
+    drop(slot);
     let completion = SendCompletion {
         completion: Some(completion),
         lending: Arc::clone(&lending),
     };
     let runtime = lending.runtime.clone();
-    // Held until the handle is stored, so `give_back` cannot miss the wait.
-    let mut waiting = lending.waiting.lock().unwrap_or_else(|e| e.into_inner());
     *waiting = Some(runtime.spawn(async move {
         turn.wait().await;
         *completion
@@ -166,18 +171,54 @@ impl Drop for SendCompletion {
 /// Ends the use of a borrowed turn when its send completes. A send that timed out keeps
 /// running, but the other side's turn is gone once the completion was called.
 #[derive(Clone, Default)]
-pub(super) struct TurnExpiry(Arc<RwLock<bool>>);
+pub(super) struct TurnExpiry(Arc<ExpiryState>);
+
+#[derive(Default)]
+struct ExpiryState {
+    expired: RwLock<bool>,
+    waits: Mutex<Waits>,
+}
+
+/// Time the send spent queued for its turn, which the call timeout leaves out.
+#[derive(Default)]
+struct Waits {
+    since: Option<Instant>,
+    total: Duration,
+}
 
 impl TurnExpiry {
     /// Waits for a call into the other side's turn under way, then refuses any later one.
     pub(super) fn expire(&self) {
-        *self.0.write().unwrap_or_else(|e| e.into_inner()) = true;
+        *self.0.expired.write().unwrap_or_else(|e| e.into_inner()) = true;
     }
 
     /// Runs `call` unless the turn expired; it stays valid until `call` returns.
     fn call<T>(&self, call: impl FnOnce() -> T) -> Option<T> {
-        let expired = self.0.read().unwrap_or_else(|e| e.into_inner());
+        let expired = self.0.expired.read().unwrap_or_else(|e| e.into_inner());
         (!*expired).then(call)
+    }
+
+    /// How long the send waited for its turn so far, a wait under way included.
+    pub(super) fn waited(&self) -> Duration {
+        let waits = self.0.waits.lock().unwrap_or_else(|e| e.into_inner());
+        waits.total + waits.since.map_or(Duration::ZERO, |since| since.elapsed())
+    }
+
+    /// Counts the time until the guard drops as waiting for the turn.
+    fn waiting(&self) -> impl Drop + '_ {
+        self.0.waits.lock().unwrap_or_else(|e| e.into_inner()).since = Some(Instant::now());
+        WaitGuard(self)
+    }
+}
+
+struct WaitGuard<'a>(&'a TurnExpiry);
+
+impl Drop for WaitGuard<'_> {
+    fn drop(&mut self) {
+        let mut waits = (self.0).0.waits.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(since) = waits.since.take() {
+            waits.total += since.elapsed();
+        }
     }
 }
 
@@ -212,6 +253,7 @@ impl Borrowed {
 impl LentTurn for Borrowed {
     fn wait(&mut self) -> crate::traits::BoxFuture<'_, ()> {
         Box::pin(async move {
+            let _waiting = self.expiry.waiting();
             let (done, reached) = oneshot::channel::<MqbStatus>();
             // The raw parts stay in this block, so the future remains `Send`.
             let started = {

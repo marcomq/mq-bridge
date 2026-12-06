@@ -629,7 +629,7 @@ fn rows(messages: &[mq_bridge::CanonicalMessage]) -> u64 {
             message
                 .get_metadata(mq_bridge::canonical_message::PACK_COUNT_KEY)
                 .and_then(|count| count.parse::<u64>().ok())
-                .map_or(1, |count| count.max(1))
+                .map_or(1, |count| count.min(message.payload.len() as u64).max(1))
         })
         .sum()
 }

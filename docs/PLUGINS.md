@@ -763,7 +763,8 @@ and the host waits for the turn around the whole send, so the marker has no effe
 
 When a send fails, the route decides from the output's middlewares what happens next. When
 some messages of a batch fail transiently, behind a `retry` those are redelivered and the
-route goes on instead of reconnecting. When the whole send fails, `retry` changes nothing: a
+route goes on instead of reconnecting, unless the sink requires ordered publishing: then the
+route reconnects anyway, so that no later batch gets ahead of the redelivered messages. When the whole send fails, `retry` changes nothing: a
 retryable failure nacks the batch and the route reconnects, and a non-retryable one is
 acknowledged and dropped. Behind a `dlq`, a message whose dead-lettering failed is
 redelivered instead of dropped. (An input that serves requests, such as HTTP, answers them

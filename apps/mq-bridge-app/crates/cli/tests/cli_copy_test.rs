@@ -3994,6 +3994,7 @@ fn a_spool_consumer_killed_with_sigkill_releases_its_claim() {
 
 /// A `transform` on the destination rejects a row the way one on the source does: it counts
 /// as not copied. A row the sink itself refuses fails the copy, and the count leaves it out.
+#[cfg(any(feature = "full", feature = "sqlx"))]
 #[test]
 fn a_destination_transform_rejection_counts_as_not_copied_and_a_sink_refusal_fails() {
     let dir = TestDir::new();

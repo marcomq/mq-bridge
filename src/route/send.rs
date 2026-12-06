@@ -21,6 +21,8 @@ pub(crate) enum TransientPublishFailurePolicy {
 pub(super) struct BatchScratch {
     pub(super) message_ids: Vec<u128>,
     pub(super) request_ids: HashSet<u128>,
+    /// Rows in the batch, which a packed block makes more than its messages.
+    pub(super) rows: usize,
 }
 
 /// What the route's configuration says about its output.
@@ -129,15 +131,19 @@ pub(super) fn apply_server_failure_policy(
 ///
 /// Only the first [`LOGGED_DROPS`] are logged one by one: a load with a bad column would
 /// otherwise print a line per row. The rest are counted into the route's error.
+///
+/// `rows` is how many rows the dropped messages hold, which a packed block makes larger.
 pub(super) fn record_dropped<'a>(
     drops: Option<&Arc<RwLock<DropReport>>>,
     dropped: impl Iterator<Item = (u128, &'a PublisherError)>,
+    rows: usize,
 ) {
     let Some(drops) = drops else {
         dropped.for_each(|(id, cause)| log_drop(id, cause));
         return;
     };
     let mut report = recover_write_lock(drops, "route_drop_report");
+    report.rows += rows as u64;
     for (id, cause) in dropped {
         if report.count < LOGGED_DROPS {
             log_drop(id, cause);
@@ -168,6 +174,7 @@ impl BatchScratch {
         Self {
             message_ids: Vec::with_capacity(capacity),
             request_ids: HashSet::with_capacity(capacity),
+            rows: 0,
         }
     }
 
@@ -218,6 +225,7 @@ pub(super) async fn send_batch_and_commit(
 ) -> anyhow::Result<()> {
     let rows = row_count(&messages);
     scratch.fill_from(&messages);
+    scratch.rows = rows;
     let send_slot = context.sends.as_deref().map(|sends| (sends, slot));
     let sent = send_with_turn(context.publisher.as_ref(), messages, ticket, send_slot).await;
     let accepted = accepted(&sent, rows);
@@ -257,7 +265,8 @@ pub(super) async fn send_batch_and_commit(
             if policy.has_dlq_middleware {
                 failed_ids.for_each(|(id, e)| log_drop(id, e));
             } else {
-                record_dropped(context.drops.as_ref(), failed_ids);
+                let rows = crate::canonical_message::packed_rows(failed.iter().map(|(m, _)| m));
+                record_dropped(context.drops.as_ref(), failed_ids, rows);
             }
             let dispositions = scratch.dispositions(responses, &failed, policy.has_dlq_middleware);
             spawn_commit(context, commit_tasks, commit, dispositions).await;
@@ -393,12 +402,15 @@ impl SendContext {
         // Non-retryable entries in a mixed batch are Ack'ed (dropped) below,
         // so account for them here before the transient path returns.
         if !policy.has_dlq_middleware {
-            record_dropped(
-                self.drops.as_ref(),
+            let permanent = || {
                 failed
                     .iter()
                     .filter(|(_, e)| matches!(e, PublisherError::NonRetryable(_)))
-                    .map(|(msg, e)| (msg.message_id, e)),
+            };
+            record_dropped(
+                self.drops.as_ref(),
+                permanent().map(|(msg, e)| (msg.message_id, e)),
+                crate::canonical_message::packed_rows(permanent().map(|(msg, _)| msg)),
             );
         }
         let mut dispositions = scratch.dispositions(responses, &failed, policy.has_dlq_middleware);
@@ -477,6 +489,7 @@ impl SendContext {
             record_dropped(
                 self.drops.as_ref(),
                 scratch.message_ids.iter().map(|id| (*id, &e)),
+                scratch.rows,
             );
             Ok(())
         } else {

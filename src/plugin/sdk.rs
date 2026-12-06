@@ -234,17 +234,32 @@ fn block_on<T: Send + 'static>(
 
 /// The async counterpart of [`block_on`]'s containment: catches a panic and
 /// applies `MQB_PLUGIN_CALL_TIMEOUT_SECS`, leaving a timed-out future running.
+/// Time spent waiting for a publish turn under `expiry` does not count.
 async fn run_contained<T: Send + 'static>(
     future: impl Future<Output = T> + Send + 'static,
+    expiry: Option<&super::turn::TurnExpiry>,
 ) -> Result<T, TaskFailure> {
     let caught = AssertUnwindSafe(future).catch_unwind();
     let outcome = match call_timeout() {
         None => caught.await,
-        Some(limit) => match tokio::time::timeout(limit, tokio::spawn(caught)).await {
-            Ok(Ok(outcome)) => outcome,
-            Ok(Err(_)) => return Err(TaskFailure::Lost),
-            Err(_) => return Err(TaskFailure::TimedOut(limit)),
-        },
+        Some(limit) => {
+            let started = tokio::time::Instant::now();
+            let mut task = tokio::spawn(caught);
+            let mut deadline = started + limit;
+            loop {
+                match tokio::time::timeout_at(deadline, &mut task).await {
+                    Ok(Ok(outcome)) => break outcome,
+                    Ok(Err(_)) => return Err(TaskFailure::Lost),
+                    Err(_) => {
+                        let waited = expiry.map_or(std::time::Duration::ZERO, |e| e.waited());
+                        deadline = started + limit + waited;
+                        if deadline <= tokio::time::Instant::now() {
+                            return Err(TaskFailure::TimedOut(limit));
+                        }
+                    }
+                }
+            }
+        }
     };
     outcome.map_err(|payload| TaskFailure::Panicked(panic_text(payload.as_ref())))
 }
@@ -254,6 +269,8 @@ async fn run_contained<T: Send + 'static>(
 struct Completion {
     completion: Option<MqbCompletion>,
     err: *mut MqbBuffer,
+    /// The borrowed publish turn, expired before the host hears of the end.
+    expiry: Option<super::turn::TurnExpiry>,
 }
 
 // The host keeps `err` and `ctx` valid, from any thread, until the callback.
@@ -262,6 +279,7 @@ unsafe impl Send for Completion {}
 impl Completion {
     fn finish(mut self, status: MqbStatus) {
         if let Some(completion) = self.completion.take() {
+            self.expiry.take().inspect(super::turn::TurnExpiry::expire);
             unsafe { (completion.callback)(completion.ctx, status) };
         }
     }
@@ -270,6 +288,7 @@ impl Completion {
 impl Drop for Completion {
     fn drop(&mut self) {
         if let Some(completion) = self.completion.take() {
+            self.expiry.take().inspect(super::turn::TurnExpiry::expire);
             let status = unsafe { task_failed(self.err, TaskFailure::Lost) };
             unsafe { (completion.callback)(completion.ctx, status) };
         }
@@ -297,10 +316,24 @@ fn start<T: Send + 'static>(
     completion: MqbCompletion,
     finish: impl FnOnce(Result<T, TaskFailure>) -> MqbStatus + 'static,
 ) -> MqbStatus {
-    if let Some(status) = poll_or_spawn(runtime, future, err, completion, finish) {
+    start_in_turn(runtime, future, err, completion, None, finish)
+}
+
+/// [`start`] for a send that borrowed a publish turn, which `expiry` ends with the call.
+fn start_in_turn<T: Send + 'static>(
+    runtime: &Runtime,
+    future: impl Future<Output = T> + Send + 'static,
+    err: *mut MqbBuffer,
+    completion: MqbCompletion,
+    expiry: Option<super::turn::TurnExpiry>,
+    finish: impl FnOnce(Result<T, TaskFailure>) -> MqbStatus + 'static,
+) -> MqbStatus {
+    let spawned = poll_or_spawn(runtime, future, err, completion, expiry.clone(), finish);
+    if let Some(status) = spawned {
         Completion {
             completion: Some(completion),
             err,
+            expiry,
         }
         .finish(status);
     }
@@ -316,7 +349,7 @@ fn start_inline<T: Send + 'static>(
     completion: MqbCompletion,
     finish: impl FnOnce(Result<T, TaskFailure>) -> MqbStatus + 'static,
 ) -> MqbStatus {
-    poll_or_spawn(runtime, future, err, completion, finish).unwrap_or(MQB_PENDING)
+    poll_or_spawn(runtime, future, err, completion, None, finish).unwrap_or(MQB_PENDING)
 }
 
 /// Polls the call once on the caller's thread: `Some(status)` if it finished there,
@@ -326,12 +359,14 @@ fn poll_or_spawn<T: Send + 'static>(
     future: impl Future<Output = T> + Send + 'static,
     err: *mut MqbBuffer,
     completion: MqbCompletion,
+    expiry: Option<super::turn::TurnExpiry>,
     finish: impl FnOnce(Result<T, TaskFailure>) -> MqbStatus + 'static,
 ) -> Option<MqbStatus> {
     let finish = SendCell(finish);
     let out = SendCell(err);
+    let timed = expiry.clone();
     let mut task = Box::pin(async move {
-        let result = run_contained(future).await;
+        let result = run_contained(future, timed.as_ref()).await;
         let finish = finish.into_inner();
         guarded(out.into_inner(), || finish(result))
     });
@@ -348,6 +383,7 @@ fn poll_or_spawn<T: Send + 'static>(
             let done = Completion {
                 completion: Some(completion),
                 err,
+                expiry,
             };
             drop(runtime.spawn(async move { done.finish(task.await) }));
             None
@@ -1302,28 +1338,49 @@ unsafe extern "C" fn publisher_send_batch_in_turn(
         // SAFETY: the host passes `len` valid messages for this call; `send` copies them.
         let (ids, send) = unsafe { send(state, messages, len) };
         let send = crate::route::TURN.scope(std::cell::Cell::new(turn), send);
+        let borrowed = Some(expiry.clone());
         // SAFETY: the host keeps the out slots valid until the completion runs.
-        start(&state.runtime, send, err, completion, move |sent| {
-            expiry.expire();
-            unsafe {
-                write_sent(
-                    sent,
-                    &ids,
-                    out_outcomes,
-                    out_result,
-                    out_responses,
-                    out_responses_len,
-                    err,
-                )
-            }
-        })
+        start_in_turn(
+            &state.runtime,
+            send,
+            err,
+            completion,
+            borrowed,
+            move |sent| {
+                expiry.expire();
+                unsafe {
+                    write_sent(
+                        sent,
+                        &ids,
+                        out_outcomes,
+                        out_result,
+                        out_responses,
+                        out_responses_len,
+                        err,
+                    )
+                }
+            },
+        )
     })
 }
 
+/// A panic answers 0, so the host waits for the turn around the whole send.
 unsafe extern "C" fn publisher_takes_publish_turn(publisher: MqbPublisherHandle) -> u8 {
     // SAFETY: the host passes a handle from `publisher_create`, or null.
-    unsafe { borrow::<PublisherState>(publisher.0) }
-        .map_or(0, |state| u8::from(state.publisher.takes_publish_turn()))
+    let Some(state) = (unsafe { borrow::<PublisherState>(publisher.0) }) else {
+        return 0;
+    };
+    let asked = std::panic::catch_unwind(AssertUnwindSafe(|| state.publisher.takes_publish_turn()));
+    asked.map_or_else(
+        |payload| {
+            tracing::warn!(
+                "takes_publish_turn panicked: {}; the host waits around the whole send",
+                panic_text(payload.as_ref())
+            );
+            0
+        },
+        u8::from,
+    )
 }
 
 /// Copies the borrowed messages into the publish future, returning their ids too.

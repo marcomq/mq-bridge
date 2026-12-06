@@ -62,6 +62,8 @@ pub(crate) struct DropReport {
     pub(super) count: u64,
     /// Of `count`, the messages a `transform` schema rejected as invalid data.
     pub(super) invalid: u64,
+    /// Rows in the dropped messages: a packed block counts its records.
+    pub(super) rows: u64,
     pub(super) last_cause: Option<String>,
     /// Messages per distinct cause, for the first [`MAX_DROP_CAUSES`] causes seen.
     pub(super) causes: Vec<(String, u64)>,
@@ -88,6 +90,8 @@ pub struct DroppedMessages {
     pub total: u64,
     /// Of `total`, the messages a `transform` schema rejected as invalid data.
     pub invalid: u64,
+    /// Rows in the dropped messages: a packed block counts its records.
+    pub rows: u64,
 }
 
 #[derive(Debug)]
@@ -265,6 +269,7 @@ impl RouteHandle {
                 DroppedMessages {
                     total: report.count,
                     invalid: report.invalid,
+                    rows: report.rows,
                 }
             })
     }

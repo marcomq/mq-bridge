@@ -170,11 +170,26 @@ prints it (`Route 'x' runs as 'ui_collector_route_…'`). Otherwise a deduplicat
 empty, an aggregate starts over, and a broker subscription starts at its initial position.
 
 A `sqlite://` store URL can't name a table, so for a deduplication or aggregate store in SQLite,
-rename the table instead while the app is stopped. If 2.0 already ran the route, drop the
-`mqb_dedup_<route>` table it created first:
+rename the table instead while the app is stopped. `<route>` is the route name with every
+character other than a letter, digit or `_` replaced by `_`:
 
 ```sql
 ALTER TABLE mqb_dedup_ui_collector_route_<hex> RENAME TO mqb_dedup_<route>;
+ALTER TABLE mqb_aggregate_ui_collector_route_<hex> RENAME TO mqb_aggregate_<route>;
 ```
+
+If 2.0 already ran the route, it created the new table and the rename fails. Back up the
+database file first. If the new table is empty (`SELECT COUNT(*) FROM mqb_dedup_<route>;`
+returns 0), drop it and rename. If it has entries, keep it and copy the old entries into it:
+
+```sql
+INSERT OR IGNORE INTO mqb_dedup_<route> SELECT dedup_key, expire_at
+  FROM mqb_dedup_ui_collector_route_<hex>;
+INSERT OR IGNORE INTO mqb_aggregate_<route> SELECT agg_key, state, version
+  FROM mqb_aggregate_ui_collector_route_<hex>;
+```
+
+Then drop the old tables. For deduplication this keeps every key either version saw. For an
+aggregate, a key 2.0 already wrote keeps the state 2.0 started over with, and that key's 1.x state is lost.
 
 A `sled` deduplication store doesn't depend on the route name and needs nothing.
