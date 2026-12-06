@@ -243,3 +243,119 @@ pub async fn test_clickhouse_status() {
     })
     .await;
 }
+
+/// Arrow blocks go in as `FORMAT ArrowStream`: the same values as JSONEachRow rows, one part per
+/// batch, and a row ClickHouse refuses fails alone.
+#[cfg(feature = "arrow")]
+pub async fn test_clickhouse_arrow_blocks() {
+    use arrow_array::{ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray};
+    use std::sync::Arc;
+    const ARROW: &str = "application/vnd.apache.arrow.stream";
+    setup_logging();
+    run_test_with_docker(DOCKER_COMPOSE_FILE, || async {
+        for table in ["ch_arrow", "ch_rows"] {
+            ch_exec(&format!("DROP TABLE IF EXISTS {table}")).await;
+            ch_exec(&format!(
+                "CREATE TABLE {table} (id Int64, name String, score Float64, ok Bool, \
+                 note Nullable(String), day Date) ENGINE = MergeTree ORDER BY id"
+            ))
+            .await;
+        }
+        let ids: Vec<i64> = (1..=20).chain([5000]).collect();
+        let row = |id: i64| {
+            (
+                format!("n\"{id}\n"),
+                id as f64 * 0.1,
+                id % 2 == 0,
+                (id % 3 != 0).then(|| format!("note {id}")),
+                match id {
+                    5000 => "not a date".to_string(),
+                    _ => format!("2026-01-{id:02}"),
+                },
+            )
+        };
+        let block = |ids: &[i64]| {
+            let rows: Vec<_> = ids.iter().map(|&id| row(id)).collect();
+            let columns: Vec<ArrayRef> = vec![
+                Arc::new(Int64Array::from(ids.to_vec())),
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.0.clone()))),
+                Arc::new(Float64Array::from_iter_values(rows.iter().map(|r| r.1))),
+                Arc::new(BooleanArray::from_iter(rows.iter().map(|r| Some(r.2)))),
+                Arc::new(StringArray::from_iter(rows.iter().map(|r| r.3.clone()))),
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.4.clone()))),
+            ];
+            let names = ["id", "name", "score", "ok", "note", "day"];
+            let batch = RecordBatch::try_from_iter(names.into_iter().zip(columns)).unwrap();
+            let mut writer =
+                arrow_ipc::writer::StreamWriter::try_new(Vec::new(), &batch.schema()).unwrap();
+            writer.write(&batch).unwrap();
+            writer.finish().unwrap();
+            let mut message = CanonicalMessage::new(writer.into_inner().unwrap(), None);
+            message.set_metadata("mqb.pack.format", ARROW);
+            message.set_metadata("mqb.pack.count", ids.len().to_string());
+            message
+        };
+
+        let arrow = ClickHousePublisher::new(&ClickHouseConfig {
+            table: "ch_arrow".into(),
+            ..base_config()
+        })
+        .await
+        .unwrap();
+        assert!(arrow.accepts_packed(ARROW).is_accept());
+        // The refused id sits inside the second block.
+        let second: Vec<i64> = ids[10..].iter().copied().filter(|&id| id != 5000).collect();
+        let second = [&second[..5], &[5000], &second[5..]].concat();
+        let sent = arrow
+            .send_batch(vec![block(&ids[..10]), block(&second)])
+            .await
+            .unwrap();
+        let mq_bridge::outcomes::SentBatch::Partial { failed, .. } = sent else {
+            panic!("the refused row must fail");
+        };
+        assert_eq!(failed.len(), 1, "only the refused row fails");
+        assert!(matches!(failed[0].1, PublisherError::NonRetryable(_)));
+        assert_eq!(failed[0].0.get_metadata("mqb.pack.count"), Some("1"));
+
+        let rows = ClickHousePublisher::new(&ClickHouseConfig {
+            table: "ch_rows".into(),
+            ..base_config()
+        })
+        .await
+        .unwrap();
+        let json: Vec<CanonicalMessage> = ids[..20]
+            .iter()
+            .map(|&id| {
+                let (name, score, ok, note, day) = row(id);
+                let value = serde_json::json!({"id": id, "name": name, "score": score, "ok": ok, "note": note, "day": day});
+                CanonicalMessage::new(value.to_string().into_bytes(), None)
+            })
+            .collect();
+        rows.send_batch(json).await.unwrap();
+
+        let select = |table: &str| format!("SELECT * FROM {table} ORDER BY id FORMAT JSONEachRow");
+        let lines = |text: String| -> Vec<serde_json::Value> {
+            text.lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+        };
+        let got = lines(ch_exec(&select("ch_arrow")).await);
+        let json = lines(ch_exec(&select("ch_rows")).await);
+        assert_eq!(got.len(), 20);
+        for (mut a, mut j) in got.into_iter().zip(json) {
+            a["score"].take();
+            j["score"].take();
+            assert_eq!(a, j);
+        }
+        // Arrow carries each f64 as it is; ClickHouse parses JSON floats without
+        // `precise_float_parsing`, so JSON rows may lose the last bit.
+        let inexact = |table: &str| format!("SELECT count() FROM {table} WHERE score != id * 0.1");
+        assert_eq!(ch_exec(&inexact("ch_arrow")).await.trim(), "0");
+        // A batch without refused rows is one insert, so one part, however many blocks.
+        ch_exec("TRUNCATE TABLE ch_arrow").await;
+        let sent = arrow.send_batch(vec![block(&ids[..10]), block(&ids[10..20])]).await;
+        assert!(matches!(sent, Ok(mq_bridge::outcomes::SentBatch::Ack)));
+        let parts =
+            ch_exec("SELECT count() FROM system.parts WHERE table = 'ch_arrow' AND active").await;
+        assert_eq!(parts.trim(), "1");
+    })
+    .await;
+}

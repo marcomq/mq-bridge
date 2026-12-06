@@ -86,6 +86,22 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
   `Handler::accepts_packed`; the defaults change nothing. They answer with `PackSupport`
   (`Accept`, `Disabled(reason)` or `Unsupported(reason)`), and the route logs once at start why
   a source that could pack doesn't: at info when the config turns it off, else at debug.
+- **CSV -> Parquet in typed Arrow blocks.** With a schema-only `transform` (`on_error: reject`,
+  plain `string`, `integer`, `number` and `boolean` properties, or `string` with JSON
+  `contentMediaType`) in front of a sink that takes Arrow IPC streams, such as `object_store`
+  with `format: parquet`, each block of CSV records becomes one typed Arrow block: at batch 1024
+  about two thirds less CPU and 4.6 to 4.8 times as fast. The types come from the schema, so
+  every file has the same ones: `number` is always a double, JSON content is text, and an
+  integer beyond 64 bits fails its row. A record that doesn't convert fails alone, as on the
+  row path.
+- **CSV -> ClickHouse in Arrow blocks.** The `clickhouse` sink without `columns` takes the same
+  blocks and inserts each batch as one `FORMAT ArrowStream`: about 40 % less CPU at batch 1024
+  (17 % at 32768), and floats arrive exactly. Refused rows still fail alone.
+- **CSV -> PostgreSQL in Arrow blocks.** The `sqlx` sink with `columns: auto` and `bulk_copy`
+  takes the same blocks, and blocks from a PostgreSQL source, and writes each batch as one `COPY`
+  straight from the columns, without JSON: at batch 1024 13 to 33 % less CPU and 13 to 27 %
+  faster. Fields map to columns as on the row path; a refused row fails alone. With
+  `extra_column`, rows stay on the row path.
 - **`EndpointCapabilities::answers`:** whether an input sends the route's reply back to its caller,
   as a `response` output needs (`docs/CAPABILITIES.md`).
 - **Python: `Caller.acall()` for asyncio.** `await caller.acall(path=key)` returns the answer
@@ -115,6 +131,10 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
   `transform`, or a plugin middleware) on `from` that drops a request used to fail the message
   with "it must be request-capable"; now the entry's field and `found` flag stay as they were,
   as in Redpanda Connect's `branch`.
+- **Small batches to a `file` sink cost about a third less CPU.** A batch of up to 1 MiB in a
+  format other than CSV is encoded first, then opened, written and (on failure) rolled back in
+  one blocking call instead of one per step. The file is still opened again for every batch, so
+  rotation and deleted files behave as before (JSONL -> JSONL, batch 1: 47 -> 32 us per message).
 - **SQLite reads are about twice as fast.** The bundled SQLite is built with
   `SQLITE_DEFAULT_MEMSTATUS=0`, as SQLite recommends, so allocating and freeing a value no longer
   takes a global mutex (SQLite -> JSONL, 1M rows: 2.9 s -> 1.3 s). Builds from this repository,

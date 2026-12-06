@@ -525,6 +525,52 @@ impl FilePublisher {
         Ok(())
     }
 
+    /// A batch that fits one write, in a format that doesn't depend on what the file holds:
+    /// encoded first, then opened, measured and written in one blocking call (one thread
+    /// hand-off instead of one per step). Rollback and sync are as in `send_batch`.
+    async fn send_small_batch(
+        &self,
+        messages: Vec<CanonicalMessage>,
+        size: usize,
+    ) -> Result<SentBatch, PublisherError> {
+        let mut buf = Vec::with_capacity(size);
+        let mut failed_messages = Vec::new();
+        for mut msg in messages {
+            msg.strip_source_metadata();
+            if let Err(e) = append_record(&mut buf, &msg, &self.format, &self.delimiter) {
+                tracing::error!("Failed to serialize message for file sink: {}", e);
+                let error = PublisherError::NonRetryable(anyhow::anyhow!(e));
+                failed_messages.push((msg, error));
+            }
+        }
+        let path = self.path.clone();
+        let (file, pre_len, written) = tokio::task::spawn_blocking(move || {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)?;
+            let pre_len = file.metadata().ok().map(|m| m.len());
+            let written = file.write_all(&buf);
+            std::io::Result::Ok((file, pre_len, written))
+        })
+        .await
+        .context("Failed to open file for writing batch")?
+        .context("Failed to open file for writing batch")?;
+        let file = File::from_std(file);
+        let written = match written {
+            Ok(()) => (self.sync_written(&file, pre_len.is_none_or(|len| len == 0)).await)
+                .context("Failed to sync file"),
+            Err(e) => Err(anyhow::Error::from(e).context("Failed to write messages to file")),
+        };
+        if let Err(e) = written {
+            tracing::error!("{e:#}");
+            roll_back_partial_batch(&file, pre_len, false, None).await;
+            return Err(PublisherError::Retryable(e));
+        }
+        Ok(SentBatch::from_failures(failed_messages))
+    }
+
     /// Unlike the `object_store` sink, an encode failure here fails the whole batch rather than
     /// splitting the run around the bad record. That is deliberate: `append_record` is fallible in
     /// signature only for the formats this path accepts (`normal`, `json`, `text`, `raw`; CSV is
@@ -853,20 +899,34 @@ impl MessagePublisher for FilePublisher {
 
         trace!(count = messages.len(), path = %self.path, message_ids = ?LazyMessageIds(&messages), "Writing batch to file");
         let _file_guard = self.file_lock.lock().await;
+        // Written in parts of about 1 MiB, because small writes cost ~18% on bulk copies.
+        const WRITE_SIZE: usize = 1 << 20;
+        let size: usize = (messages.iter())
+            .map(|msg| msg.payload.len() + self.delimiter.len())
+            .sum();
+        if !matches!(self.format, FileFormat::Csv) && size <= WRITE_SIZE {
+            return self.send_small_batch(messages, size).await;
+        }
 
         // Reopen per batch so external rotation/deletion (e.g. consumer delete mode) can't leave
         // us writing to a stale handle on a deleted inode. Costs some throughput for correctness.
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .await
-            .context("Failed to open file for writing batch")?;
-
         // Length before the batch: a large batch is written in parts, so a failure can
         // leave a partial prefix. Truncate back here on failure so the retry re-appends cleanly.
         // `None` (stat failed) means no rollback point, so a failed batch is left as-is.
-        let pre_len = file.metadata().await.ok().map(|m| m.len());
+        // Opened and measured in one blocking call: each one is a thread hand-off.
+        let path = self.path.clone();
+        let (file, pre_len) = tokio::task::spawn_blocking(move || {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)?;
+            let len = file.metadata().ok().map(|m| m.len());
+            std::io::Result::Ok((file, len))
+        })
+        .await
+        .context("Failed to open file for writing batch")?
+        .context("Failed to open file for writing batch")?;
+        let mut file = File::from_std(file);
         let file_is_empty = matches!(self.format, FileFormat::Csv) && pre_len == Some(0);
         let mut failed_messages = Vec::new();
         // Tracks whether this batch wrote the CSV header. On rollback the header is truncated off
@@ -884,12 +944,7 @@ impl MessagePublisher for FilePublisher {
         }
         // Row buffer reused for every CSV record in this batch.
         let mut csv_row_buf: Vec<u8> = Vec::new();
-        // Written in parts of about 1 MiB, because small writes cost ~18% on bulk copies.
-        const WRITE_SIZE: usize = 1 << 20;
-        let payloads = messages
-            .iter()
-            .map(|msg| msg.payload.len() + self.delimiter.len());
-        let mut buf: Vec<u8> = Vec::with_capacity(payloads.sum::<usize>().min(WRITE_SIZE));
+        let mut buf: Vec<u8> = Vec::with_capacity(size.min(WRITE_SIZE));
 
         let written: anyhow::Result<()> = async {
             for mut msg in messages {
@@ -1531,7 +1586,10 @@ fn run_file_tail_task_sync(
                 let replaced = identity.is_some() && id != identity;
                 if replaced || metadata.len() < last_position {
                     if replaced {
-                        warn!("File {} was replaced. Reading the new one from the start.", path);
+                        warn!(
+                            "File {} was replaced. Reading the new one from the start.",
+                            path
+                        );
                     } else {
                         warn!("File {} was truncated. Resetting position to 0.", path);
                     }
@@ -2787,7 +2845,9 @@ impl FileConsumer {
                     blocks
                 } else {
                     (c.buffer.iter().take(max_messages))
-                        .take_while(|m| !crate::support::pack::is_block(m, crate::support::pack::CSV))
+                        .take_while(|m| {
+                            !crate::support::pack::is_block(m, crate::support::pack::CSV)
+                        })
                         .count()
                 };
                 let messages: Vec<_> = c.buffer.drain(0..count).collect();

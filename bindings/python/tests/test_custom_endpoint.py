@@ -482,3 +482,64 @@ def test_middleware_without_either_hook_passes_through() -> None:
         route.join()
 
     assert sink.received == [b"untouched"]
+
+
+ARROW_STREAM = "application/vnd.apache.arrow.stream"
+
+
+class MessageSink:
+    def __init__(self, packed_formats=None):
+        if packed_formats is not None:
+            self.packed_formats = packed_formats
+        self.messages = []
+
+    def send_batch(self, messages):
+        self.messages.extend(messages)
+
+
+def _drain_csv_into(tmp_path, sink) -> None:
+    source = tmp_path / "in.csv"
+    source.write_text("id,name\n" + "".join(f"{i},n{i}\n" for i in range(50)))
+    name = _register("pyarrowsink", lambda route_name, config: sink)
+    schema = {
+        "type": "object",
+        "required": ["id"],
+        "properties": {"id": {"type": "integer"}, "name": {"type": "string"}},
+    }
+    Route.from_config(
+        {
+            "routes": {
+                "r": {
+                    "exit_on_empty": True,
+                    "batch_size": 10,
+                    "input": {"file": {"path": str(source), "format": "csv"}},
+                    "output": {name: {}, "middlewares": [{"transform": {"schema": schema}}]},
+                }
+            }
+        },
+        "r",
+    ).run()
+
+
+def test_python_sink_listing_arrow_gets_arrow_blocks(tmp_path) -> None:
+    sink = MessageSink(packed_formats=[ARROW_STREAM])
+    _drain_csv_into(tmp_path, sink)
+
+    # The first read holds the CSV header, so its records still come as rows.
+    blocks = [m for m in sink.messages if m.metadata.get("mqb.pack.format") == ARROW_STREAM]
+    rows = [m.json() for m in sink.messages if m not in blocks]
+    assert blocks
+    assert len(rows) + sum(int(m.metadata["mqb.pack.count"]) for m in blocks) == 50
+
+    pa = pytest.importorskip("pyarrow")
+    table = pa.concat_tables(pa.ipc.open_stream(m.payload).read_all() for m in blocks)
+    assert [r["id"] for r in rows] + table.column("id").to_pylist() == list(range(50))
+    assert table.column("name").to_pylist()[-1] == "n49"
+
+
+def test_python_sink_without_packed_formats_gets_rows(tmp_path) -> None:
+    sink = MessageSink()
+    _drain_csv_into(tmp_path, sink)
+
+    assert len(sink.messages) == 50
+    assert sink.messages[0].json() == {"id": 0, "name": "n0"}

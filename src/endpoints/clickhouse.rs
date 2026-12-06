@@ -140,7 +140,9 @@ impl LookupQuery {
                 Piece::Token { span, .. } => {
                     let token = &sql[span];
                     if !matches!(token_parts(token), Some(("payload" | "metadata", _))) {
-                        bail!("lookup_query: unsupported token '{token}'; use %{{payload:…}} or %{{metadata:…}}");
+                        bail!(
+                            "lookup_query: unsupported token '{token}'; use %{{payload:…}} or %{{metadata:…}}"
+                        );
                     }
                     parts.push(std::mem::take(&mut part));
                     tokens.push(token.to_string());
@@ -309,14 +311,14 @@ impl ChClient {
 
     /// Compresses a request body with the configured method, returning the encoded bytes and the
     /// `Content-Encoding` token. `None` compression returns the bytes unchanged with no token.
-    fn encode_body(&self, data: &[u8]) -> anyhow::Result<(Vec<u8>, Option<&'static str>)> {
+    fn encode_body(&self, data: Vec<u8>) -> anyhow::Result<(Vec<u8>, Option<&'static str>)> {
         use std::io::Write;
         match self.compression {
-            Compression::None => Ok((data.to_vec(), None)),
+            Compression::None => Ok((data, None)),
             Compression::Gzip => {
                 let mut enc =
                     flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-                enc.write_all(data)
+                enc.write_all(&data)
                     .context("Failed to gzip ClickHouse request body")?;
                 Ok((
                     enc.finish().context("Failed to finish gzip encoding")?,
@@ -325,7 +327,7 @@ impl ChClient {
             }
             Compression::Lz4 => {
                 let mut enc = lz4_flex::frame::FrameEncoder::new(Vec::new());
-                enc.write_all(data)
+                enc.write_all(&data)
                     .context("Failed to lz4 ClickHouse request body")?;
                 Ok((
                     enc.finish().context("Failed to finish lz4 encoding")?,
@@ -333,7 +335,7 @@ impl ChClient {
                 ))
             }
             Compression::Zstd => Ok((
-                zstd::stream::encode_all(data, zstd::DEFAULT_COMPRESSION_LEVEL)
+                zstd::stream::encode_all(&data[..], zstd::DEFAULT_COMPRESSION_LEVEL)
                     .context("Failed to zstd ClickHouse request body")?,
                 Some("zstd"),
             )),
@@ -349,6 +351,17 @@ impl ChClient {
     async fn run(
         &self,
         sql: &str,
+        extra: &[(&str, &str)],
+        compress_body: bool,
+    ) -> anyhow::Result<String> {
+        self.post(sql.as_bytes().to_vec(), extra, compress_body)
+            .await
+    }
+
+    /// [`Self::run`] with any body, such as an Arrow stream after a `query` parameter.
+    async fn post(
+        &self,
+        body: Vec<u8>,
         extra: &[(&str, &str)],
         compress_body: bool,
     ) -> anyhow::Result<String> {
@@ -369,13 +382,13 @@ impl ChClient {
             _ => {}
         }
         if compress_body {
-            let (encoded, encoding) = self.encode_body(sql.as_bytes())?;
+            let (encoded, encoding) = self.encode_body(body)?;
             match encoding {
                 Some(token) => req = req.header("Content-Encoding", token).body(encoded),
                 None => req = req.body(encoded),
             }
         } else {
-            req = req.body(sql.to_string());
+            req = req.body(body);
         }
         let resp = req
             .send()
@@ -569,6 +582,68 @@ impl ClickHousePublisher {
         lookup_batch::answer(&keys, records, &list.key).map_err(PublisherError::NonRetryable)
     }
 
+    fn insert_settings(&self) -> &'static [(&'static str, &'static str)] {
+        match (self.async_insert, self.wait_for_async_insert) {
+            (false, _) => &[],
+            (true, true) => &[("async_insert", "1"), ("wait_for_async_insert", "1")],
+            (true, false) => &[("async_insert", "1"), ("wait_for_async_insert", "0")],
+        }
+    }
+
+    /// Inserts a batch's Arrow blocks as one `ArrowStream`, so ClickHouse makes one part per
+    /// batch as with rows. ClickHouse casts each Arrow column to the table's column type. If it
+    /// refuses the data, the rows are halved until the refused ones stand alone, as with rows;
+    /// a refused row fails as a one-row Arrow block.
+    #[cfg(feature = "arrow")]
+    async fn send_arrow_blocks(
+        &self,
+        blocks: Vec<CanonicalMessage>,
+    ) -> Result<SentBatch, PublisherError> {
+        let batches = crate::support::pack::read_arrow_blocks(blocks)
+            .map_err(PublisherError::NonRetryable)?;
+        let query = format!("INSERT INTO {} FORMAT ArrowStream", self.table);
+        let mut extra = vec![("query", query.as_str())];
+        extra.extend_from_slice(self.insert_settings());
+        let count = batches.iter().map(|(_, b)| b.num_rows()).sum();
+        if count == 0 {
+            return Ok(SentBatch::Ack);
+        }
+        let mut failed = Vec::new();
+        let mut parts = vec![(0, count)];
+        while let Some((from, to)) = parts.pop() {
+            let body = arrow_rows(&batches, from, to).map_err(PublisherError::NonRetryable)?;
+            let (retryable, text) = match self.client.post(body, &extra, true).await {
+                Ok(_) => continue,
+                Err(e) if refused_data(&e) && to - from > 1 => {
+                    if (from, to) == (0, count) {
+                        warn!(table = %self.table, error = %e, "ClickHouse refused a batch; looking for the rows it does not take");
+                    }
+                    let middle = from + (to - from) / 2;
+                    parts.extend([(middle, to), (from, middle)]);
+                    continue;
+                }
+                Err(e) if refused_data(&e) => (false, format!("{e:#}")),
+                Err(e) if (from, to) == (0, count) => return Err(PublisherError::Retryable(e)),
+                Err(e) => (true, format!("{e:#}")),
+            };
+            for at in from..to {
+                let message = crate::support::pack::arrow_row_block(&batches, at)
+                    .map_err(PublisherError::NonRetryable)?;
+                let error = anyhow!("{text}");
+                failed.push((
+                    message,
+                    if retryable {
+                        PublisherError::Retryable(error)
+                    } else {
+                        PublisherError::NonRetryable(error)
+                    },
+                ));
+            }
+        }
+        trace!(count, table = %self.table, "Published Arrow blocks to ClickHouse");
+        Ok(SentBatch::from_failures(failed))
+    }
+
     /// Runs a read query with typed `param_pN` values and returns its JSONEachRow body.
     async fn select(
         &self,
@@ -608,6 +683,12 @@ impl MessagePublisher for ClickHousePublisher {
             })
             .await;
         }
+        #[cfg(feature = "arrow")]
+        if (messages.iter())
+            .all(|m| crate::support::pack::is_block(m, crate::support::pack::ARROW_STREAM))
+        {
+            return self.send_arrow_blocks(messages).await;
+        }
         let mut body = format!("INSERT INTO {} FORMAT JSONEachRow\n", self.table);
         let prefix = body.len();
         let mut failed = Vec::new();
@@ -630,15 +711,7 @@ impl MessagePublisher for ClickHousePublisher {
         if rows.is_empty() {
             return Ok(SentBatch::from_failures(failed));
         }
-        let extra: &[(&str, &str)] = if self.async_insert {
-            if self.wait_for_async_insert {
-                &[("async_insert", "1"), ("wait_for_async_insert", "1")]
-            } else {
-                &[("async_insert", "1"), ("wait_for_async_insert", "0")]
-            }
-        } else {
-            &[]
-        };
+        let extra = self.insert_settings();
         let count = rows.len();
         match self.client.run(&body, extra, true).await {
             Ok(_) => {}
@@ -685,6 +758,22 @@ impl MessagePublisher for ClickHousePublisher {
         Ok(SentBatch::from_failures(failed))
     }
 
+    /// Arrow blocks go in as `FORMAT ArrowStream`, without a JSON step.
+    #[cfg(feature = "arrow")]
+    fn accepts_packed(&self, format: &str) -> crate::traits::PackSupport {
+        use crate::traits::PackSupport::{Accept, Disabled, Unsupported};
+        if format != crate::support::pack::ARROW_STREAM {
+            return Unsupported("the ClickHouse sink takes Arrow blocks only".into());
+        }
+        if self.lookup.is_some() {
+            return Unsupported("a ClickHouse lookup answers each message".into());
+        }
+        if self.columns.is_some() {
+            return Disabled("the ClickHouse sink maps each message's fields (`columns`)".into());
+        }
+        Accept
+    }
+
     async fn status(&self) -> EndpointStatus {
         let (healthy, error) = match self.client.run("SELECT 1", &[], false).await {
             Ok(_) => (true, None),
@@ -709,6 +798,21 @@ impl MessagePublisher for ClickHousePublisher {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
+}
+
+/// Rows `from..to` of a batch's record batches, as one Arrow IPC stream.
+#[cfg(feature = "arrow")]
+fn arrow_rows(
+    batches: &[(u128, arrow_array::RecordBatch)],
+    from: usize,
+    to: usize,
+) -> anyhow::Result<Vec<u8>> {
+    let mut writer = arrow_ipc::writer::StreamWriter::try_new(Vec::new(), &batches[0].1.schema())?;
+    for slice in crate::support::pack::arrow_slices(batches, from, to) {
+        writer.write(&slice)?;
+    }
+    writer.finish()?;
+    Ok(writer.into_inner()?)
 }
 
 // --- Consumer (cursor source) ---

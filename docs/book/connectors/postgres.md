@@ -291,6 +291,13 @@ With 1,000-row batches `COPY` brings nothing over `INSERT`; it pulls ahead from 
 rows per batch. With 1M records, `bulk_copy`, `batch_size: 5000` and `concurrency: 4` loaded
 696,000 rows/s.
 
+With `columns: auto` and `bulk_copy`, typed Arrow blocks go into `COPY` without JSON: those a
+[`transform`](../cookbook/transform.md) with a plain schema makes from CSV, and those a
+PostgreSQL source reads. Each batch is one `COPY`, and its values keep their source text form
+(floats exactly, `NaN` and `infinity` included). Fields map to columns as for records; a sink with
+`extra_column` takes records. CSV into PostgreSQL at batch 1024 took 13 to 33 % less CPU and
+was 13 to 27 % faster than as records. A refused row fails alone, as a one-row block.
+
 A row the database rejects for a reason that will not change (a type error, a violated
 constraint) fails as non-retryable and goes to a [`dlq`](../cookbook/dlq.md) if one is
 configured. Connection errors and deadlocks are reported as retryable, for a

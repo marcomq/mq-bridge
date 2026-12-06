@@ -10,13 +10,20 @@
 use super::copy::{CursorField, be, cursor_name, fields};
 use super::cursor::ReadColumn;
 use crate::CanonicalMessage;
-use crate::support::pack::{ARROW_STREAM, PACK_COUNT_KEY, PACK_FORMAT_KEY};
 use anyhow::Context;
-use arrow_array::ArrayRef;
 use arrow_array::builder::{
     BinaryBuilder, BooleanBuilder, Date32Builder, Float32Builder, Float64Builder, Int16Builder,
     Int32Builder, Int64Builder, StringBuilder, Time64MicrosecondBuilder,
     TimestampMicrosecondBuilder,
+};
+use arrow_array::cast::AsArray;
+use arrow_array::temporal_conversions::{
+    date32_to_datetime, time64us_to_time, timestamp_us_to_datetime,
+};
+use arrow_array::{
+    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Float32Array, Float64Array,
+    Int16Array, Int32Array, Int64Array, LargeStringArray, StringArray, StringViewArray,
+    Time64MicrosecondArray, TimestampMicrosecondArray,
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use bytes::Bytes;
@@ -268,13 +275,147 @@ impl ArrowBlock {
         }
         let columns = columns.into_iter().map(Column::finish).collect();
         let batch = arrow_array::RecordBatch::try_new(Arc::clone(&self.schema), columns)?;
-        let mut writer = arrow_ipc::writer::StreamWriter::try_new(Vec::new(), &self.schema)?;
-        writer.write(&batch)?;
-        writer.finish()?;
-        let mut message = CanonicalMessage::new(writer.into_inner()?, None);
-        message.set_metadata(PACK_FORMAT_KEY, ARROW_STREAM);
-        message.set_metadata(PACK_COUNT_KEY, rows.len().to_string());
-        Ok(message)
+        crate::support::pack::arrow_block(&batch)
+    }
+}
+
+/// One Arrow column, written as a field of Postgres' COPY text format.
+pub(super) enum CopyColumn<'a> {
+    Bool(&'a BooleanArray),
+    I16(&'a Int16Array),
+    I32(&'a Int32Array),
+    I64(&'a Int64Array),
+    F32(&'a Float32Array),
+    F64(&'a Float64Array),
+    Text(&'a StringArray),
+    LargeText(&'a LargeStringArray),
+    TextView(&'a StringViewArray),
+    Binary(&'a BinaryArray),
+    /// With the time zone flag: Arrow keeps the instant in UTC. ±infinity are the extremes, as read.
+    Timestamp(&'a TimestampMicrosecondArray, bool),
+    Date(&'a Date32Array),
+    Time(&'a Time64MicrosecondArray),
+}
+
+impl<'a> CopyColumn<'a> {
+    pub(super) fn new(array: &'a ArrayRef) -> Result<Self, String> {
+        Ok(match array.data_type() {
+            DataType::Boolean => Self::Bool(array.as_boolean()),
+            DataType::Int16 => Self::I16(array.as_primitive()),
+            DataType::Int32 => Self::I32(array.as_primitive()),
+            DataType::Int64 => Self::I64(array.as_primitive()),
+            DataType::Float32 => Self::F32(array.as_primitive()),
+            DataType::Float64 => Self::F64(array.as_primitive()),
+            DataType::Utf8 => Self::Text(array.as_string()),
+            DataType::LargeUtf8 => Self::LargeText(array.as_string()),
+            DataType::Utf8View => Self::TextView(array.as_string_view()),
+            DataType::Binary => Self::Binary(array.as_binary()),
+            DataType::Timestamp(TimeUnit::Microsecond, tz) => {
+                Self::Timestamp(array.as_primitive(), tz.is_some())
+            }
+            DataType::Date32 => Self::Date(array.as_primitive()),
+            DataType::Time64(TimeUnit::Microsecond) => Self::Time(array.as_primitive()),
+            other => return Err(format!("an Arrow {other} column has no COPY text form")),
+        })
+    }
+
+    /// Appends row `row`, `\\N` for null.
+    pub(super) fn push(&self, buf: &mut String, row: usize) -> Result<(), String> {
+        use std::fmt::Write as _;
+        let null = match self {
+            Self::Bool(a) => a.is_null(row),
+            Self::I16(a) => a.is_null(row),
+            Self::I32(a) => a.is_null(row),
+            Self::I64(a) => a.is_null(row),
+            Self::F32(a) => a.is_null(row),
+            Self::F64(a) => a.is_null(row),
+            Self::Text(a) => a.is_null(row),
+            Self::LargeText(a) => a.is_null(row),
+            Self::TextView(a) => a.is_null(row),
+            Self::Binary(a) => a.is_null(row),
+            Self::Timestamp(a, _) => a.is_null(row),
+            Self::Date(a) => a.is_null(row),
+            Self::Time(a) => a.is_null(row),
+        };
+        if null {
+            buf.push_str("\\N");
+            return Ok(());
+        }
+        let out_of_range = || format!("row {row} holds a date or time Postgres can't take");
+        match self {
+            Self::Bool(a) => buf.push(if a.value(row) { 't' } else { 'f' }),
+            Self::I16(a) => _ = write!(buf, "{}", a.value(row)),
+            Self::I32(a) => _ = write!(buf, "{}", a.value(row)),
+            Self::I64(a) => _ = write!(buf, "{}", a.value(row)),
+            Self::F32(a) => push_float(buf, a.value(row).into(), a.value(row)),
+            Self::F64(a) => push_float(buf, a.value(row), a.value(row)),
+            Self::Text(a) => super::push_copy_text(buf, a.value(row)),
+            Self::LargeText(a) => super::push_copy_text(buf, a.value(row)),
+            Self::TextView(a) => super::push_copy_text(buf, a.value(row)),
+            Self::Binary(a) => {
+                buf.push_str("\\\\x");
+                for byte in a.value(row) {
+                    _ = write!(buf, "{byte:02x}");
+                }
+            }
+            Self::Timestamp(a, _) if a.value(row) == i64::MAX => buf.push_str("infinity"),
+            Self::Timestamp(a, _) if a.value(row) == i64::MIN => buf.push_str("-infinity"),
+            Self::Timestamp(a, tz) => {
+                let (start, micros) = (buf.len(), a.value(row));
+                let at = timestamp_us_to_datetime(micros).ok_or_else(out_of_range)?;
+                _ = write!(buf, "{at}{}", if *tz { "+00" } else { "" });
+                if !(FIRST_DAY * DAY_MICROS..=LAST_DAY * DAY_MICROS + DAY_MICROS - 1)
+                    .contains(&micros)
+                {
+                    postgres_year(buf, start);
+                }
+            }
+            Self::Date(a) if a.value(row) == i32::MAX => buf.push_str("infinity"),
+            Self::Date(a) if a.value(row) == i32::MIN => buf.push_str("-infinity"),
+            Self::Date(a) => {
+                let (start, days) = (buf.len(), a.value(row));
+                let at = date32_to_datetime(days).ok_or_else(out_of_range)?;
+                _ = write!(buf, "{}", at.date());
+                if !(FIRST_DAY..=LAST_DAY).contains(&i64::from(days)) {
+                    postgres_year(buf, start);
+                }
+            }
+            Self::Time(a) => {
+                _ = write!(
+                    buf,
+                    "{}",
+                    time64us_to_time(a.value(row)).ok_or_else(out_of_range)?
+                )
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Days from 1970 to 0001-01-01 and to 9999-12-31: chrono signs years outside them.
+const FIRST_DAY: i64 = -719_162;
+const LAST_DAY: i64 = 2_932_896;
+const DAY_MICROS: i64 = 86_400_000_000;
+
+/// Rewrites the year chrono wrote at `start` as Postgres reads it: no sign, ` BC` before year 1.
+fn postgres_year(buf: &mut String, start: usize) {
+    let end = start + 1 + buf[start + 1..].find('-').unwrap_or(0);
+    let year: i32 = buf[start..end].parse().unwrap_or(1);
+    let shown = if year < 1 { 1 - year } else { year };
+    buf.replace_range(start..end, &format!("{shown:04}"));
+    if year < 1 {
+        buf.push_str(" BC");
+    }
+}
+
+/// `value` as Postgres reads a float; `shown` keeps an `f32`'s shortest form.
+fn push_float(buf: &mut String, value: f64, shown: impl std::fmt::Display) {
+    use std::fmt::Write as _;
+    match value {
+        v if v.is_nan() => buf.push_str("NaN"),
+        f64::INFINITY => buf.push_str("Infinity"),
+        f64::NEG_INFINITY => buf.push_str("-Infinity"),
+        _ => _ = write!(buf, "{shown}"),
     }
 }
 
@@ -354,6 +495,31 @@ mod tests {
 
         assert!(copy_tuples(&data.slice(..data.len() - 3)).is_err());
         assert!(copy_tuples(&Bytes::from_static(b"not copy")).is_err());
+    }
+
+    #[test]
+    fn copy_text_writes_dates_as_postgres_reads_them() {
+        let days = |y, m, d| {
+            let date = chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap();
+            (date - chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap()).num_days() as i32
+        };
+        let dates: ArrayRef = Arc::new(Date32Array::from(vec![
+            days(2024, 2, 29),
+            days(-1, 3, 1),
+            days(10000, 1, 1),
+        ]));
+        let micros = i64::from(days(0, 1, 1)) * 86_400_000_000 + 1_500_000;
+        let stamps: ArrayRef =
+            Arc::new(TimestampMicrosecondArray::from(vec![micros]).with_timezone("UTC"));
+        let text = |array: &ArrayRef, row| {
+            let mut buf = String::new();
+            CopyColumn::new(array).unwrap().push(&mut buf, row).unwrap();
+            buf
+        };
+        assert_eq!(text(&dates, 0), "2024-02-29");
+        assert_eq!(text(&dates, 1), "0002-03-01 BC");
+        assert_eq!(text(&dates, 2), "10000-01-01");
+        assert_eq!(text(&stamps, 0), "0001-01-01 00:00:01.500+00 BC");
     }
 
     #[test]

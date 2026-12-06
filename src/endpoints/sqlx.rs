@@ -393,7 +393,7 @@ fn push_copy_value(buf: &mut String, value: BindValue) {
         BindValue::Int(n) => buf.push_str(&n.to_string()),
         BindValue::Float(f) => buf.push_str(&f.to_string()),
         BindValue::Bool(b) => buf.push_str(if b { "t" } else { "f" }),
-        BindValue::Text(s) => buf.push_str(&copy_escape_text(&s)),
+        BindValue::Text(s) => push_copy_text(buf, &s),
     }
 }
 
@@ -464,19 +464,20 @@ where
     Ok(())
 }
 
-/// Escape one text value for the PostgreSQL COPY *text* format (tab-separated, NL-terminated).
-fn copy_escape_text(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            _ => out.push(ch),
-        }
+/// Appends `s` escaped for the COPY text format.
+fn push_copy_text(buf: &mut String, s: &str) {
+    let mut rest = s;
+    while let Some(at) = rest.find(['\\', '\t', '\n', '\r']) {
+        buf.push_str(&rest[..at]);
+        buf.push_str(match rest.as_bytes()[at] {
+            b'\\' => "\\\\",
+            b'\t' => "\\t",
+            b'\n' => "\\n",
+            _ => "\\r",
+        });
+        rest = &rest[at + 1..];
     }
-    out
+    buf.push_str(rest);
 }
 
 /// Validate that `raw_query` is COPY-compatible and return its ordered column names.
@@ -1058,6 +1059,23 @@ impl MessagePublisher for SqlxPublisher {
                 self.lookup_writing_batch(sql, sources, requests).await
             }
             _ => None,
+        }
+    }
+
+    /// Arrow blocks go into the COPY text as they are, without a JSON step.
+    #[cfg(all(feature = "arrow", feature = "sqlx"))]
+    fn accepts_packed(&self, format: &str) -> crate::traits::PackSupport {
+        use crate::traits::PackSupport::{Accept, Disabled, Unsupported};
+        if format != crate::support::pack::ARROW_STREAM {
+            return Unsupported("the SQL sink takes Arrow blocks only".into());
+        }
+        if self.lookup.is_some() {
+            return Unsupported("a SQL lookup answers each message".into());
+        }
+        match self.auto.as_ref().map(columns::AutoColumns::takes_arrow) {
+            Some(Ok(())) => Accept,
+            Some(Err(why)) => Disabled(why.into()),
+            None => Disabled("Arrow blocks need `columns: auto`".into()),
         }
     }
 

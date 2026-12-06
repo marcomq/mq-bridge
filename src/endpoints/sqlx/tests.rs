@@ -45,9 +45,14 @@ fn only_an_enforcing_ssl_mode_counts_as_encrypted() {
 }
 
 #[test]
-fn copy_escape_text_escapes_control_chars() {
-    assert_eq!(copy_escape_text("plain"), "plain");
-    assert_eq!(copy_escape_text("a\tb\nc\r\\d"), "a\\tb\\nc\\r\\\\d");
+fn push_copy_text_escapes_control_chars() {
+    let escaped = |s| {
+        let mut out = String::new();
+        push_copy_text(&mut out, s);
+        out
+    };
+    assert_eq!(escaped("plain"), "plain");
+    assert_eq!(escaped("a\tb\nc\r\\d"), "a\\tb\\nc\\r\\\\d");
 }
 
 #[test]

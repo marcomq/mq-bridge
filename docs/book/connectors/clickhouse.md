@@ -75,4 +75,13 @@ as non-retryable: add a `dlq` to keep them, otherwise they are logged and droppe
 other rows are inserted. With `async_insert` and `wait_for_async_insert: false` the server
 answers before it looked at the rows, so a bad row is never reported.
 
+**Typed CSV without JSON.** With a schema-only `transform` (`on_error: reject`, plain
+`string`, `integer`, `number` and `boolean` properties) in front of the sink and no
+`columns` mapping, a CSV source's blocks reach ClickHouse as Arrow and each batch is one
+`INSERT ... FORMAT ArrowStream`. ClickHouse casts each column to the table's type, as it does
+with JSON values. CSV -> schema -> ClickHouse (1M rows, batch 1024) takes about 40 % less CPU
+on the bridge, and floats arrive bit for bit; ClickHouse's JSON parsing can lose the last bit
+unless `precise_float_parsing` is on. A refused row fails alone as above, as a one-row Arrow
+block.
+
 Full field list: [reference/clickhouse.md](../reference/clickhouse.md).

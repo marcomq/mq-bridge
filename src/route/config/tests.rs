@@ -5221,6 +5221,127 @@ async fn packed_csv_blocks_write_what_rows_write() {
     }
 }
 
+/// A schema-only `transform` hands a Parquet `object_store` Arrow blocks typed by the schema.
+/// They hold the values the row path writes; a bad row and an integer beyond i64 fail alone.
+#[cfg(feature = "parquet")]
+#[tokio::test]
+async fn packed_csv_blocks_reach_parquet_as_typed_arrow_blocks() {
+    use serde_json::{Value, json};
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("in.csv");
+    let mut csv = String::from("id,name,score,ok,doc,extra\n");
+    for i in 0..1500 {
+        match i {
+            700 => csv.push_str("oops,bad,1,true,{},x\n"),
+            900 => csv.push_str("18446744073709551615,big,1,true,{},x\n"),
+            i if i % 7 == 0 => csv.push_str(&format!(
+                "{i},\"n, \"\"{i}\"\"\",-0,1,\"{{\"\"k\"\": [{i}]}}\",\"two\nlines\"\n"
+            )),
+            i if i % 5 == 0 => csv.push_str(&format!("{i},,,,[],\n")),
+            _ => csv.push_str(&format!("{i},n{i},{i}.25,false,{i},ü\n")),
+        }
+    }
+    tokio::fs::write(&source, csv).await.unwrap();
+    let schema = json!({"type": "object", "required": ["id"], "properties": {
+        "id": {"type": "integer"}, "name": {"type": "string", "nullable": true},
+        "score": {"type": "number", "nullable": true}, "ok": {"type": "boolean", "nullable": true},
+        "doc": {"type": "string", "contentMediaType": "application/json"}}});
+    let step = json!({"transform": {"schema": schema, "coerce_empty_as_null": true}});
+    let probe = |_name: &str| {
+        #[cfg(feature = "test-utils")]
+        return crate::support::probe::count(_name);
+        #[cfg(not(feature = "test-utils"))]
+        0
+    };
+    let mut written = Vec::new();
+    for (name, middlewares) in [
+        ("packed", vec![step.clone()]),
+        (
+            "rows",
+            vec![json!({"dlq": {"endpoint": {"null": null}}}), step.clone()],
+        ),
+    ] {
+        let out = dir.path().join(name);
+        std::fs::create_dir(&out).unwrap();
+        let input: Endpoint =
+            serde_json::from_value(json!({"file": {"path": source, "format": "csv"}})).unwrap();
+        let output: Endpoint = serde_json::from_value(json!({"object_store": {
+            "url": format!("file://{}", out.display()), "format": "parquet"},
+            "middlewares": middlewares}))
+        .unwrap();
+        let arrow = probe("transform.csv_block.arrow");
+        let handle = Route::new(input, output)
+            .with_batch_size(600)
+            .with_exit_on_empty(true)
+            .run(&format!("arrow_csv_{name}_{}", fast_uuid_v7::gen_id()))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(20), handle.join())
+            .await
+            .expect("route did not drain")
+            .expect("route task panicked");
+        assert!(
+            !cfg!(feature = "test-utils")
+                || name == "rows"
+                || probe("transform.csv_block.arrow") > arrow
+        );
+        let (mut rows, mut dirs) = (Vec::new(), vec![out]);
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                let body = std::fs::read(path).unwrap();
+                for row in crate::support::parquet::decode_rows(body, None).unwrap() {
+                    rows.push(serde_json::from_slice::<Value>(&row.payload).unwrap());
+                }
+            }
+        }
+        // The row path writes `id` as text in the object that holds the integer beyond i64.
+        rows.sort_by_key(|row| (row["id"].as_u64()).or_else(|| row["id"].as_str()?.parse().ok()));
+        written.push(rows);
+    }
+    let (packed, rows) = (&written[0], &written[1]);
+    assert_eq!(
+        packed.len(),
+        1498,
+        "the bad row and the integer beyond i64 fail alone"
+    );
+    assert_eq!(
+        rows.len(),
+        1499,
+        "the row path keeps the integer beyond i64"
+    );
+    let rows: Vec<&Value> = rows.iter().filter(|row| row["name"] != "big").collect();
+    // Typed by the schema: `score` stays a float, `doc` is the document's text.
+    let same = |a: &Value, b: &Value| match (a, b) {
+        (Value::Number(a), Value::Number(b)) => a.as_f64() == b.as_f64(),
+        (Value::String(a), Value::String(b)) if a != b => {
+            serde_json::from_str::<Value>(a).ok() == serde_json::from_str::<Value>(b).ok()
+        }
+        (Value::String(text), other) | (other, Value::String(text)) if !other.is_string() => {
+            serde_json::from_str::<Value>(text).ok().as_ref() == Some(other)
+        }
+        _ => a == b,
+    };
+    for (a, b) in packed.iter().zip(&rows) {
+        for (key, value) in a.as_object().unwrap() {
+            assert!(same(value, &b[key]), "{key}: {value} vs {}", b[key]);
+        }
+    }
+    assert_eq!(
+        packed[0]["score"].as_f64().map(f64::is_sign_negative),
+        Some(true)
+    );
+    assert_eq!(packed[1]["score"], json!(1.25));
+    assert!(
+        packed.iter().all(|row| row["doc"].is_string()),
+        "doc is text"
+    );
+}
+
 /// A shutdown during the pause after an empty read stops the route at once.
 #[tokio::test]
 async fn shutdown_does_not_wait_for_the_empty_batch_pause() {

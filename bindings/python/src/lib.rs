@@ -318,12 +318,13 @@ impl Handler for PythonHandler {
 
 /// Which methods the host object implements, probed once when it is built so a
 /// misconfigured route fails at startup instead of at first message.
-#[derive(Clone, Copy)]
 struct PyEndpointCapabilities {
     consumer: bool,
     publisher: bool,
     on_receive: bool,
     on_send: bool,
+    /// Media types listed in `packed_formats`: blocks the output takes as one message.
+    packed_formats: Vec<String>,
 }
 
 enum PyEndpointCall {
@@ -431,6 +432,11 @@ impl PyEndpointWorker {
                         publisher: endpoint.hasattr("send_batch")?,
                         on_receive: endpoint.hasattr("on_receive")?,
                         on_send: endpoint.hasattr("on_send")?,
+                        packed_formats: match endpoint.getattr("packed_formats") {
+                            Ok(formats) => formats.extract()?,
+                            Err(err) if err.is_instance_of::<PyAttributeError>(py) => Vec::new(),
+                            Err(err) => return Err(err),
+                        },
                     };
                     Ok((endpoint.unbind(), capabilities))
                 });
@@ -710,7 +716,10 @@ impl core::traits::CustomEndpointFactory for PyEndpointFactory {
                 )),
             ));
         }
-        Ok(Box::new(PyEndpointPublisher { worker }))
+        Ok(Box::new(PyEndpointPublisher {
+            worker,
+            packed_formats: capabilities.packed_formats,
+        }))
     }
 }
 
@@ -770,6 +779,7 @@ impl MessageConsumer for PyEndpointConsumer {
 
 struct PyEndpointPublisher {
     worker: Arc<PyEndpointWorker>,
+    packed_formats: Vec<String>,
 }
 
 #[async_trait]
@@ -782,6 +792,19 @@ impl core::traits::MessagePublisher for PyEndpointPublisher {
             Ok(_) => Ok(SentBatch::Ack),
             Err(failure) => Err(failure.into_publisher_error()),
         }
+    }
+
+    fn accepts_packed(&self, format: &str) -> core::traits::PackSupport {
+        if self.packed_formats.iter().any(|f| f == format) {
+            return core::traits::PackSupport::Accept;
+        }
+        core::traits::PackSupport::Unsupported(
+            format!(
+                "Python endpoint '{}' does not list {format} in packed_formats",
+                self.worker.label
+            )
+            .into(),
+        )
     }
 
     fn as_any(&self) -> &dyn std::any::Any {

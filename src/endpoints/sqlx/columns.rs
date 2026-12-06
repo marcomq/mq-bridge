@@ -527,13 +527,8 @@ impl AutoColumns {
                 self.column_names()
             )));
         }
-        if !unmapped.is_empty() && !self.warned_unknown.swap(true, Ordering::Relaxed) {
-            let fields: Vec<&str> = unmapped.keys().map(String::as_str).collect();
-            warn!(
-                table = %self.table,
-                "Fields without a column of the same name are not written: {}. Further occurrences are not logged.",
-                fields.join(", ")
-            );
+        if !unmapped.is_empty() {
+            self.warn_unmapped(unmapped.keys().map(String::as_str));
         }
 
         cells.sort_by_key(|(index, ..)| *index);
@@ -554,6 +549,17 @@ impl AutoColumns {
             values.push(value);
         }
         Ok(AutoRow { columns, values })
+    }
+
+    fn warn_unmapped<'a>(&self, fields: impl Iterator<Item = &'a str>) {
+        if !self.warned_unknown.swap(true, Ordering::Relaxed) {
+            let fields: Vec<&str> = fields.collect();
+            warn!(
+                table = %self.table,
+                "Fields without a column of the same name are not written: {}. Further occurrences are not logged.",
+                fields.join(", ")
+            );
+        }
     }
 
     /// PostgreSQL rejects a statement that updates one row twice: the last record of a key wins.
@@ -695,6 +701,10 @@ impl AutoColumns {
         pool: &AnyPool,
         messages: Vec<CanonicalMessage>,
     ) -> Result<SentBatch, PublisherError> {
+        #[cfg(all(feature = "arrow", feature = "sqlx"))]
+        if let Some(copy_pool) = self.copy_pool.as_ref().filter(|_| arrow_blocks(&messages)) {
+            return self.send_arrow(copy_pool, messages).await;
+        }
         let mut rows = Vec::with_capacity(messages.len());
         let mut kept = Vec::with_capacity(messages.len());
         let mut failed = Vec::new();
@@ -728,6 +738,13 @@ impl AutoColumns {
         held: &mut HeldTx,
         messages: &[CanonicalMessage],
     ) -> Result<(), PublisherError> {
+        #[cfg(all(feature = "arrow", feature = "sqlx"))]
+        if self.copy_pool.is_some() && arrow_blocks(messages) {
+            let batches = crate::support::pack::read_arrow_blocks(messages.to_vec())
+                .map_err(PublisherError::NonRetryable)?;
+            let copies = self.arrow_copies(&batches, 0, usize::MAX)?;
+            return copy_rows_on(held.pg()?, &copies).await;
+        }
         let rows = messages
             .iter()
             .map(|message| self.row(message))
@@ -840,6 +857,146 @@ impl AutoColumns {
             tx.commit().await.map_err(retryable)?;
         }
         Ok(())
+    }
+}
+
+/// Whether every message is an Arrow block.
+#[cfg(all(feature = "arrow", feature = "sqlx"))]
+fn arrow_blocks(messages: &[CanonicalMessage]) -> bool {
+    use crate::support::pack::{ARROW_STREAM, is_block};
+    messages.iter().all(|m| is_block(m, ARROW_STREAM))
+}
+
+/// `bulk_copy` with Arrow blocks: each column goes into the COPY text as it is, without JSON.
+#[cfg(all(feature = "arrow", feature = "sqlx"))]
+impl AutoColumns {
+    pub(super) fn takes_arrow(&self) -> Result<(), &'static str> {
+        match (&self.copy_pool, self.extra) {
+            (None, _) => Err("Arrow blocks go into a table with `bulk_copy`"),
+            (_, Some(_)) => Err("`extra_column` collects each record's other fields"),
+            _ => Ok(()),
+        }
+    }
+
+    /// Copies the rows; when Postgres refuses some, halves the rows until it finds them.
+    async fn send_arrow(
+        &self,
+        copy_pool: &CopyPool,
+        blocks: Vec<CanonicalMessage>,
+    ) -> Result<SentBatch, PublisherError> {
+        use crate::support::pack::{arrow_row_block, read_arrow_blocks};
+        let batches = read_arrow_blocks(blocks).map_err(PublisherError::NonRetryable)?;
+        let count = batches.iter().map(|(_, b)| b.num_rows()).sum();
+        let mut failed = Vec::new();
+        let mut parts = vec![(0, count)];
+        while let Some((from, to)) = parts.pop() {
+            let copied = match self.arrow_copies(&batches, from, to) {
+                Ok(copies) => copy_rows(copy_pool, &copies).await,
+                Err(e) => Err(e),
+            };
+            let (retryable, error) = match copied {
+                Ok(()) => continue,
+                Err(PublisherError::NonRetryable(e)) if to - from > 1 => {
+                    if (from, to) == (0, count) {
+                        warn!(table = %self.table, error = %e, "A batch failed; looking for the rows that fail");
+                    }
+                    let middle = from + (to - from) / 2;
+                    parts.extend([(middle, to), (from, middle)]);
+                    continue;
+                }
+                Err(PublisherError::NonRetryable(e)) => (false, e),
+                Err(e) if (from, to) == (0, count) => return Err(e),
+                Err(PublisherError::Retryable(e) | PublisherError::Connection(e)) => (true, e),
+            };
+            let text = format!("{error:#}");
+            for at in from..to {
+                let row = arrow_row_block(&batches, at).map_err(PublisherError::NonRetryable)?;
+                let error = anyhow!("{text}");
+                failed.push((
+                    row,
+                    match retryable {
+                        true => PublisherError::Retryable(error),
+                        false => PublisherError::NonRetryable(error),
+                    },
+                ));
+            }
+        }
+        Ok(SentBatch::from_failures(failed))
+    }
+
+    /// One COPY per record batch for rows `from..to`.
+    fn arrow_copies(
+        &self,
+        batches: &[(u128, arrow_array::RecordBatch)],
+        from: usize,
+        to: usize,
+    ) -> Result<Vec<(String, String)>, PublisherError> {
+        // Blocks with the same columns share one COPY: each extra one costs a transaction.
+        let mut copies: Vec<(String, String)> = Vec::new();
+        for batch in crate::support::pack::arrow_slices(batches, from, to) {
+            let (stmt, buf) = self
+                .arrow_copy(&batch)
+                .map_err(|e| PublisherError::NonRetryable(anyhow!(e)))?;
+            match copies.last_mut() {
+                Some((last, rows)) if *last == stmt => rows.push_str(&buf),
+                _ => copies.push((stmt, buf)),
+            }
+        }
+        Ok(copies)
+    }
+
+    fn arrow_copy(&self, batch: &arrow_array::RecordBatch) -> Result<(String, String), String> {
+        let schema = batch.schema();
+        let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+        // Per used field: its position and its column. A column's exact name wins.
+        let mut used: Vec<(usize, usize)> = Vec::with_capacity(names.len());
+        for exact in [true, false] {
+            for (at, name) in names.iter().enumerate() {
+                let index = match exact {
+                    true => self.by_name.get(*name),
+                    false => self.by_lower_name.get(&name.to_lowercase()),
+                };
+                if let Some(&index) = index
+                    && !used.iter().any(|&(a, i)| a == at || i == index)
+                {
+                    used.push((at, index));
+                }
+            }
+        }
+        let unmapped = (names.iter().enumerate())
+            .filter(|(at, _)| !used.iter().any(|(a, _)| a == at))
+            .map(|(_, name)| *name);
+        if used.is_empty() {
+            return Err(format!(
+                "no field of the record ({}) is a column of table '{}' (columns: {})",
+                names.join(", "),
+                self.table,
+                self.column_names()
+            ));
+        }
+        if used.len() < names.len() {
+            self.warn_unmapped(unmapped);
+        }
+        let columns = (used.iter())
+            .map(|&(at, _)| super::arrow::CopyColumn::new(batch.column(at)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut buf = String::new();
+        for row in 0..batch.num_rows() {
+            for (n, column) in columns.iter().enumerate() {
+                if n > 0 {
+                    buf.push('\t');
+                }
+                column.push(&mut buf, row)?;
+            }
+            buf.push('\n');
+        }
+        let targets: Vec<usize> = used.iter().map(|&(_, index)| index).collect();
+        let stmt = format!(
+            "COPY {} ({}) FROM STDIN WITH (FORMAT text)",
+            self.table,
+            self.column_list(&targets)
+        );
+        Ok((stmt, buf))
     }
 }
 

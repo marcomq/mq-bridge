@@ -788,3 +788,133 @@ pub async fn test_postgres_cursor_arrow_blocks() {
     })
     .await;
 }
+
+/// `bulk_copy` with `columns: auto` takes Arrow blocks: a table read as blocks copies over
+/// value for value, and a row Postgres refuses fails alone, as a one-row block.
+#[cfg(feature = "arrow")]
+pub async fn test_postgres_arrow_blocks_copy() {
+    use arrow_array::{ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray};
+    use mq_bridge::CanonicalMessage;
+    use mq_bridge::outcomes::SentBatch;
+    use mq_bridge::traits::{MessageConsumer, MessagePublisher, PublisherError};
+    use sqlx::AnyPool;
+
+    const ARROW: &str = "application/vnd.apache.arrow.stream";
+    setup_logging();
+    run_test_with_docker(DOCKER_COMPOSE_FILE, || async {
+        sqlx::any::install_default_drivers();
+        let pool = AnyPool::connect(DATABASE_URL).await.unwrap();
+        for sql in [
+            "DROP TABLE IF EXISTS arrow_src",
+            "DROP TABLE IF EXISTS arrow_dst",
+            "DROP TABLE IF EXISTS arrow_refused",
+            "CREATE TABLE arrow_src (id BIGINT PRIMARY KEY, small SMALLINT, n INTEGER, \
+             ratio DOUBLE PRECISION, amount NUMERIC(30,10), name TEXT, flag BOOLEAN, \
+             doc JSONB, raw BYTEA, ts TIMESTAMPTZ, d DATE, t TIME, local TIMESTAMP)",
+            "INSERT INTO arrow_src VALUES \
+             (1, 7, 70000, 0.1, 12345678901234567890.0123456789, E'a\\tb\\nc\\\\d', true, \
+              '{\"k\": [1, 2]}', '\\x0102', '2024-01-02 03:04:05.123456+00', '2024-01-02', \
+              '03:04:05.000001', '2024-01-02 03:04:05.5'), \
+             (2, NULL, NULL, 'NaN', NULL, NULL, NULL, NULL, NULL, 'infinity', 'infinity', NULL, NULL), \
+             (3, -1, -2, '-Infinity', -1, '', false, 'null', '\\x', '-infinity', '1969-12-31', \
+              '00:00', '1960-06-30 23:59:59.999999')",
+            "CREATE TABLE arrow_dst (LIKE arrow_src)",
+            "CREATE TABLE arrow_refused (id BIGINT PRIMARY KEY, ratio DOUBLE PRECISION, d DATE)",
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let sink = |table: &str, bulk_copy: bool| mq_bridge::models::SqlxConfig {
+            url: DATABASE_URL.to_string(),
+            table: table.to_string(),
+            columns: Some(mq_bridge::models::SqlColumns::Auto),
+            bulk_copy,
+            ..Default::default()
+        };
+        let rows_only = SqlxPublisher::new(&sink("arrow_dst", false)).await.unwrap();
+        assert!(!rows_only.accepts_packed(ARROW).is_accept());
+        let publisher = SqlxPublisher::new(&sink("arrow_dst", true)).await.unwrap();
+        assert!(publisher.accepts_packed(ARROW).is_accept());
+
+        let mut reader = mq_bridge::endpoints::sqlx::SqlxCursorReader::new(
+            &mq_bridge::models::SqlxConfig {
+                url: DATABASE_URL.to_string(),
+                table: "arrow_src".to_string(),
+                cursor_column: Some("id".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        reader.offer_packed(&|format: &str| publisher.accepts_packed(format));
+        let batch = reader.receive_batch(10).await.unwrap();
+        assert_eq!(batch.messages[0].get_metadata("mqb.pack.format"), Some(ARROW));
+        let sent = publisher.send_batch(batch.messages).await.unwrap();
+        assert!(matches!(sent, SentBatch::Ack));
+        let text = |table: &str| {
+            let sql = format!("SELECT string_agg(r::text, E'\\n' ORDER BY id) FROM {table} r");
+            let pool = pool.clone();
+            async move {
+                let text: String = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                text
+            }
+        };
+        assert_eq!(text("arrow_dst").await, text("arrow_src").await);
+
+        let block = |ids: &[i64], day: &dyn Fn(i64) -> String| {
+            let columns: Vec<ArrayRef> = vec![
+                Arc::new(Int64Array::from(ids.to_vec())),
+                Arc::new(Float64Array::from_iter_values(
+                    ids.iter().map(|&id| id as f64 * 0.1),
+                )),
+                Arc::new(StringArray::from_iter_values(ids.iter().map(|&id| day(id)))),
+                Arc::new(StringArray::from_iter_values(ids.iter().map(|_| "x"))),
+            ];
+            let names = ["id", "Ratio", "d", "not_a_column"];
+            let batch = RecordBatch::try_from_iter(names.into_iter().zip(columns)).unwrap();
+            let mut writer =
+                arrow_ipc::writer::StreamWriter::try_new(Vec::new(), &batch.schema()).unwrap();
+            writer.write(&batch).unwrap();
+            writer.finish().unwrap();
+            let mut message = CanonicalMessage::new(writer.into_inner().unwrap(), None);
+            message.set_metadata("mqb.pack.format", ARROW);
+            message.set_metadata("mqb.pack.count", ids.len().to_string());
+            message
+        };
+        let day = |id: i64| match id {
+            13 => "not a date".to_string(),
+            _ => format!("2026-01-{id:02}"),
+        };
+        let publisher = SqlxPublisher::new(&sink("arrow_refused", true)).await.unwrap();
+        let second = block(&(11..=20).collect::<Vec<_>>(), &day);
+        let second_id = second.message_id;
+        let sent = (publisher.send_batch(vec![block(&(1..=10).collect::<Vec<_>>(), &day), second]))
+            .await
+            .unwrap();
+        let SentBatch::Partial { failed, .. } = sent else {
+            panic!("the refused row must fail");
+        };
+        assert_eq!(failed.len(), 1, "only the refused row fails");
+        assert!(matches!(failed[0].1, PublisherError::NonRetryable(_)));
+        assert_eq!(failed[0].0.message_id, second_id);
+        assert_eq!(failed[0].0.get_metadata("mqb.pack.count"), Some("1"));
+        let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM arrow_refused ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(ids, (1..=20).filter(|&id| id != 13).collect::<Vec<_>>());
+        let inexact: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM arrow_refused WHERE ratio <> id::float8 * 0.1::float8",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(inexact, 0, "floats copy over exactly");
+    })
+    .await;
+}

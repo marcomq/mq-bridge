@@ -347,6 +347,12 @@ def to_postgres(shape, rows, _):
     return file(prefix(f"{shape}.jsonl", rows)), sql(PG_URL, "sink", columns="auto"), check_postgres
 
 
+def csv_to_postgres_copy(shape, rows, _):
+    psql(f"DROP TABLE IF EXISTS sink; {ddl('sink', shape, POSTGRES)}")
+    sink = with_steps(sql(PG_URL, "sink", columns="auto", bulk_copy=True), schema_step(shape))
+    return file(prefix(f"{shape}.csv", rows), "csv"), sink, check_postgres
+
+
 def lookup(where):
     def build(_, rows, __):
         source = sql(PG_URL, "users", max_connections=16,
@@ -419,6 +425,7 @@ def cases(batches=None, concurrencies=None):
         add("postgres", "B10 Postgres → schema → Parquet",
             lambda s, n, b: to_parquet(pg_source(s, n), b, schema_step(s, jsonb=True)), PARQUET),
         add("postgres", "B10 JSONL → Postgres", to_postgres, SQL_WRITE),
+        add("postgres", "B10 CSV → schema → Postgres COPY", csv_to_postgres_copy, SQL_WRITE),
         add("lookup", "B11 lookup, one query per message", lookup("= ${payload:path}"), {128: 50_000}, ("narrow",)),
         add("lookup", "B11 lookup, IN (…)", lookup("IN (${payload:path})"),
             {16: 100_000, 128: 300_000, 1000: 500_000}, ("narrow",)),

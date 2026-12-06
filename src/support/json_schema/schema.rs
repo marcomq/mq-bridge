@@ -282,7 +282,7 @@ impl CompiledSchema {
     }
 
     /// True when `apply` has nothing to do beyond `type`, `nullable` and `contentMediaType`.
-    fn is_plain(&self) -> bool {
+    pub(crate) fn is_plain(&self) -> bool {
         self.enum_values.is_none()
             && self.default.is_none()
             && self.items.is_none()

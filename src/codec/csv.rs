@@ -601,6 +601,17 @@ fn csv_append_raw(
 ///
 /// `bytes` must be valid UTF-8.
 fn emit_csv_field(out: &mut Vec<u8>, bytes: &[u8], pos: &mut usize, syntax: CsvSyntax) -> bool {
+    scan_csv_field(out, bytes, pos, syntax, json_append_escaped)
+}
+
+/// [`emit_csv_field`] with `append` writing each run of the value's text.
+fn scan_csv_field(
+    out: &mut Vec<u8>,
+    bytes: &[u8],
+    pos: &mut usize,
+    syntax: CsvSyntax,
+    append: impl Fn(&mut Vec<u8>, &[u8]),
+) -> bool {
     let separator = syntax.separator;
     // No quote character: the separator check below wins, so a quote is never seen.
     let quote = syntax.quote.unwrap_or(separator);
@@ -617,13 +628,13 @@ fn emit_csv_field(out: &mut Vec<u8>, bytes: &[u8], pos: &mut usize, syntax: CsvS
             memchr::memchr2(separator, quote, rest)
         };
         let Some(offset) = found else {
-            json_append_escaped(out, rest);
+            append(out, rest);
             *pos = bytes.len();
             return false;
         };
 
         if offset > 0 {
-            json_append_escaped(out, &rest[..offset]);
+            append(out, &rest[..offset]);
             empty = false;
         }
         let at = i + offset;
@@ -637,7 +648,7 @@ fn emit_csv_field(out: &mut Vec<u8>, bytes: &[u8], pos: &mut usize, syntax: CsvS
         // opens a section on an empty field, and is literal data otherwise.
         if in_quotes {
             if bytes.get(at + 1) == Some(&quote) {
-                json_append_escaped(out, &[quote]);
+                append(out, &[quote]);
                 empty = false;
                 i = at + 2;
                 continue;
@@ -646,7 +657,7 @@ fn emit_csv_field(out: &mut Vec<u8>, bytes: &[u8], pos: &mut usize, syntax: CsvS
         } else if empty {
             in_quotes = true;
         } else {
-            json_append_escaped(out, &[quote]);
+            append(out, &[quote]);
         }
         i = at + 1;
     }
@@ -789,15 +800,43 @@ impl CsvHeader {
         &self,
         record: &[u8],
         scratch: &mut Vec<u8>,
+        cell: impl FnMut(usize, &[u8]) -> bool,
+    ) -> bool {
+        self.cells(record, scratch, true, cell)
+    }
+
+    /// [`Self::for_each_cell`] with each value as its plain text instead of a JSON literal.
+    #[cfg_attr(not(feature = "arrow"), allow(dead_code))]
+    pub(crate) fn for_each_text_cell(
+        &self,
+        record: &[u8],
+        scratch: &mut Vec<u8>,
+        cell: impl FnMut(usize, &[u8]) -> bool,
+    ) -> bool {
+        self.cells(record, scratch, false, cell)
+    }
+
+    fn cells(
+        &self,
+        record: &[u8],
+        scratch: &mut Vec<u8>,
+        json: bool,
         mut cell: impl FnMut(usize, &[u8]) -> bool,
     ) -> bool {
         let last = self.prefixes.len().saturating_sub(1);
         let mut pos = 0;
         for i in 0..self.prefixes.len() {
             scratch.clear();
-            scratch.push(b'"');
-            let more = emit_csv_field(scratch, record, &mut pos, self.syntax);
-            scratch.push(b'"');
+            let more = if json {
+                scratch.push(b'"');
+                let more = emit_csv_field(scratch, record, &mut pos, self.syntax);
+                scratch.push(b'"');
+                more
+            } else {
+                scan_csv_field(scratch, record, &mut pos, self.syntax, |out, s| {
+                    out.extend_from_slice(s)
+                })
+            };
             if more != (i < last) || !cell(i, scratch) {
                 return false;
             }

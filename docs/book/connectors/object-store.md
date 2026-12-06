@@ -309,6 +309,16 @@ no object holds yet. A table with an array column, or a sink that is wrapped in 
 that handles rows one by one, reads one message per row instead, with the column types taken
 from the values.
 
+From a CSV `file` source through a schema-only `transform` (with the default `on_error:
+reject`), a `parquet` sink takes typed Arrow blocks, and the columns get the schema's types in
+every object: `integer` becomes a 64-bit integer, `number` a 64-bit float (also when a batch
+holds only whole numbers), `boolean` a boolean, and `string`, undeclared and untyped columns
+text. A `string` with `contentMediaType: application/json` is kept as the document's text. A
+record that doesn't convert fails alone, with the error the row path gives; that includes an
+integer beyond the signed 64-bit range and a record whose cells don't match the header. A schema
+that uses `enum`, `default`, nested properties or `contentSchema` on a top-level field keeps the
+NDJSON blocks, whose column types are taken from the values.
+
 ## Reading (source)
 
 New objects are discovered by polling (`polling_interval_ms`, default 1000). Objects are

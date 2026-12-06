@@ -178,8 +178,8 @@ Route.from_config({
 | :--- | ---: | :--- |
 | Postgres → JSONL, 1M rows | **1,024,590 rows/s** | Meltano `tap-postgres` → `target-jsonl`: 14,792 rows/s (**~69x**) |
 | CSV → JSONL, 1M mixed-type rows | **4,484,304 rows/s**, ~31 MiB RAM | Meltano `tap-csv` → `target-jsonl`: 16,933 rows/s, ~1.1 GiB RAM (**~265x**) |
-| CSV → JSONL, 1M rows, typing `transform` | **2,433,090 rows/s** | Redpanda Connect, Bloblang `mapping`: 113,700 rows/s (**~21x**) |
-| Kafka → file, 1M rows | **1,326,455 rows/s** | Sea Streamer: 724,480 rows/s (**~1.8x**) |
+| CSV → JSONL, 1M rows, typing `transform` | **2,717,391 rows/s** | Redpanda Connect, Bloblang `mapping`: 113,700 rows/s (**~24x**) |
+| Kafka → file, 1M rows | **1,402,688 rows/s** | Sea Streamer: 724,480 rows/s (**~1.9x**) |
 
 Every baseline, command and caveat is in the [ETL benchmark harness](https://github.com/marcomq/mq-bridge/blob/main/apps/mq-bridge-app/benches/etl/README.md). mq-bridge's HTTP path is also listed on the third-party [http-arena.com](https://www.http-arena.com/#sort=rps:-1&q=python) leaderboard, which updates live, so rankings shift over time.
 
@@ -350,6 +350,21 @@ route.start()
 ```
 
 Implement `send_batch(messages)` instead of `receive_batch` for an output. A middleware works the same way via `register_middleware`, with `on_receive` / `on_send` hooks that return one slot per input message (`None` drops it).
+
+An output that lists `packed_formats` can take a whole block of rows as one message. With `"application/vnd.apache.arrow.stream"`, a CSV `file` source behind a schema-only `transform`, or a Postgres `sqlx` source with `cursor_column`, sends Arrow IPC blocks instead of one JSON message per row, so a DataFrame costs one copy per block:
+
+```python
+import polars as pl
+
+class DataFrameSink:
+    packed_formats = ["application/vnd.apache.arrow.stream"]
+
+    def send_batch(self, messages):
+        for m in messages:   # m.metadata["mqb.pack.count"] is the block's row count
+            train_on(pl.read_ipc_stream(m.payload))   # pandas: pyarrow.ipc.open_stream(m.payload).read_all().to_pandas()
+```
+
+If no source in the route can write blocks, the sink gets one message per row, as without `packed_formats`. A failed `send_batch` fails the whole block.
 
 Each endpoint instance runs on its own thread and never sees concurrent calls, so it need not be thread-safe. Register before starting a route that names it; the registry is process-global and rejects a duplicate name, so use `unregister_endpoint(name)` / `unregister_middleware(name)` to release one once the routes using it have stopped.
 

@@ -34,6 +34,8 @@
 //! together for one config. Types, value coercion and the compiled schema are in
 //! [`crate::support::json_schema`].
 
+#[cfg(all(feature = "file", feature = "arrow"))]
+mod arrow;
 mod compiled;
 mod path;
 
@@ -105,6 +107,9 @@ async fn apply_batch(compiled: &Arc<Compiled>, messages: Vec<CanonicalMessage>) 
 pub struct TransformPublisher {
     inner: Box<dyn MessagePublisher>,
     compiled: Arc<Compiled>,
+    /// Set by `accepts_packed`: CSV blocks go out as Arrow blocks.
+    #[cfg(all(feature = "file", feature = "arrow"))]
+    arrow: std::sync::atomic::AtomicBool,
 }
 
 impl TransformPublisher {
@@ -115,20 +120,28 @@ impl TransformPublisher {
         Ok(Self {
             inner,
             compiled: Arc::new(Compiled::new(config)?),
+            #[cfg(all(feature = "file", feature = "arrow"))]
+            arrow: Default::default(),
         })
     }
 
-    /// Turns each `text/csv` block into an NDJSON block, or into its transformed rows (with
-    /// the block's `message_id`) when a record needs the row path. Blocks run in parallel.
+    /// Turns each `text/csv` block into an Arrow or NDJSON block, or into its transformed rows
+    /// (with the block's `message_id`) when a record needs the row path. Blocks run in parallel.
     #[cfg(feature = "file")]
     async fn apply_to_blocks(&self, messages: Vec<CanonicalMessage>) -> Vec<Transformed> {
         use crate::support::pack::{NDJSON, PACK_COUNT_KEY, PACK_FORMAT_KEY};
         let compiled = Arc::clone(&self.compiled);
         let chunks = messages.len();
+        #[cfg(feature = "arrow")]
+        let arrow = self.arrow.load(std::sync::atomic::Ordering::Relaxed);
         let parts = crate::support::parallel::map_messages_in(messages, chunks, move |block| {
             let Some((header, spans)) = crate::codec::csv::csv_block_parts(&block) else {
                 return vec![apply_one(&compiled, block)];
             };
+            #[cfg(feature = "arrow")]
+            if arrow {
+                return arrow::transform_block(&compiled, &header, &block, &spans);
+            }
             if let Some(body) = compiled.transform_csv(&header, &block.payload, &spans) {
                 crate::support::probe::probe!("transform.csv_block.typed");
                 let mut out = CanonicalMessage::new(body, Some(block.message_id));
@@ -230,12 +243,23 @@ impl MessagePublisher for TransformPublisher {
         self.inner.takes_publish_turn()
     }
 
-    /// A schema-only transform writes `text/csv` blocks as NDJSON blocks for a sink that
-    /// takes those.
+    /// A schema-only transform writes `text/csv` blocks as Arrow blocks, or else as NDJSON
+    /// blocks, for a sink that takes those.
     fn accepts_packed(&self, format: &str) -> crate::traits::PackSupport {
         use crate::traits::PackSupport::{Disabled, Unsupported};
         if !cfg!(feature = "file") || format != crate::support::pack::CSV {
             return Unsupported("transform turns text/csv blocks only".into());
+        }
+        #[cfg(all(feature = "file", feature = "arrow"))]
+        {
+            let arrow = arrow::writes_arrow(&self.compiled)
+                && (self.inner)
+                    .accepts_packed(crate::support::pack::ARROW_STREAM)
+                    .is_accept();
+            self.arrow.store(arrow, std::sync::atomic::Ordering::Relaxed);
+            if arrow {
+                return crate::traits::PackSupport::Accept;
+            }
         }
         let inner = self.inner.accepts_packed(crate::support::pack::NDJSON);
         if !self.compiled.is_schema_only() {

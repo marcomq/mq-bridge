@@ -4554,12 +4554,18 @@ async fn a_tail_reads_a_replaced_file_from_the_start() {
         ..Default::default()
     };
     let mut source = FileConsumer::new(&config).await.unwrap();
-    let first = tokio::time::timeout(std::time::Duration::from_secs(5), read_acked(&mut source, 2));
+    let first = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        read_acked(&mut source, 2),
+    );
     assert_eq!(first.await.unwrap(), ["a", "b"]);
     let next = dir.path().join("next.log");
     std::fs::write(&next, "c\nd\ne\n").unwrap();
     std::fs::rename(&next, &path).unwrap();
-    let second = tokio::time::timeout(std::time::Duration::from_secs(5), read_acked(&mut source, 3));
+    let second = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        read_acked(&mut source, 3),
+    );
     assert_eq!(second.await.unwrap(), ["c", "d", "e"]);
 }
 
@@ -4576,12 +4582,18 @@ async fn a_tail_reads_a_replaced_csv_files_header_again() {
         ..Default::default()
     };
     let mut source = FileConsumer::new(&config).await.unwrap();
-    let first = tokio::time::timeout(std::time::Duration::from_secs(5), read_acked(&mut source, 1));
+    let first = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        read_acked(&mut source, 1),
+    );
     assert_eq!(first.await.unwrap(), [r#"{"x":"1","y":"2"}"#]);
     let next = dir.path().join("next.csv");
     std::fs::write(&next, "x,y\n3,4\n5,6\n").unwrap();
     std::fs::rename(&next, &path).unwrap();
-    let second = tokio::time::timeout(std::time::Duration::from_secs(5), read_acked(&mut source, 2));
+    let second = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        read_acked(&mut source, 2),
+    );
     assert_eq!(
         second.await.unwrap(),
         [r#"{"x":"3","y":"4"}"#, r#"{"x":"5","y":"6"}"#]

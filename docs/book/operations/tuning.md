@@ -139,15 +139,12 @@ A SQL sink writes in one of three ways, and on Postgres they differ in speed:
 
 - **Batch size.** Between about 1,000 and 8,000 rows per batch is enough. Above that a multi-row
   `INSERT` gains nothing, and with `concurrency: 4` it got slower.
-- **`bulk_copy`** switches the sink to `COPY FROM STDIN`. It pays off from roughly 8,000 rows per
-  batch with an `insert_query`; with `columns: auto` too, whether it pays off depends on the
-  batch size. `COPY` cannot upsert, so it does not combine with `key` or an `ON CONFLICT` clause.
-- **`insert_query` over `columns: auto`.** Mapping every record by name costs throughput: in the
-  benchmark an `insert_query` was 1.2–1.5x faster on the same rows. Write the query out when
-  the sink is the bottleneck.
-- **The server sets the ceiling.** With `insert_query`, `bulk_copy` and large batches the sink
-  reached the rate of a `psql` `COPY` pipe into the same table. Past that point the gains are
-  in Postgres itself (indexes, WAL, disk), not in the bridge.
+- **`bulk_copy`** switches the sink to `COPY FROM STDIN`. It pays off only with large batches: at
+  32,768 rows `columns: auto` with `bulk_copy` was 15–19 % faster than without; at 1,024 rows it
+  was ~5 % slower. `COPY` cannot upsert, so it does not combine with `key` or an `ON CONFLICT`
+  clause.
+- **`columns: auto` costs nothing measurable.** In the benchmark it was as fast as an
+  `insert_query` with `bulk_copy` on the same rows.
 
 The measurements are in
 [scenario 1 of the benchmark README](https://github.com/marcomq/mq-bridge/blob/main/apps/mq-bridge-app/benches/etl/README.md#larger-batches-and-the-write-path).
