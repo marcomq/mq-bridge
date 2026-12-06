@@ -405,7 +405,7 @@ impl CallerBuilder {
     }
 
     /// Appends `parallel` to the input: the middlewares before it run on up to
-    /// `max_in_flight` batches at once.
+    /// `max_in_flight` batches at once. Calls in flight at the same time may then run in any order.
     pub fn with_parallel(mut self, max_in_flight: usize) -> Self {
         self.route.input = self.route.input.with_parallel(max_in_flight);
         self

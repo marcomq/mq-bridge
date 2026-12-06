@@ -20,7 +20,8 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
 - **`enable_nack` now defaults to `true` for `memory://` too,** as it already did for IPC. A
   nacked message, or one that was received but never committed, is redelivered instead of dropped.
   If a requester is still waiting for the answer, it gets the error at once and the message isn't
-  redelivered; this now also applies if `enable_nack: true` is set explicitly. The queue keeps a
+  redelivered; this now also applies if `enable_nack: true` is set explicitly. On a `request_reply`
+  input, a nacked request whose requester already gave up is dropped, not redelivered. The queue keeps a
   copy of each message until its batch is committed; `enable_nack: false` turns this off.
 - **Message metadata has its own type, `Metadata`, instead of `HashMap<String, String>`.**
   It keeps all entries in one buffer, so a few small entries usually need one allocation instead
@@ -108,6 +109,8 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
   without blocking the event loop or needing one thread per call. With 1,024 concurrent
   lookups on Postgres it reached ~150k calls/s, against ~45k for 1,024 threads calling
   `call()`.
+- **Python: `Caller.from_str()`** deploys a caller from a YAML or JSON string, as Rust's
+  `Caller::from_str` and `Publisher.from_str` already do.
 - **`CanonicalMessage` has `get_correlation_id`, `set_correlation_id`, `get_original_id` and
   `set_original_id`.** The original id uses the new metadata key `mq_bridge.original_id`. Setting
   it doesn't change `message_id`.

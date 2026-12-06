@@ -760,6 +760,8 @@ fn make_http(listen: String, tls: Option<TlsConfig>) -> HttpConfig {
     // `Accept-Encoding: gzip, br`, so the measured path here is gzip.
     http.compression_enabled = Some(true);
     http.compression_threshold_bytes = Some(256);
+    // The handler reads only `accept-encoding`; the other headers would be copied for nothing.
+    http.forward_headers = Some(vec!["accept-encoding".to_string()]);
     if let Some(tls) = tls {
         http.tls = tls;
     }

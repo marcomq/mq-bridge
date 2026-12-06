@@ -13,6 +13,9 @@ version = "0.1.1"
 edition = "2021"
 publish = false
 
+# Standalone: not a member of the mq-bridge workspace above it.
+[workspace]
+
 [[bin]]
 name = "httparena-mqbridge"
 path = "src/main.rs"
@@ -21,7 +24,8 @@ path = "src/main.rs"
 # `rustls-ring` selects the ring crypto provider for the TLS (8443) listener;
 # `sqlx` pulls in the library's re-exported sqlx (`mq_bridge::sqlx`) for the
 # async-db and crud profiles, keeping one sqlx version in the graph.
-mq-bridge = { git = "https://github.com/marcomq/mq-bridge", tag = "v0.4.17", default-features = false, features = ["http", "rustls-ring", "sqlx"] }
+# Local 2.0 checkout until the release; then back to `git = "https://github.com/marcomq/mq-bridge", tag = "v2.0.0"`.
+mq-bridge = { path = "../../../..", default-features = false, features = ["http", "rustls-ring", "sqlx"] }
 # Only adds sqlx's `json` feature (for `sqlx::types::Json`) to the library's sqlx.
 sqlx = { version = "0.9", default-features = false, features = ["json"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "fs", "time"] }

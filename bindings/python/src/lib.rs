@@ -1587,6 +1587,16 @@ impl Caller {
         Self::from_value(py, value, name)
     }
 
+    /// Like `from_file`, but parses the config from a YAML or JSON string.
+    #[staticmethod]
+    #[pyo3(signature = (text, name=None))]
+    fn from_str(py: Python<'_>, text: &str, name: Option<&str>) -> PyResult<Self> {
+        let value = serde_yaml_ng::from_str(text)
+            .context("failed to parse YAML config")
+            .map_err(to_py_runtime_error)?;
+        Self::from_value(py, value, name)
+    }
+
     /// Like `from_file`, but takes the config as a mapping.
     #[staticmethod]
     #[pyo3(signature = (config, name=None))]

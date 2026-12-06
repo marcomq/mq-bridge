@@ -374,6 +374,34 @@ async fn test_file_sink_and_source_integration() {
     assert!(result.is_err(), "Expected timeout waiting for new data");
 }
 
+/// The sink keeps its handle between batches, so it must notice a rotated or deleted file.
+#[tokio::test]
+async fn file_sink_follows_a_rotated_or_deleted_file() {
+    for format in [FileFormat::Raw, FileFormat::Csv] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("out");
+        let rotated = dir.path().join("out.1");
+        let config = FileConfig {
+            path: path.to_str().unwrap().to_string(),
+            format: format.clone(),
+            ..Default::default()
+        };
+        let sink = FilePublisher::new(&config).await.unwrap();
+        let send = |n: u32| sink.send_batch(vec![msg!(json!({"n": format!("v{n}")}))]);
+
+        send(1).await.unwrap();
+        std::fs::rename(&path, &rotated).unwrap();
+        send(2).await.unwrap();
+        std::fs::remove_file(&path).unwrap();
+        send(3).await.unwrap();
+
+        let rotated = std::fs::read_to_string(&rotated).unwrap();
+        let current = std::fs::read_to_string(&path).unwrap();
+        assert!(rotated.contains("v1") && !rotated.contains("v2"), "{format:?}: {rotated}");
+        assert!(current.contains("v3") && !current.contains("v2"), "{format:?}: {current}");
+    }
+}
+
 #[tokio::test]
 async fn test_file_sink_creates_directory() {
     let dir = tempdir().unwrap();

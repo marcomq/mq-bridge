@@ -388,6 +388,12 @@ def test_caller_returns_the_answer_and_raises_a_handler_error() -> None:
             caller.acall(n=1)
 
 
+def test_caller_from_str_answers_with_the_message() -> None:
+    text = f"input: {{ memory: {{ topic: {_unique('pytest.str_caller')} }} }}"
+    with Caller.from_str(text, _unique("str_caller")) as caller:
+        assert caller.call(n=1) == {"n": 1}
+
+
 def test_acall_answers_after_its_caller_is_gone() -> None:
     async def call_a_temporary_caller():
         config = {"input": {"memory": {"topic": _unique("pytest.tmp_caller")}}}

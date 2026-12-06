@@ -681,6 +681,8 @@ pub struct MemoryQueueConsumer {
     /// The rest of a received batch larger than one `receive_batch` asked for.
     buffer: std::vec::IntoIter<CanonicalMessage>,
     enable_nack: bool,
+    /// A message with a correlation id is a request, so a nack whose requester gave up drops it.
+    request_reply: bool,
     /// Drain mode: only then does an idle recv time out into an empty batch.
     exit_on_empty: bool,
 }
@@ -836,6 +838,7 @@ impl MemoryQueueConsumer {
             receiver: channel.receiver.clone(),
             buffer: Vec::new().into_iter(),
             enable_nack: config.enable_nack,
+            request_reply: config.request_reply,
             exit_on_empty: false,
         })
     }
@@ -994,6 +997,7 @@ impl MessageConsumer for MemoryQueueConsumer {
         }
 
         let topic = self.topic.clone();
+        let request_reply = self.request_reply;
         let expected_count = messages.len();
         // Only request/reply traffic carries them; an empty list costs no allocation.
         let correlation_ids: Vec<Option<String>> =
@@ -1055,9 +1059,15 @@ impl MessageConsumer for MemoryQueueConsumer {
                                 let text = "rejected by the route; see its log".to_string();
                                 outcome_message(OUTCOME_RETRYABLE, text, None)
                             };
-                            if !answer_waiter(i, &correlation_ids, channel, rejected).await {
+                            if answer_waiter(i, &correlation_ids, channel, rejected).await {
+                                continue;
+                            }
+                            match correlation_ids.get(i) {
+                                Some(Some(cid)) if request_reply => {
+                                    warn!(topic = %topic, correlation_id = %cid, "Dropping rejected request: its requester no longer waits");
+                                }
                                 // The guard stays armed across the awaits above.
-                                nack_or_drop(&topic, guard.as_ref(), i, &mut to_requeue);
+                                _ => nack_or_drop(&topic, guard.as_ref(), i, &mut to_requeue),
                             }
                         }
                         MessageDisposition::Ack if !correlation_ids.is_empty() => {
@@ -1943,6 +1953,37 @@ mod tests {
         let again = consumer.receive_batch(10).await.unwrap();
         let payloads: Vec<_> = again.messages.iter().map(|m| m.get_payload_str()).collect();
         assert_eq!(payloads, ["plain"]);
+    }
+
+    #[tokio::test]
+    async fn a_nacked_request_whose_requester_gave_up_is_dropped_on_a_request_reply_input() {
+        for (request_reply, expected) in [(true, vec!["plain"]), (false, vec!["plain", "stale"])] {
+            let topic = format!("mem_nack_stale_{}", fast_uuid_v7::gen_id_str());
+            let mut consumer = MemoryConsumer::new(&MemoryConfig {
+                topic: topic.clone(),
+                capacity: Some(10),
+                enable_nack: true,
+                request_reply,
+                ..Default::default()
+            })
+            .unwrap();
+            let channel = consumer_channel(&topic);
+            let mut stale = CanonicalMessage::from("stale");
+            stale.set_metadata("correlation_id", "gone");
+            channel
+                .fill_messages(vec!["plain".into(), stale])
+                .await
+                .unwrap();
+
+            let batch = consumer.receive_batch(2).await.unwrap();
+            (batch.commit)(vec![MessageDisposition::Nack; 2])
+                .await
+                .unwrap();
+
+            let again = consumer.receive_batch(10).await.unwrap();
+            let payloads: Vec<_> = again.messages.iter().map(|m| m.get_payload_str()).collect();
+            assert_eq!(payloads, expected, "request_reply: {request_reply}");
+        }
     }
 
     fn consumer_channel(topic: &str) -> MemoryChannel {
