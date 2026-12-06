@@ -125,7 +125,7 @@ pub struct Crypto {
 }
 
 /// Decodes a configured key: optional `${env:VAR}` indirection, then base64 to
-/// exactly 32 bytes.
+/// exactly 32 bytes. The reference is written in the config, so the read is explicit.
 fn decode_key(configured: &str, key_id: &str) -> anyhow::Result<Zeroizing<[u8; 32]>> {
     let raw = Zeroizing::new(
         match configured

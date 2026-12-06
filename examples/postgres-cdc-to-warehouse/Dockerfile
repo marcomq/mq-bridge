@@ -1,4 +1,8 @@
 # mq-bridge-app with the Redpanda Connect and faucet plugins from their release archives.
+# MQB_IMAGE: the app image to take the binary from (CI passes the one it built).
+ARG MQB_IMAGE=ghcr.io/marcomq/mq-bridge-app:2.0.0
+FROM ${MQB_IMAGE} AS app
+
 FROM ubuntu:24.04 AS plugins
 ARG TARGETARCH
 ARG CONNECT_VERSION=0.2.2
@@ -15,10 +19,12 @@ RUN set -e; \
 
 # faucet's arm64 library needs glibc 2.39; the official image (Debian 12) has 2.36.
 FROM ubuntu:24.04
+# libcurl, libssl and zlib: a binary built in CI links them dynamically.
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libsasl2-2 \
+      libcurl4t64 libssl3t64 zlib1g \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir /app && chown 65532:65532 /app
-COPY --from=ghcr.io/marcomq/mq-bridge-app:1.2.0 /usr/local/bin/mq-bridge-app /usr/local/bin/
+COPY --from=app /usr/local/bin/mq-bridge-app /usr/local/bin/
 # Discovery loads only root-owned libraries (hence --no-same-owner above).
 COPY --from=plugins /plugins/connect/*.so /plugins/faucet/*.so /usr/local/lib/mq-bridge/
 COPY --from=plugins /plugins/connect/THIRD_PARTY_NOTICES /plugins/connect/LICENSE-* /usr/share/licenses/mq-bridge-connect/

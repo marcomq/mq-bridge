@@ -17,7 +17,7 @@
 //! let endpoint: Endpoint = serde_json::from_value(serde_json::json!({"openai_chat": {
 //!     "url": "http://localhost:11434",
 //!     "model": "llama3.2",
-//!     "prompt": "${message:payload}",
+//!     "prompt": "%{message:payload}",
 //!     "stream_to": {"memory": {"topic": "chat.tokens"}},
 //!     "cancel_from": {"memory": {"topic": "chat.cancel"}},
 //! }}))?;

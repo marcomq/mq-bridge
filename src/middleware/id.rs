@@ -34,7 +34,7 @@ impl IdConsumer {
             .context("invalid `id` middleware template")?;
         if !template.is_dynamic() {
             anyhow::bail!(
-                "`id` middleware template has no `${{namespace:selector}}` token, so every message would be given the same identity"
+                "`id` middleware template has no `%{{namespace:selector}}` token, so every message would be given the same identity"
             );
         }
         if !template.has_only_replay_stable_tokens() {

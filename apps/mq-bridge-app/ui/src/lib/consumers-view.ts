@@ -146,6 +146,12 @@ function normalizeOutput(input: ConsumerOutputConfig | null | undefined): Consum
   return { mode: "none" };
 }
 
+/** The configured response, if the consumer answers with one. */
+function consumerResponse(consumer: ConsumerConfig): unknown {
+  const output = consumer.output;
+  return output && output.mode === "response" ? output.response : undefined;
+}
+
 function normalizeConsumerConfig(input: ConsumerConfig): ConsumerConfig {
   const next = deepClone(input);
   next.id = String(next.id || "").trim() || createLocalEntityId("consumer");
@@ -153,7 +159,11 @@ function normalizeConsumerConfig(input: ConsumerConfig): ConsumerConfig {
   next.endpoint = normalizeEndpointRecord(next.endpoint);
   next.message_capture = normalizeMessageCapture(next.message_capture);
   next.output = normalizeOutput(next.output);
-  next.response = normalizeConsumerResponse(next.response) ?? null;
+  // An old config's top-level response becomes the output when there is none, as on load.
+  if (next.output.mode === "none" && next.response) {
+    next.output = { mode: "response", response: next.response };
+  }
+  delete next.response;
   return next;
 }
 
@@ -375,7 +385,7 @@ function createConsumerPublisherOutput(value: string): ConsumerOutputConfig {
 }
 
 function responseRowsFromConsumer(consumer: ConsumerConfig): ConsumerResponseHeaderRow[] {
-  const response = normalizeConsumerResponse(consumer.response) ?? { headers: {}, payload: "" };
+  const response = normalizeConsumerResponse(consumerResponse(consumer)) ?? { headers: {}, payload: "" };
   return Object.entries(response.headers || {}).map(([key, value]) => ({
     id: nextResponseHeaderId++,
     key,
@@ -397,7 +407,7 @@ function headersFromResponseRows(rows: ConsumerResponseHeaderRow[]): Record<stri
 // runs against the raw headers the rows were written to, not the normalized view,
 // which drops a header whose value has not been typed yet.
 function responseRowsMatchConsumer(rows: ConsumerResponseHeaderRow[], consumer: ConsumerConfig): boolean {
-  const stored = (consumer.response as { headers?: Record<string, string> } | undefined)?.headers;
+  const stored = (consumerResponse(consumer) as { headers?: Record<string, string> } | undefined)?.headers;
   if (!stored || typeof stored !== "object") return rows.length === 0;
   const fromRows = headersFromResponseRows(rows);
   const keys = Object.keys(stored);
@@ -408,7 +418,6 @@ function applyResponseStateToConsumer(consumer: ConsumerConfig) {
   const state = get(consumersPanelState);
   const enabledHeaders = headersFromResponseRows(state.responseHeaders);
   const nextResponse = { payload: state.responsePayload, headers: enabledHeaders };
-  consumer.response = nextResponse;
   consumer.output = { mode: "response", response: nextResponse };
   refreshConsumerDirty();
 }
@@ -457,7 +466,7 @@ function renderSelectedConsumer() {
   const runtimeError = consumerErrorByKey[runtimeKey];
   const responseCapable = RESPONSE_CAPABLE_CONSUMER_TYPES.has(getEndpointType(consumer.endpoint));
   const publisherOptions = nextPublisherOptions();
-  const responseValue = normalizeConsumerResponse(consumer.response) ?? { headers: {}, payload: "" };
+  const responseValue = normalizeConsumerResponse(consumerResponse(consumer)) ?? { headers: {}, payload: "" };
 
   consumersPanelState.update((state) => ({
     ...state,
@@ -898,7 +907,6 @@ export async function saveCurrentConsumerAction() {
     const normalizedDraft = normalizeConsumerConfig({ ...consumer, ...deepClone(draft) });
     normalizedDraft.output = consumer.output;
     normalizedDraft.message_capture = consumer.message_capture;
-    normalizedDraft.response = consumer.response;
     const endpointType = getEndpointType(normalizedDraft.endpoint);
     if (endpointType === "static" || endpointType === "ref") {
       normalizedDraft.endpoint[endpointType] = normalizeScalarEndpointValue(endpointType, normalizedDraft.endpoint[endpointType]);
@@ -933,9 +941,13 @@ export async function toggleActiveConsumer() {
       // Flush any focused form field so its draft is merged into the consumer
       // config before we persist and hand it to the runtime.
       await flushPendingFormDraft();
+      // Read before the save: the selection may change while it runs.
+      const clickedIndex = get(consumersPanelState).selectedIndex;
       const saved = await saveConsumersSection(activeConfig.consumers);
-      if (saved && Array.isArray((saved as any).consumers)) {
-        const rawSavedConsumer = (saved as any).consumers[get(consumersPanelState).selectedIndex];
+      // The failed save showed its error; starting now would run the old saved configuration.
+      if (!saved) return;
+      if (Array.isArray((saved as any).consumers)) {
+        const rawSavedConsumer = (saved as any).consumers[clickedIndex];
         runtimeKey = rawSavedConsumer?.id ? String(rawSavedConsumer.id) : String(rawSavedConsumer?.name || runtimeKey);
         consumer = currentConsumer();
         if (!consumer) return;

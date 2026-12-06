@@ -297,6 +297,28 @@ and text in the same column sends the whole batch through `serde_json` instead, 
 the last digit of long decimal numbers (17 significant digits) in every row of that batch. Build
 with the `float-roundtrip` feature if such values must stay bit-exact.
 
+From a Postgres `sqlx` cursor source, a `parquet` sink takes the rows as Arrow blocks, and the
+columns keep their database types, as the ADBC driver maps them. `int2`, `int4` and `int8` become
+16-, 32- and 64-bit integers, and `float4`/`float8` become floats. Timestamps become microsecond
+timestamps, UTC for `timestamptz`, with `±infinity` as the largest and smallest value. `date`
+becomes a date and `time` a time, and `bytea` becomes binary. `numeric`, `json`/`jsonb`, `uuid`
+and other types become text with the database's exact value. A column that is NULL in every row
+keeps its type, and SQL NULL stays distinct from a JSON `null`. Named by source position, each
+block becomes one object covering its first to last cursor value; a replay writes only the rows
+no object holds yet. A table with an array column, or a sink that is wrapped in a middleware
+that handles rows one by one, reads one message per row instead, with the column types taken
+from the values.
+
+From a CSV `file` source through a schema-only `transform` (with the default `on_error:
+reject`), a `parquet` sink takes typed Arrow blocks, and the columns get the schema's types in
+every object: `integer` becomes a 64-bit integer, `number` a 64-bit float (also when a batch
+holds only whole numbers), `boolean` a boolean, and `string`, undeclared and untyped columns
+text. A `string` with `contentMediaType: application/json` is kept as the document's text. A
+record that doesn't convert fails alone, with the error the row path gives; that includes an
+integer beyond the signed 64-bit range and a record whose cells don't match the header. A schema
+that uses `enum`, `default`, nested properties or `contentSchema` on a top-level field keeps the
+NDJSON blocks, whose column types are taken from the values.
+
 ## Reading (source)
 
 New objects are discovered by polling (`polling_interval_ms`, default 1000). Objects are

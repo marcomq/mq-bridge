@@ -5,7 +5,7 @@
 <p align="center"><em>crossing streams · library</em></p>
 
 <p align="center">
-<strong>One fast Rust engine to move and reshape data between brokers, databases, files and HTTP. Try it in the CLI, ship it in your Rust, Python or Node.js service.</strong>
+<strong>One fast, lean Rust engine to move and reshape data between brokers, databases, files and HTTP. Try it in the CLI, ship it in your Rust, Python or Node.js service.</strong>
 </p>
 
 [![Crates.io](https://img.shields.io/crates/v/mq-bridge.svg)](https://crates.io/crates/mq-bridge)
@@ -36,7 +36,13 @@
 
 `mq-bridge` is an asynchronous Rust library that moves messages and data between systems: Kafka, NATS, RabbitMQ, MQTT, MongoDB, PostgreSQL/MySQL/SQLite, Postgres CDC, ClickHouse, Redis Streams, HTTP, WebSocket, gRPC, ZeroMQ, AWS SQS/SNS, IBM MQ, cloud object storage, files, and in-memory channels. Every endpoint sits behind the same batch-shaped `receive_batch` / `send_batch` traits, so any source can feed any sink.
 
-A **route** connects one input to one output and shapes the data on the way: transform, filter, switch, fan out, enrich, retry, rate-limit, deduplicate, or answer a request, all by configuration. The engine is fast: a typing `transform` runs at ~1.6M rows/s, [~19.5x Redpanda Connect](#benchmarks) on the same job. Structural endpoints such as `switch`, `fanout` and `sequence` nest freely inside a route, and wrong delivery combinations fail when the route starts, not in production. Where configuration isn't enough, you add a handler in Rust, Python or Node.js. Batching, ack/nack, commit ordering and broker I/O stay in the Tokio-based core, so your code works with plain `CanonicalMessage`s and doesn't handle Kafka offsets or AMQP nacks.
+Version 2.0 is built around three goals:
+
+*   **A minimal core.** Without features, the core is routes, batching, acks and commits on Tokio and serde: 64 lightweight crates in the whole dependency tree, a list CI checks on every pull request ([core manifest](scripts/ci/core-manifest.txt)). Every connector, format and middleware sits behind its own Cargo feature.
+*   **Maximum throughput, learned from DuckDB and Apache Arrow.** Records stay bytes and are parsed late, or not at all. Typed CSV, Parquet and Postgres data travel as column blocks in Arrow IPC instead of one message per row, buffers are reused, and large batches decode on all cores. On CSV → JSONL, mq-bridge reaches 4.5M rows/s, about 1.1x DuckDB on the same file with ~21x less memory ([benchmarks](#benchmarks)). Python sinks can take the same Arrow blocks straight into Polars or pandas.
+*   **Connectors as plugins, loaded at runtime.** An application built with only the `plugin` feature compiles none of the connectors. A prebuilt plugin such as `libmq_bridge_full` adds them when the process starts, under the same names, so the same YAML runs either way, while build time and binary size stay those of the lean core ([all built-in endpoints as one plugin](https://marcomq.github.io/mq-bridge/engine/plugins.html#all-built-in-endpoints-as-one-plugin)).
+
+A **route** connects one input to one output and shapes the data on the way: transform, filter, switch, fan out, enrich, retry, rate-limit, deduplicate, or answer a request, all by configuration. The engine is fast: a typing `transform` runs at ~2.7M rows/s, [~24x Redpanda Connect](#benchmarks) on the same job. Structural endpoints such as `switch`, `fanout` and `sequence` nest freely inside a route, and wrong delivery combinations fail when the route starts, not in production. Where configuration isn't enough, you add a handler in Rust, Python or Node.js. Batching, ack/nack, commit ordering and broker I/O stay in the Tokio-based core, so your code works with plain `CanonicalMessage`s and doesn't handle Kafka offsets or AMQP nacks.
 
 **Try it in the CLI, ship it in your service:** [`mq-bridge-app`](apps/mq-bridge-app) runs a route from the command line (`mqb`), as a server, desktop app or MCP server; the same config runs as a library inside your Rust, Python or Node.js service when you need lower latency or want the pipeline in your production code. No daemon or platform to operate.
 
@@ -156,14 +162,14 @@ Like-for-like ETL comparisons, measured through the zero-code [`mq-bridge-app`](
 
 | Scenario | mq-bridge | Compared with |
 | :--- | :--- | :--- |
-| CSV → JSONL, 1M mixed-type rows (~116 MiB) | **3,134,796 rows/s**, ~29 MiB RAM | Meltano (`tap-csv` → `target-jsonl`): 9,771 rows/s, ~444 MiB RAM — mq-bridge **~321x faster**<br>DuckDB, all cores: 2,109,704 rows/s — mq-bridge **~1.5x faster**, ~18x less memory |
-| Kafka → file, 1M rows, no transform | **878,105 rows/s**, ~160 MiB RAM | Sea Streamer, mimalloc build: 492,465 rows/s, ~894 MiB RAM — mq-bridge **~1.8x faster** (also ~1.8x vs. its default-allocator build) |
-| CSV → JSONL, 1M rows, typing `transform` | **1,594,896 rows/s** | Redpanda Connect 4.112.0, Bloblang `mapping`: 81,893 rows/s — mq-bridge **~19.5x faster**, outputs asserted identical |
-| Kafka → JSONL, 1M rows, projection | **766,280 rows/s** | Redpanda Connect 4.112.0: 65,741 rows/s — mq-bridge **~11.7x faster**, under half the memory, identical sink bytes |
+| CSV → JSONL, 1M mixed-type rows (~116 MiB) | **4,484,304 rows/s**, ~31 MiB RAM | Meltano (`tap-csv` → `target-jsonl`): 16,933 rows/s, ~1.1 GiB RAM — mq-bridge **~265x faster**<br>DuckDB 2.0.1, all cores: 4,000,000 rows/s — mq-bridge **~1.1x faster**, ~21x less memory |
+| CSV → JSONL, 1M rows, typing `transform` | **2,717,391 rows/s** | Redpanda Connect 4.112.0, Bloblang `mapping`: 113,700 rows/s — mq-bridge **~24x faster**, outputs asserted identical |
+| Kafka → file, 1M rows, no transform | **1,402,688 rows/s**, ~116 MiB RAM | Sea Streamer, mimalloc build, same Kafka consumer options: 724,480 rows/s, ~1.0 GiB RAM — mq-bridge **~1.9x faster** (~2.2x vs. its default-allocator build) |
+| Kafka → JSONL, 1M rows, projection | **1,407,702 rows/s** | Redpanda Connect 4.112.0: 60,392 rows/s — mq-bridge **~23x faster**, about a quarter of the memory, identical sink bytes |
 
-The CSV row reuses an existing, independently published 1M-row CSV → JSONL workload, on a byte-identical fixture: 7 mixed-type columns, seed 42, 121,981,421 bytes, SHA-256 `a84894e0…0c45b221` ([full definition](apps/mq-bridge-app/benches/etl/README.md#workload-definition)). Whole-process wall-clock, no transformation, Meltano run on the same machine and file.
+The first CSV row reuses an existing, independently published 1M-row CSV → JSONL workload, on a byte-identical fixture: 7 mixed-type columns, seed 42, 121,981,421 bytes, SHA-256 `a84894e0…0c45b221` ([full definition](apps/mq-bridge-app/benches/etl/README.md#workload-definition)). Whole-process wall-clock, no transformation, Meltano run on the same machine and file.
 
-All figures: mq-bridge 0.4.20, except the Redpanda Connect rows, which were measured together with their native mq-bridge figures in one later session ([scenario 10](apps/mq-bridge-app/benches/etl/README.md#10--redpanda-connect-and-the-connect-plugin)). DuckDB is a throughput ceiling for the conversion itself, not an ETL tool.
+All figures: mq-bridge 2.0.0 and every compared tool, on an Apple M5 (10 cores, 16 GB), every Kafka consumer with the same options ([results](apps/mq-bridge-app/benches/etl/README.md#200-on-apple-m5)). DuckDB is a throughput ceiling for the conversion itself, not an ETL tool.
 
 
 **External benchmark:** both the Rust library ([`mq-bridge`](https://www.http-arena.com/#sort=rps:-1&q=rust)) and the Python binding ([`mq-bridge-py`](https://www.http-arena.com/#sort=rps:-1&q=python)) are entries on the third-party [http-arena.com](https://www.http-arena.com/) leaderboard, which compares HTTP frameworks by requests per second (live, so rankings shift over time). It measures mq-bridge's HTTP (and WebSocket) serving path, which is one endpoint among many, not broker or ETL throughput; those are covered under [Benchmarks](#benchmarks). See [the Python analysis notes](bindings/python/README.md#analysis) for the local comparison harness.

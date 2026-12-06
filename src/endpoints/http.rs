@@ -1993,9 +1993,9 @@ fn make_response(
     request_metadata: Option<&RequestMetadataView<'_>>,
 ) -> anyhow::Result<Response<BoxBody>> {
     match disposition {
-        MessageDisposition::Reply(mut msg) => {
+        MessageDisposition::Reply(msg) => {
             let status = msg
-                .remove_metadata(HTTP_STATUS_CODE)
+                .get_metadata(HTTP_STATUS_CODE)
                 .and_then(|s| s.parse::<u16>().ok())
                 .and_then(|code| StatusCode::from_u16(code).ok())
                 .unwrap_or(StatusCode::OK);
@@ -2011,6 +2011,9 @@ fn make_response(
             let mut preset_encoding: Option<String> = None;
             let mut trailers = hyper::HeaderMap::new();
             for (key, value) in msg.forwarded_metadata() {
+                if key == HTTP_STATUS_CODE {
+                    continue;
+                }
                 if let Some(name) = key.strip_prefix(HTTP_TRAILER_PREFIX) {
                     match metadata_header(name, value) {
                         Some((name, value)) => {
@@ -2020,16 +2023,6 @@ fn make_response(
                     }
                     continue;
                 }
-                // `set-cookie` holds one cookie per line and is checked per cookie below.
-                let is_set_cookie = key.eq_ignore_ascii_case("set-cookie");
-                let header = match metadata_header(key, value) {
-                    Some(header) => Some(header),
-                    None if is_set_cookie => None,
-                    None => {
-                        debug!(key = %key, "Reply metadata is no valid HTTP header; not sent");
-                        continue;
-                    }
-                };
                 let is_content_type = key.eq_ignore_ascii_case("content-type");
                 // Request-echo suppression drops reply metadata that byte-matches the incoming
                 // request header of the same name (so echo routes don't re-emit `x-request-id`).
@@ -2042,6 +2035,16 @@ fn make_response(
                 {
                     continue;
                 }
+                // `set-cookie` holds one cookie per line and is checked per cookie below.
+                let is_set_cookie = key.eq_ignore_ascii_case("set-cookie");
+                let header = match metadata_header(key, value) {
+                    Some(header) => Some(header),
+                    None if is_set_cookie => None,
+                    None => {
+                        debug!(key = %key, "Reply metadata is no valid HTTP header; not sent");
+                        continue;
+                    }
+                };
                 if is_content_type {
                     has_content_type = true;
                     if value.contains("text/event-stream") {

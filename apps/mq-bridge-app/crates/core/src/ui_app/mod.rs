@@ -37,7 +37,7 @@ mod tests;
 
 pub use api::*;
 use consumers::*;
-pub use consumers::{collector_route_name, consumer_runtime_key};
+pub use consumers::{collector_consumer_key, collector_route_name, consumer_runtime_key};
 pub use http::UI_ALLOWED_HOSTS_ENV;
 use http::*;
 use storage_security::*;
@@ -609,6 +609,9 @@ impl UiApp {
             ));
         }
         new_config.migrate_legacy_routes();
+        new_config
+            .check_unique_consumer_names()
+            .map_err(|error| UpdateConfigError::Validation(error.to_string()))?;
         // A request that can never succeed: answered as invalid, before anything is stopped.
         if matches!(
             new_config.security_mode(),
@@ -674,6 +677,7 @@ impl UiApp {
             for consumer_key in changed {
                 if let Some(handle) = handles.remove(&consumer_key) {
                     handle.stop().await;
+                    consumers::release_collector_route(&consumer_key);
                 }
             }
         }

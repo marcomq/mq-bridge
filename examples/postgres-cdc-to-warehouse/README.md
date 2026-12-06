@@ -46,7 +46,7 @@ rejects) and is what CI executes. `docker compose down -v` removes everything.
 | File | Purpose |
 | :--- | :--- |
 | [`routes.yaml`](routes.yaml) | The route: `postgres_cdc` input, `connect_mapping` middleware, `retry` + `dlq`, faucet `postgres` sink |
-| [`Dockerfile`](Dockerfile) | The mq-bridge-app 1.2.0 binary on Ubuntu 24.04, with mq-bridge-connect 0.2.2 and mq-bridge-faucet 0.1.1 from their release archives |
+| [`Dockerfile`](Dockerfile) | The mq-bridge-app binary on Ubuntu 24.04, with mq-bridge-connect 0.2.2 and mq-bridge-faucet 0.1.1 from their release archives |
 | [`docker-compose.yml`](docker-compose.yml) | Source Postgres 16, warehouse Postgres 16, the bridge |
 | [`init.sql`](init.sql) | The `orders` table, its publication and three rows |
 | [`warehouse.sql`](warehouse.sql) | The append-only `orders_changes` table, with a `CHECK` the test uses to provoke a rejected row |

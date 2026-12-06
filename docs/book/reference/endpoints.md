@@ -30,7 +30,7 @@ the core library carries none of their dependencies:
 
 | Plugin | What it does | In `mqb` |
 | :--- | :--- | :--- |
-| **[Pulsar](../connectors/pulsar.md)** | Apache Pulsar input and output | Built in |
+| **[Pulsar](../connectors/pulsar.md)** | Apache Pulsar input and output | Separate install |
 | **[Meilisearch](../connectors/meilisearch.md)** | Document sink into a search index; index scan as input | Built in |
 | **[Connect](https://github.com/marcomq/mq-bridge-connect)** | Redpanda Connect's 56 inputs, 68 outputs (`connect+mqtt://…`) and 86 processors; per-message processors also run as middleware | Separate install (size) |
 | **[faucet](https://github.com/marcomq/mq-bridge-faucet)** | faucet's 41 sources and 34 sinks as one `faucet` endpoint: MySQL / SQL Server / Oracle CDC, Snowflake, BigQuery, Iceberg, Delta, GraphQL APIs, Singer taps | Separate install (size) |

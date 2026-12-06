@@ -149,6 +149,19 @@ where
     F: Fn(CanonicalMessage) -> T + Send + Sync + 'static,
 {
     let chunks = chunk_count(messages.len());
+    map_messages_in(messages, chunks, f).await
+}
+
+/// [`map_messages`] in `chunks` pieces, for messages that each hold many records.
+pub(crate) async fn map_messages_in<T, F>(
+    messages: Vec<CanonicalMessage>,
+    chunks: usize,
+    f: F,
+) -> Vec<T>
+where
+    T: Send + 'static,
+    F: Fn(CanonicalMessage) -> T + Send + Sync + 'static,
+{
     if chunks <= 1 {
         return messages.into_iter().map(f).collect();
     }

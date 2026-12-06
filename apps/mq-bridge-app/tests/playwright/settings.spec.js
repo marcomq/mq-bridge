@@ -6,12 +6,13 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
+const YAML = require("yaml");
 
 const { test, expect } = require("./fixtures");
 const { resetConfig, readConfig, gotoView } = require("./helpers");
 
 const ACTIONS = {
-  export: "Export app config + env vars",
+  export: "Download the saved config as config.yml, without secrets (runs with mqb --config)",
   import: "Import app config and merge data",
   reset: "Reset publishers and consumers",
 };
@@ -35,18 +36,17 @@ test("config toolbar actions are visible and enabled", async ({ page }) => {
   await expect(page.locator("#js-show-json")).toBeVisible();
 });
 
-test("Export downloads a bundle containing the current publishers", async ({ page }) => {
+test("Export downloads a config.yml containing the current publishers", async ({ page }) => {
   await gotoView(page, "#config");
 
   const downloadPromise = page.waitForEvent("download", { timeout: 10_000 });
   await action(page, ACTIONS.export).click();
   const download = await downloadPromise;
 
-  expect(download.suggestedFilename()).toMatch(/^mqb-export-.*\.json$/);
-  const bundle = JSON.parse(fs.readFileSync(await download.path(), "utf8"));
-  expect(bundle.type).toBe("mqb-export");
-  expect(bundle.config.publishers.map((entry) => entry.name)).toContain("http_publisher");
-  expect(bundle.config.consumers.map((entry) => entry.name)).toContain("memory_consumer");
+  expect(download.suggestedFilename()).toMatch(/^mq-bridge-config-.*\.yml$/);
+  const config = YAML.parse(fs.readFileSync(await download.path(), "utf8"));
+  expect(config.publishers.map((entry) => entry.name)).toContain("http_publisher");
+  expect(config.consumers.map((entry) => entry.name)).toContain("memory_consumer");
 });
 
 test("Import opens a file picker", async ({ page }) => {
@@ -79,6 +79,8 @@ test("Import merges publishers from a bundle and persists them", async ({ page }
   try {
     await page.locator("#form-actions input.hidden-file-input").setInputFiles(bundlePath);
 
+    await expect(mqbDialog(page)).toContainText("Add 1 publisher, 0 consumers and 0 routes?");
+    await mqbDialog(page).locator("wa-button", { hasText: "Continue" }).click();
     await expect(mqbDialog(page)).toContainText("Imported 1 publishers");
     await mqbDialog(page).locator("wa-button", { hasText: "OK" }).click();
 

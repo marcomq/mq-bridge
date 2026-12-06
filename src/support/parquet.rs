@@ -55,11 +55,19 @@ pub(crate) struct RowBuffer {
     sample: Option<(usize, Vec<u8>)>,
     /// Field and kind of each value in the row being pushed, merged once it validates.
     row: Vec<(usize, u8)>,
+    /// Record batches of Arrow blocks, with their IPC size.
+    batches: Vec<arrow_array::RecordBatch>,
+    batch_bytes: usize,
 }
 
 impl RowBuffer {
     /// Adds one payload as a row; anything but a JSON object is rejected and adds none.
     pub(crate) fn push(&mut self, payload: &[u8]) -> anyhow::Result<()> {
+        if !self.batches.is_empty() {
+            return Err(anyhow!(
+                "a row can't join the Arrow blocks already collected for this object"
+            ));
+        }
         let known = self.fields.len();
         self.row.clear();
         let mut de = serde_json::Deserializer::from_slice(payload);
@@ -115,17 +123,67 @@ impl RowBuffer {
         Ok(())
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.rows == 0
+    /// Adds each line of an NDJSON block as a row. If one fails, none of the block stays;
+    /// kinds its earlier rows added stay noted, which only costs the batch the fast path.
+    pub(crate) fn push_lines(&mut self, block: &[u8]) -> anyhow::Result<()> {
+        let (bytes, rows, sampled) = (self.ndjson.len(), self.rows, self.sample.is_some());
+        let kinds: Vec<u8> = self.fields.iter().map(|(_, kinds)| *kinds).collect();
+        let pushed = block
+            .split(|b| *b == b'\n')
+            .filter(|line| !line.trim_ascii().is_empty())
+            .try_for_each(|line| self.push(line));
+        if pushed.is_err() {
+            self.ndjson.truncate(bytes);
+            self.rows = rows;
+            // A kind a rejected line recorded must not reach the schema.
+            self.fields.truncate(kinds.len());
+            for ((_, now), before) in self.fields.iter_mut().zip(kinds) {
+                *now = before;
+            }
+            if !sampled {
+                self.sample = None;
+            }
+        }
+        pushed
     }
 
-    /// The rows as NDJSON, in bytes.
+    /// Adds the record batches of an Arrow IPC stream. Their schema is the source's, so it must
+    /// match the batches already in; rows and batches can't share a body.
+    pub(crate) fn push_arrow_stream(&mut self, block: &[u8]) -> anyhow::Result<()> {
+        let reader = arrow_ipc::reader::StreamReader::try_new(block, None)
+            .context("arrow block is not an Arrow IPC stream")?;
+        if self.rows > 0
+            || self
+                .batches
+                .first()
+                .is_some_and(|first| first.schema() != reader.schema())
+        {
+            return Err(anyhow!(
+                "arrow block does not match the rows already collected for this object"
+            ));
+        }
+        let batches = reader
+            .collect::<Result<Vec<_>, _>>()
+            .context("arrow block is not an Arrow IPC stream")?;
+        self.batches.extend(batches);
+        self.batch_bytes += block.len();
+        Ok(())
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.rows == 0 && self.batches.is_empty()
+    }
+
+    /// The rows as NDJSON and the Arrow blocks as IPC, in bytes.
     pub(crate) fn byte_len(&self) -> usize {
-        self.ndjson.len()
+        self.ndjson.len() + self.batch_bytes
     }
 
     /// Encodes the rows into one Parquet body. `compression` picks the column codec.
     pub(crate) fn encode(&self, compression: Compression) -> anyhow::Result<Vec<u8>> {
+        if !self.batches.is_empty() {
+            return write_batches(&self.batches, compression);
+        }
         if let Some(batch) = self.decode_scalars() {
             return write_batch(&batch, compression);
         }
@@ -338,7 +396,23 @@ fn write_batch(
     batch: &arrow_array::RecordBatch,
     compression: Compression,
 ) -> anyhow::Result<Vec<u8>> {
-    let schema = batch.schema();
+    write_batches(std::slice::from_ref(batch), compression)
+}
+
+fn write_batches(
+    batches: &[arrow_array::RecordBatch],
+    compression: Compression,
+) -> anyhow::Result<Vec<u8>> {
+    let schema = batches
+        .first()
+        .ok_or_else(|| anyhow!("no rows to encode as parquet"))?
+        .schema();
+    if schema.fields().is_empty() {
+        return Err(anyhow!(
+            "{} rows have no fields; parquet needs at least one column",
+            batches.iter().map(|b| b.num_rows()).sum::<usize>()
+        ));
+    }
     let codec = match compression {
         Compression::None => ParquetCompression::UNCOMPRESSED,
         Compression::Gzip => ParquetCompression::GZIP(GzipLevel::default()),
@@ -347,7 +421,9 @@ fn write_batch(
     };
     let props = WriterProperties::builder().set_compression(codec).build();
     let mut writer = ArrowWriter::try_new(Vec::new(), schema, Some(props))?;
-    writer.write(batch)?;
+    for batch in batches {
+        writer.write(batch)?;
+    }
     Ok(writer.into_inner()?)
 }
 
@@ -597,6 +673,18 @@ mod tests {
         assert!(decode_rows(body, Some(64)).is_err());
     }
 
+    #[test]
+    fn a_batch_of_only_empty_objects_fails_instead_of_writing_no_rows() {
+        let rows = vec![serde_json::json!({}), serde_json::json!({})];
+        assert!(encode_rows(&rows, Compression::None).is_err());
+        assert!(buffer(&rows).encode(Compression::None).is_err());
+        let mixed = vec![serde_json::json!({}), serde_json::json!({"id": 1})];
+        assert_eq!(
+            decoded(buffer(&mixed).encode(Compression::None).unwrap()).len(),
+            2
+        );
+    }
+
     fn buffer(rows: &[serde_json::Value]) -> RowBuffer {
         let mut buffer = RowBuffer::default();
         for row in rows {
@@ -611,6 +699,98 @@ mod tests {
             .iter()
             .map(|msg| serde_json::from_slice(&msg.payload).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn a_block_writes_what_its_rows_write_and_a_bad_line_leaves_none() {
+        let rows: Vec<_> = (0..SAMPLE_ROWS as i64 + 10)
+            .map(|i| serde_json::json!({"id": i, "name": format!("n{i}")}))
+            .collect();
+        let block: Vec<u8> = rows
+            .iter()
+            .flat_map(|row| [serde_json::to_vec(row).unwrap(), b"\n".to_vec()])
+            .flatten()
+            .collect();
+        let mut packed = RowBuffer::default();
+        packed.push_lines(&block[..block.len() - 1]).unwrap();
+        let mut bad = block.clone();
+        bad.extend_from_slice(b"[1]\n");
+        assert!(packed.push_lines(&bad).is_err());
+        assert_eq!(packed.rows, rows.len());
+        assert_eq!(
+            packed.encode(Compression::None).unwrap(),
+            buffer(&rows).encode(Compression::None).unwrap()
+        );
+    }
+
+    fn arrow_block(schema: &arrow_schema::Schema, ids: &[Option<i32>]) -> Vec<u8> {
+        let schema = Arc::new(schema.clone());
+        let ids = Arc::new(arrow_array::Int32Array::from(ids.to_vec()));
+        let batch = arrow_array::RecordBatch::try_new(Arc::clone(&schema), vec![ids]).unwrap();
+        let mut writer = arrow_ipc::writer::StreamWriter::try_new(Vec::new(), &schema).unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+        writer.into_inner().unwrap()
+    }
+
+    #[test]
+    fn arrow_blocks_keep_their_types_and_reject_rows_or_another_schema() {
+        use arrow_schema::{DataType, Field, Schema};
+        let schema = Schema::new(vec![Field::new("id", DataType::Int32, true)]);
+        let mut body = RowBuffer::default();
+        body.push_arrow_stream(&arrow_block(&schema, &[Some(1), None]))
+            .unwrap();
+        body.push_arrow_stream(&arrow_block(&schema, &[Some(3)]))
+            .unwrap();
+        assert!(body.push(br#"{"id": 4}"#).is_err());
+        let other = Schema::new(vec![Field::new("other", DataType::Int32, true)]);
+        assert!(
+            body.push_arrow_stream(&arrow_block(&other, &[Some(5)]))
+                .is_err()
+        );
+        assert!(body.push_arrow_stream(b"not arrow").is_err());
+
+        let parquet = body.encode(Compression::None).unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(parquet))
+            .unwrap()
+            .build()
+            .unwrap();
+        let batches: Vec<_> = reader.collect::<Result<_, _>>().unwrap();
+        let ids = ids_of(&batches);
+        assert_eq!(ids, [Some(1), None, Some(3)]);
+        assert_eq!(batches[0].schema().field(0).data_type(), &DataType::Int32);
+
+        let mut rows = buffer(&[serde_json::json!({"id": 1})]);
+        assert!(
+            rows.push_arrow_stream(&arrow_block(&schema, &[Some(2)]))
+                .is_err()
+        );
+    }
+
+    fn ids_of(batches: &[arrow_array::RecordBatch]) -> Vec<Option<i32>> {
+        use arrow_array::cast::AsArray;
+        batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_primitive::<arrow_array::types::Int32Type>()
+                    .iter()
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_rejected_block_leaves_no_kind_behind() {
+        let mut rows = vec![serde_json::json!({"n": 1}); SAMPLE_ROWS - 1];
+        let mut packed = buffer(&rows);
+        assert!(packed.push_lines(b"{\"n\":1.5}\n[1]").is_err());
+        for row in [serde_json::json!({"n": 1}), serde_json::json!({"n": 12.5})] {
+            packed.push(&serde_json::to_vec(&row).unwrap()).unwrap();
+            rows.push(row);
+        }
+        let body = packed.encode(Compression::None).unwrap();
+        assert_eq!(decoded(body).last(), rows.last());
     }
 
     #[test]

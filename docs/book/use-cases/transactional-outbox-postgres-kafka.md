@@ -72,7 +72,7 @@ outbox_to_kafka:
       slot_name: "outbox_relay"
     middlewares:
       # Copies the aggregate id into the `mqb.id` metadata key ...
-      - id: "${payload:aggregate_id}"
+      - id: "%{payload:aggregate_id}"
   output:
     middlewares:
       - retry: { max_attempts: 10 }
@@ -97,7 +97,7 @@ and its test cover Kafka only.
 
 ```toml
 [dependencies]
-mq-bridge = { version = "1", features = ["postgres-cdc", "kafka", "yaml"] }
+mq-bridge = { version = "2", features = ["postgres-cdc", "kafka", "yaml"] }
 tokio = { version = "1", features = ["full"] }
 anyhow = "1"
 ```
@@ -135,7 +135,7 @@ docker compose up -d --wait
 ./test.sh
 ```
 
-The stack is Postgres 16, Apache Kafka 3.9.0 and mq-bridge-app 0.4.18. `./test.sh` commits one
+The stack is Postgres 16, Apache Kafka 3.9.0 and mq-bridge-app. `./test.sh` commits one
 transaction, rolls one back, deletes the outbox rows, restarts the relay and checks what is on the
 topic; it runs in CI. The example's README shows the same steps by hand.
 

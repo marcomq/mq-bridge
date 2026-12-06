@@ -66,8 +66,6 @@ pub fn register_builtin_endpoints() -> anyhow::Result<()> {
 /// Each extension crate this build compiled in. They are cargo features, so a
 /// build that leaves one out reaches it through the plugin search path instead.
 fn register_each() -> anyhow::Result<()> {
-    #[cfg(feature = "pulsar")]
-    register_builtin("pulsar", mq_bridge_pulsar::register)?;
     // Named endpoints that are an `http_bulk` configuration, e.g. `typesense`.
     #[cfg(feature = "http-bulk")]
     for name in mq_bridge::endpoints::http_bulk::preset_names() {
@@ -93,7 +91,7 @@ pub const OVERRIDE_VAR: &str = "MQB_PLUGIN_OVERRIDE";
 ///
 /// Preference is by name, not by version: an *older* installed plugin replaces a
 /// newer built-in, because a plugin's version cannot be read without loading it.
-#[cfg(any(feature = "pulsar", feature = "http-bulk"))]
+#[cfg(feature = "http-bulk")]
 fn register_builtin(
     name: &str,
     register: impl FnOnce() -> anyhow::Result<()>,
@@ -107,7 +105,7 @@ fn register_builtin(
     register_builtin_in(&dirs, name, override_requested(name), register)
 }
 
-#[cfg(any(feature = "pulsar", feature = "http-bulk"))]
+#[cfg(feature = "http-bulk")]
 fn register_builtin_in(
     dirs: &[PathBuf],
     name: &str,
@@ -140,7 +138,7 @@ fn register_builtin_in(
 
 /// The installed library providing `name`, found without loading it — so the
 /// built-in path stays free of another crate's initialisation.
-#[cfg(any(feature = "pulsar", feature = "http-bulk"))]
+#[cfg(feature = "http-bulk")]
 fn installed_plugin_path(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
     let file_name = mq_bridge::plugin::library_file_name(name);
     dirs.iter()
@@ -148,12 +146,12 @@ fn installed_plugin_path(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-#[cfg(any(feature = "pulsar", feature = "http-bulk"))]
+#[cfg(feature = "http-bulk")]
 fn override_requested(name: &str) -> bool {
     std::env::var(OVERRIDE_VAR).is_ok_and(|value| override_requested_in(&value, name))
 }
 
-#[cfg(any(feature = "pulsar", feature = "http-bulk"))]
+#[cfg(feature = "http-bulk")]
 fn override_requested_in(value: &str, name: &str) -> bool {
     let value = value.trim();
     if matches!(
@@ -178,12 +176,15 @@ fn resolved_plugin_paths(
             (!path.is_empty()).then_some(path)
         })
         .map(|path| {
-            let expanded = shellexpand::env_with_context_no_errors(path, |key| {
+            // A config's paths were expanded when it loaded, so a reference still in one came
+            // from a substituted value and stays as written if it names nothing.
+            let expanded = crate::env_refs::expand(path, |key| {
                 std::env::var(key)
                     .ok()
                     .or_else(|| env_vars.get(key).cloned())
-            });
-            std::fs::canonicalize(expanded.as_ref())
+            })
+            .unwrap_or_else(|_| path.to_string());
+            std::fs::canonicalize(&expanded)
                 .with_context(|| format!("failed to resolve plugin `{path}`"))
         })
         .collect()
@@ -237,15 +238,13 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        #[cfg(feature = "pulsar")]
-        assert!(mq_bridge::extensions::get_endpoint_factory("pulsar").is_some());
         #[cfg(feature = "http-bulk")]
         assert!(mq_bridge::extensions::get_endpoint_factory("meilisearch").is_some());
         #[cfg(feature = "http-bulk")]
         assert!(mq_bridge::extensions::get_endpoint_factory("typesense").is_some());
     }
 
-    #[cfg(any(feature = "pulsar", feature = "http-bulk"))]
+    #[cfg(feature = "http-bulk")]
     mod builtin_preference {
         use super::*;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -391,6 +390,21 @@ mod tests {
             format!("{error:#}").contains("/nonexistent/libnope.so"),
             "{error:#}"
         );
+    }
+
+    #[test]
+    fn an_unset_reference_in_a_path_stays_as_written() {
+        let dir = std::env::temp_dir().join(format!("mqb-plugin-ref-{}", std::process::id()));
+        let plugin = dir.join("${MQB_TEST_SURELY_UNSET}.so");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&plugin, b"").unwrap();
+
+        let paths =
+            canonical_plugin_paths(&[plugin.to_string_lossy().into_owned()], &HashMap::new())
+                .unwrap();
+
+        assert_eq!(paths, HashSet::from([plugin.canonicalize().unwrap()]));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

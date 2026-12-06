@@ -389,6 +389,100 @@ fn unpack_mqb(payload: &Bytes, limits: &UnpackLimits) -> Result<Vec<CanonicalMes
     Ok(messages)
 }
 
+pub(crate) use crate::canonical_message::PACK_COUNT_KEY;
+/// Metadata key on a block a source packs for its sink (see `MessagePublisher::accepts_packed`):
+/// its media type.
+pub(crate) const PACK_FORMAT_KEY: &str = "mqb.pack.format";
+/// One JSON value per line.
+pub(crate) const NDJSON: &str = "application/x-ndjson";
+/// CSV text whose first record names the columns.
+pub(crate) const CSV: &str = "text/csv";
+/// An Arrow IPC stream: a schema and its record batches.
+#[cfg_attr(
+    not(any(feature = "arrow", feature = "object-store")),
+    allow(dead_code)
+)]
+pub(crate) const ARROW_STREAM: &str = "application/vnd.apache.arrow.stream";
+
+/// A block holding `batch` as one Arrow IPC stream.
+#[cfg(feature = "arrow")]
+#[cfg_attr(not(feature = "file"), allow(dead_code))]
+pub(crate) fn arrow_block(batch: &arrow_array::RecordBatch) -> anyhow::Result<CanonicalMessage> {
+    let mut writer = arrow_ipc::writer::StreamWriter::try_new(Vec::new(), &batch.schema())?;
+    writer.write(batch)?;
+    writer.finish()?;
+    let mut message = CanonicalMessage::new(writer.into_inner()?, None);
+    message.set_metadata(PACK_FORMAT_KEY, ARROW_STREAM);
+    message.set_metadata(PACK_COUNT_KEY, batch.num_rows().to_string());
+    Ok(message)
+}
+
+/// The record batches of Arrow blocks, each with its block's message id.
+#[cfg(feature = "arrow")]
+#[cfg_attr(not(any(feature = "sqlx", feature = "clickhouse")), allow(dead_code))]
+pub(crate) fn read_arrow_blocks(
+    blocks: Vec<CanonicalMessage>,
+) -> Result<Vec<(u128, arrow_array::RecordBatch)>> {
+    use anyhow::Context;
+    let mut batches = Vec::new();
+    for block in blocks {
+        let reader = arrow_ipc::reader::StreamReader::try_new(&block.payload[..], None)
+            .context("Failed to read an Arrow block")?;
+        for batch in reader {
+            batches.push((
+                block.message_id,
+                batch.context("Failed to read an Arrow block")?,
+            ));
+        }
+    }
+    Ok(batches)
+}
+
+/// Rows `from..to` of `batches`, as slices of the record batches they are in.
+#[cfg(feature = "arrow")]
+#[cfg_attr(not(any(feature = "sqlx", feature = "clickhouse")), allow(dead_code))]
+pub(crate) fn arrow_slices(
+    batches: &[(u128, arrow_array::RecordBatch)],
+    from: usize,
+    to: usize,
+) -> impl Iterator<Item = arrow_array::RecordBatch> + '_ {
+    let mut start = 0;
+    batches.iter().filter_map(move |(_, batch)| {
+        let end = start + batch.num_rows();
+        let (lo, hi) = (from.max(start), to.min(end));
+        let offset = start;
+        start = end;
+        (lo < hi).then(|| batch.slice(lo - offset, hi - lo))
+    })
+}
+
+/// Row `at` of `batches` as a one-row block with its block's message id, to report it failed.
+#[cfg(feature = "arrow")]
+#[cfg_attr(not(any(feature = "sqlx", feature = "clickhouse")), allow(dead_code))]
+pub(crate) fn arrow_row_block(
+    batches: &[(u128, arrow_array::RecordBatch)],
+    mut at: usize,
+) -> Result<CanonicalMessage> {
+    for (id, batch) in batches {
+        if at < batch.num_rows() {
+            let mut message = arrow_block(&batch.slice(at, 1))?;
+            message.message_id = *id;
+            return Ok(message);
+        }
+        at -= batch.num_rows();
+    }
+    bail!("row {at} is past the end of the batch")
+}
+
+/// Whether a message is a block of `format`, ignoring the media type's parameters.
+pub(crate) fn is_block(message: &CanonicalMessage, format: &str) -> bool {
+    message
+        .get_metadata(PACK_FORMAT_KEY)
+        .is_some_and(|media| media.split(';').next() == Some(format))
+}
+
+pub(crate) use crate::canonical_message::packed_rows as rows;
+
 #[cfg(test)]
 mod tests {
     use super::*;

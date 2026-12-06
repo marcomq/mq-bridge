@@ -67,11 +67,7 @@ impl UiApp {
         // track them (for example after restarts). Surface those as active consumers too.
         let consumer_route_ids: Vec<String> = mq_bridge::list_routes()
             .into_iter()
-            .filter_map(|runtime_id| {
-                runtime_id
-                    .strip_prefix("ui_collector_route_")
-                    .and_then(decode_collector_route_key)
-            })
+            .filter_map(|runtime_id| collector_consumer_key(&runtime_id))
             // The route registry keeps a route registered after its task ends, so
             // it would re-add a drained consumer here. Where we hold a handle, the
             // handle decides.
@@ -80,7 +76,7 @@ impl UiApp {
         active_consumers.extend(consumer_route_ids);
         let active_routes: Vec<String> = mq_bridge::list_routes()
             .into_iter() // Filter out internal UI routes
-            .filter(|name| name != "web_ui" && !name.starts_with("ui_collector_route_"))
+            .filter(|name| name != "web_ui" && collector_consumer_key(name).is_none())
             .collect();
 
         let throughputs = self.metrics.throughputs().await;

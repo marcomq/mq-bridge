@@ -371,3 +371,49 @@ fn pack_config_round_trips_through_yaml_and_json() {
     };
     assert_eq!(cfg.max_messages, Some(5000));
 }
+
+/// Docs and examples write message templates as `%{namespace:selector}`. `${…}` still works,
+/// but only the migration guide and the changelog may show it.
+#[test]
+fn docs_write_message_templates_with_percent() {
+    fn walk(path: &std::path::Path, found: &mut Vec<String>) {
+        if path.is_dir() {
+            for entry in std::fs::read_dir(path).unwrap() {
+                walk(&entry.unwrap().path(), found);
+            }
+            return;
+        }
+        let name = path.to_string_lossy();
+        // `docs/book/engine` and `docs/book/book` are built copies.
+        if name.contains("docs/book/engine/")
+            || name.contains("docs/book/book/")
+            || name.ends_with("MIGRATING_TO_2.0.md")
+            || !(name.ends_with(".md") || name.ends_with(".yaml") || name.ends_with(".txt"))
+        {
+            return;
+        }
+        let text = std::fs::read_to_string(path).unwrap();
+        for (number, line) in text.lines().enumerate() {
+            let old = ["${payload:", "${metadata:", "${message:", "${gen:"]
+                .iter()
+                .any(|token| {
+                    line.match_indices(token)
+                        .any(|(i, _)| !line[..i].ends_with('$'))
+                });
+            // Prose that names the old form as still accepted is fine.
+            if old && !line.contains("older spelling") {
+                found.push(format!("{name}:{}: {line}", number + 1));
+            }
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut found = Vec::new();
+    for path in ["docs", "examples", "README.md", "llms.txt"] {
+        walk(&root.join(path), &mut found);
+    }
+    assert!(
+        found.is_empty(),
+        "write `%{{…}}` instead of `${{…}}`:\n{}",
+        found.join("\n")
+    );
+}

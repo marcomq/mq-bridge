@@ -357,7 +357,7 @@ that survives a re-read. Input only.
 The value is a bare interpolation template string (see `${namespace:selector}`).
 
 ```yaml middleware
-- id: "${payload:order_id}"
+- id: "%{payload:order_id}"
 ```
 
 Most sources mint a fresh `message_id` on every read, so it identifies the *delivery*, not the
@@ -372,8 +372,8 @@ record, not the hop, so it propagates downstream.
 `mqb.id` must therefore be listed **before** the `id` that produces it:
 
 ```yaml middleware
-- deduplication: { store: "sled:///var/lib/mq-bridge/dedup", ttl_seconds: 3600, key: "${metadata:mqb.id}" }
-- id: "${payload:order_id}"
+- deduplication: { store: "sled:///var/lib/mq-bridge/dedup", ttl_seconds: 3600, key: "%{metadata:mqb.id}" }
+- id: "%{payload:order_id}"
 ```
 
 Reversing those two leaves `mqb.id` unset when `deduplication` reads it, which falls back to
@@ -382,7 +382,7 @@ Reversing those two leaves `mqb.id` unset when `deduplication` reads it, which f
 
 **A partial identity is no identity.** The key is set only when *every* selector in the template
 resolves; if any one is missing the message passes through with `mqb.id` unset (warned once per
-route, then at `debug`). This matters for multi-part templates: `"${payload:tenant}-${payload:order_id}"`
+route, then at `debug`). This matters for multi-part templates: `"%{payload:tenant}-%{payload:order_id}"`
 would otherwise render `"acme-"` for every message missing `order_id` and hand them all the same
 identity — which, used as a `deduplication` key, drops all but the first.
 
@@ -479,7 +479,7 @@ feature (pulls `sled`).
 | `replay_response` | bool | no (default `false`) |
 
 `key` is an interpolation template (see `${namespace:selector}`), typically
-`"${payload:order_id}"`. Without it the key is the `message_id`, which most sources
+`"%{payload:order_id}"`. Without it the key is the `message_id`, which most sources
 regenerate on every read — so re-reading the same source deduplicates nothing and only
 in-flight redeliveries are suppressed. Set `key` to a business key whenever you need
 dedup to survive a re-read.
@@ -531,7 +531,7 @@ default.
 ```
 
 ```yaml middleware
-- deduplication: { store: "memory://orders?max_keys=5000000", ttl_seconds: 600, key: "${payload:order_id}" }
+- deduplication: { store: "memory://orders?max_keys=5000000", ttl_seconds: 600, key: "%{payload:order_id}" }
 ```
 
 ```yaml middleware
@@ -543,11 +543,11 @@ default.
 ```
 
 ```yaml middleware
-- deduplication: { store: "sled:///var/lib/mq-bridge/dedup", ttl_seconds: 3600, key: "${payload:order_id}" }
+- deduplication: { store: "sled:///var/lib/mq-bridge/dedup", ttl_seconds: 3600, key: "%{payload:order_id}" }
 ```
 
 ```yaml middleware
-- deduplication: { store: "sled:///var/lib/mq-bridge/dedup", ttl_seconds: 600, key: "${metadata:idempotency-key}", replay_response: true }
+- deduplication: { store: "sled:///var/lib/mq-bridge/dedup", ttl_seconds: 600, key: "%{metadata:idempotency-key}", replay_response: true }
 ```
 
 When MongoDB is your sink and messages carry a business key, prefer the sink's own unique
@@ -942,7 +942,7 @@ reads its input in `batch_size` chunks, so `buffer` is only needed when `batch_s
 small or messages arrive one at a time.
 
 The physical message carries no per-message metadata of its own — only `mqb.pack.count` —
-so do not combine `pack` with a sink that interpolates `${metadata:…}` into a topic,
+so do not combine `pack` with a sink that interpolates `%{metadata:…}` into a topic,
 subject or path. It is likewise incompatible with request/reply: one physical message has
 one acknowledgement and cannot carry N replies.
 
@@ -1114,7 +1114,7 @@ whether they were found. On an input, the handler already sees the enriched mess
         url: "http://users:8080"
         pass_through_status: true
     metadata:
-      http_path: "/users/${payload:user_id}"
+      http_path: "/users/%{payload:user_id}"
       http_method: GET
     into: user
 ```
@@ -1133,16 +1133,16 @@ whether they were found. On an input, the handler already sees the enriched mess
   mq-bridge `grpc` input whose route replies. An endpoint that only acknowledges fails the
   message as non-retryable.
 - `mongodb.find` is an Extended-JSON filter template and answers with the first matching
-  document; `sqlx.lookup_query` binds `${payload:…}` / `${metadata:…}` tokens like
+  document; `sqlx.lookup_query` binds `%{payload:…}` / `%{metadata:…}` tokens like
   `insert_query` and answers with the first row as a JSON object. Neither adds a write of its own
   (a `lookup_query` that writes, e.g. `INSERT … RETURNING`, runs as given and is logged at startup);
   they also set `mongodb.found` / `sqlx.found`.
 - `clickhouse.lookup_query` takes the same tokens and sends each as a typed query
   parameter (`Int64`, `UInt64`, `Float64`, `Bool`, `String`; a missing field is `NULL`), so
-  compare against a matching column or wrap it, e.g. `toDate(${payload:day})`. Add `LIMIT 1`
+  compare against a matching column or wrap it, e.g. `toDate(%{payload:day})`. Add `LIMIT 1`
   and no `FORMAT` clause. It sets `clickhouse.found`; a query error (HTTP 4xx other than 408
   / 429) is non-retryable.
-- On Postgres, cast placeholders to the column type (`WHERE id = ${payload:author_id}::int`):
+- On Postgres, cast placeholders to the column type (`WHERE id = %{payload:author_id}::int`):
   tokens are bound untyped, and a field missing from the payload (e.g. on a CDC delete) is
   bound as text. Cast `NUMERIC`, `TIMESTAMPTZ` and similar result columns to `::text`; the
   `Any` driver cannot decode them and fails the message as non-retryable.
@@ -1156,7 +1156,7 @@ query answers the whole batch instead of one query per message:
       sqlx:
         url: "postgres://localhost/crm"
         table: "customers"
-        lookup_query: "SELECT id, name, tier FROM customers WHERE id IN (${payload:customer_id}::bigint)"
+        lookup_query: "SELECT id, name, tier FROM customers WHERE id IN (%{payload:customer_id}::bigint)"
     into: customer
 ```
 
@@ -1170,10 +1170,13 @@ query answers the whole batch instead of one query per message:
   matches no row gets `null`; if several rows match, the first wins.
 - A batched query takes no other token and no plain `LIMIT` (it would cap the whole batch;
   ClickHouse's `LIMIT 1 BY id` is fine). An error fails every message of the batch.
-- MongoDB: `find: '{"_id": {"$in": ["${payload:customer_id}"]}}'` matches documents by the
+- MongoDB: `find: '{"_id": {"$in": ["%{payload:customer_id}"]}}'` matches documents by the
   field that holds `$in` (dotted paths work).
 - `transform`, `filter` and plugin middlewares on `from` keep the batch; any other (e.g.
   `retry`) falls back to one request per message. List `retry` after `lookup` instead.
+- A request that a `filter` (or a `transform` or plugin middleware) on `from` drops skips that
+  entry: its field and `lookup.<into>.found` stay as they were, as Redpanda Connect's `branch`
+  does when `request_map` deletes the request. Use it to look up only some messages.
 
 ```yaml middleware
 - lookup:
@@ -1182,7 +1185,7 @@ query answers the whole batch instead of one query per message:
         url: "mongodb://localhost:27017"
         database: "crm"
         collection: "customers"
-        find: '{"_id": "${payload:customer_id}"}'
+        find: '{"_id": "%{payload:customer_id}"}'
     into: customer
 ```
 **MongoDB aggregations.** `mongodb.aggregate_query` is an Extended-JSON aggregation pipeline
@@ -1198,7 +1201,7 @@ share of a customer's orders over the last 90 days that came back:
         database: "shop"
         collection: "orders"
         aggregate_query: >-
-          [{"$match": {"customer": {"$in": ["${payload:customer_id}"]},
+          [{"$match": {"customer": {"$in": ["%{payload:customer_id}"]},
                        "$expr": {"$gte": ["$ts", {"$dateSubtract": {"startDate": "$$NOW", "unit": "day", "amount": 90}}]}}},
            {"$group": {"_id": "$customer", "orders": {"$sum": 1},
                        "returned": {"$sum": {"$cond": [{"$eq": ["$status", "returned"]}, 1, 0]}},
@@ -1221,11 +1224,11 @@ share of a customer's orders over the last 90 days that came back:
   `$sortByCount`, as well as a `$group` or `$setWindowFields` that is not keyed by the `$in`
   field (`"_id": "$customer"`, then `"partitionBy": "$_id"` after the `$group`). Nested
   pipelines (inside `$lookup`) are not checked. When a stage must see one key alone,
-  compare the key directly (`"customer": "${payload:customer_id}"`) and the pipeline runs
+  compare the key directly (`"customer": "%{payload:customer_id}"`) and the pipeline runs
   once per message.
-- Without `$in` in that form, tokens may sit anywhere (`"${payload:customer_id}"` quoted for
+- Without `$in` in that form, tokens may sit anywhere (`"%{payload:customer_id}"` quoted for
   a string, unquoted for a number) and the pipeline runs once per message. The `$in`
-  expression, `{"$in": ["${payload:tag}", "$tags"]}`, tests one value and is not a key list.
+  expression, `{"$in": ["%{payload:tag}", "$tags"]}`, tests one value and is not a key list.
 - `aggregate_query` cannot be combined with `find`. A pipeline the server rejects (a bad stage, or
   data a stage cannot compute) fails as non-retryable, while network, failover and timeout
   errors are retryable.
@@ -1242,7 +1245,7 @@ the others keep their answers.
         query:
           path: /books/_mget
           format: json_array
-          request: '{"_id":"${payload:isbn}"}'
+          request: '{"_id":"%{payload:isbn}"}'
           envelope: '{"docs":{requests}}'
           responses: /docs
           value: /_source
@@ -1315,8 +1318,8 @@ each message seeing its predecessors' writes.
         url: "postgres://localhost/metrics"
         table: "ema"
         lookup_query: >-
-          INSERT INTO ema (k, v) VALUES (${payload:sensor}, ${payload:value})
-          ON CONFLICT (k) DO UPDATE SET v = ema.v * 0.9 + ${payload:value} * 0.1
+          INSERT INTO ema (k, v) VALUES (%{payload:sensor}, %{payload:value})
+          ON CONFLICT (k) DO UPDATE SET v = ema.v * 0.9 + %{payload:value} * 0.1
           RETURNING k, v
     into: average
 ```
@@ -1361,7 +1364,7 @@ instances can share the table.
         table: "velocity"
         lookup_query: >-
           INSERT INTO velocity (k, v, ts)
-          VALUES (${payload:customer}, ${payload:amount}::float8, ${payload:ts}::bigint)
+          VALUES (%{payload:customer}, %{payload:amount}::float8, %{payload:ts}::bigint)
           ON CONFLICT (k) DO UPDATE SET
             v = CASE WHEN excluded.ts > velocity.ts
                 THEN velocity.v * exp((velocity.ts - excluded.ts) / 60000.0) + excluded.v
@@ -1390,7 +1393,7 @@ needs another's result (e.g. a merchant id from the fetched user), chain a secon
             url: "mongodb://localhost:27017"
             database: "features"
             collection: "users"
-            find: '{"_id": "${payload:user_id}"}'
+            find: '{"_id": "%{payload:user_id}"}'
       - into: features.card_avg
         from:
           sqlx:
@@ -1398,7 +1401,7 @@ needs another's result (e.g. a merchant id from the fetched user), chain a secon
             table: "payments"
             lookup_query: >-
               SELECT avg(amount)::text AS avg20 FROM (SELECT amount FROM payments
-              WHERE card_id = ${payload:card_id} ORDER BY ts DESC LIMIT 20) t
+              WHERE card_id = %{payload:card_id} ORDER BY ts DESC LIMIT 20) t
       - into: features.risk
         from:
           clickhouse:
@@ -1406,7 +1409,7 @@ needs another's result (e.g. a merchant id from the fetched user), chain a secon
             table: "card_risk"
             lookup_query: >-
               SELECT score, updated_at FROM card_risk
-              WHERE card_id = ${payload:card_id} ORDER BY updated_at DESC LIMIT 1
+              WHERE card_id = %{payload:card_id} ORDER BY updated_at DESC LIMIT 1
 ```
 
 ### `aggregate`
@@ -1422,7 +1425,7 @@ twice per batch, not per message.
 
 | Field | Type | Default |
 |---|---|---|
-| `key` | template | selects the state, e.g. `${payload:sensor_id}`; required unless `entries` is set |
+| `key` | template | selects the state, e.g. `%{payload:sensor_id}`; required unless `entries` is set |
 | `expression` | expression | returns the new state; `key` needs this or `fields` |
 | `fields` | map of name to built-in aggregate | – ; the fast alternative to `expression`: `count`, `sum`, `ema` by alpha or half-life, `decayed_count`, `decayed_sum` and more, see **Built-in aggregates** below |
 | `into` | dotted payload path | where the result is written; required with `key` |
@@ -1439,7 +1442,7 @@ twice per batch, not per message.
 ```yaml middleware
 - aggregate:
     store: "postgres://localhost/telemetry/sensor_states"
-    key: "${payload:sensor_id}"
+    key: "%{payload:sensor_id}"
     into: sensor
     expression: "{ total: (state.total ?? 0) + reading, count: (state.count ?? 0) + 1 }"
 ```
@@ -1478,7 +1481,7 @@ to forget it. Keep the weighted sum and the weight instead and divide when writi
 ```yaml middleware
 - aggregate:
     store: "postgres://localhost/telemetry/sensor_states"
-    key: "${payload:sensor_id}"
+    key: "%{payload:sensor_id}"
     into: sensor.avg_reading
     expression: "{ s: (state.s ?? 0) * 0.99 + reading, w: (state.w ?? 0) * 0.99 + 1 }"
     output: "state.s / state.w"
@@ -1493,10 +1496,10 @@ the usual form still reads 216.
 - aggregate:
     store: "postgres://localhost/telemetry/sensor_states"
     entries:
-      - key: "${payload:sensor_id}"
+      - key: "%{payload:sensor_id}"
         into: features.sensor
         expression: "{ sum: (state.sum ?? 0) + reading, n: (state.n ?? 0) + 1 }"
-      - key: "${payload:site_id}"
+      - key: "%{payload:site_id}"
         into: features.site
         emit: previous
         expression: "{ max: max([state.max ?? reading, reading]) }"
@@ -1508,7 +1511,7 @@ times faster, because no expression runs and the payload is not parsed into a tr
 ```yaml middleware
 - aggregate:
     store: "postgres://localhost/telemetry/sensor_states"
-    key: "${payload:sensor_id}"
+    key: "%{payload:sensor_id}"
     into: sensor
     fields:
       n: count
@@ -1545,7 +1548,7 @@ this process is used, which makes a replay compute different values.
 ```yaml middleware
 - aggregate:
     store: "postgres://localhost/telemetry/sensor_states"
-    key: "${payload:sensor_id}"
+    key: "%{payload:sensor_id}"
     into: sensor
     time: measured_at
     fields:
@@ -1561,7 +1564,7 @@ minutes above `orders_1d` / 1440 minutes means a key is busier than its own base
 ```yaml middleware
 - aggregate:
     store: "postgres://localhost/telemetry/sensor_states"
-    key: "${payload:account_id}"
+    key: "%{payload:account_id}"
     into: activity
     time: created_at
     fields:
@@ -1614,8 +1617,8 @@ the reason for each is logged at debug level.
     store: "postgres://localhost/telemetry/sensor_states"
     on_error: skip
     entries:
-      - { key: "${payload:sensor_id}", into: sensor, fields: { avg: "ema(reading, 0.01)" } }
-      - { key: "${payload:site_id}", into: site, fields: { high: max(reading) } }
+      - { key: "%{payload:sensor_id}", into: sensor, fields: { avg: "ema(reading, 0.01)" } }
+      - { key: "%{payload:site_id}", into: site, fields: { high: max(reading) } }
 ```
 
 **Reading without writing.** `read_only: true` computes and writes into the message as
@@ -1630,7 +1633,7 @@ messages before it.
     store: "postgres://localhost/telemetry/sensor_states"
     read_only: true
     emit: previous
-    key: "${payload:sensor_id}"
+    key: "%{payload:sensor_id}"
     into: sensor
     fields: { n: count, avg: "ema(reading, 0.01)" }
 ```
@@ -1644,7 +1647,7 @@ instance only.
 - aggregate:
     store: "postgres://localhost/telemetry/sensor_states"
     consistency: single_writer
-    key: "${payload:sensor_id}"
+    key: "%{payload:sensor_id}"
     into: sensor
     fields: { n: count, avg: "ema(reading, 0.01)" }
 ```
@@ -1709,7 +1712,7 @@ instance only.
 - **No windows and no expiry by time.** There is no "last hour" and no time to live: a state
   covers every message of its key, and a row in the store is never removed. `ema` and
   `ema_stddev`, `decayed_count` and `decayed_sum` stand in for a sliding window, by message count or with a half-life by time. For fixed windows put the window into the key,
-  e.g. `key: "${payload:sensor_id}:${payload:hour}"`, and use a `store` with `shared`, which
+  e.g. `key: "%{payload:sensor_id}:%{payload:hour}"`, and use a `store` with `shared`, which
   keeps no state in memory; the rows of past windows stay until you delete them.
 - **No exactly-once and no key ownership.** A stream processor commits state and input
   position together and assigns each key to one worker. Here a redelivered message counts
@@ -1749,7 +1752,7 @@ without the marker. Input and output; on an output it works differently, see
     into: customer
 - transform: { schema_file: "order.json" }
 - parallel: { max_in_flight: 8 }
-- deduplication: { store: "memory://orders", ttl_seconds: 3600, key: "${payload:order_id}" }
+- deduplication: { store: "memory://orders", ttl_seconds: 3600, key: "%{payload:order_id}" }
 ```
 
 Here `deduplication` drops repeats one batch at a time, then up to eight batches are
@@ -1757,9 +1760,9 @@ validated and enriched at once.
 
 - Only `transform`, `lookup`, `id`, `compression` and `encryption` may sit above it, and a
   [`custom`](#custom-middleware) middleware whose factory returns `true` from
-  `can_run_in_parallel`. Anything else (`filter`, `deduplication`, `aggregate`, `buffer`,
-  `unpack`, ...) is a startup error there; list it below instead. So are middlewares from a
-  plugin, including those a lean host takes from the full plugin.
+  `can_run_in_parallel`. A factory that doesn't override that method takes the answer from its
+  schema's `"x-mqb-parallel": true` (how a plugin declares it). Anything else (`filter`, `deduplication`, `aggregate`, `buffer`, `unpack`, ...) is a
+  startup error there; list it below instead.
 - Each lane builds its own copy, so a `lookup` above it opens its `from` endpoint once per lane.
 - While a lane is busy, a read smaller than a quarter of the route's `batch_size` is not
   started on its own: it waits for more messages or a free lane, then goes as one batch.
@@ -2093,7 +2096,7 @@ and each message still gets its own answer or error:
 output:
   request:
     to:
-      openai_embeddings: { model: text-embedding-3-small, input: "${payload:text}" }
+      openai_embeddings: { model: text-embedding-3-small, input: "%{payload:text}" }
       middlewares:
         - buffer: { max_messages: 500, max_delay_ms: 0 }
     forward_to: { file: { path: "vectors.jsonl", format: payload } }
@@ -2311,34 +2314,35 @@ Tokens use the `${namespace:selector}` form:
 
 | Token | Resolves to |
 |---|---|
-| `${payload:a.b.c}` | a field of the incoming JSON payload (dotted path; array indices allowed) |
-| `${metadata:key}` | a metadata value |
-| `${message:id}` | the message id (UUID string) |
-| `${message:payload}` | the whole payload as text (invalid UTF-8 replaced; use `\| base64` for binary) |
-| `${gen:uuid}` | a fresh UUID v7 |
-| `${gen:now}` / `${gen:timestamp}` | current time (RFC3339 UTC / Unix epoch ms) |
-| `${gen:counter}` | a per-endpoint counter, starting at 0 |
-| `${gen:random(1,100)}` | a random integer in `[min, max]` |
-| `${env:VAR}` | an environment variable, resolved once at startup |
+| `%{payload:a.b.c}` | a field of the incoming JSON payload (dotted path; array indices allowed) |
+| `%{metadata:key}` | a metadata value |
+| `%{message:id}` | the message id (UUID string) |
+| `%{message:payload}` | the whole payload as text (invalid UTF-8 replaced; use `\| base64` for binary) |
+| `%{gen:uuid}` | a fresh UUID v7 |
+| `%{gen:now}` / `%{gen:timestamp}` | current time (RFC3339 UTC / Unix epoch ms) |
+| `%{gen:counter}` | a per-endpoint counter, starting at 0 |
+| `%{gen:random(1,100)}` | a random integer in `[min, max]` |
+| `${env:VAR}` | not a template token: the app replaces it with the variable when it loads the config; the library leaves it as written |
 
 `payload`/`metadata`/`message` read the request, so they are the useful ones on an **output**
 (e.g. an error reply that echoes the request); on an **input** (load-test source) only
-`gen`/`env` produce values. When the body's `content-type` metadata is a JSON type,
+`gen` produces values. When the body's `content-type` metadata is a JSON type,
 interpolated request values are **JSON-escaped by default** so external data cannot break the
 structure — append `| raw` to a token to splice it verbatim, or `| base64` to emit it as
-standard base64 (`${message:payload | base64}` encodes the payload bytes as they are).
+standard base64 (`%{message:payload | base64}` encodes the payload bytes as they are).
 `| json_array` splices a value verbatim only if it is exactly one JSON array (for
-`${message:payload}`, also valid UTF-8), so a payload cannot add fields to a JSON body. Any
+`%{message:payload}`, also valid UTF-8), so a payload cannot add fields to a JSON body. Any
 other value fails the whole body: an `http_bulk` query (and `openai_chat`) refuses the message
-as non-retryable, other endpoints get an empty body, and `${env:VAR | json_array}` with a
-non-array value is a startup error. To emit a literal, un-interpolated
-`${…}`, write `$${…}` (a bare `$$` is left as-is); any `${…}` with an unknown namespace is also
-left untouched.
+as non-retryable, and other endpoints get an empty body. The app refuses
+`${env:VAR | json_array}` with a non-array value when it loads the config. To emit a literal, un-interpolated
+`%{…}`, write `%%{…}` (a bare `%%` is left as-is); a token with an unknown namespace, and a
+`%{…}` without a `namespace:`, is also left untouched. The older spelling `${payload:id}` still
+works, with `$${…}` as its escape.
 
 ```yaml endpoint
 output:
   static:
-    body: '{"error":"not found","id":"${message:id}","at":"${gen:now}"}'
+    body: '{"error":"not found","id":"%{message:id}","at":"%{gen:now}"}'
     raw: true
     metadata: { content-type: "application/json" }
 ```

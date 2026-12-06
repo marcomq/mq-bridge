@@ -11,7 +11,7 @@ use std::future::Future;
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -33,6 +33,7 @@ use pyo3::conversion::IntoPyObjectExt;
 use pyo3::create_exception;
 use pyo3::exceptions::{PyAttributeError, PyException, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::{
     PyAny, PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyModule, PyString,
     PyTuple, PyType,
@@ -317,12 +318,13 @@ impl Handler for PythonHandler {
 
 /// Which methods the host object implements, probed once when it is built so a
 /// misconfigured route fails at startup instead of at first message.
-#[derive(Clone, Copy)]
 struct PyEndpointCapabilities {
     consumer: bool,
     publisher: bool,
     on_receive: bool,
     on_send: bool,
+    /// Media types listed in `packed_formats`: blocks the output takes as one message.
+    packed_formats: Vec<String>,
 }
 
 enum PyEndpointCall {
@@ -430,6 +432,11 @@ impl PyEndpointWorker {
                         publisher: endpoint.hasattr("send_batch")?,
                         on_receive: endpoint.hasattr("on_receive")?,
                         on_send: endpoint.hasattr("on_send")?,
+                        packed_formats: match endpoint.getattr("packed_formats") {
+                            Ok(formats) => formats.extract()?,
+                            Err(err) if err.is_instance_of::<PyAttributeError>(py) => Vec::new(),
+                            Err(err) => return Err(err),
+                        },
                     };
                     Ok((endpoint.unbind(), capabilities))
                 });
@@ -709,7 +716,10 @@ impl core::traits::CustomEndpointFactory for PyEndpointFactory {
                 )),
             ));
         }
-        Ok(Box::new(PyEndpointPublisher { worker }))
+        Ok(Box::new(PyEndpointPublisher {
+            worker,
+            packed_formats: capabilities.packed_formats,
+        }))
     }
 }
 
@@ -769,6 +779,7 @@ impl MessageConsumer for PyEndpointConsumer {
 
 struct PyEndpointPublisher {
     worker: Arc<PyEndpointWorker>,
+    packed_formats: Vec<String>,
 }
 
 #[async_trait]
@@ -781,6 +792,19 @@ impl core::traits::MessagePublisher for PyEndpointPublisher {
             Ok(_) => Ok(SentBatch::Ack),
             Err(failure) => Err(failure.into_publisher_error()),
         }
+    }
+
+    fn accepts_packed(&self, format: &str) -> core::traits::PackSupport {
+        if self.packed_formats.iter().any(|f| f == format) {
+            return core::traits::PackSupport::Accept;
+        }
+        core::traits::PackSupport::Unsupported(
+            format!(
+                "Python endpoint '{}' does not list {format} in packed_formats",
+                self.worker.label
+            )
+            .into(),
+        )
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -1603,6 +1627,41 @@ impl Caller {
         call_answer_to_python(py, self.caller.name(), &answer)
     }
 
+    /// Like `call`, for asyncio: `await caller.acall(path=key)`. Must be called from a
+    /// running event loop. Cancelling the awaiting task does not withdraw the request.
+    #[pyo3(signature = (fields=None, /, **kwargs))]
+    fn acall(
+        &self,
+        py: Python<'_>,
+        fields: Option<&Bound<'_, PyAny>>,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Py<PyAny>> {
+        let request = CanonicalMessage::new(call_fields(fields, kwargs)?, None);
+        let event_loop = GET_RUNNING_LOOP
+            .import(py, "asyncio", "get_running_loop")?
+            .call0()?;
+        let future = event_loop.call_method0("create_future")?.unbind();
+        let reply_to = (event_loop.unbind(), future.clone_ref(py));
+        let caller = self.caller.clone();
+        let runtime = Arc::clone(&self.runtime);
+        self.runtime.spawn(async move {
+            let answer = caller.call_message(request).await;
+            let (event_loop, future) = reply_to;
+            let reply = AsyncReply {
+                event_loop,
+                future,
+                caller: caller.name().to_string(),
+                answer,
+                runtime: Some(runtime),
+            };
+            if let Err(mpsc::SendError(reply)) = async_replies().send(reply) {
+                // The interpreter is shutting down; dropping the runtime here would panic.
+                std::mem::forget(reply.runtime);
+            }
+        });
+        Ok(future)
+    }
+
     /// Send a message through the route and return its answer as a message.
     #[pyo3(signature = (message, metadata=None))]
     fn call_message(
@@ -1752,6 +1811,108 @@ fn call_answer_to_python(
             answer.get_payload_str()
         ))
     })
+}
+
+static GET_RUNNING_LOOP: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+static RESOLVE_FUTURES: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+static ASYNC_REPLIES: OnceLock<mpsc::Sender<AsyncReply>> = OnceLock::new();
+
+struct AsyncReply {
+    event_loop: Py<PyAny>,
+    future: Py<PyAny>,
+    caller: String,
+    answer: anyhow::Result<CanonicalMessage>,
+    /// Keeps the runtime alive until the reply is out, even if the `Caller` is gone. Dropped
+    /// on the reply thread, as a runtime can't be shut down on its own workers.
+    runtime: Option<Arc<Runtime>>,
+}
+
+fn async_replies() -> &'static mpsc::Sender<AsyncReply> {
+    ASYNC_REPLIES.get_or_init(|| {
+        let (sender, receiver) = mpsc::channel();
+        thread::Builder::new()
+            .name("mq-bridge-py-replies".to_string())
+            .spawn(move || {
+                // Keeps one Python thread state for this thread, as in `PythonWorker`.
+                Python::try_attach(move |py| py.detach(move || deliver_async_replies(&receiver)));
+            })
+            .expect("failed to spawn the asyncio reply thread");
+        sender
+    })
+}
+
+/// Hands finished `acall`s to their event loops: everything queued since the last wake-up
+/// goes in one GIL acquisition and one `call_soon_threadsafe` per loop.
+fn deliver_async_replies(receiver: &mpsc::Receiver<AsyncReply>) {
+    while let Ok(first) = receiver.recv() {
+        let mut replies: Vec<AsyncReply> =
+            std::iter::once(first).chain(receiver.try_iter()).collect();
+        let runtimes: Vec<_> = replies
+            .iter_mut()
+            .filter_map(|r| r.runtime.take())
+            .collect();
+        let attached = Python::try_attach(|py| {
+            if let Err(err) = schedule_async_replies(py, replies) {
+                error!("failed to deliver asyncio replies: {err}");
+            }
+        });
+        drop(runtimes);
+        if attached.is_none() {
+            return;
+        }
+    }
+}
+
+fn schedule_async_replies(py: Python<'_>, replies: Vec<AsyncReply>) -> PyResult<()> {
+    let mut by_loop: Vec<(Py<PyAny>, Vec<Py<PyTuple>>)> = Vec::new();
+    for reply in replies {
+        let (failed, value) = match reply
+            .answer
+            .map_err(to_py_runtime_error)
+            .and_then(|answer| call_answer_to_python(py, &reply.caller, &answer))
+        {
+            Ok(value) => (false, value),
+            Err(err) => (true, err.into_value(py).into_any()),
+        };
+        let entry = PyTuple::new(py, [reply.future, value, failed.into_py_any(py)?])?.unbind();
+        match by_loop
+            .iter_mut()
+            .find(|(event_loop, _)| event_loop.is(&reply.event_loop))
+        {
+            Some((_, entries)) => entries.push(entry),
+            None => by_loop.push((reply.event_loop, vec![entry])),
+        }
+    }
+    let resolve = RESOLVE_FUTURES.get_or_try_init(py, || {
+        wrap_pyfunction!(resolve_futures, py).map(|f| f.into_any().unbind())
+    })?;
+    for (event_loop, entries) in by_loop {
+        // A closed loop raises here; its futures are gone with it.
+        let _ = event_loop.call_method1(
+            py,
+            "call_soon_threadsafe",
+            (resolve, PyList::new(py, entries)?),
+        );
+    }
+    Ok(())
+}
+
+#[pyfunction]
+fn resolve_futures(entries: &Bound<'_, PyList>) -> PyResult<()> {
+    for entry in entries {
+        let (future, value, failed): (Bound<'_, PyAny>, Bound<'_, PyAny>, bool) =
+            entry.extract()?;
+        if future.call_method0("done")?.is_truthy()? {
+            continue;
+        }
+        let method = if failed {
+            "set_exception"
+        } else {
+            "set_result"
+        };
+        future.call_method1(method, (value,))?;
+    }
+    Ok(())
 }
 
 #[pyclass(module = "mq_bridge")]

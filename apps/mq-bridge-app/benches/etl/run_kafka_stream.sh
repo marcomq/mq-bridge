@@ -135,7 +135,8 @@ case "${1:-all}" in
     [[ -x "$SEA_STREAMER_COUNT" ]] || { echo "missing Sea Streamer counter: $SEA_STREAMER_COUNT" >&2; exit 1; }
     mkdir -p "$RESULTS_DIR"
     cell mqb passthrough mqb-normal-passthrough --mqb-file-format normal
-    cell sea-streamer passthrough "$SEA_STREAMER_LABEL"
+    # The same consumer option mq-bridge-app gets from MQB_CONSUMER_OPTIONS above.
+    cell sea-streamer passthrough "$SEA_STREAMER_LABEL" --sea-kafka-option fetch.queue.backoff.ms=10
     ;;
   connect)
     # Redpanda Connect standalone, then the same Bloblang projection as an

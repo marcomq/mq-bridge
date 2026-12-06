@@ -266,7 +266,10 @@ describe("initConsumers", () => {
           {
             name: "orders_http",
             endpoint: { middlewares: [{ metrics: {} }], http: {} },
-            response: { headers: { "content-type": "application/json" }, payload: "{\"ok\":true}" },
+            output: {
+              mode: "response",
+              response: { headers: { "content-type": "application/json" }, payload: "{\"ok\":true}" },
+            },
           },
         ],
         routes: {},
@@ -298,6 +301,27 @@ describe("initConsumers", () => {
     expect(get(consumersPanelState).responseHeaders).toEqual([
       { id: expect.any(Number), key: "content-type", value: "application/json", enabled: true },
     ]);
+    expect(get(consumersPanelState).responsePayload).toBe("{\"ok\":true}");
+  });
+
+  test("an old top-level response becomes the response output", async () => {
+    await initConsumers(
+      {
+        consumers: [
+          {
+            name: "orders_http",
+            endpoint: { http: {} },
+            response: { headers: {}, payload: "{\"ok\":true}" },
+          },
+        ],
+        routes: {},
+        publishers: [],
+      },
+      { properties: { consumers: { items: { properties: { response: {} } } } } },
+    );
+
+    selectConsumerSubtab("response");
+
     expect(get(consumersPanelState).responsePayload).toBe("{\"ok\":true}");
   });
 
@@ -768,7 +792,7 @@ describe("initConsumers", () => {
       publisher: "audit_pub",
       publisher_id: expect.any(String),
     });
-    expect(savedConsumers[0].response).toBeNull();
+    expect(savedConsumers[0].response).toBeUndefined();
   });
 
   test("keeps output mode none on save after form edits", async () => {
@@ -822,7 +846,7 @@ describe("initConsumers", () => {
 
     const savedConsumers = (window.saveConfigSection as any).mock.calls.at(-1)?.[1];
     expect(savedConsumers[0].output).toEqual({ mode: "none" });
-    expect(savedConsumers[0].response).toBeNull();
+    expect(savedConsumers[0].response).toBeUndefined();
     expect(savedConsumers[0].endpoint.static).toBe("changed");
   });
 
@@ -1581,7 +1605,7 @@ describe("initConsumers", () => {
       { id: expect.any(Number), key: "x-test", value: "ready", enabled: true },
     ]);
     expect(get(consumersPanelState).responsePayload).toBe("ready");
-    expect(config.consumers[0].response).toEqual({ payload: "ready", headers: { "x-test": "ready" } });
+    expect(config.consumers[0].response).toBeUndefined();
     expect(config.consumers[0].output).toEqual({
       mode: "response",
       response: { payload: "ready", headers: { "x-test": "ready" } },
@@ -1592,7 +1616,6 @@ describe("initConsumers", () => {
     expect(get(consumersPanelState).responseHeaders).toEqual([
       { id: expect.any(Number), key: "x-test", value: "ready", enabled: false },
     ]);
-    expect(config.consumers[0].response).toEqual({ payload: "ready", headers: {} });
     expect(config.consumers[0].output).toEqual({
       mode: "response",
       response: { payload: "ready", headers: {} },
@@ -1601,7 +1624,7 @@ describe("initConsumers", () => {
     removeConsumerResponseHeader(0);
 
     expect(get(consumersPanelState).responseHeaders).toEqual([]);
-    expect(config.consumers[0].response).toEqual({ payload: "ready", headers: {} });
+    expect(config.consumers[0].output).toEqual({ mode: "response", response: { payload: "ready", headers: {} } });
   });
 
   test("imports AsyncAPI requests as http consumers", async () => {
@@ -1853,6 +1876,52 @@ describe("initConsumers", () => {
     await Promise.resolve();
   });
 
+  test("does not start a consumer when its save failed, and starts the one clicked", async () => {
+    const consumers = [
+      { id: "c1", name: "orders_http", endpoint: { http: {} }, response: null },
+      { id: "c2", name: "billing_http", endpoint: { http: {} }, response: null },
+    ];
+    const schema = {
+      properties: { consumers: { items: { properties: { response: {} } } } },
+      $defs: { HttpConfig: { properties: { custom_headers: {} } } },
+    };
+    globalThis.fetch = vi.fn().mockImplementation(() =>
+      Promise.resolve({ ok: true, json: async () => ({ running: false, status: { healthy: false } }) }),
+    ) as any;
+    window._mqb_active_tab = "publishers";
+    const settle = async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    };
+    const starts = () =>
+      (globalThis.fetch as any).mock.calls
+        .map(([input]: [string]) => input)
+        .filter((input: string) => input.startsWith("/consumer-start"));
+
+    // The save fails: it showed its error, and nothing starts.
+    window.saveConfigSection = vi.fn().mockResolvedValue(null);
+    getAppState().saved_sections = { consumers: [] } as any;
+    await initConsumers({ consumers: structuredClone(consumers), routes: {}, publishers: [] }, schema);
+    await toggleActiveConsumer();
+    await settle();
+    expect(window.saveConfigSection).toHaveBeenCalled();
+    expect(starts()).toEqual([]);
+
+    // Another consumer is selected while the save runs: the clicked one starts.
+    const save = createDeferred<{ consumers: typeof consumers }>();
+    window.saveConfigSection = vi.fn().mockReturnValue(save.promise);
+    getAppState().saved_sections = { consumers: [] } as any;
+    await initConsumers({ consumers: structuredClone(consumers), routes: {}, publishers: [] }, schema);
+    consumersPanelState.update((state) => ({ ...state, selectedIndex: 0 }));
+    const toggled = toggleActiveConsumer();
+    await settle();
+    consumersPanelState.update((state) => ({ ...state, selectedIndex: 1 }));
+    save.resolve({ consumers });
+    await toggled;
+    expect(starts()).toEqual(["/consumer-start?consumer_id=c1"]);
+  });
+
   test("sanitizes unsafe consumer names before saving and starting", async () => {
     const startRequest = createDeferred<{ ok: boolean }>();
     const fetchMock = vi.fn().mockImplementation((input: string) => {
@@ -1927,7 +1996,6 @@ describe("initConsumers", () => {
           endpoint: { middlewares: [{ metrics: {} }], memory: {} },
           message_capture: { enabled: true, keep_last: 100 },
           output: { mode: "none" },
-          response: null,
         }),
       ],
       false,
@@ -2169,7 +2237,6 @@ describe("initConsumers", () => {
           endpoint: { middlewares: [{ metrics: {} }], http: {} },
           message_capture: { enabled: true, keep_last: 100 },
           output: { mode: "none" },
-          response: null,
         }),
       ]));
     } finally {

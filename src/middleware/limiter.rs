@@ -159,11 +159,15 @@ impl MessagePublisher for LimiterPublisher {
         &self,
         messages: Vec<CanonicalMessage>,
     ) -> Result<SentBatch, PublisherError> {
-        self.wait_for(messages.len()).await;
+        self.wait_for(crate::support::pack::rows(&messages)).await;
         self.inner.send_batch(messages).await
     }
 
     crate::traits::forward_publisher_meta!(inner);
+
+    fn accepts_packed(&self, format: &str) -> crate::traits::PackSupport {
+        self.inner.accepts_packed(format)
+    }
 
     fn as_any(&self) -> &dyn Any {
         self

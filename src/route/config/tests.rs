@@ -1416,16 +1416,25 @@ struct ReadAheadProbe {
     /// One permit per send; the send of payload `fail_on` returns a retryable error.
     gate: tokio::sync::Semaphore,
     fail_on: Option<&'static str>,
+    /// The commit of this payload fails once `commit_release` is notified.
+    fail_commit_on: Option<&'static str>,
+    commit_release: tokio::sync::Notify,
 }
 
 impl ReadAheadProbe {
     fn new(fail_on: Option<&'static str>) -> Arc<Self> {
+        Self::failing(fail_on, None)
+    }
+
+    fn failing(fail_on: Option<&'static str>, fail_commit_on: Option<&'static str>) -> Arc<Self> {
         Arc::new(Self {
             read: AtomicUsize::new(0),
             committed: Mutex::default(),
             sent: Mutex::default(),
             gate: tokio::sync::Semaphore::new(0),
             fail_on,
+            fail_commit_on,
+            commit_release: tokio::sync::Notify::new(),
         })
     }
 }
@@ -1473,10 +1482,21 @@ impl MessageConsumer for ProbedConsumer {
         let probe = Arc::clone(&self.1);
         let inner = batch.commit;
         batch.commit = Box::new(move |dispositions: Vec<MessageDisposition>| {
+            let fails = payloads
+                .iter()
+                .any(|p| probe.fail_commit_on == Some(p.as_str()));
             let mut committed = probe.committed.lock().unwrap();
             for (payload, disposition) in payloads.into_iter().zip(&dispositions) {
                 let acked = !matches!(disposition, MessageDisposition::Nack);
                 committed.push((payload, acked));
+            }
+            drop(committed);
+            if fails {
+                let probe = Arc::clone(&probe);
+                return Box::pin(async move {
+                    probe.commit_release.notified().await;
+                    Err(anyhow::anyhow!("injected commit failure"))
+                });
             }
             inner(dispositions)
         });
@@ -1508,10 +1528,11 @@ impl MessagePublisher for ProbedPublisher {
     }
 }
 
-/// Runs a sequential route over `total` single-message batches with a probe on both ends.
-fn probed_sequential_route(
+/// Runs a route over `total` single-message batches with a probe on both ends.
+fn probed_route(
     probe: &Arc<ReadAheadProbe>,
     total: usize,
+    concurrency: usize,
 ) -> (Route, tokio::task::JoinHandle<()>) {
     let unique_id = fast_uuid_v7::gen_id().to_string();
     let name = format!("read_ahead_probe_{unique_id}");
@@ -1524,7 +1545,7 @@ fn probed_sequential_route(
         Endpoint::new_memory(&format!("read_ahead_in_{unique_id}"), total).add_middleware(custom());
     let output = Endpoint::new(EndpointType::Null).add_middleware(custom());
     let route = Route::new(input.clone(), output)
-        .with_concurrency(1)
+        .with_concurrency(concurrency)
         .with_batch_size(1);
     let fill = tokio::spawn(async move {
         let channel = input.channel().unwrap();
@@ -1549,7 +1570,7 @@ async fn wait_for_reads(probe: &ReadAheadProbe, reads: usize) {
 async fn the_sequential_runner_reads_one_batch_ahead_and_sends_in_order() {
     const TOTAL: usize = 10;
     let probe = ReadAheadProbe::new(None);
-    let (route, fill) = probed_sequential_route(&probe, TOTAL);
+    let (route, fill) = probed_route(&probe, TOTAL, 1);
     fill.await.unwrap();
     let running = tokio::spawn(async move { route.run_until_err("read_ahead", None, None).await });
 
@@ -1577,7 +1598,7 @@ async fn the_sequential_runner_reads_one_batch_ahead_and_sends_in_order() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_send_returns_the_batch_read_ahead_unsent() {
     let probe = ReadAheadProbe::new(Some("0"));
-    let (route, fill) = probed_sequential_route(&probe, 4);
+    let (route, fill) = probed_route(&probe, 4, 1);
     fill.await.unwrap();
     let running =
         tokio::spawn(async move { route.run_until_err("read_ahead_fail", None, None).await });
@@ -1593,6 +1614,76 @@ async fn a_failed_send_returns_the_batch_read_ahead_unsent() {
     assert_eq!(
         *probe.committed.lock().unwrap(),
         vec![("0".to_string(), false), ("1".to_string(), false)],
+    );
+}
+
+/// A commit error that arrives while the sequential runner waits for the send ahead ends the
+/// route with it; the batch read meanwhile goes back unsent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_route_error_during_the_send_ahead_returns_the_next_batch_unsent() {
+    let probe = ReadAheadProbe::failing(None, Some("0"));
+    let (route, fill) = probed_route(&probe, 4, 1);
+    fill.await.unwrap();
+    let running =
+        tokio::spawn(async move { route.run_until_err("commit_fail_ahead", None, None).await });
+
+    // "0" is sent and its commit waits; "1" is being sent; "2" waits for it.
+    probe.gate.add_permits(1);
+    wait_for_reads(&probe, 3).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    probe.commit_release.notify_one();
+    // Send 1 may only finish once this route's commit error is queued.
+    #[cfg(feature = "test-utils")]
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !crate::support::probe::noted(
+            "route.commit_failure_reported",
+            "injected commit failure",
+        ) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the commit failure is reported");
+    #[cfg(not(feature = "test-utils"))]
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    probe.gate.add_permits(4);
+    let result = tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .unwrap()
+        .unwrap();
+    let err = result.expect_err("the commit failure ends the route");
+    assert!(
+        err.to_string().contains("injected commit failure"),
+        "{err:#}"
+    );
+    assert_eq!(*probe.sent.lock().unwrap(), vec!["0", "1"]);
+    let committed = probe.committed.lock().unwrap();
+    assert!(
+        committed.contains(&("2".to_string(), false)),
+        "{committed:?}"
+    );
+    assert!(!committed.iter().any(|(p, _)| p == "3"), "{committed:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopped_workers_leave_no_batch_unanswered() {
+    const TOTAL: usize = 20;
+    let probe = ReadAheadProbe::new(Some("0"));
+    let (route, fill) = probed_route(&probe, TOTAL, 4);
+    fill.await.unwrap();
+    probe.gate.add_permits(TOTAL);
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        route.run_until_err("workers_gone", None, None),
+    )
+    .await
+    .expect("the route must end once its workers are gone");
+    assert!(result.is_err(), "a failed send ends the route");
+    let committed = probe.committed.lock().unwrap();
+    assert_eq!(
+        committed.len(),
+        probe.read.load(Ordering::SeqCst),
+        "every batch read is committed or nacked: {committed:?}"
     );
 }
 
@@ -4998,6 +5089,10 @@ fn load_mode_inside_sequence_reader_or_agent_tool_is_refused() {
             "output",
             json!({"llm_agent": {"model": "m", "tools": [tool]}}),
         ),
+        (
+            "output",
+            json!({"ref": "load_nested_target", "middlewares": [{"dlq": {"endpoint": loading}}]}),
+        ),
     ];
     for (side, nested) in cases {
         let nested: Endpoint = serde_json::from_value(nested).unwrap();
@@ -5012,4 +5107,322 @@ fn load_mode_inside_sequence_reader_or_agent_tool_is_refused() {
             "{err:#}"
         );
     }
+}
+
+/// A CSV source packs its records into `text/csv` blocks for a schema-only `transform` and a
+/// `raw` file sink. The file must come out as the row path writes it, with quoted cells and a
+/// bad row whose block falls back to rows. `retry` and an observing handler pass blocks on; a
+/// `dlq` below `transform` keeps the last route on rows.
+#[tokio::test]
+async fn packed_csv_blocks_write_what_rows_write() {
+    use serde_json::json;
+    struct Observer;
+    #[async_trait::async_trait]
+    impl crate::traits::Handler for Observer {
+        async fn handle(
+            &self,
+            msg: CanonicalMessage,
+        ) -> Result<crate::Handled, crate::HandlerError> {
+            Ok(crate::Handled::Publish(msg))
+        }
+        fn observe(&self, _: &[CanonicalMessage]) -> Option<crate::Passthrough> {
+            Some(crate::Passthrough::Forward)
+        }
+        fn accepts_packed(&self, _: &str) -> crate::traits::PackSupport {
+            crate::traits::PackSupport::Accept
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("in.csv");
+    let mut csv = String::from("id,name,note,doc\n");
+    for i in 0..1500 {
+        match i {
+            700 => csv.push_str("oops,bad,x,{}\n"),
+            i if i % 7 == 0 => csv.push_str(&format!(
+                "{i},\"n, \"\"{i}\"\"\",\"two\nlines\",\"{{\"\"k\"\": [{i}]}}\"\n"
+            )),
+            i if i % 5 == 0 => csv.push_str(&format!("{i},,,[]\n")),
+            _ => csv.push_str(&format!("{i},n{i},ü,{i}\n")),
+        }
+    }
+    tokio::fs::write(&source, csv).await.unwrap();
+    let typed = json!({"type": "object", "required": ["id"],
+        "properties": {"id": {"type": "integer"}, "name": {"type": "string"}}});
+    let nulls = json!({"type": "object", "properties": {"id": {"type": "integer"},
+        "name": {"type": "string", "nullable": true},
+        "doc": {"type": "string", "contentMediaType": "application/json"}}});
+    let probe = |_name: &str| {
+        #[cfg(feature = "test-utils")]
+        return crate::support::probe::count(_name);
+        #[cfg(not(feature = "test-utils"))]
+        0
+    };
+    let rows = probe("transform.csv_block.rows");
+    for (case, (batch, step)) in [
+        (64, json!({"schema": typed})),
+        (600, json!({"schema": typed})),
+        (600, json!({"schema": nulls, "coerce_empty_as_null": true})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut written = Vec::new();
+        for (name, wrapper) in [
+            ("packed", json!({"retry": {}})),
+            ("observed", json!({"timeout": {"timeout_ms": 20000}})),
+            ("rows", json!({"dlq": {"endpoint": {"null": null}}})),
+        ] {
+            let out = dir.path().join(format!("{name}{case}.jsonl"));
+            let middlewares = match name {
+                "rows" => vec![wrapper, json!({"transform": step})],
+                _ => vec![json!({"transform": step}), wrapper],
+            };
+            let input: Endpoint =
+                serde_json::from_value(json!({"file": {"path": source, "format": "csv"}})).unwrap();
+            let output: Endpoint = serde_json::from_value(
+                json!({"file": {"path": out, "format": "raw"}, "middlewares": middlewares}),
+            )
+            .unwrap();
+            let mut route = Route::new(input, output)
+                .with_batch_size(batch)
+                .with_exit_on_empty(true);
+            if name == "observed" {
+                route = route.with_handler(Observer);
+            }
+            let direct = probe("transform.csv_block.typed");
+            let handle = route
+                .run(&format!("packed_csv_{name}_{}", fast_uuid_v7::gen_id()))
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(20), handle.join())
+                .await
+                .expect("route did not drain")
+                .expect("route task panicked");
+            written.push(tokio::fs::read_to_string(&out).await.unwrap());
+            assert!(
+                !cfg!(feature = "test-utils")
+                    || name == "rows"
+                    || probe("transform.csv_block.typed") > direct,
+                "{name}: {step}"
+            );
+        }
+        assert_eq!(written[0], written[2], "batch {batch}, {step}");
+        assert_eq!(written[1], written[2], "batch {batch}, {step}");
+        assert_eq!(written[0].lines().count(), 1499, "the bad row is dropped");
+        assert!(
+            written[0].starts_with("{\"id\":0,\"name\":\"n, \\\"0\\\"\",\"note\":\"two\\nlines\",")
+        );
+    }
+    if cfg!(feature = "test-utils") {
+        assert!(
+            probe("transform.csv_block.rows") > rows,
+            "the bad row's block fell back"
+        );
+    }
+}
+
+/// A schema-only `transform` hands a Parquet `object_store` Arrow blocks typed by the schema.
+/// They hold the values the row path writes; a bad row and an integer beyond i64 fail alone.
+#[cfg(feature = "parquet")]
+#[tokio::test]
+async fn packed_csv_blocks_reach_parquet_as_typed_arrow_blocks() {
+    use serde_json::{Value, json};
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("in.csv");
+    let mut csv = String::from("id,name,score,ok,doc,extra\n");
+    for i in 0..1500 {
+        match i {
+            700 => csv.push_str("oops,bad,1,true,{},x\n"),
+            900 => csv.push_str("18446744073709551615,big,1,true,{},x\n"),
+            i if i % 7 == 0 => csv.push_str(&format!(
+                "{i},\"n, \"\"{i}\"\"\",-0,1,\"{{\"\"k\"\": [{i}]}}\",\"two\nlines\"\n"
+            )),
+            i if i % 5 == 0 => csv.push_str(&format!("{i},,,,[],\n")),
+            _ => csv.push_str(&format!("{i},n{i},{i}.25,false,{i},ü\n")),
+        }
+    }
+    tokio::fs::write(&source, csv).await.unwrap();
+    let schema = json!({"type": "object", "required": ["id"], "properties": {
+        "id": {"type": "integer"}, "name": {"type": "string", "nullable": true},
+        "score": {"type": "number", "nullable": true}, "ok": {"type": "boolean", "nullable": true},
+        "doc": {"type": "string", "contentMediaType": "application/json"}}});
+    let step = json!({"transform": {"schema": schema, "coerce_empty_as_null": true}});
+    let probe = |_name: &str| {
+        #[cfg(feature = "test-utils")]
+        return crate::support::probe::count(_name);
+        #[cfg(not(feature = "test-utils"))]
+        0
+    };
+    let mut written = Vec::new();
+    for (name, middlewares) in [
+        ("packed", vec![step.clone()]),
+        (
+            "rows",
+            vec![json!({"dlq": {"endpoint": {"null": null}}}), step.clone()],
+        ),
+    ] {
+        let out = dir.path().join(name);
+        std::fs::create_dir(&out).unwrap();
+        let input: Endpoint =
+            serde_json::from_value(json!({"file": {"path": source, "format": "csv"}})).unwrap();
+        let output: Endpoint = serde_json::from_value(json!({"object_store": {
+            "url": format!("file://{}", out.display()), "format": "parquet"},
+            "middlewares": middlewares}))
+        .unwrap();
+        let arrow = probe("transform.csv_block.arrow");
+        let handle = Route::new(input, output)
+            .with_batch_size(600)
+            .with_exit_on_empty(true)
+            .run(&format!("arrow_csv_{name}_{}", fast_uuid_v7::gen_id()))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(20), handle.join())
+            .await
+            .expect("route did not drain")
+            .expect("route task panicked");
+        assert!(
+            !cfg!(feature = "test-utils")
+                || name == "rows"
+                || probe("transform.csv_block.arrow") > arrow
+        );
+        let (mut rows, mut dirs) = (Vec::new(), vec![out]);
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                let body = std::fs::read(path).unwrap();
+                for row in crate::support::parquet::decode_rows(body, None).unwrap() {
+                    rows.push(serde_json::from_slice::<Value>(&row.payload).unwrap());
+                }
+            }
+        }
+        // The row path writes `id` as text in the object that holds the integer beyond i64.
+        rows.sort_by_key(|row| (row["id"].as_u64()).or_else(|| row["id"].as_str()?.parse().ok()));
+        written.push(rows);
+    }
+    let (packed, rows) = (&written[0], &written[1]);
+    assert_eq!(
+        packed.len(),
+        1498,
+        "the bad row and the integer beyond i64 fail alone"
+    );
+    assert_eq!(
+        rows.len(),
+        1499,
+        "the row path keeps the integer beyond i64"
+    );
+    let rows: Vec<&Value> = rows.iter().filter(|row| row["name"] != "big").collect();
+    // Typed by the schema: `score` stays a float, `doc` is the document's text.
+    let same = |a: &Value, b: &Value| match (a, b) {
+        (Value::Number(a), Value::Number(b)) => a.as_f64() == b.as_f64(),
+        (Value::String(a), Value::String(b)) if a != b => {
+            serde_json::from_str::<Value>(a).ok() == serde_json::from_str::<Value>(b).ok()
+        }
+        (Value::String(text), other) | (other, Value::String(text)) if !other.is_string() => {
+            serde_json::from_str::<Value>(text).ok().as_ref() == Some(other)
+        }
+        _ => a == b,
+    };
+    for (a, b) in packed.iter().zip(&rows) {
+        for (key, value) in a.as_object().unwrap() {
+            assert!(same(value, &b[key]), "{key}: {value} vs {}", b[key]);
+        }
+    }
+    assert_eq!(
+        packed[0]["score"].as_f64().map(f64::is_sign_negative),
+        Some(true)
+    );
+    assert_eq!(packed[1]["score"], json!(1.25));
+    assert!(
+        packed.iter().all(|row| row["doc"].is_string()),
+        "doc is text"
+    );
+}
+
+/// A shutdown during the pause after an empty read stops the route at once.
+#[tokio::test]
+async fn shutdown_does_not_wait_for_the_empty_batch_pause() {
+    use crate::endpoints::memory::MemoryPublisher;
+    struct Empty;
+    #[async_trait::async_trait]
+    impl MessageConsumer for Empty {
+        async fn receive_batch(&mut self, _: usize) -> Result<ReceivedBatch, ConsumerError> {
+            Ok(ReceivedBatch {
+                messages: Vec::new(),
+                commit: Box::new(|_| Box::pin(async { Ok(()) })),
+            })
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+    for concurrency in [1, 4] {
+        let mut options = RouteOptions::default().with_concurrency(concurrency);
+        options.empty_batch_delay_ms = 10_000;
+        let to = format!("empty_pause_{concurrency}");
+        let handle = options
+            .run("empty_pause", move || {
+                let to = to.clone();
+                async move {
+                    let consumer: Box<dyn MessageConsumer> = Box::new(Empty);
+                    let publisher: Arc<dyn MessagePublisher> =
+                        Arc::new(MemoryPublisher::new_local(&to, 10));
+                    Ok((consumer, publisher))
+                }
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let stopped = tokio::time::timeout(Duration::from_secs(1), async {
+            handle.stop().await;
+            handle.join().await.unwrap();
+        });
+        assert!(
+            stopped.await.is_ok(),
+            "concurrency {concurrency}: the shutdown waited for the pause"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_panic_during_shutdown_shows_in_the_status() {
+    use crate::endpoints::memory::MemoryPublisher;
+    struct PanicsOnDisconnect;
+    #[async_trait::async_trait]
+    impl MessageConsumer for PanicsOnDisconnect {
+        async fn receive_batch(&mut self, _: usize) -> Result<ReceivedBatch, ConsumerError> {
+            std::future::pending().await
+        }
+        fn on_disconnect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
+            Some(Box::pin(async { panic!("disconnect hook panicked") }))
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+    let handle = RouteOptions::default()
+        .run("panic_on_shutdown", || async {
+            let consumer: Box<dyn MessageConsumer> = Box::new(PanicsOnDisconnect);
+            let publisher: Arc<dyn MessagePublisher> =
+                Arc::new(MemoryPublisher::new_local("panic_on_shutdown_out", 10));
+            Ok((consumer, publisher))
+        })
+        .await
+        .unwrap();
+    handle.stop().await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while handle.outcome().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(handle.outcome(), Some(RouteOutcome::Failed));
+    let status = handle.status();
+    assert!(!status.healthy);
+    let error = status.error.unwrap_or_default();
+    assert!(error.contains("disconnect hook panicked"), "{error}");
 }

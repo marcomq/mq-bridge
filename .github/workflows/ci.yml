@@ -102,7 +102,7 @@ jobs:
       matrix:
         include:
           - toolchain: "1.91.0"
-            features: "file,dir-spool,middleware,yaml,plugin,mongodb,kafka,amqp,nats,mqtt,http,zeromq,redis-streams,sled,grpc,clickhouse,http-bulk,websocket,object-store,parquet,avro,rustls-aws-lc,ibm-mq"
+            features: "file,dir-spool,middleware,yaml,plugin,mongodb,kafka,amqp,nats,mqtt,http,zeromq,redis-streams,sled,grpc,clickhouse,http-bulk,websocket,object-store,parquet,rustls-aws-lc,ibm-mq"
           - toolchain: "1.94.1"
             features: "full"
     steps:

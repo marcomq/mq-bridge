@@ -8,7 +8,7 @@ use crate::CanonicalMessage;
 use crate::canonical_message::tracing_support::LazyMessageIds;
 use crate::models::{CaRoots, SqlxConfig};
 use crate::support::cursor_batch::{CursorPosition, Unsettled};
-use crate::support::interpolation::pick_fields;
+use crate::support::interpolation::{Piece, pick_fields, pieces};
 use crate::support::lookup_batch::{self, ListQuery};
 use crate::traits::{
     BoxFuture, ConsumerError, EndpointStatus, MessageConsumer, MessageDisposition,
@@ -18,7 +18,7 @@ use anyhow::{Context, anyhow};
 use async_trait::async_trait;
 use sqlx::any::AnyPoolOptions;
 #[cfg(feature = "sqlx")]
-use sqlx::postgres::{PgPool, PgPoolCopyExt, PgPoolOptions};
+use sqlx::postgres::{PgPool, PgPoolCopyExt};
 use sqlx::{AnyPool, AssertSqlSafe, Column, Row};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -42,7 +42,11 @@ fn install_sqlx_drivers() {
     }
 }
 
+#[cfg(all(feature = "arrow", feature = "sqlx"))]
+mod arrow;
 mod columns;
+#[cfg(feature = "sqlx")]
+mod copy;
 mod cursor;
 #[cfg(feature = "dedup")]
 mod dedup;
@@ -235,10 +239,9 @@ fn sqlite_url_creating_missing_file(url: &str) -> Option<String> {
     Some(format!("{url}{separator}mode=rwc"))
 }
 
-async fn create_sqlx_pool(config: &SqlxConfig) -> anyhow::Result<AnyPool> {
-    let url = build_sqlx_url_with_tls(config)?;
-    let mut pool_options = AnyPoolOptions::new();
-
+/// The pool settings of `config`, shared by the `Any` pool and the native Postgres pools.
+fn pool_options<DB: sqlx::Database>(config: &SqlxConfig) -> sqlx::pool::PoolOptions<DB> {
+    let mut pool_options = sqlx::pool::PoolOptions::<DB>::new();
     if let Some(max_conn) = config.max_connections {
         pool_options = pool_options.max_connections(max_conn);
     }
@@ -257,7 +260,12 @@ async fn create_sqlx_pool(config: &SqlxConfig) -> anyhow::Result<AnyPool> {
     // sqlx defaults this to true, which pings the server on every acquire — a second round-trip
     // per batch. Dead connections instead surface as a query error, which the route already
     // reconnects on.
-    pool_options = pool_options.test_before_acquire(config.test_before_acquire.unwrap_or(false));
+    pool_options.test_before_acquire(config.test_before_acquire.unwrap_or(false))
+}
+
+async fn create_sqlx_pool(config: &SqlxConfig) -> anyhow::Result<AnyPool> {
+    let url = build_sqlx_url_with_tls(config)?;
+    let pool_options: AnyPoolOptions = pool_options(config);
 
     // The pool retries a refused connection silently until `acquire_timeout`; one direct
     // attempt first reports why the server cannot be reached.
@@ -361,13 +369,21 @@ async fn open_copy_pool(_config: &SqlxConfig) -> anyhow::Result<CopyPool> {
 #[cfg(feature = "sqlx")]
 async fn open_copy_pool(config: &SqlxConfig) -> anyhow::Result<CopyPool> {
     let url = build_sqlx_url_with_tls(config)?;
-    PgPoolOptions::new()
+    pool_options(config)
         .max_connections(config.max_connections.unwrap_or(5))
-        // Match `create_sqlx_pool`: no liveness ping per acquire.
-        .test_before_acquire(config.test_before_acquire.unwrap_or(false))
         .connect(&url)
         .await
         .context("bulk_copy: failed to open native PostgreSQL pool")
+}
+
+/// A native Postgres pool that connects on first use, for reads with binary `COPY`.
+#[cfg(feature = "sqlx")]
+fn lazy_copy_pool(config: &SqlxConfig) -> anyhow::Result<CopyPool> {
+    let url = build_sqlx_url_with_tls(config)?;
+    pool_options(config)
+        .max_connections(config.max_connections.unwrap_or(5))
+        .connect_lazy(&url)
+        .context("failed to configure the native PostgreSQL pool for binary COPY reads")
 }
 
 /// Appends one value in the PostgreSQL COPY *text* format, `\N` for NULL.
@@ -377,7 +393,7 @@ fn push_copy_value(buf: &mut String, value: BindValue) {
         BindValue::Int(n) => buf.push_str(&n.to_string()),
         BindValue::Float(f) => buf.push_str(&f.to_string()),
         BindValue::Bool(b) => buf.push_str(if b { "t" } else { "f" }),
-        BindValue::Text(s) => buf.push_str(&copy_escape_text(&s)),
+        BindValue::Text(s) => push_copy_text(buf, &s),
     }
 }
 
@@ -448,19 +464,20 @@ where
     Ok(())
 }
 
-/// Escape one text value for the PostgreSQL COPY *text* format (tab-separated, NL-terminated).
-fn copy_escape_text(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            _ => out.push(ch),
-        }
+/// Appends `s` escaped for the COPY text format.
+fn push_copy_text(buf: &mut String, s: &str) {
+    let mut rest = s;
+    while let Some(at) = rest.find(['\\', '\t', '\n', '\r']) {
+        buf.push_str(&rest[..at]);
+        buf.push_str(match rest.as_bytes()[at] {
+            b'\\' => "\\\\",
+            b'\t' => "\\t",
+            b'\n' => "\\n",
+            _ => "\\r",
+        });
+        rest = &rest[at + 1..];
     }
-    out
+    buf.push_str(rest);
 }
 
 /// Validate that `raw_query` is COPY-compatible and return its ordered column names.
@@ -549,7 +566,7 @@ fn classify_sql_error(e: sqlx::Error) -> PublisherError {
         let error = sql_error_text(e);
         if mismatch {
             return PublisherError::NonRetryable(anyhow!(
-                "{error}; cast the value in the query, e.g. `CAST(${{payload:amount}} AS numeric)`, \
+                "{error}; cast the value in the query, e.g. `CAST(%{{payload:amount}} AS numeric)`, \
                  or use `columns: auto`, which casts every value to its column's type"
             ));
         }
@@ -646,7 +663,7 @@ fn extract_copy_columns(
         .collect();
     if columns.iter().any(|c| c.is_empty()) || columns.len() != token_count {
         return Err(anyhow!(
-            "bulk_copy: the column list ({} columns) must match the {} `${{...}}` value token(s), one token per column.",
+            "bulk_copy: the column list ({} columns) must match the {} `%{{...}}` value token(s), one token per column.",
             columns.len(),
             token_count
         ));
@@ -661,17 +678,14 @@ fn extract_copy_columns(
         .find(')')
         .map(|off| vopen + off)
         .ok_or_else(|| anyhow!("bulk_copy: unbalanced parentheses in the VALUES tuple."))?;
-    let mut residue = after[vopen + 1..vclose].to_string();
-    // Remove every ${...} token, then the remainder must be only commas/whitespace.
-    while let Some(s) = residue.find("${") {
-        match residue[s..].find('}') {
-            Some(e) => residue.replace_range(s..s + e + 1, ""),
-            None => break,
-        }
-    }
-    if residue.chars().any(|c| c != ',' && !c.is_whitespace()) {
+    let residue = pieces(&after[vopen + 1..vclose]).any(|piece| match piece {
+        Piece::Text(text) => text.chars().any(|c| c != ',' && !c.is_whitespace()),
+        Piece::Token { .. } => false,
+        Piece::Unclosed(_) => true,
+    });
+    if residue {
         return Err(anyhow!(
-            "bulk_copy requires every VALUES entry to be a single `${{...}}` token (no literals, expressions, or functions)."
+            "bulk_copy requires every VALUES entry to be a single `%{{...}}` token (no literals, expressions, or functions)."
         ));
     }
     if !after[vclose + 1..]
@@ -788,7 +802,7 @@ impl SqlxPublisher {
             });
         }
 
-        // Resolve the insert query and parse any `${metadata:...}`/`${payload:...}`
+        // Resolve the insert query and parse any `%{metadata:...}`/`%{payload:...}`
         // tokens into ordered value sources, rewriting them to positional placeholders.
         let driver_name = base.driver_name.as_str();
         let raw_insert_query = config
@@ -821,7 +835,7 @@ impl SqlxPublisher {
             }
             if column_sources.is_empty() {
                 return Err(anyhow!(
-                    "bulk_copy requires a token-based insert_query (e.g. INSERT INTO t (a, b) VALUES (${{payload:a}}, ${{payload:b}})); single-payload COPY is not supported."
+                    "bulk_copy requires a token-based insert_query (e.g. INSERT INTO t (a, b) VALUES (%{{payload:a}}, %{{payload:b}})); single-payload COPY is not supported."
                 ));
             }
             let (table, columns) = extract_copy_columns(&raw_insert_query, column_sources.len())?;
@@ -1048,6 +1062,23 @@ impl MessagePublisher for SqlxPublisher {
         }
     }
 
+    /// Arrow blocks go into the COPY text as they are, without a JSON step.
+    #[cfg(all(feature = "arrow", feature = "sqlx"))]
+    fn accepts_packed(&self, format: &str) -> crate::traits::PackSupport {
+        use crate::traits::PackSupport::{Accept, Disabled, Unsupported};
+        if format != crate::support::pack::ARROW_STREAM {
+            return Unsupported("the SQL sink takes Arrow blocks only".into());
+        }
+        if self.lookup.is_some() {
+            return Unsupported("a SQL lookup answers each message".into());
+        }
+        match self.auto.as_ref().map(columns::AutoColumns::takes_arrow) {
+            Some(Ok(())) => Accept,
+            Some(Err(why)) => Disabled(why.into()),
+            None => Disabled("Arrow blocks need `columns: auto`".into()),
+        }
+    }
+
     fn on_disconnect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
         let load = self.load.as_ref()?;
         Some(Box::pin(load.finish()))
@@ -1133,7 +1164,7 @@ impl SqlxPublisher {
             None => ("", ""),
         };
 
-        // A token after the VALUES tuple (e.g. `ON CONFLICT … DO UPDATE SET v = ${payload:v}`)
+        // A token after the VALUES tuple (e.g. `ON CONFLICT … DO UPDATE SET v = %{payload:v}`)
         // was already rewritten to a placeholder by `parse_insert_template`, numbered for the
         // single-row query. The rebuild below renumbers only the row tuples, so the suffix
         // would keep a stale index and the bind count would not line up. Single-row `send()`

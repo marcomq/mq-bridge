@@ -22,6 +22,12 @@ const FILE_RECORD_KEY: &str = "mqb.src.file_record";
 const FILE_EPOCH_KEY: &str = "mqb.src.file_epoch";
 const SQLX_TABLE_KEY: &str = "mqb.src.sqlx_table";
 const SQLX_CURSOR_KEY: &str = "mqb.src.sqlx_cursor";
+/// On a block of records: the position of its last record. The block's own position is that
+/// of its first, and every record between them is in the block or doesn't exist.
+pub(crate) const BLOCK_END_KEY: &str = "mqb.src.block_end";
+/// On an Arrow block: the column that holds each row's position, ascending.
+#[cfg_attr(not(feature = "arrow"), allow(dead_code))]
+pub(crate) const BLOCK_COLUMN_KEY: &str = "mqb.src.block_column";
 
 /// Width of a `u64` embedded in a source key. Numbers inside the key must be fixed-width
 /// or ASCII sort disagrees with numeric sort and the sink replays out of order.
@@ -327,18 +333,25 @@ impl CoveredRanges {
             .collect()
     }
 
+    /// Groups the messages no object covers yet into runs of consecutive positions. A block
+    /// spans its positions; one that is partly covered is cut down to the rows that aren't.
     pub fn uncovered_runs(&self, messages: Vec<CanonicalMessage>) -> Result<Vec<SourceRun>> {
-        let mut grouped = BTreeMap::<SourcePartition, BTreeMap<u64, CanonicalMessage>>::new();
+        let mut grouped =
+            BTreeMap::<SourcePartition, BTreeMap<u64, (u64, CanonicalMessage)>>::new();
         for message in messages {
             let position = SourcePosition::from_message(&message)?;
-            if !self.contains(&position) {
-                let offset = position.offset;
+            let parts = match block_end(&message)? {
+                Some(end) => self.uncovered_block(&position, end, message)?,
+                None if self.contains(&position) => Vec::new(),
+                None => vec![(position.offset, position.offset, message)],
+            };
+            for (offset, end, message) in parts {
                 // One source position maps to one part-file record, so a second message at
                 // the same position (a middleware that fans one record out) is dropped.
                 if grouped
                     .entry(position.source.clone())
                     .or_default()
-                    .insert(offset, message)
+                    .insert(offset, (end, message))
                     .is_some()
                 {
                     warn!(
@@ -354,23 +367,42 @@ impl CoveredRanges {
         let mut runs = Vec::new();
         for (source, offsets) in grouped {
             let mut current: Option<SourceRun> = None;
-            for (offset, message) in offsets {
-                if let Some(run) = current.as_mut() {
-                    if offset == run.end.saturating_add(1) {
-                        run.end = offset;
+            for (offset, (end, message)) in offsets {
+                // A message that starts inside a block before it keeps only the rows after it.
+                let parts = match &current {
+                    Some(run) if offset <= run.end && end <= run.end => {
+                        warn!(
+                            source = ?source,
+                            offset,
+                            "idempotent sink dropped a message whose positions an earlier \
+                             block of the batch already holds"
+                        );
+                        continue;
+                    }
+                    Some(run) if offset <= run.end => {
+                        let seen = run.end;
+                        split_block(message, &|position| position <= seen)?
+                    }
+                    _ => vec![(offset, end, message)],
+                };
+                for (offset, end, message) in parts {
+                    if let Some(run) = current.as_mut()
+                        && offset == run.end.saturating_add(1)
+                    {
+                        run.end = end;
                         run.messages.push(message);
                         continue;
                     }
+                    if let Some(run) = current.take() {
+                        runs.push(run);
+                    }
+                    current = Some(SourceRun {
+                        source: source.clone(),
+                        start: offset,
+                        end,
+                        messages: vec![message],
+                    });
                 }
-                if let Some(run) = current.take() {
-                    runs.push(run);
-                }
-                current = Some(SourceRun {
-                    source: source.clone(),
-                    start: offset,
-                    end: offset,
-                    messages: vec![message],
-                });
             }
             if let Some(run) = current {
                 runs.push(run);
@@ -378,6 +410,117 @@ impl CoveredRanges {
         }
         Ok(runs)
     }
+}
+
+impl CoveredRanges {
+    /// The parts of a block from `position` to `end` that no object covers, each with its
+    /// first and last position.
+    fn uncovered_block(
+        &self,
+        position: &SourcePosition,
+        end: u64,
+        message: CanonicalMessage,
+    ) -> Result<Vec<(u64, u64, CanonicalMessage)>> {
+        let start = position.offset;
+        let ranges = self
+            .ranges
+            .get(&position.source)
+            .map_or(&[][..], Vec::as_slice);
+        let overlapping = |a: u64, b: u64| ranges.iter().any(|(s, e)| *s <= b && a <= *e);
+        if !overlapping(start, end) {
+            return Ok(vec![(start, end, message)]);
+        }
+        if ranges.iter().any(|(s, e)| *s <= start && end <= *e) {
+            return Ok(Vec::new());
+        }
+        let covered = |offset: u64| ranges.iter().any(|(s, e)| *s <= offset && offset <= *e);
+        split_block(message, &covered)
+    }
+}
+
+/// The last position of a block, or `None` for a single record.
+pub(crate) fn block_end(message: &CanonicalMessage) -> Result<Option<u64>> {
+    if !message.has_metadata(BLOCK_END_KEY) {
+        return Ok(None);
+    }
+    parse_unsigned_position(message, BLOCK_END_KEY).map(Some)
+}
+
+/// Cuts an Arrow block into the runs of rows whose position isn't `covered`.
+#[cfg(feature = "arrow")]
+fn split_block(
+    message: CanonicalMessage,
+    covered: &dyn Fn(u64) -> bool,
+) -> Result<Vec<(u64, u64, CanonicalMessage)>> {
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::{Int16Type, Int32Type, Int64Type};
+    use arrow_schema::DataType;
+    if !message.has_metadata(SQLX_CURSOR_KEY) {
+        bail!("only blocks from a sqlx cursor can be cut where an object already covers them");
+    }
+    let column = message
+        .get_metadata(BLOCK_COLUMN_KEY)
+        .ok_or_else(|| anyhow!("a partly written block needs {BLOCK_COLUMN_KEY} to be cut"))?
+        .to_owned();
+    let reader = arrow_ipc::reader::StreamReader::try_new(&message.payload[..], None)?;
+    let schema = reader.schema();
+    let mut parts = Vec::new();
+    for batch in reader {
+        let batch = batch?;
+        let values = batch
+            .column_by_name(&column)
+            .ok_or_else(|| anyhow!("block has no position column '{column}'"))?;
+        let positions: Vec<Option<i64>> = match values.data_type() {
+            DataType::Int16 => (values.as_primitive::<Int16Type>().iter())
+                .map(|v| v.map(i64::from))
+                .collect(),
+            DataType::Int32 => (values.as_primitive::<Int32Type>().iter())
+                .map(|v| v.map(i64::from))
+                .collect(),
+            DataType::Int64 => values.as_primitive::<Int64Type>().iter().collect(),
+            other => bail!("block position column '{column}' is {other}, not an integer"),
+        };
+        let mut row = 0;
+        while row < positions.len() {
+            let position = |row: usize| {
+                positions[row]
+                    .and_then(|v| u64::try_from(v).ok())
+                    .ok_or_else(|| {
+                        anyhow!("block position column '{column}' holds a negative or null value")
+                    })
+            };
+            if covered(position(row)?) {
+                row += 1;
+                continue;
+            }
+            let first = row;
+            while row < positions.len() && !covered(position(row)?) {
+                row += 1;
+            }
+            let mut writer = arrow_ipc::writer::StreamWriter::try_new(Vec::new(), &schema)?;
+            writer.write(&batch.slice(first, row - first))?;
+            writer.finish()?;
+            let (start, end) = (position(first)?, position(row - 1)?);
+            let mut part = message.clone();
+            part.payload = writer.into_inner()?.into();
+            part.set_metadata(SQLX_CURSOR_KEY, start.to_string());
+            part.set_metadata(BLOCK_END_KEY, end.to_string());
+            part.set_metadata(
+                crate::canonical_message::PACK_COUNT_KEY,
+                (row - first).to_string(),
+            );
+            parts.push((start, end, part));
+        }
+    }
+    Ok(parts)
+}
+
+#[cfg(not(feature = "arrow"))]
+fn split_block(
+    _message: CanonicalMessage,
+    _covered: &dyn Fn(u64) -> bool,
+) -> Result<Vec<(u64, u64, CanonicalMessage)>> {
+    bail!("a partly written block can only be cut with the `arrow` feature")
 }
 
 pub fn finalized_name(
@@ -481,6 +624,99 @@ mod tests {
         assert_eq!(
             finalized_name(&runs[0].source, runs[0].start, runs[0].end, "jsonl").unwrap(),
             "part-sqlx-public.orders-0000000000-00000000000000000041-00000000000000000042.jsonl"
+        );
+    }
+
+    #[cfg(feature = "arrow")]
+    fn sqlx_block(table: &str, ids: &[i64]) -> CanonicalMessage {
+        use arrow_schema::{DataType, Field, Schema};
+        let schema =
+            std::sync::Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let column = std::sync::Arc::new(arrow_array::Int64Array::from(ids.to_vec()));
+        let batch = arrow_array::RecordBatch::try_new(schema.clone(), vec![column]).unwrap();
+        let mut writer = arrow_ipc::writer::StreamWriter::try_new(Vec::new(), &schema).unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+        let mut message = sqlx_message(table, ids[0] as u64);
+        message.payload = writer.into_inner().unwrap().into();
+        message.set_metadata(BLOCK_END_KEY, ids[ids.len() - 1].to_string());
+        message.set_metadata(BLOCK_COLUMN_KEY, "id");
+        message
+    }
+
+    #[cfg(feature = "arrow")]
+    fn block_ids(message: &CanonicalMessage) -> Vec<i64> {
+        use arrow_array::cast::AsArray;
+        arrow_ipc::reader::StreamReader::try_new(&message.payload[..], None)
+            .unwrap()
+            .flat_map(|batch| {
+                let batch = batch.unwrap();
+                let ids = batch
+                    .column(0)
+                    .as_primitive::<arrow_array::types::Int64Type>();
+                ids.values().to_vec()
+            })
+            .collect()
+    }
+
+    /// A block spans its first to last position, gaps included, and joins a run with the
+    /// record right after it.
+    #[cfg(feature = "arrow")]
+    #[test]
+    fn a_block_spans_its_positions_and_is_cut_where_an_object_covers_it() {
+        let runs = CoveredRanges::default()
+            .uncovered_runs(vec![sqlx_block("t", &[10, 12, 15]), sqlx_message("t", 16)])
+            .unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            (runs[0].start, runs[0].end, runs[0].messages.len()),
+            (10, 16, 2)
+        );
+
+        let source = SourcePartition {
+            topic: "sqlx-t".into(),
+            partition: 0,
+        };
+        let mut covered = CoveredRanges::default();
+        covered.insert(source.clone(), 1, 20).unwrap();
+        assert!(
+            covered
+                .uncovered_runs(vec![sqlx_block("t", &[10, 12, 15])])
+                .unwrap()
+                .is_empty()
+        );
+
+        let runs = CoveredRanges::default()
+            .uncovered_runs(vec![
+                sqlx_block("t", &[10, 12, 15]),
+                sqlx_block("t", &[12, 15, 16, 18]),
+                sqlx_message("t", 15),
+            ])
+            .unwrap();
+        let parts: Vec<_> = (runs.iter())
+            .map(|run| {
+                (
+                    run.start,
+                    run.end,
+                    run.messages.iter().map(block_ids).collect(),
+                )
+            })
+            .collect::<Vec<(u64, u64, Vec<Vec<i64>>)>>();
+        assert_eq!(parts, [(10, 18, vec![vec![10, 12, 15], vec![16, 18]])]);
+
+        let mut covered = CoveredRanges::default();
+        covered.insert(source, 11, 13).unwrap();
+        let runs = covered
+            .uncovered_runs(vec![sqlx_block("t", &[10, 12, 13, 14, 20])])
+            .unwrap();
+        let parts: Vec<_> = runs
+            .iter()
+            .map(|run| (run.start, run.end, block_ids(&run.messages[0])))
+            .collect();
+        assert_eq!(parts, [(10, 10, vec![10]), (14, 20, vec![14, 20])]);
+        assert_eq!(
+            runs[1].messages[0].get_metadata(crate::canonical_message::PACK_COUNT_KEY),
+            Some("2")
         );
     }
 

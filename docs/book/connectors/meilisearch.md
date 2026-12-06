@@ -47,7 +47,7 @@ movies_to_search:
       api_key: "${MEILI_MASTER_KEY}"
       index: "movies"
       primary_key: "id"
-      operation: "${metadata:postgres.operation}"
+      operation: "%{metadata:postgres.operation}"
 ```
 
 Apply the index settings once before the first run; see
@@ -56,7 +56,7 @@ Apply the index settings once before the first run; see
 | A Sequin Meilisearch sink has | Here |
 |---|---|
 | Endpoint URL, API key | `url`, `api_key` |
-| Index name | `index`; a template such as `${metadata:postgres.table}` is plugin only |
+| Index name | `index`; a template such as `%{metadata:postgres.table}` is plugin only |
 | Primary key (default `id`) | `primary_key`; no default, so set it |
 | Index action (create or update a document) | Any change that is not a delete replaces the document; `method` with `update` or `update_existing` is plugin only |
 | Delete action | `operation` mapped to `postgres.operation`; `delete_values` lists what counts as a delete |
@@ -214,7 +214,7 @@ articles_to_search:
       api_key: "${MEILI_MASTER_KEY}"
       index: "articles"
       primary_key: "id"
-      operation: "${metadata:postgres.operation}"
+      operation: "%{metadata:postgres.operation}"
 ```
 
 Declare the embedder before the first run (with the plugin, the same object goes under
@@ -279,7 +279,7 @@ assembled before it is indexed. Two tools do that:
             sqlx:
               url: "postgres://user:pass@localhost/app"
               table: "authors"
-              lookup_query: "SELECT id, name FROM authors WHERE id IN (${payload:author_id}::int)"
+              lookup_query: "SELECT id, name FROM authors WHERE id IN (%{payload:author_id}::int)"
           into: author
     meilisearch: { url: "http://localhost:7700", index: "books", primary_key: "id" }
   ```
@@ -311,7 +311,7 @@ CREATE TRIGGER authors_reindex_books
 ```
 
 Plugin only, from 0.1.3: the sink can do this without touching Postgres: a second route on `authors`
-with `update_where: "author.id = ${payload:id}"` and `update_into: author` writes each changed
+with `update_where: "author.id = %{payload:id}"` and `update_into: author` writes each changed
 author into every book that embeds it. It needs `author.id` in `filterableAttributes` and
 Meilisearch 1.14 or newer; the
 [plugin README](https://github.com/marcomq/mq-bridge-meilisearch#merging-rows-from-different-tables)

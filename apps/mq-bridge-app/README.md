@@ -119,11 +119,11 @@ Use Postman/Bruno when your main job is crafting and sharing API requests; use `
 
 ## Performance
 
-A CSV → JSONL conversion hit **3,134,796 rows/s** (mq-bridge 0.4.20) — ~1.5x DuckDB's all-core copy of the same file, on fewer cores and ~18x less memory. The same job **through an MCP tool call** ran at **3,108,517 rows/s** (mq-bridge 1.2.0), level with that session's 3,076,923 rows/s CLI baseline: the MCP interface adds a small fixed request/response cost, not a per-row tax. It costs an agent a *flat* ~385 tokens regardless of row count, because the rows never enter the model's context.
+A CSV → JSONL conversion hit **4,484,304 rows/s** (mq-bridge 2.0.0, Apple M5) — ~1.1x DuckDB 2.0.1's all-core copy of the same file, with ~21x less memory. The same job **through an MCP tool call** ran at **4,636,207 rows/s**, level with the CLI: the MCP interface adds a small fixed request/response cost, not a per-row tax. It costs an agent a *flat* ~384 tokens regardless of row count, because the rows never enter the model's context.
 
 On a Kafka → file relay using mq-bridge-app's default file format and no transform,
-the same engine was **~78% faster than Sea Streamer** comparing both on the mimalloc
-allocator (~82% against its default-allocator build); the native file-format caveats are
+the same engine was **~1.9x faster than Sea Streamer** comparing both on the mimalloc
+allocator with the same Kafka consumer options (~2.2x against its default-allocator build); the native file-format caveats are
 detailed in the linked benchmark documentation.
 
 → Full numbers, methodology, and knobs: [Performance tuning](https://marcomq.github.io/mq-bridge/operations/tuning.html) and [`benches/etl/README.md`](benches/etl/README.md).

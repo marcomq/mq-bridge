@@ -34,7 +34,7 @@ books_to_search:
       url: "elasticsearch://localhost:9200"
       api_key: "<api key>"
       index: books
-      operation: "${metadata:postgres.operation}"
+      operation: "%{metadata:postgres.operation}"
       compression: gzip
 ```
 
@@ -74,11 +74,11 @@ output:
     url: http://localhost:9200
     headers:
       Authorization: ApiKey <api key>
-    operation: "${metadata:postgres.operation}"
+    operation: "%{metadata:postgres.operation}"
     compression: gzip
     upsert:
       path: /books/_bulk
-      action: '{"index":{"_id":"${payload:id}"}}'
+      action: '{"index":{"_id":"%{payload:id}"}}'
       result:
         items:
           path: /items

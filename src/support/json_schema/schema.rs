@@ -14,7 +14,7 @@ use serde_json::Value;
 #[derive(Debug, Default)]
 pub(crate) struct CompiledSchema {
     pub(crate) ty: Option<Ty>,
-    nullable: bool,
+    pub(crate) nullable: bool,
     pub(crate) properties: Vec<(String, CompiledSchema)>,
     pub(crate) required: Vec<String>,
     pub(crate) default: Option<Value>,
@@ -282,7 +282,7 @@ impl CompiledSchema {
     }
 
     /// True when `apply` has nothing to do beyond `type`, `nullable` and `contentMediaType`.
-    fn is_plain(&self) -> bool {
+    pub(crate) fn is_plain(&self) -> bool {
         self.enum_values.is_none()
             && self.default.is_none()
             && self.items.is_none()

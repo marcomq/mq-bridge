@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 import { buildConsumerTree, type ConsumerTreeItem } from "../../ui/src/lib/consumer-grouping";
 import type { ConsumerConfig } from "../../ui/src/lib/panel-types";
+import { getEntityDisplayLabel } from "../../ui/src/lib/utils";
 
 function sidebarItems(consumers: ConsumerConfig[]): ConsumerTreeItem[] {
   return consumers.map((consumer, index) => ({
@@ -52,6 +53,26 @@ describe("consumer grouping", () => {
       "order a",
       "/b/",
       "order b",
+    ]);
+  });
+
+  test("treats a url without scheme as host and port", () => {
+    const consumers = [
+      { name: "named", endpoint: { http: { url: "localhost:1234" } } },
+      { name: "", endpoint: { http: { url: "http://localhost:1234", path: "/test" } } },
+      { name: "", endpoint: { http: { url: "localhost:9000" } } },
+    ] as ConsumerConfig[];
+    const items = sidebarItems(consumers).map((item, index) => ({
+      ...item,
+      displayName: item.displayName || getEntityDisplayLabel("", consumers[index].endpoint, "http"),
+    }));
+
+    expect(flattenLabels(buildConsumerTree(consumers, items))).toEqual([
+      "HTTP localhost:1234",
+      "named",
+      "/test/",
+      "localhost:1234 /test",
+      "localhost:9000",
     ]);
   });
 

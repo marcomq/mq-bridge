@@ -107,7 +107,7 @@ change event for each existing row wins, which is what a re-snapshot should do.
 
 ```sql
 INSERT INTO orders (id, body, lsn, ordinal)
-VALUES (${payload:id}, ${payload:body}, ${metadata:mqb.src.postgres_lsn}::pg_lsn, ${metadata:mqb.src.postgres_ordinal}::bigint)
+VALUES (%{payload:id}, %{payload:body}, %{metadata:mqb.src.postgres_lsn}::pg_lsn, %{metadata:mqb.src.postgres_ordinal}::bigint)
 ON CONFLICT (id) DO UPDATE
 SET body = EXCLUDED.body, lsn = EXCLUDED.lsn, ordinal = EXCLUDED.ordinal
 WHERE (EXCLUDED.lsn, EXCLUDED.ordinal) > (orders.lsn, orders.ordinal)

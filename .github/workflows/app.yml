@@ -8,6 +8,8 @@ on:
       - "Cargo.lock"
       - "src/**"
       - "apps/mq-bridge-app/**"
+      - "examples/**"
+      - ".github/docker/app-ci.Dockerfile"
       - ".github/workflows/app.yml"
   # Called by release.yml so a tag runs the same app gate a PR does, rather
   # than a second copy of it that can drift.
@@ -401,3 +403,43 @@ jobs:
             echo "::error::failed backends: ${failed[*]}"
             exit 1
           fi
+
+  # The examples' smoke tests against the app this change builds. Their compose files
+  # default to a published image; MQB_IMAGE points them at this one.
+  examples:
+    name: Example — ${{ matrix.example }}
+    runs-on: ubuntu-latest
+    needs: docker-build
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        example:
+          - postgres-cdc-to-qdrant
+          - transactional-outbox
+          - mongodb-to-meilisearch
+          - llm-ticket-triage
+          - order-features
+          - postgres-cdc-to-warehouse
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download docker suite binaries
+        uses: actions/download-artifact@v8
+        with:
+          name: app-docker-suite
+          path: docker-suite
+
+      - name: Build the app image
+        shell: bash
+        run: |
+          mkdir app && mv docker-suite/mq-bridge-app app/
+          docker build -f .github/docker/app-ci.Dockerfile -t mq-bridge-app:ci app
+
+      - name: Run the example's smoke test
+        working-directory: examples/${{ matrix.example }}
+        env:
+          MQB_IMAGE: mq-bridge-app:ci
+        run: ./test.sh

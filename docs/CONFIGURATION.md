@@ -561,8 +561,9 @@ corrupts the queue rather than sharing it: two producers seed from the same high
 number and overwrite each other's chunks, and two draining consumers each deliver every
 chunk they win the race to read.
 
-So each side takes a pid lock on its own file in the spool — `producer_file` and
-`consumer_file` — created when the endpoint opens and removed when it closes, and `claim:
+So each side takes an OS file lock on its own file in the spool — `producer_file` and
+`consumer_file` — while the endpoint is open, and the OS releases it when the process exits.
+The files stay in place and hold the last holder's pid for messages. `claim:
 exclusive` (the default) refuses to start when its role is already held, naming the holder.
 The two roles never conflict with each other, so a producer and a consumer sharing a
 directory — the point of the endpoint — needs no configuration. Every instance touching one
@@ -602,11 +603,10 @@ separate signal — the `done_file` sentinel:
 
 Two things to know about the locks themselves:
 
-- **A lock is broken only when its owner is provably gone.** The check is by process id, so
-  it works for a crash on the machine that wrote the lock. A spool shared between hosts or
-  containers cannot be judged that way: clear such a lock by deleting the file, and be aware
-  that a pid check across a pid-namespace boundary can also break a lock whose owner is
-  alive but invisible.
+- **The OS holds the lock, not the file.** It releases the lock when its holder exits, crash
+  included, so a file left behind blocks nothing. The pid written into it only names the
+  holder in messages. Don't delete a lock file to clear it: if its holder is still running,
+  a second instance then starts beside it.
 - **The three control files must not collide** with each other or with a chunk. A name that
   ends in `payload_extension` would be delivered as a message, one ending in
   `metadata_extension` would be read as a chunk's sidecar, one ending in `.tmp` looks like a
@@ -789,7 +789,7 @@ that deletes a chunk, a *job number* the sequence in a chunk's name, and the sup
 
 What it does differently is have no supervisor. A classic spooler puts one privileged daemon
 in front of the queue and lets it serialize access and own the state machine; `dir_spool` has
-no daemon at all, which is why exclusion is a pair of pid locks, why the cardinality rules
+no daemon at all, which is why exclusion is a pair of file locks, why the cardinality rules
 above have to be stated rather than enforced by a process boundary, and why the states a
 chunk moves through are implicit in the filesystem rather than written down as a diagram. The
 filter chains a print spooler applies on the way out are, in mq-bridge, the route's middleware

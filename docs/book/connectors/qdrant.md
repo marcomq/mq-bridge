@@ -52,7 +52,7 @@ docs_to_qdrant:
           qdrant: &qdrant
             url: "http://localhost:6333"
             collection: docs
-            operation: "${metadata:postgres.operation}"
+            operation: "%{metadata:postgres.operation}"
       default:
         middlewares:
           # 2. Shape the point: {id, vector, payload}.
@@ -68,7 +68,7 @@ docs_to_qdrant:
                 openai_embeddings:
                   url: "http://localhost:11434"
                   model: all-minilm
-                  input: "${payload:body}"
+                  input: "%{payload:body}"
               into: vector
           - retry: { max_attempts: 5 }
         qdrant: *qdrant
@@ -112,7 +112,7 @@ output:
     url: http://localhost:6333
     headers:
       api-key: <api key>
-    operation: "${metadata:postgres.operation}"
+    operation: "%{metadata:postgres.operation}"
     upsert:
       method: PUT
       path: /collections/docs/points?wait=true

@@ -95,9 +95,9 @@ routes:
   offset or initial-position param before expecting a topic's backlog.
 - Never put the web UI on the network: pass `--no-ui` in scripts whose config may set
   `ui_addr` (a config saved from the UI does); `--ui` binds loopback only.
-- Config mode runs a route as `ui_collector_route_<hex>`, so defaults named after the route
-  (`mqb_dedup_<route>`, `mqb_aggregate_<route>`, MQTT client id, ...) use that name: set
-  them explicitly.
+- Config mode runs a route under its configured name, so renaming it changes defaults named
+  after the route (`mqb_dedup_<route>`, `mqb_aggregate_<route>`, MQTT client id, ...): set
+  them explicitly when they must survive a rename.
 
 ## Further reading
 

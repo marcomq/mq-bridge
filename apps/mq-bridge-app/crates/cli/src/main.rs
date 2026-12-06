@@ -15,7 +15,7 @@ use mq_bridge_app::{
         InstanceKind, StatusEntity, StatusLease, StatusRoute, StatusSnapshot, StatusSummary,
         endpoint_type_label, now_ms,
     },
-    ui_app::{UiApp, collector_route_name, consumer_runtime_key},
+    ui_app::{UiApp, collector_consumer_key, collector_route_name, consumer_runtime_key},
     web_ui,
 };
 use std::net::SocketAddr;

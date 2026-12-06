@@ -27,9 +27,23 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tracing::{error, trace};
 
-fn parse_endpoint(url: &str) -> anyhow::Result<Endpoint> {
-    url.parse::<Endpoint>()
-        .map_err(|e| anyhow!("invalid ZeroMQ endpoint {url:?}: {e}"))
+/// A `tcp://` host name omq refuses, such as `my_host`, is resolved by the system first.
+async fn parse_endpoint(url: &str) -> anyhow::Result<Endpoint> {
+    let error = match url.parse::<Endpoint>() {
+        Ok(endpoint) => return Ok(endpoint),
+        Err(error) => error,
+    };
+    if let Some((host, port)) = url
+        .strip_prefix("tcp://")
+        .and_then(|rest| rest.rsplit_once(':'))
+        .and_then(|(host, port)| Some((host, port.parse::<u16>().ok()?)))
+        && let Ok(mut addrs) = tokio::net::lookup_host((host, port)).await
+        && let Some(addr) = addrs.next()
+        && let Ok(endpoint) = format!("tcp://{addr}").parse::<Endpoint>()
+    {
+        return Ok(endpoint);
+    }
+    Err(anyhow!("invalid ZeroMQ endpoint {url:?}: {error}"))
 }
 
 /// Collect every frame of a received omq `Message` into a plain `Vec<Bytes>` for
@@ -69,7 +83,7 @@ struct ReqSocket {
 impl ReqSocket {
     async fn connect(url: &str, bind: bool) -> anyhow::Result<Socket> {
         let socket = Socket::new(SocketType::Req, Options::default());
-        let endpoint = parse_endpoint(url)?;
+        let endpoint = parse_endpoint(url).await?;
         if bind {
             socket.bind(endpoint).await?;
         } else {
@@ -144,7 +158,7 @@ impl ZeroMqOmqPublisher {
                     }
                 };
                 let socket = Socket::new(omq_type, Options::default());
-                let endpoint = parse_endpoint(&config.url)?;
+                let endpoint = parse_endpoint(&config.url).await?;
                 if config.bind {
                     socket.bind(endpoint).await?;
                 } else {
@@ -360,7 +374,7 @@ impl ZeroMqOmqConsumer {
                 .subscribe(bytes::Bytes::from(topic.to_owned()))
                 .await?;
         }
-        let endpoint = parse_endpoint(&config.url)?;
+        let endpoint = parse_endpoint(&config.url).await?;
         if config.bind {
             socket.bind(endpoint).await?;
         } else {

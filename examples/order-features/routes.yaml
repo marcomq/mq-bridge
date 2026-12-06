@@ -8,7 +8,7 @@ orders_features:
       # Per-customer history, kept in Postgres: it survives restarts and is shared by instances.
       - aggregate:
           store: "postgres://app:app@postgres:5432/app/customer_stats"
-          key: "${payload:customer_id}"
+          key: "%{payload:customer_id}"
           into: history
           emit: previous          # the history before this order; null for a first order
           time: created_at
@@ -23,7 +23,7 @@ orders_features:
             sqlx:
               url: "postgres://app:app@postgres:5432/app"
               table: customers
-              lookup_query: "SELECT id, name, tier FROM customers WHERE id IN (${payload:customer_id}::bigint)"
+              lookup_query: "SELECT id, name, tier FROM customers WHERE id IN (%{payload:customer_id}::bigint)"
           into: customer
     switch:
       when:

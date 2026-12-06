@@ -2900,6 +2900,23 @@ fn reply_metadata_that_is_no_header_does_not_fail_the_response() {
     assert_eq!(response.headers().get("x-kept").unwrap(), "yes");
 }
 
+#[test]
+fn reply_status_code_sets_the_status_and_is_no_header() {
+    let mut reply = CanonicalMessage::from_vec("reply");
+    reply.set_metadata(HTTP_STATUS_CODE, "418");
+    let response = make_response(
+        crate::traits::MessageDisposition::Reply(reply),
+        Compression::None,
+        1024,
+        &HashMap::new(),
+        true,
+        None,
+    )
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::IM_A_TEAPOT);
+    assert!(response.headers().get(HTTP_STATUS_CODE).is_none());
+}
+
 /// A sink that takes two messages and refuses every later one that is no end marker.
 #[derive(Default)]
 struct RefusingSink {

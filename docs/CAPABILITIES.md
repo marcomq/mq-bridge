@@ -23,6 +23,10 @@ logs that at start.
 offset or a cursor). With `concurrency > 1` the route then holds a finished batch back until
 the ones before it are done. "no" means each message is acknowledged on its own.
 
+**Answers.** The input sends the route's reply back to whoever sent the message, so a
+[`response`](REFERENCE.md#response) output works with it. "depends" means only some messages
+carry a way back, such as a reply subject, a `reply_to` property or a response topic.
+
 **Replies.** The output answers a send with a response message. A
 [`request`](REFERENCE.md#request) endpoint forwards that response, and a
 [`lookup`](REFERENCE.md#lookup) middleware merges it into the message. A `request` whose `to`
@@ -85,36 +89,36 @@ ends when its source is empty if the route has `exit_on_empty`, so there is no c
 
 ## Inputs
 
-| Endpoint | Acknowledges | Commits in order | Notes |
-|---|---|---|---|
-| `amqp` | yes | no |  |
-| `aws` | yes | no |  |
-| `clickhouse` | yes | yes | A cursor source; needs `cursor_column`. |
-| `custom` | depends | depends | Decided by the registered factory. |
-| `dir_spool` | yes | no |  |
-| `file` | yes | yes |  |
-| `grpc` | depends | no | A server answers the caller, who resends on failure. A Bridge client acknowledges; a dynamic client (descriptor set or reflection) does not. |
-| `http` | unless `fire_and_forget: true` | no | A listener. The caller gets the outcome and resends on failure. |
-| `http_bulk` | yes | yes | A paged read of a search index. |
-| `ibmmq` | yes | yes |  |
-| `kafka` | yes | yes |  |
-| `meilisearch` | yes | yes | A paged read of one index. |
-| `memory` | yes | no | A nacked message is retried inside the consumer and is lost if the process dies. |
-| `mongodb` | yes | depends | `delete` commits in any order; `snapshot`, `capture_new` and `capture_all` in order. |
-| `mqtt` | unless `qos: 0` | no |  |
-| `nats` | unless `no_jetstream: true` | no |  |
-| `object_store` | yes | yes |  |
-| `postgres_cdc` | yes | yes |  |
-| `qdrant` | yes | yes | A scroll through one collection. |
-| `redis_streams` | yes | no |  |
-| `ref` | depends | depends | Follows the referenced endpoint. |
-| `sequence` | depends | yes | Follows the endpoint of the current phase; commits always in order. |
-| `sled` | yes | no |  |
-| `sqlx` | yes | depends | A queue table commits in any order; a `cursor_column` or `publication` source in order. |
-| `static` | yes | no | Emits the configured body. |
-| `stream_buffer` | yes | yes |  |
-| `websocket` | no | no | A listener. A reply goes back on the same connection; a rejected frame is not signalled and nothing is redelivered. |
-| `zeromq` | no | no |  |
+| Endpoint | Acknowledges | Commits in order | Answers | Notes |
+|---|---|---|---|---|
+| `amqp` | yes | no | depends |  |
+| `aws` | yes | no | no |  |
+| `clickhouse` | yes | yes | no | A cursor source; needs `cursor_column`. |
+| `custom` | depends | depends | depends | Decided by the registered factory. |
+| `dir_spool` | yes | no | no |  |
+| `file` | yes | yes | no |  |
+| `grpc` | depends | no | depends | A server answers the caller, who resends on failure. A Bridge client acknowledges; a dynamic client (descriptor set or reflection) does not. |
+| `http` | unless `fire_and_forget: true` | no | unless `fire_and_forget: true` | A listener. The caller gets the outcome and resends on failure. |
+| `http_bulk` | yes | yes | no | A paged read of a search index. |
+| `ibmmq` | yes | yes | no |  |
+| `kafka` | yes | yes | depends |  |
+| `meilisearch` | yes | yes | no | A paged read of one index. |
+| `memory` | yes | no | depends | A nacked message is retried inside the consumer and is lost if the process dies. |
+| `mongodb` | yes | depends | depends | `delete` commits in any order; `snapshot`, `capture_new` and `capture_all` in order. |
+| `mqtt` | unless `qos: 0` | no | depends |  |
+| `nats` | unless `no_jetstream: true` | no | depends |  |
+| `object_store` | yes | yes | no |  |
+| `postgres_cdc` | yes | yes | no |  |
+| `qdrant` | yes | yes | no | A scroll through one collection. |
+| `redis_streams` | yes | no | no |  |
+| `ref` | depends | depends | no | Follows the referenced endpoint. |
+| `sequence` | depends | yes | no | Follows the endpoint of the current phase; commits always in order. |
+| `sled` | yes | no | no |  |
+| `sqlx` | yes | depends | no | A queue table commits in any order; a `cursor_column` or `publication` source in order. |
+| `static` | yes | no | no | Emits the configured body. |
+| `stream_buffer` | yes | yes | no |  |
+| `websocket` | no | no | yes | A listener. A reply goes back on the same connection; a rejected frame is not signalled and nothing is redelivered. |
+| `zeromq` | no | no | depends |  |
 
 ## Outputs
 

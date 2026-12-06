@@ -52,3 +52,30 @@ export function startSidebarResize(
   window.addEventListener("mousemove", onMove);
   window.addEventListener("mouseup", onUp);
 }
+
+export function groupDisplayLabel(label: string, endpointType?: string) {
+  const prefix = endpointType ? `${endpointType} ` : "";
+  return prefix && label.startsWith(prefix) ? label.slice(prefix.length) : label;
+}
+
+// Caret + badge column, so first-level children line up with their group's label.
+const TREE_FIRST_INDENT = 70;
+const TREE_NESTED_INDENT = 14;
+
+function treeGuideWidth(depth: number) {
+  return depth === 0 ? 0 : TREE_FIRST_INDENT + (depth - 1) * TREE_NESTED_INDENT;
+}
+
+// --branch-x sits under the parent group's caret.
+export function treeGuideStyle(depth: number) {
+  return `width:${treeGuideWidth(depth)}px;--branch-x:${treeGuideWidth(depth - 1) + 12}px;`;
+}
+
+export function isLastSibling(rows: Array<{ depth: number }>, index: number) {
+  const depth = rows[index].depth;
+  for (let next = index + 1; next < rows.length; next += 1) {
+    if (rows[next].depth < depth) return true;
+    if (rows[next].depth === depth) return false;
+  }
+  return true;
+}

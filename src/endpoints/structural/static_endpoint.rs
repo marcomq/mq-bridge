@@ -156,7 +156,7 @@ impl StaticRequestConsumer {
     }
 
     /// The payload for the next produced message: cheap clone when static, a
-    /// fresh render otherwise (so `${gen:…}` tokens vary per message).
+    /// fresh render otherwise (so `%{gen:…}` tokens vary per message).
     fn next_payload(&self) -> Bytes {
         match &self.static_payload {
             Some(p) => p.clone(),

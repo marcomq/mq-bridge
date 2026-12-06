@@ -110,11 +110,11 @@ input:
   middlewares:
     - lookup:
         from: { http: { url: "http://customers.internal" } }
-        metadata: { http_path: "/customers/${payload:customer_id}" }
+        metadata: { http_path: "/customers/%{payload:customer_id}" }
         into: customer
     - transform: { schema_file: "order.json" }
     - parallel: { max_in_flight: 8 }
-    - deduplication: { store: "memory://orders", ttl_seconds: 3600, key: "${payload:order_id}" }
+    - deduplication: { store: "memory://orders", ttl_seconds: 3600, key: "%{payload:order_id}" }
 ```
 
 Here `lookup` and `transform` run in parallel; `deduplication` does not. Entries below the
@@ -134,20 +134,17 @@ A SQL sink writes in one of three ways, and on Postgres they differ in speed:
 | Mode | Writes | Use it for |
 |---|---|---|
 | [`columns: auto`](../connectors/postgres.md#writing-by-column-name) | each field into the column of the same name | table → table copies; nothing to write by hand |
-| `insert_query` with `${payload:field}` tokens | the fields you name, as one multi-row `INSERT` | the fastest `INSERT`, and full control of the statement |
+| `insert_query` with `%{payload:field}` tokens | the fields you name, as one multi-row `INSERT` | the fastest `INSERT`, and full control of the statement |
 | neither | the whole message into one `payload` column | a queue table that an `mq-bridge` consumer reads back |
 
 - **Batch size.** Between about 1,000 and 8,000 rows per batch is enough. Above that a multi-row
   `INSERT` gains nothing, and with `concurrency: 4` it got slower.
-- **`bulk_copy`** switches the sink to `COPY FROM STDIN`. It pays off from roughly 8,000 rows per
-  batch with an `insert_query`; with `columns: auto` too, whether it pays off depends on the
-  batch size. `COPY` cannot upsert, so it does not combine with `key` or an `ON CONFLICT` clause.
-- **`insert_query` over `columns: auto`.** Mapping every record by name costs throughput: in the
-  benchmark an `insert_query` was 1.2–1.5x faster on the same rows. Write the query out when
-  the sink is the bottleneck.
-- **The server sets the ceiling.** With `insert_query`, `bulk_copy` and large batches the sink
-  reached the rate of a `psql` `COPY` pipe into the same table. Past that point the gains are
-  in Postgres itself (indexes, WAL, disk), not in the bridge.
+- **`bulk_copy`** switches the sink to `COPY FROM STDIN`. It pays off only with large batches: at
+  32,768 rows `columns: auto` with `bulk_copy` was 15–19 % faster than without; at 1,024 rows it
+  was ~5 % slower. `COPY` cannot upsert, so it does not combine with `key` or an `ON CONFLICT`
+  clause.
+- **`columns: auto` costs nothing measurable.** In the benchmark it was as fast as an
+  `insert_query` with `bulk_copy` on the same rows.
 
 The measurements are in
 [scenario 1 of the benchmark README](https://github.com/marcomq/mq-bridge/blob/main/apps/mq-bridge-app/benches/etl/README.md#larger-batches-and-the-write-path).
@@ -217,8 +214,8 @@ exact `batch_size` / `concurrency` next to every figure.
 
 ### Reference numbers
 
-Measured through `mq-bridge-app`'s `copy` CLI (the zero-code path) on an Apple M1, 8 cores,
-8 GB RAM. **Numbers are hardware-dependent — treat them as shape, not guarantees.**
+Measured through `mq-bridge-app`'s `copy` CLI (the zero-code path) on an Apple M5, 10 cores,
+16 GB RAM. **Numbers are hardware-dependent — treat them as shape, not guarantees.**
 
 <!-- Pulled from the benchmark harness README, which is the single source of truth for
      every measured number. Do not paste a copy here — update it there. -->
@@ -227,16 +224,16 @@ Measured through `mq-bridge-app`'s `copy` CLI (the zero-code path) on an Apple M
 All rows measured with the mimalloc allocator used by the shipped binaries. It is
 the default-on `mimalloc` cargo feature (also implied by `bench`); build with
 `--no-default-features` and without it in the feature list to fall back to the
-system allocator on platforms where mimalloc is unsupported. Rows were measured on
-different versions; see the `Version` column.
+system allocator on platforms where mimalloc is unsupported. All rows are
+mq-bridge 2.0.0.
 
 Two things the table shows:
 
 - **Typing has a real but modest cost.** Adding a `transform` that coerces `id` to an integer
-  and decodes an embedded JSON document costs ~0.26 µs/row — CSV→JSONL drops from 2.82M to 1.64M
-  rows/s, about 1.73x, but every output record is fully typed.
+  and decodes an embedded JSON document costs ~0.19 µs/row — CSV→JSONL drops from 4.48M to 2.43M
+  rows/s, about 1.84x, but every output record is fully typed.
 - **Peak RSS does not scale with dataset size**, because rows stream in batches rather than
-  being buffered whole — at the fixed batch size and concurrency above, ~28 MiB for a
+  being buffered whole — at the fixed batch size and concurrency above, ~31 MiB for a
   passthrough copy however large the input. It is not a constant: batch size, connector-side
   buffering, allocator retention and transforms all move it. The
   typing `transform` is the exception: its per-row JSON decode and buffering push peak RSS to

@@ -1,3 +1,4 @@
+use super::legs;
 use crate::CanonicalMessage;
 use crate::traits::{BoxFuture, EndpointStatus, MessagePublisher, PublisherError, Sent, SentBatch};
 use async_trait::async_trait;
@@ -128,30 +129,11 @@ impl SwitchPublisher {
 #[async_trait]
 impl MessagePublisher for SwitchPublisher {
     fn on_connect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
-        Some(Box::pin(async move {
-            for publisher in self.destinations() {
-                if let Some(hook) = publisher.on_connect_hook() {
-                    hook.await?;
-                }
-            }
-            Ok(())
-        }))
+        legs::connect(self.destinations())
     }
 
     fn on_disconnect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
-        Some(Box::pin(async move {
-            // Every destination gets torn down even if an earlier one fails, so one bad case
-            // cannot skip another's durable teardown. The first error is reported.
-            let mut first_error = None;
-            for publisher in self.destinations() {
-                if let Some(hook) = publisher.on_disconnect_hook() {
-                    if let Err(e) = hook.await {
-                        first_error.get_or_insert(e);
-                    }
-                }
-            }
-            first_error.map_or(Ok(()), Err)
-        }))
+        legs::disconnect(self.destinations())
     }
 
     async fn send(&self, message: CanonicalMessage) -> Result<Sent, PublisherError> {
@@ -310,21 +292,17 @@ impl MessagePublisher for SwitchPublisher {
         }
     }
 
-    /// Ordered if any branch is: batches for a given branch must stay in source order.
+    /// Batches for a given branch must stay in source order.
     fn requires_ordered_publish(&self) -> bool {
-        self.destinations().any(|p| p.requires_ordered_publish())
+        legs::ordered(self.destinations())
     }
 
-    /// The shortest interval of any branch: one flush covers every branch.
     fn deferred_commit_interval(&self) -> Option<std::time::Duration> {
-        self.destinations()
-            .filter_map(|p| p.deferred_commit_interval())
-            .min()
+        legs::deferred_commit_interval(self.destinations())
     }
 
     async fn flush(&self) -> anyhow::Result<()> {
-        futures::future::try_join_all(self.destinations().map(|p| p.flush())).await?;
-        Ok(())
+        legs::flush(self.destinations()).await
     }
 
     fn as_any(&self) -> &dyn Any {

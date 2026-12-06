@@ -35,9 +35,19 @@ const paths = {
   nodeLock: resolve(repoRoot, "bindings/node/package-lock.json"),
   nimble: resolve(repoRoot, "bindings/nim/mq_bridge.nimble"),
 };
+// The app image the examples start when `MQB_IMAGE` is unset.
+const exampleImages = [
+  "examples/llm-ticket-triage/docker-compose.yml",
+  "examples/mongodb-to-meilisearch/docker-compose.yml",
+  "examples/order-features/docker-compose.yml",
+  "examples/postgres-cdc-to-qdrant/docker-compose.yml",
+  "examples/postgres-cdc-to-warehouse/docker-compose.yml",
+  "examples/postgres-cdc-to-warehouse/Dockerfile",
+  "examples/transactional-outbox/docker-compose.yml",
+].map((path) => resolve(repoRoot, path));
 
 const originals = new Map(
-  Object.values(paths).map((path) => [path, readFileSync(path, "utf8")]),
+  [...Object.values(paths), ...exampleImages].map((path) => [path, readFileSync(path, "utf8")]),
 );
 const updates = new Map(originals);
 
@@ -112,6 +122,15 @@ replaceOnce(
   `$1${version}$2`,
   "nimble package version",
 );
+
+for (const path of exampleImages) {
+  replaceOnce(
+    path,
+    /(ghcr\.io\/marcomq\/mq-bridge-app:)[0-9][^\s"}]*/,
+    `$1${version}`,
+    "example app image",
+  );
+}
 
 function syncCargoLock(path, packageNames) {
   const found = new Map(packageNames.map((name) => [name, 0]));

@@ -249,7 +249,7 @@ impl HttpBulkPublisher {
                     let whole = compile(document)?;
                     if !whole.reads_message() {
                         bail!(
-                            "http_bulk upsert.document needs {DOCUMENT} or a token from the message, e.g. ${{message:payload}}"
+                            "http_bulk upsert.document needs {DOCUMENT} or a token from the message, e.g. %{{message:payload}}"
                         );
                     }
                     (document.clone(), Document::Whole(whole))

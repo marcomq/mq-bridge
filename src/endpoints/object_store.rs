@@ -247,6 +247,12 @@ impl ObjectBody {
     ) -> anyhow::Result<()> {
         #[cfg(feature = "parquet")]
         if *format == FileFormat::Parquet {
+            if crate::support::pack::is_block(msg, crate::support::pack::NDJSON) {
+                return self.rows.push_lines(&msg.payload);
+            }
+            if crate::support::pack::is_block(msg, crate::support::pack::ARROW_STREAM) {
+                return self.rows.push_arrow_stream(&msg.payload);
+            }
             return self.rows.push(&msg.payload);
         }
         if *format == FileFormat::Csv {
@@ -724,28 +730,49 @@ impl ObjectStorePublisher {
             let mut segment_start = run.start;
             let mut segment_end = None;
             let mut body = ObjectBody::default();
-            for (index, mut message) in run.messages.into_iter().enumerate() {
-                let offset = run.start.saturating_add(index as u64);
+            let mut segment = Vec::new();
+            // A body that fails to encode (only empty objects, say) fails its own messages.
+            let mut finish = |start, end, body, segment: &mut Vec<_>, failed: &mut FailedMessages| {
+                match self.encode_object_body(body) {
+                    Ok(body) => objects.push((run.source.clone(), start, end, body)),
+                    Err(error) => failed.extend(segment.drain(..).map(|message| {
+                        (message, PublisherError::NonRetryable(anyhow!("{error:#}")))
+                    })),
+                }
+                segment.clear();
+            };
+            // Positions in a run are consecutive; a block spans several.
+            let mut next = run.start;
+            for mut message in run.messages {
+                let last = crate::support::source_ranges::block_end(&message)
+                    .map_err(PublisherError::NonRetryable)?
+                    .unwrap_or(next);
+                next = last.saturating_add(1);
                 message.strip_source_metadata();
                 match body.push(&message, &self.format, &self.delimiter, &self.csv) {
                     Ok(()) => {
-                        segment_end = Some(offset);
+                        segment_end = Some(last);
+                        segment.push(message);
                     }
                     Err(error) => {
                         if let Some(end) = segment_end.take() {
-                            let body = self.encode_object_body(std::mem::take(&mut body))?;
-                            objects.push((run.source.clone(), segment_start, end, body));
+                            finish(
+                                segment_start,
+                                end,
+                                std::mem::take(&mut body),
+                                &mut segment,
+                                &mut failed,
+                            );
                         }
                         // `take` above emptied the body, and it can only be non-empty when
                         // `segment_end` was set, so there is nothing left to discard here.
-                        segment_start = offset.saturating_add(1);
+                        segment_start = next;
                         failed.push((message, PublisherError::NonRetryable(error)));
                     }
                 }
             }
             if let Some(end) = segment_end {
-                let body = self.encode_object_body(body)?;
-                objects.push((run.source, segment_start, end, body));
+                finish(segment_start, end, body, &mut segment, &mut failed);
             }
         }
         Ok((objects, failed))
@@ -855,6 +882,26 @@ impl MessagePublisher for ObjectStorePublisher {
     // and `next_key` now hands out strictly increasing keys, but it allocates them inside
     // `send_batch`, so at concurrency > 1 that order is worker arrival, not source order.
     // Ordered cloud export needs the key allocated while the batches are still sequenced.
+
+    /// A Parquet body collects NDJSON rows, so it takes a block's lines as they are, and
+    /// Arrow blocks as record batches.
+    fn accepts_packed(&self, format: &str) -> crate::traits::PackSupport {
+        use crate::support::pack::{ARROW_STREAM, NDJSON};
+        use crate::traits::PackSupport::{Accept, Disabled, Unsupported};
+        if !cfg!(feature = "parquet")
+            || !matches!(format, NDJSON | ARROW_STREAM)
+            || self.format != FileFormat::Parquet
+        {
+            return Unsupported(
+                "object_store takes NDJSON and Arrow blocks only when it writes Parquet".into(),
+            );
+        }
+        // A block of NDJSON lines doesn't say where each line came from; an Arrow block does.
+        if self.name_by == NameBy::SourcePosition && format == NDJSON {
+            return Disabled("object_store names its objects by source position".into());
+        }
+        Accept
+    }
 
     fn as_any(&self) -> &dyn Any {
         self

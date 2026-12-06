@@ -18,6 +18,8 @@ struct Args {
     output: StreamUrl,
     #[clap(long, default_value = "end", help = "Stream from `start` or `end`")]
     offset: Offset,
+    #[clap(long = "kafka-option", help = "librdkafka consumer option as key=value; repeatable")]
+    kafka_options: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -44,6 +46,7 @@ async fn main() -> Result<()> {
         input,
         output,
         offset,
+        kafka_options,
     } = Args::parse();
 
     if input == output && input.streamer().protocol() != Some("stdio") {
@@ -57,6 +60,11 @@ async fn main() -> Result<()> {
             Offset::Start => sea_streamer_kafka::AutoOffsetReset::Earliest,
             Offset::End => sea_streamer_kafka::AutoOffsetReset::Latest,
         });
+        for option in &kafka_options {
+            if let Some((key, value)) = option.split_once('=') {
+                options.add_custom_option(key, value);
+            }
+        }
     });
     let consumer = source.create_consumer(input.stream_keys(), options).await?;
 

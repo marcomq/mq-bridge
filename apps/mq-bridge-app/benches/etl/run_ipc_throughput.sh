@@ -48,9 +48,9 @@ processed_count() {
 # looks identical to a real stall: near-zero throughput, no crash. Fail loudly
 # instead of reporting a bogus number.
 check_no_reconnect_churn() {
-  if grep -qiE 'reconnect|publisher error|connection error' "$RECV_LOG" "$SEND_LOG" 2>/dev/null; then
+  if grep -qiE 'reconnecting in|publisher error|connection error' "$RECV_LOG" "$SEND_LOG" 2>/dev/null; then
     echo "ERROR: reconnect/error churn detected — throughput number would be bogus. See $RECV_LOG / $SEND_LOG" >&2
-    grep -inE 'reconnect|publisher error|connection error' "$RECV_LOG" "$SEND_LOG" >&2 || true
+    grep -inE 'reconnecting in|publisher error|connection error' "$RECV_LOG" "$SEND_LOG" >&2 || true
     return 1
   fi
 }

@@ -177,9 +177,9 @@ fn a_windows_device_name_is_not_an_agent_name() {
 }
 
 // `server_info` reports a peer as listening, and a crashed listener leaves its
-// lock file behind — so the answer has to come from the lock's owner.
+// lock file behind — so the answer has to come from the OS lock, not the file.
 #[test]
-fn a_peer_is_listening_only_while_its_lock_owner_lives() {
+fn a_peer_is_listening_only_while_its_lock_is_held() {
     let inbox = std::env::temp_dir().join(format!("mqb-consumer-alive-{}", std::process::id()));
     std::fs::create_dir_all(&inbox).expect("inbox is creatable");
     let lock = inbox.join("CONSUMER");
@@ -188,11 +188,16 @@ fn a_peer_is_listening_only_while_its_lock_owner_lives() {
     assert!(!consumer_alive(&inbox), "no lock is not listening");
 
     std::fs::write(&lock, std::process::id().to_string()).expect("lock is writable");
-    assert!(consumer_alive(&inbox), "a live owner is listening");
+    let holder = std::fs::File::open(&lock).expect("lock is readable");
+    holder.lock().expect("lock is takeable");
+    assert!(consumer_alive(&inbox), "a held lock is listening");
 
-    // pid 0 is never a running process, so this is the crashed-listener case.
-    std::fs::write(&lock, "0").expect("lock is writable");
-    assert!(!consumer_alive(&inbox), "a stale lock is not listening");
+    // The file outlives its holder, which is the crashed-listener case.
+    drop(holder);
+    assert!(
+        !consumer_alive(&inbox),
+        "a stale lock file is not listening"
+    );
 
     let _ = std::fs::remove_dir_all(&inbox);
 }

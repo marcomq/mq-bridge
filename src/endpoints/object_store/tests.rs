@@ -2,7 +2,7 @@ use super::*;
 use crate::support::source_ranges::SourcePartition;
 use crate::traits::{MessageConsumer, MessagePublisher};
 use object_store::memory::InMemory;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Key an idempotent write lands on, derived rather than spelled out: the part-name
 /// format is pinned by the `source_ranges` tests, not by these.
@@ -230,11 +230,25 @@ impl ObjectStore for BarrierStore {
     }
 }
 
-/// Counts `list` calls, so a test can pin how often recovery scans the prefix.
-#[derive(Debug)]
+/// Counts `list` calls, so a test can pin how often recovery scans the prefix. Uploads
+/// fail while `failing_puts` is set.
+#[derive(Debug, Default)]
 struct CountingStore {
     inner: InMemory,
     lists: Arc<AtomicUsize>,
+    failing_puts: Arc<AtomicBool>,
+}
+
+impl CountingStore {
+    fn check_put(&self) -> object_store::Result<()> {
+        match self.failing_puts.load(Ordering::SeqCst) {
+            true => Err(object_store::Error::Generic {
+                store: "CountingStore",
+                source: "upload refused".into(),
+            }),
+            false => Ok(()),
+        }
+    }
 }
 
 impl std::fmt::Display for CountingStore {
@@ -251,6 +265,7 @@ impl ObjectStore for CountingStore {
         payload: PutPayload,
         opts: PutOptions,
     ) -> object_store::Result<object_store::PutResult> {
+        self.check_put()?;
         self.inner.put_opts(location, payload, opts).await
     }
 
@@ -259,6 +274,7 @@ impl ObjectStore for CountingStore {
         location: &ObjPath,
         opts: object_store::PutMultipartOptions,
     ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.check_put()?;
         self.inner.put_multipart_opts(location, opts).await
     }
 
@@ -514,8 +530,8 @@ async fn idempotent_objects_replay_in_source_order_when_written_concurrently() {
 async fn a_prefix_is_listed_once_per_publisher() {
     let lists = Arc::new(AtomicUsize::new(0));
     let store: Arc<dyn ObjectStore> = Arc::new(CountingStore {
-        inner: InMemory::new(),
         lists: lists.clone(),
+        ..Default::default()
     });
     let mut publisher = test_publisher(store.clone());
     publisher.name_by = NameBy::SourcePosition;
@@ -1443,6 +1459,45 @@ async fn object_bytes(store: &dyn ObjectStore, key: &str) -> Vec<u8> {
 
 #[cfg(feature = "parquet")]
 #[tokio::test]
+async fn parquet_takes_an_arrow_block_and_writes_its_rows() {
+    use crate::support::pack::{ARROW_STREAM, PACK_COUNT_KEY, PACK_FORMAT_KEY};
+    use arrow_schema::{DataType, Field, Schema};
+    let dir = tempfile::tempdir().unwrap();
+    let config = ObjectStoreConfig {
+        url: format!("file://{}", dir.path().display()),
+        format: FileFormat::Parquet,
+        date_partition: Some(false),
+        polling_interval_ms: Some(1),
+        ..Default::default()
+    };
+    let publisher = ObjectStorePublisher::new(&config).await.unwrap();
+    assert!(publisher.accepts_packed(ARROW_STREAM).is_accept());
+    assert!(!test_publisher(Arc::new(InMemory::new())).accepts_packed(ARROW_STREAM).is_accept());
+
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int16, true)]));
+    let ids = Arc::new(arrow_array::Int16Array::from(vec![Some(1), None]));
+    let batch = arrow_array::RecordBatch::try_new(Arc::clone(&schema), vec![ids]).unwrap();
+    let mut writer = arrow_ipc::writer::StreamWriter::try_new(Vec::new(), &schema).unwrap();
+    writer.write(&batch).unwrap();
+    writer.finish().unwrap();
+    let mut block = CanonicalMessage::new(writer.into_inner().unwrap(), None);
+    block.set_metadata(PACK_FORMAT_KEY, ARROW_STREAM);
+    block.set_metadata(PACK_COUNT_KEY, "2");
+    publisher.send_batch(vec![block]).await.unwrap();
+    publisher.flush().await.unwrap();
+
+    let mut consumer = ObjectStoreConsumer::new(&config).await.unwrap();
+    let batch = consumer.receive_batch(10).await.unwrap();
+    let read: Vec<serde_json::Value> = batch
+        .messages
+        .iter()
+        .map(|m| serde_json::from_slice(&m.payload).unwrap())
+        .collect();
+    assert_eq!(read, [serde_json::json!({"id": 1}), serde_json::json!({"id": null})]);
+}
+
+#[cfg(feature = "parquet")]
+#[tokio::test]
 async fn parquet_round_trips_typed_rows_for_every_codec() {
     let rows = [
         serde_json::json!({"id": 1, "name": "alice", "score": 1.5, "active": true}),
@@ -1613,6 +1668,79 @@ async fn parquet_sink_fails_only_non_object_rows() {
         crate::support::parquet::decode_rows(object_bytes(store.as_ref(), &keys[0]).await, None)
             .unwrap();
     assert_eq!(rows.len(), 2);
+}
+
+/// An Arrow block from a sqlx cursor, positioned by its `id` column.
+#[cfg(feature = "parquet")]
+fn sqlx_arrow_block(ids: &[i64]) -> CanonicalMessage {
+    use crate::support::pack::{ARROW_STREAM, PACK_COUNT_KEY, PACK_FORMAT_KEY};
+    use crate::support::source_ranges::{BLOCK_COLUMN_KEY, BLOCK_END_KEY};
+    use arrow_schema::{DataType, Field, Schema};
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let column = Arc::new(arrow_array::Int64Array::from(ids.to_vec()));
+    let batch = arrow_array::RecordBatch::try_new(Arc::clone(&schema), vec![column]).unwrap();
+    let mut writer = arrow_ipc::writer::StreamWriter::try_new(Vec::new(), &schema).unwrap();
+    writer.write(&batch).unwrap();
+    writer.finish().unwrap();
+    let mut block = CanonicalMessage::new(writer.into_inner().unwrap(), None);
+    block.set_metadata(PACK_FORMAT_KEY, ARROW_STREAM);
+    block.set_metadata(PACK_COUNT_KEY, ids.len().to_string());
+    block.set_metadata("mqb.src.sqlx_table", "t");
+    block.set_metadata("mqb.src.sqlx_cursor", ids[0].to_string());
+    block.set_metadata(BLOCK_END_KEY, ids[ids.len() - 1].to_string());
+    block.set_metadata(BLOCK_COLUMN_KEY, "id");
+    block
+}
+
+/// A block is one object named by its first and last position. A replay whose block starts
+/// inside a written object writes only the rows after it, so no row is in two objects.
+#[cfg(feature = "parquet")]
+#[tokio::test]
+async fn parquet_names_an_arrow_block_by_its_range_and_a_replay_writes_only_new_rows() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let parquet_publisher = || {
+        let mut publisher = test_publisher(store.clone());
+        publisher.format = FileFormat::Parquet;
+        publisher.extension = "parquet".to_string();
+        publisher.name_by = NameBy::SourcePosition;
+        publisher
+    };
+    let publisher = parquet_publisher();
+    assert!(publisher
+        .accepts_packed(crate::support::pack::ARROW_STREAM)
+        .is_accept());
+    assert!(!publisher
+        .accepts_packed(crate::support::pack::NDJSON)
+        .is_accept());
+    publisher.send_batch(vec![sqlx_arrow_block(&[1, 3, 4])]).await.unwrap();
+    parquet_publisher()
+        .send_batch(vec![sqlx_arrow_block(&[3, 4, 7, 8])])
+        .await
+        .unwrap();
+
+    let name = |start: u64, end: u64| {
+        let source = SourcePartition {
+            topic: "sqlx-t".into(),
+            partition: 0,
+        };
+        format!("data/{}", finalized_name(&source, start, end, "parquet").unwrap())
+    };
+    assert_eq!(keys(store.as_ref()).await, vec![name(1, 4), name(7, 8)]);
+
+    let mut consumer =
+        ObjectStoreConsumer::from_store(store, ObjPath::from("data"), FileFormat::Parquet, None, None);
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let batch = consumer.receive_batch(10).await.unwrap();
+        for message in &batch.messages {
+            let row: serde_json::Value = serde_json::from_slice(&message.payload).unwrap();
+            ids.push(row["id"].as_i64().unwrap());
+        }
+        (batch.commit)(vec![MessageDisposition::Ack; batch.messages.len()])
+            .await
+            .unwrap();
+    }
+    assert_eq!(ids, [1, 3, 4, 7, 8]);
 }
 
 #[cfg(feature = "parquet")]
@@ -1839,22 +1967,22 @@ async fn rolling_writes_early_once_the_object_reaches_roll_bytes() {
 
 /// The rows of a failed upload were already acked to the route, so no later flush may
 /// release a commit: the route has to reconnect and read them again.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_failed_upload_fails_every_later_flush() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    let store = LocalFileSystem::new_with_prefix(dir.path()).unwrap();
+    let failing_puts = Arc::new(AtomicBool::new(false));
+    let store = CountingStore {
+        failing_puts: failing_puts.clone(),
+        ..Default::default()
+    };
     let publisher = rolling(Arc::new(store), usize::MAX);
-    let mode = |m| std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(m));
 
     publisher
         .send_batch(vec![json_msg(serde_json::json!({ "n": 0 }))])
         .await
         .unwrap();
-    mode(0o555).unwrap();
+    failing_puts.store(true, Ordering::SeqCst);
     let first = publisher.flush().await;
-    mode(0o755).unwrap();
+    failing_puts.store(false, Ordering::SeqCst);
     assert!(first.is_err());
 
     publisher
@@ -1930,4 +2058,24 @@ async fn a_rolling_route_writes_every_row_in_fewer_objects_than_batches() {
         rows += lines_of(&store, key).await;
     }
     assert_eq!(rows, 100);
+}
+
+#[cfg(feature = "parquet")]
+#[test]
+fn a_run_of_empty_objects_fails_only_its_own_messages() {
+    let mut publisher = test_publisher(Arc::new(InMemory::new()));
+    publisher.format = FileFormat::Parquet;
+    let empty = |offset| {
+        let mut message = kafka_message(offset);
+        message.payload = b"{}".to_vec().into();
+        message.set_metadata("mqb.src.kafka_partition", "1");
+        message
+    };
+    let runs = CoveredRanges::default()
+        .uncovered_runs(vec![kafka_message(0), empty(0), empty(1)])
+        .unwrap();
+    let (objects, failed) = publisher.encode_runs(runs).unwrap();
+    assert_eq!(objects.len(), 1);
+    assert_eq!(objects[0].0.partition, 0);
+    assert_eq!(failed.len(), 2);
 }

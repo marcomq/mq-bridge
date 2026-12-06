@@ -5,9 +5,7 @@
 
 pub use crate::canonical_message::MessageView;
 use crate::errors::InvalidConfig;
-use crate::extensions::get_middleware_factory;
-use crate::models::{Endpoint, Middleware};
-use crate::traits::CustomMiddlewareFactory;
+use crate::models::{Endpoint, Middleware, ParallelMiddleware};
 use crate::traits::{MessageConsumer, MessagePublisher};
 use anyhow::Result;
 use std::sync::Arc;
@@ -60,6 +58,7 @@ mod metrics;
 mod otel;
 mod pack;
 mod parallel;
+mod plugin_fallback;
 mod random_panic;
 mod raw_json;
 mod retry;
@@ -84,6 +83,10 @@ use limiter::{LimiterConsumer, LimiterPublisher};
 #[cfg(feature = "metrics")]
 use metrics::{MetricsConsumer, MetricsPublisher};
 use pack::{PackPublisher, UnpackConsumer};
+pub use plugin_fallback::{
+    BUILTIN_MAP_MIDDLEWARE_PLUGIN, BUILTIN_MIDDLEWARE_PLUGIN, Filters, runs_as_map,
+};
+use plugin_fallback::{Step, custom_middleware_factory, missing_feature, plugin_fallback, steps};
 use random_panic::{RandomPanicConsumer, RandomPanicPublisher};
 use retry::RetryPublisher;
 use timeout::TimeoutPublisher;
@@ -148,18 +151,11 @@ pub async fn apply_middlewares_to_consumer(
     route_name: &str,
 ) -> Result<Box<dyn MessageConsumer>> {
     let middlewares = &endpoint.middlewares;
-    let Some(at) = middlewares
-        .iter()
-        .position(|m| matches!(m, Middleware::Parallel(_)))
-    else {
+    let Some((above, config, below)) = split_at_parallel(middlewares) else {
         return wrap_consumer(consumer, middlewares, route_name).await;
     };
-    let Middleware::Parallel(config) = &middlewares[at] else {
-        unreachable!("position matched a parallel entry")
-    };
-    let above = &middlewares[..at];
     let count = parallel::lane_count(config, above, route_name)?;
-    let source = wrap_consumer(consumer, &middlewares[at + 1..], route_name).await?;
+    let source = wrap_consumer(consumer, below, route_name).await?;
     let ordered = source.commit_requires_order();
     let mut lanes = Vec::with_capacity(count);
     for _ in 0..count {
@@ -170,7 +166,54 @@ pub async fn apply_middlewares_to_consumer(
     Ok(Box::new(parallel::ParallelConsumer::new(source, lanes)))
 }
 
-/// A middleware on the side of the route where it does nothing.
+/// The entries above an endpoint's `parallel` marker, the marker, and the entries below it.
+fn split_at_parallel(
+    middlewares: &[Middleware],
+) -> Option<(&[Middleware], &ParallelMiddleware, &[Middleware])> {
+    let (at, config) = middlewares.iter().enumerate().find_map(|(at, m)| match m {
+        Middleware::Parallel(config) => Some((at, config)),
+        _ => None,
+    })?;
+    Some((&middlewares[..at], config, &middlewares[at + 1..]))
+}
+
+/// Why a middleware does nothing on this side of the route, if it doesn't.
+fn wrong_side(middleware: &Middleware, input: bool) -> Option<&'static str> {
+    Some(match middleware {
+        // Output-only. Accepting them on the input used to warn and do nothing, which left a
+        // route without the retries or dead-lettering its config asked for.
+        Middleware::Dlq(_) if input => {
+            "`dlq` is an output-only middleware and does nothing on an input endpoint. Move it to the route's output endpoint."
+        }
+        Middleware::Retry(_) if input => {
+            "`retry` is an output-only middleware and does nothing on an input endpoint. Move it to the route's output endpoint."
+        }
+        // Packing is what a transport writes, not what it reads.
+        Middleware::Pack(_) if input => {
+            "`pack` is an output-only middleware. Put `pack` on the route's output endpoint and `unpack` on its input."
+        }
+        Middleware::Timeout(_) if input => {
+            "`timeout` bounds sends and is output-only. Move it to the route's output endpoint."
+        }
+        Middleware::Parallel(_) if input => "an endpoint takes one `parallel` marker",
+        // Identity is derived where a record enters the pipeline, so that everything
+        // downstream — dedup, sink keying, handlers — sees the same value.
+        Middleware::Id(_) if !input => {
+            "`id` is a consumer-only middleware and does nothing on an output endpoint. Move it to the route's input endpoint."
+        }
+        // Accepting it on the output used to warn and do nothing, which silently left a route
+        // un-deduplicated.
+        Middleware::Deduplication(_) if !input => {
+            "deduplication is a consumer-only middleware and does nothing on an output endpoint. Move it to the route's input endpoint."
+        }
+        Middleware::Unpack(_) if !input => {
+            "`unpack` is an input-only middleware. Put `unpack` on the route's input endpoint and `pack` on its output."
+        }
+        Middleware::Parallel(_) => "an endpoint takes one `parallel` marker.",
+        _ => return None,
+    })
+}
+
 fn misplaced(route_name: &str, problem: &str) -> anyhow::Error {
     InvalidConfig(anyhow::anyhow!("[middleware:{route_name}] {problem}")).into()
 }
@@ -191,6 +234,9 @@ async fn wrap_consumer(
                 continue;
             }
         };
+        if let Some(problem) = wrong_side(middleware, true) {
+            return Err(misplaced(route_name, problem));
+        }
         consumer = match middleware {
             Middleware::Id(template) => Box::new(invalid(IdConsumer::new(consumer, template))?),
             #[cfg(feature = "dedup")]
@@ -202,20 +248,6 @@ async fn wrap_consumer(
                 Box::new(MetricsConsumer::new(consumer, cfg, route_name, "input"))
             }
             Middleware::Otel(_) => otel_consumer(consumer, route_name)?,
-            // Output-only. Accepting them here used to warn and do nothing, which left a
-            // route without the retries or dead-lettering its config asked for.
-            Middleware::Dlq(_) => {
-                return Err(misplaced(
-                    route_name,
-                    "`dlq` is an output-only middleware and does nothing on an input endpoint. Move it to the route's output endpoint.",
-                ));
-            }
-            Middleware::Retry(_) => {
-                return Err(misplaced(
-                    route_name,
-                    "`retry` is an output-only middleware and does nothing on an input endpoint. Move it to the route's output endpoint.",
-                ));
-            }
             Middleware::Delay(cfg) => Box::new(DelayConsumer::new(consumer, cfg)),
             Middleware::RandomPanic(cfg) => Box::new(RandomPanicConsumer::new(consumer, cfg)),
             Middleware::WeakJoin(cfg) => Box::new(WeakJoinConsumer::new(consumer, cfg)),
@@ -230,13 +262,6 @@ async fn wrap_consumer(
             #[cfg(feature = "compression")]
             Middleware::Compression(cfg) => Box::new(CompressionConsumer::new(consumer, cfg)),
             Middleware::Unpack(cfg) => Box::new(UnpackConsumer::new(consumer, cfg)),
-            // Output-only: packing is what a transport writes, not what it reads.
-            Middleware::Pack(_) => {
-                return Err(misplaced(
-                    route_name,
-                    "`pack` is an output-only middleware. Put `pack` on the route's output endpoint and `unpack` on its input.",
-                ));
-            }
             Middleware::Lookup(cfg) => {
                 Box::new(lookup::LookupConsumer::new(consumer, cfg, route_name).await?)
             }
@@ -244,23 +269,11 @@ async fn wrap_consumer(
             Middleware::Aggregate(cfg) => {
                 Box::new(aggregate::AggregateConsumer::new(consumer, cfg, route_name).await?)
             }
-            Middleware::Timeout(_) => {
-                return Err(misplaced(
-                    route_name,
-                    "`timeout` bounds sends and is output-only. Move it to the route's output endpoint.",
-                ));
-            }
             #[cfg(feature = "filter")]
             Middleware::Filter(cfg) => Box::new(
                 invalid(FilterConsumer::new(consumer, &cfg.expression))?
                     .with_on_error(cfg.on_error),
             ),
-            Middleware::Parallel(_) => {
-                return Err(misplaced(
-                    route_name,
-                    "an endpoint takes one `parallel` marker",
-                ));
-            }
             Middleware::Custom { name, config } => {
                 let factory = custom_middleware_factory(name)?;
                 factory.apply_consumer(consumer, route_name, config).await?
@@ -306,20 +319,13 @@ pub async fn apply_middlewares_to_publisher(
     route_name: &str,
 ) -> Result<Arc<dyn MessagePublisher>> {
     let middlewares = &endpoint.middlewares;
-    let Some(at) = middlewares
-        .iter()
-        .position(|m| matches!(m, Middleware::Parallel(_)))
-    else {
+    let Some((above, config, below)) = split_at_parallel(middlewares) else {
         return Ok(wrap_publisher(publisher, middlewares, route_name)
             .await?
             .into());
     };
-    let Middleware::Parallel(config) = &middlewares[at] else {
-        unreachable!("position matched a parallel entry")
-    };
-    let above = &middlewares[..at];
     parallel::check_output(config, above, route_name)?;
-    let sink_side = wrap_publisher(publisher, &middlewares[at + 1..], route_name).await?;
+    let sink_side = wrap_publisher(publisher, below, route_name).await?;
     let marker = Box::new(parallel::TurnPublisher::new(sink_side));
     Ok(wrap_publisher(marker, above, route_name).await?.into())
 }
@@ -340,15 +346,10 @@ async fn wrap_publisher(
                 continue;
             }
         };
+        if let Some(problem) = wrong_side(middleware, false) {
+            return Err(misplaced(route_name, problem));
+        }
         publisher = match middleware {
-            // Consumer-only: identity is derived where a record enters the pipeline, so that
-            // everything downstream — dedup, sink keying, handlers — sees the same value.
-            Middleware::Id(_) => {
-                return Err(misplaced(
-                    route_name,
-                    "`id` is a consumer-only middleware and does nothing on an output endpoint. Move it to the route's input endpoint.",
-                ));
-            }
             Middleware::Dlq(cfg) => Box::new(DlqPublisher::new(publisher, cfg, route_name).await?),
             Middleware::Otel(_) => otel_publisher(publisher, route_name)?,
             Middleware::Lookup(cfg) => {
@@ -361,15 +362,6 @@ async fn wrap_publisher(
             #[cfg(feature = "metrics")]
             Middleware::Metrics(cfg) => {
                 Box::new(MetricsPublisher::new(publisher, cfg, route_name, "output"))
-            }
-            // Consumer-only. Accepting it here used to warn and do nothing, which silently
-            // left a route un-deduplicated; `weak_join` already fails fast the same way.
-            #[cfg(feature = "dedup")]
-            Middleware::Deduplication(_) => {
-                return Err(misplaced(
-                    route_name,
-                    "deduplication is a consumer-only middleware and does nothing on an output endpoint. Move it to the route's input endpoint.",
-                ));
             }
             Middleware::Retry(cfg) => Box::new(RetryPublisher::new(publisher, cfg.clone())),
             Middleware::Delay(cfg) => Box::new(DelayPublisher::new(publisher, cfg)),
@@ -388,24 +380,11 @@ async fn wrap_publisher(
             #[cfg(feature = "compression")]
             Middleware::Compression(cfg) => Box::new(CompressionPublisher::new(publisher, cfg)),
             Middleware::Pack(cfg) => Box::new(invalid(PackPublisher::new(publisher, cfg))?),
-            // Input-only: unpacking is what a transport reads, not what it writes.
-            Middleware::Unpack(_) => {
-                return Err(misplaced(
-                    route_name,
-                    "`unpack` is an input-only middleware. Put `unpack` on the route's input endpoint and `pack` on its output.",
-                ));
-            }
             #[cfg(feature = "filter")]
             Middleware::Filter(cfg) => Box::new(
                 invalid(FilterPublisher::new(publisher, &cfg.expression))?
                     .with_on_error(cfg.on_error),
             ),
-            Middleware::Parallel(_) => {
-                return Err(misplaced(
-                    route_name,
-                    "an endpoint takes one `parallel` marker.",
-                ));
-            }
             Middleware::Custom { name, config } => {
                 let factory = custom_middleware_factory(name)?;
                 factory
@@ -424,167 +403,6 @@ async fn wrap_publisher(
         };
     }
     Ok(publisher)
-}
-
-/// One layer to apply: a middleware this build has, or a run of consecutive ones it
-/// lacks, applied together by the `builtin_middleware` plugin.
-enum Step<'a> {
-    One(&'a Middleware),
-    Plugin(&'a [Middleware]),
-}
-
-/// A built-in middleware whose feature this build lacks; metrics and otel only work in the host.
-fn served_by_plugin(middleware: &Middleware) -> bool {
-    match middleware {
-        Middleware::Deduplication(_) => !cfg!(feature = "dedup"),
-        Middleware::Encryption(_) => !cfg!(feature = "encryption"),
-        Middleware::Compression(_) => !cfg!(feature = "compression"),
-        Middleware::Aggregate(_) => !cfg!(feature = "aggregate"),
-        Middleware::Filter(_) => !cfg!(feature = "filter"),
-        _ => false,
-    }
-}
-
-/// The middlewares in config order, each run that needs the plugin grouped into one step.
-fn steps(middlewares: &[Middleware]) -> Vec<Step<'_>> {
-    let mut steps = Vec::with_capacity(middlewares.len());
-    for run in middlewares.chunk_by(|a, b| served_by_plugin(a) == served_by_plugin(b)) {
-        if served_by_plugin(&run[0]) {
-            steps.push(Step::Plugin(run));
-        } else {
-            steps.extend(run.iter().map(Step::One));
-        }
-    }
-    steps
-}
-
-/// The plugin that applies `run`, with the list as its config; the old error if none is installed.
-/// The map entry is preferred for a list it can run as a batch map.
-fn plugin_fallback(
-    run: &[Middleware],
-    route_name: &str,
-    side: &str,
-) -> Result<(Arc<dyn CustomMiddlewareFactory>, serde_json::Value)> {
-    #[cfg(feature = "plugin-host")]
-    {
-        let config = serde_json::to_value(run)?;
-        if runs_as_map(run) {
-            match custom_middleware_factory(BUILTIN_MAP_MIDDLEWARE_PLUGIN) {
-                Ok(factory) => return Ok((factory, config)),
-                Err(error) => tracing::debug!(
-                    "[middleware:{route_name}] no `{BUILTIN_MAP_MIDDLEWARE_PLUGIN}` plugin, trying `{BUILTIN_MIDDLEWARE_PLUGIN}`: {error:#}"
-                ),
-            }
-        }
-        match custom_middleware_factory(BUILTIN_MIDDLEWARE_PLUGIN) {
-            Ok(factory) => return Ok((factory, config)),
-            Err(error) => tracing::warn!(
-                "[middleware:{route_name}] no `{BUILTIN_MIDDLEWARE_PLUGIN}` plugin available: {error:#}"
-            ),
-        }
-    }
-    Err(InvalidConfig(anyhow::anyhow!(
-        "[middleware:{route_name}] Unsupported {side} middleware: {}",
-        missing_feature(&run[0])
-    ))
-    .into())
-}
-
-/// The middleware name under which the `full` plugin applies a list of built-in middlewares.
-pub const BUILTIN_MIDDLEWARE_PLUGIN: &str = "builtin_middleware";
-
-/// A middleware list made only of `filter`s, evaluated on messages the caller borrows.
-#[doc(hidden)]
-pub struct Filters {
-    #[cfg(feature = "filter")]
-    predicates: Vec<filter::Predicate>,
-}
-
-impl Filters {
-    /// `None` unless every entry is a `filter` this build can run.
-    pub fn from_list(list: &[Middleware]) -> anyhow::Result<Option<Self>> {
-        #[cfg(feature = "filter")]
-        {
-            let mut predicates = Vec::with_capacity(list.len());
-            for middleware in list {
-                let Middleware::Filter(config) = middleware else {
-                    return Ok(None);
-                };
-                predicates.push(filter::Predicate::new(config)?);
-            }
-            Ok((!predicates.is_empty()).then_some(Self { predicates }))
-        }
-        #[cfg(not(feature = "filter"))]
-        {
-            let _ = list;
-            Ok(None)
-        }
-    }
-
-    /// Whether the message passes every filter.
-    pub fn matches(&self, message: &impl MessageView) -> anyhow::Result<bool> {
-        #[cfg(feature = "filter")]
-        for predicate in &self.predicates {
-            if !predicate.matches(message)? {
-                return Ok(false);
-            }
-        }
-        let _ = message;
-        Ok(true)
-    }
-}
-
-/// Like [`BUILTIN_MIDDLEWARE_PLUGIN`], for a list that only rewrites or drops messages; one
-/// plugin call per batch instead of several per endpoint call.
-pub const BUILTIN_MAP_MIDDLEWARE_PLUGIN: &str = "builtin_map_middleware";
-
-/// True if [`BUILTIN_MAP_MIDDLEWARE_PLUGIN`] can run the list: deduplication and aggregate
-/// act on the source's commit, which a batch map does not see.
-#[doc(hidden)]
-pub fn runs_as_map(list: &[Middleware]) -> bool {
-    !list.iter().any(|middleware| {
-        matches!(
-            middleware,
-            Middleware::Deduplication(_) | Middleware::Aggregate(_)
-        )
-    })
-}
-
-/// Says which Cargo feature a middleware this build cannot apply needs.
-#[allow(dead_code)]
-fn missing_feature(middleware: &Middleware) -> String {
-    let (name, feature) = match middleware {
-        Middleware::Deduplication(_) => ("deduplication", "dedup"),
-        Middleware::Metrics(_) => ("metrics", "metrics"),
-        Middleware::Aggregate(_) => ("aggregate", "aggregate"),
-        Middleware::Encryption(_) => ("encryption", "encryption"),
-        Middleware::Compression(_) => ("compression", "compression"),
-        Middleware::Filter(_) => ("filter", "filter"),
-        _ => return "not available in this build".to_string(),
-    };
-    format!("`{name}` needs the `{feature}` Cargo feature, which this build does not include")
-}
-
-/// Resolves a `custom` middleware name, loading an installed plugin that
-/// provides it when no factory is registered under the name yet.
-fn custom_middleware_factory(name: &str) -> Result<Arc<dyn CustomMiddlewareFactory>> {
-    if let Some(factory) = get_middleware_factory(name) {
-        return Ok(factory);
-    }
-    #[cfg(feature = "plugin-host")]
-    {
-        crate::plugin::discover_middleware_plugin_or_scan(name)?;
-        if let Some(factory) = get_middleware_factory(name) {
-            return Ok(factory);
-        }
-    }
-    #[cfg(feature = "plugin-host")]
-    let hint = format!(": {}", crate::plugin::search_path_hint(name));
-    #[cfg(not(feature = "plugin-host"))]
-    let hint = String::new();
-    Err(anyhow::anyhow!(
-        "Custom middleware factory '{name}' not found{hint}"
-    ))
 }
 
 /// Puts the original payload back into each failed message. `originals` holds

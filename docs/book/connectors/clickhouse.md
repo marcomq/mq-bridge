@@ -61,7 +61,7 @@ from a query param — use a YAML route config for that.)
 |---|---|
 | `table` | **Required.** May be schema-qualified (`db.table`). |
 | `database` | Defaults to `default`. |
-| `columns` | Map target columns to `${payload:field}` / `${metadata:key}` tokens instead of inserting the whole JSON payload as one row. |
+| `columns` | Map target columns to `%{payload:field}` / `%{metadata:key}` tokens instead of inserting the whole JSON payload as one row. |
 | `async_insert` | Server-side buffered inserts for higher publisher throughput. |
 | `cursor_column` + `cursor_id` | Non-destructive, resumable reads of an existing table. |
 | `checkpoint_store` | (Consumer, `cursor_column` mode) Where to persist the resume cursor. ClickHouse can't do per-row cursor upserts, so a durable checkpoint needs an **external** store URL: `file://`, `postgres://`/`mysql://`, `mongodb://`, or `s3://`/`gs://`/`az://`/`abfs://`. Treated as a secret since it may embed credentials. |
@@ -74,5 +74,14 @@ column), the batch is halved and sent again until the refused rows stand alone. 
 as non-retryable: add a `dlq` to keep them, otherwise they are logged and dropped. The
 other rows are inserted. With `async_insert` and `wait_for_async_insert: false` the server
 answers before it looked at the rows, so a bad row is never reported.
+
+**Typed CSV without JSON.** With a schema-only `transform` (`on_error: reject`, plain
+`string`, `integer`, `number` and `boolean` properties) in front of the sink and no
+`columns` mapping, a CSV source's blocks reach ClickHouse as Arrow and each batch is one
+`INSERT ... FORMAT ArrowStream`. ClickHouse casts each column to the table's type, as it does
+with JSON values. CSV -> schema -> ClickHouse (1M rows, batch 1024) takes about 40 % less CPU
+on the bridge, and floats arrive bit for bit; ClickHouse's JSON parsing can lose the last bit
+unless `precise_float_parsing` is on. A refused row fails alone as above, as a one-row Arrow
+block.
 
 Full field list: [reference/clickhouse.md](../reference/clickhouse.md).

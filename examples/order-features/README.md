@@ -38,7 +38,7 @@ table and the stored states; it is what CI executes. `docker compose down -v` re
 | File | Purpose |
 | :--- | :--- |
 | [`routes.yaml`](routes.yaml) | The route: `http` input, `lookup`, `aggregate` with a Postgres store, `switch` to two tables |
-| [`docker-compose.yml`](docker-compose.yml) | Postgres 16, mq-bridge-app 1.0.1 |
+| [`docker-compose.yml`](docker-compose.yml) | Postgres 16, mq-bridge-app |
 | [`init.sql`](init.sql) | The `customers` table with two rows and the two order tables |
 
 The `customer_stats` table is created by the bridge on start.

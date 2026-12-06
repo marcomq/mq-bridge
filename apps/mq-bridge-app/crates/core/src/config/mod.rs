@@ -211,8 +211,8 @@ pub struct ConsumerConfig {
     pub endpoint: Endpoint,
     #[serde(default)]
     pub comment: String,
-    // TODO: remove, as already implemented in output
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Read only from configs older than `output`, and moved there on load.
+    #[serde(default, skip_serializing)]
     pub response: Option<ConsumerResponseConfig>,
     #[serde(default, skip_serializing_if = "consumer_output_is_none")]
     pub output: ConsumerOutputConfig,
@@ -345,6 +345,21 @@ impl AppConfig {
         }
     }
 
+    /// Refuses two consumers with one name: each runs as a route of that name, and
+    /// dedup stores, aggregate stores and subscriptions are named after it.
+    pub fn check_unique_consumer_names(&self) -> Result<()> {
+        let mut seen = HashSet::new();
+        for consumer in &self.consumers {
+            let name = consumer.name.trim();
+            if !name.is_empty() && !seen.insert(name) {
+                anyhow::bail!(
+                    "two consumers are named '{name}'; consumer names must be unique, as each runs as a route of that name"
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub fn ensure_entity_ids(&mut self) {
         assign_entity_ids(
             "publisher",
@@ -467,7 +482,7 @@ impl AppConfig {
             let mut existing_consumer_names: HashSet<String> = self
                 .consumers
                 .iter()
-                .map(|consumer| consumer.name.clone())
+                .map(|consumer| consumer.name.trim().to_string())
                 .collect();
             // Sorted, so colliding names get the same suffix on every start.
             let mut routes: Vec<_> = std::mem::take(&mut self.routes).into_iter().collect();

@@ -601,6 +601,17 @@ fn csv_append_raw(
 ///
 /// `bytes` must be valid UTF-8.
 fn emit_csv_field(out: &mut Vec<u8>, bytes: &[u8], pos: &mut usize, syntax: CsvSyntax) -> bool {
+    scan_csv_field(out, bytes, pos, syntax, json_append_escaped)
+}
+
+/// [`emit_csv_field`] with `append` writing each run of the value's text.
+fn scan_csv_field(
+    out: &mut Vec<u8>,
+    bytes: &[u8],
+    pos: &mut usize,
+    syntax: CsvSyntax,
+    append: impl Fn(&mut Vec<u8>, &[u8]),
+) -> bool {
     let separator = syntax.separator;
     // No quote character: the separator check below wins, so a quote is never seen.
     let quote = syntax.quote.unwrap_or(separator);
@@ -617,13 +628,13 @@ fn emit_csv_field(out: &mut Vec<u8>, bytes: &[u8], pos: &mut usize, syntax: CsvS
             memchr::memchr2(separator, quote, rest)
         };
         let Some(offset) = found else {
-            json_append_escaped(out, rest);
+            append(out, rest);
             *pos = bytes.len();
             return false;
         };
 
         if offset > 0 {
-            json_append_escaped(out, &rest[..offset]);
+            append(out, &rest[..offset]);
             empty = false;
         }
         let at = i + offset;
@@ -637,7 +648,7 @@ fn emit_csv_field(out: &mut Vec<u8>, bytes: &[u8], pos: &mut usize, syntax: CsvS
         // opens a section on an empty field, and is literal data otherwise.
         if in_quotes {
             if bytes.get(at + 1) == Some(&quote) {
-                json_append_escaped(out, &[quote]);
+                append(out, &[quote]);
                 empty = false;
                 i = at + 2;
                 continue;
@@ -646,7 +657,7 @@ fn emit_csv_field(out: &mut Vec<u8>, bytes: &[u8], pos: &mut usize, syntax: CsvS
         } else if empty {
             in_quotes = true;
         } else {
-            json_append_escaped(out, &[quote]);
+            append(out, &[quote]);
         }
         i = at + 1;
     }
@@ -780,6 +791,57 @@ impl CsvHeader {
             self.warn_missing_fields(missing);
         }
         out
+    }
+
+    /// Calls `cell` with each column's index and its value as a JSON string literal. `false`
+    /// as soon as `cell` is, or when the record's values don't match the columns one to one:
+    /// [`Self::encode_row`] fills in or drops values there, and warns.
+    pub(crate) fn for_each_cell(
+        &self,
+        record: &[u8],
+        scratch: &mut Vec<u8>,
+        cell: impl FnMut(usize, &[u8]) -> bool,
+    ) -> bool {
+        self.cells(record, scratch, true, cell)
+    }
+
+    /// [`Self::for_each_cell`] with each value as its plain text instead of a JSON literal.
+    #[cfg_attr(not(feature = "arrow"), allow(dead_code))]
+    pub(crate) fn for_each_text_cell(
+        &self,
+        record: &[u8],
+        scratch: &mut Vec<u8>,
+        cell: impl FnMut(usize, &[u8]) -> bool,
+    ) -> bool {
+        self.cells(record, scratch, false, cell)
+    }
+
+    fn cells(
+        &self,
+        record: &[u8],
+        scratch: &mut Vec<u8>,
+        json: bool,
+        mut cell: impl FnMut(usize, &[u8]) -> bool,
+    ) -> bool {
+        let last = self.prefixes.len().saturating_sub(1);
+        let mut pos = 0;
+        for i in 0..self.prefixes.len() {
+            scratch.clear();
+            let more = if json {
+                scratch.push(b'"');
+                let more = emit_csv_field(scratch, record, &mut pos, self.syntax);
+                scratch.push(b'"');
+                more
+            } else {
+                scan_csv_field(scratch, record, &mut pos, self.syntax, |out, s| {
+                    out.extend_from_slice(s)
+                })
+            };
+            if more != (i < last) || !cell(i, scratch) {
+                return false;
+            }
+        }
+        true
     }
 
     /// A short row usually means the separator or the header is not what the file uses.
@@ -996,6 +1058,85 @@ pub(crate) fn pending_csv_dialect(slot: Option<&CsvHeader>) -> Option<CsvDialect
         None => Some(CsvDialect::default()),
         Some(header) => header.unread.clone(),
     }
+}
+
+/// Packs records into one `text/csv` block: the header, then each record, one per line.
+/// The syntax goes into the media type. `None` when the block would not read back as these
+/// records: a record ending in `\r` (the reader drops one before `\n`), a last record still
+/// inside quotes, a name `quote: none` cannot write, or no record at all.
+pub(crate) fn csv_block(
+    header: &CsvHeader,
+    buf: &[u8],
+    spans: &[super::format::RecordSpan],
+) -> Option<CanonicalMessage> {
+    use crate::support::pack::{CSV, PACK_COUNT_KEY, PACK_FORMAT_KEY};
+    let syntax = header.syntax;
+    let &(_, last_end, _) = spans.last()?;
+    let mut body = Vec::with_capacity(last_end - spans[0].0 + spans.len() + 64);
+    for (i, name) in header.column_names().iter().enumerate() {
+        if i > 0 {
+            body.push(syntax.separator);
+        }
+        csv_append_field(&mut body, name, b"\n", syntax).ok()?;
+    }
+    let mut rows = 0;
+    for &(start, end, _) in spans {
+        let record = &buf[start..end];
+        if record.ends_with(b"\r") {
+            return None;
+        }
+        if !record.is_empty() {
+            body.push(b'\n');
+            body.extend_from_slice(record);
+            rows += 1;
+        }
+    }
+    let mut quotes = CsvQuoteState::new(syntax);
+    quotes.feed(&buf[spans[spans.len() - 1].0..last_end]);
+    if rows == 0 || quotes.in_quotes() {
+        return None;
+    }
+    let quote = syntax
+        .quote
+        .map_or("none".into(), |quote| quote.to_string());
+    let media = format!(
+        "{CSV}; header=present; separator={}; quote={quote}",
+        syntax.separator
+    );
+    let mut block = CanonicalMessage::new(body, None);
+    block.set_metadata(PACK_COUNT_KEY, rows.to_string());
+    block.set_metadata(PACK_FORMAT_KEY, media);
+    Some(block)
+}
+
+/// The header and record spans of a block from [`csv_block`]; `None` for anything else.
+pub(crate) fn csv_block_parts(
+    block: &CanonicalMessage,
+) -> Option<(CsvHeader, Vec<super::format::RecordSpan>)> {
+    use crate::support::pack::{CSV, PACK_FORMAT_KEY};
+    let mut params = block
+        .get_metadata(PACK_FORMAT_KEY)?
+        .split(';')
+        .map(str::trim);
+    if params.next()? != CSV {
+        return None;
+    }
+    let mut syntax = CsvSyntax::default();
+    for param in params {
+        match param.split_once('=')? {
+            ("header", "present") => {}
+            ("separator", byte) => syntax.separator = byte.parse().ok()?,
+            ("quote", "none") => syntax.quote = None,
+            ("quote", byte) => syntax.quote = Some(byte.parse().ok()?),
+            _ => return None,
+        }
+    }
+    let dialect = CsvDialect::fixed(syntax);
+    let mut spans = super::framing::split_records(&block.payload, b"\n", Some(&dialect));
+    let (start, end, _) = *spans.first()?;
+    let (header, _) = CsvHeader::establish(&dialect, &block.payload[start..end]);
+    spans.remove(0);
+    Some((header, spans))
 }
 
 /// Decodes one CSV record against an established header.

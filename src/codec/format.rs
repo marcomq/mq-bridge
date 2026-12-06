@@ -336,6 +336,21 @@ pub(crate) fn decode_records(
     out
 }
 
+/// Packs a batch into `text/csv` blocks, one per decode worker, instead of decoding it. `None`
+/// until the header is known, or when a block can't hold its records: the batch is then rows.
+pub(crate) fn pack_records(
+    buf: &[u8],
+    spans: &[RecordSpan],
+    csv_header: Option<&CsvHeader>,
+) -> Option<Vec<CanonicalMessage>> {
+    let header = csv_header.filter(|header| pending_csv_dialect(Some(header)).is_none())?;
+    let chunks = crate::support::parallel::decode_chunk_count(spans.len());
+    spans
+        .chunks(spans.len().div_ceil(chunks).max(1))
+        .map(|part| super::csv::csv_block(header, buf, part))
+        .collect()
+}
+
 pub(crate) fn parse_message(
     buffer: &[u8],
     format: &FileFormat,

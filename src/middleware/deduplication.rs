@@ -346,7 +346,7 @@ fn commit_all(db: &Db, claims: &Mutex<Claims>, keys: &[Vec<u8>], now: u64) {
 ///
 /// Sled's calls are synchronous and made inline: handing a batch to a blocking thread measured
 /// slower than paying them where they are. They are not this middleware's main cost — rendering
-/// the dedup key is, because a `${payload:...}` key parses the whole payload.
+/// the dedup key is, because a `%{payload:...}` key parses the whole payload.
 struct SledDedupStore {
     db: Arc<Db>,
     ttl_seconds: u64,
@@ -1407,7 +1407,7 @@ mod tests {
         }
     }
 
-    /// A message whose `id` field drives the `${payload:id}` key template.
+    /// A message whose `id` field drives the `%{payload:id}` key template.
     fn keyed(id: &str, message_id: u128) -> CanonicalMessage {
         CanonicalMessage::new(
             format!(r#"{{"id":"{id}","n":{message_id}}}"#).into_bytes(),

@@ -5,21 +5,35 @@
 
 //! Running a [`Route`]: read batches from the input, send them to the output, commit them.
 //!
+//! # One batch
+//!
+//! ```text
+//! batch = reader.next()               // consumer.receive_batch: input middlewares run here
+//! sent  = publisher.send_batch(batch) // output middlewares and the handler run here
+//! dispositions = ack, nack or reply per message, by `sent` and the failure policy
+//! commit(dispositions)                // back to the source, in its order if it needs one
+//! ```
+//!
+//! `Reader` (`run.rs`) and `send_batch_and_commit` (`send.rs`) hold these steps. The one run loop
+//! around them (`RouteParts::run`) only decides when to read and when to stop; `Senders`
+//! (`senders.rs`) decides how many sends overlap.
+//!
 //! # Lifecycle
 //!
 //! 1. **Check** (`config/checks.rs`): before anything connects, `check_with_resume` loads named
 //!    plugins, rejects `random_panic` unless `allow_fault_injection` is set, and refuses replay setups that would
 //!    duplicate or lose data. `config/replay.rs` decides where the source resumes and which
 //!    [`DeliveryGuarantee`] the route has.
-//! 2. **Start** (`config/connect.rs`, `run.rs`): [`Route::run`] spawns one task holding the reconnect
+//! 2. **Start** (`config/connect.rs`, `reconnect.rs`, `run.rs`): [`Route::run`] spawns one task holding the reconnect
 //!    loop and waits until the first connection is ready. Each attempt runs `run_attempt`:
 //!    - a fast path for endpoint pairs that copy without the batch loop
 //!      (`endpoints::try_run_fast_path_route`), otherwise `connect` builds the publisher and
-//!      consumer, and `RouteParts::run` picks a runner that doesn't know the configuration:
-//!    - `run_sequentially` for `concurrency: 1`: one send at a time in source order,
-//!      while the next batch is read;
-//!    - `run_concurrently` otherwise: a worker pool, with an `OrderTicket` when the sink
-//!      must see batches in order.
+//!      consumer, and `RouteParts::run` runs the loop without knowing the configuration. It
+//!      hands each batch to `Senders`:
+//!    - `Inline` for `concurrency: 1`: one send at a time in source order, while the next
+//!      batch is read, with no channel in between;
+//!    - `Pool` otherwise: a worker pool, with an `OrderTicket` when the sink must see
+//!      batches in order.
 //! 3. **Send and commit** (`send.rs`, `commit.rs`): `send_batch_and_commit` sends one batch,
 //!    maps the responses to per-message dispositions, applies the failure policy (retry,
 //!    drop with a record, stop the route), then commits through the `CommitRouter`:
@@ -41,7 +55,7 @@
 //! | named endpoints | `ENDPOINT_REF_REGISTRY` (`config/registry.rs`) | name → endpoint for `ref:`, see [`register_endpoint`] |
 //! | ref overlay | `ENDPOINT_REF_OVERLAY` (`config/registry.rs`, thread-local) | see [`with_endpoint_overrides`] |
 //! | display names | `ROUTE_DISPLAY_NAMES` (`names.rs`) | key → name shown in logs and errors |
-//! | read positions | `RUN_POSITIONS` (`send.rs`, task-local) | per run: where a source without a checkpoint resumes after a reconnect |
+//! | read positions | `RUN_POSITIONS` (`reconnect.rs`, task-local) | per run: where a source without a checkpoint resumes after a reconnect |
 //! | per-route status | [`RouteHandle`] | health, outcome, dropped messages, sends in flight |
 //!
 //! [`Route::run`] does not register the route; only [`Route::deploy`] does.
@@ -50,8 +64,9 @@
 //!
 //! | File | Does |
 //! |---|---|
-//! | `run.rs` | reconnect loop, sequential and concurrent runners |
-//! | `send.rs`, `commit.rs`, `flush_gate.rs` | one batch: send, failure policy, ordered or concurrent commit, deferred commits |
+//! | `reconnect.rs`, `run.rs`, `senders.rs` | reconnect loop; run loop and reader; `Inline` and `Pool` senders |
+//! | `send.rs`, `order.rs` | one batch: send and failure policy; publish order for an ordered sink |
+//! | `commit.rs`, `flush_gate.rs` | ordered or concurrent commit; deferred commits |
 //! | `options.rs`, `handle.rs` | settings of a run; its handle and outcome |
 //! | `hooks.rs`, `names.rs` | connect hooks; display names |
 //!
@@ -88,29 +103,41 @@ mod handle;
 mod hooks;
 mod names;
 mod options;
+mod order;
+mod reconnect;
 mod run;
 mod send;
+mod senders;
 
 use commit::*;
 use flush_gate::FlushGate;
 use names::*;
+use order::*;
+#[cfg(test)]
+use reconnect::{STABLE_RUN, forward_buffered_ready};
 use run::*;
 use send::*;
+use senders::Senders;
 
-pub(crate) use commit::{OrderTicket, PublishTurn, TURN, send_in_turn, with_publish_turn};
 #[cfg(feature = "config")]
 pub use config::*;
 use handle::OutcomeGuard;
 pub(crate) use handle::{DropReport, PendingSends};
 pub use handle::{RouteHandle, RouteOutcome};
+use hooks::disconnect_outcome;
 pub(crate) use hooks::{
-    disconnect_outcome, publisher_disconnect_result, run_consumer_connect_hook,
-    run_consumer_disconnect_hook, run_publisher_connect_hook, run_publisher_disconnect_hook,
+    publisher_disconnect_result, run_consumer_connect_hook, run_consumer_disconnect_hook,
+    run_publisher_connect_hook, run_publisher_disconnect_hook,
 };
 pub(crate) use names::route_display_name;
 pub use names::set_route_display_name;
 pub use options::{DeliveryGuarantee, RouteOptions};
-pub(crate) use send::{RUN_POSITIONS, RunPositions, TransientPublishFailurePolicy};
+#[cfg(test)]
+pub(crate) use order::with_publish_turn;
+pub(crate) use order::{OrderTicket, PublishTurn, TURN, send_in_turn};
+#[cfg(any(feature = "sqlite", feature = "sqlx"))]
+pub(crate) use reconnect::{RUN_POSITIONS, RunPositions};
+pub(crate) use send::TransientPublishFailurePolicy;
 
 // Re-export extensions for backward compatibility and internal usage
 pub use crate::extensions::{
