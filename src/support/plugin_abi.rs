@@ -87,7 +87,9 @@ pub const MQB_PLUGIN_ABI_MAJOR: u32 = 1;
 ///   verdicts into host buffers and completes inline or later ([`MQB_PENDING`]).
 /// * **1.6** appended [`MqbPluginVTable::middleware_delivery`], with which a middleware says
 ///   that it retries or dead-letters failed sends ([`MQB_MIDDLEWARE_RETRIES`],
-///   [`MQB_MIDDLEWARE_DEAD_LETTERS`]).
+///   [`MQB_MIDDLEWARE_DEAD_LETTERS`]), and [`MqbPluginVTable::publisher_takes_publish_turn`]
+///   and [`MqbPluginVTable::publisher_send_batch_in_turn`], with which a send carries its
+///   batch's place in an ordered sink's sequence ([`MqbPublishTurn`]) to a `parallel` marker.
 pub const MQB_PLUGIN_ABI_MINOR: u32 = 6;
 
 /// The route pass drained its input to the end.
@@ -758,6 +760,69 @@ pub struct MqbPluginVTable {
     /// Writes the `MQB_MIDDLEWARE_*` flags for a send-side middleware built from
     /// `config_json`. May be null, which means no flag.
     pub middleware_delivery: MqbMiddlewareDelivery,
+    /// Non-zero if the publisher waits for its batch's turn itself, at a `parallel` marker
+    /// inside it; the host then lends the turn with each send instead of waiting around it.
+    /// May be null, which means zero. Read through `publish_turn_hooks`.
+    pub publisher_takes_publish_turn: MqbPublisherTakesPublishTurn,
+    /// Publishes like [`publisher_send_batch_async`](Self::publisher_send_batch_async), with
+    /// `turn` lent for the call; the plugin waits on it where its marker sits. May be null;
+    /// set, it never answers [`MQB_ERR_UNSUPPORTED`].
+    pub publisher_send_batch_in_turn: MqbPublisherSendBatchInTurn,
+}
+
+/// A batch's place in the sequence of an ordered sink, lent for one
+/// [`MqbPluginVTable::publisher_send_batch_in_turn`] call (ABI 1.6). Both functions
+/// may be called from any thread until that call completes, never after.
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct MqbPublishTurn {
+    /// Passed back to both functions.
+    pub ctx: *mut c_void,
+    /// Waits until the batches before this one were sent. [`MQB_OK`]: the turn is here.
+    /// [`MQB_PENDING`]: `completion` is called with [`MQB_OK`] once it is, or with an error
+    /// if it never comes; then the batch must not be sent. Wait again only after that; it
+    /// returns at once.
+    pub wait: unsafe extern "C" fn(ctx: *mut c_void, completion: MqbCompletion) -> MqbStatus,
+    /// Non-zero once an earlier batch stopped the route: this one must not be sent.
+    pub failed: unsafe extern "C" fn(ctx: *mut c_void) -> u8,
+}
+
+/// Signature of [`MqbPluginVTable::publisher_takes_publish_turn`], a nullable pointer.
+pub type MqbPublisherTakesPublishTurn =
+    Option<unsafe extern "C" fn(publisher: MqbPublisherHandle) -> u8>;
+
+/// Signature of [`MqbPluginVTable::publisher_send_batch_in_turn`], a nullable pointer.
+pub type MqbPublisherSendBatchInTurn = Option<
+    unsafe extern "C" fn(
+        publisher: MqbPublisherHandle,
+        messages: *const MqbMessage,
+        len: usize,
+        turn: *const MqbPublishTurn,
+        out_outcomes: *mut u8,
+        out_result: *mut MqbResponsesHandle,
+        out_responses: *mut *const MqbMessage,
+        out_responses_len: *mut usize,
+        err: *mut MqbBuffer,
+        completion: MqbCompletion,
+    ) -> MqbStatus,
+>;
+
+/// The 1.6 publish-turn entries, both set; see [`MqbPluginVTable::publish_turn_hooks`].
+#[derive(Copy, Clone)]
+pub struct MqbPublishTurnHooks {
+    pub takes_publish_turn: unsafe extern "C" fn(MqbPublisherHandle) -> u8,
+    pub send_batch_in_turn: unsafe extern "C" fn(
+        MqbPublisherHandle,
+        *const MqbMessage,
+        usize,
+        *const MqbPublishTurn,
+        *mut u8,
+        *mut MqbResponsesHandle,
+        *mut *const MqbMessage,
+        *mut usize,
+        *mut MqbBuffer,
+        MqbCompletion,
+    ) -> MqbStatus,
 }
 
 /// Signature of [`MqbPluginVTable::middleware_delivery`], a nullable pointer.
@@ -1076,6 +1141,18 @@ impl MqbPluginVTable {
         }
         self.middleware_delivery
     }
+
+    /// The 1.6 publish-turn entries, or `None` when the plugin predates them or left either
+    /// null; the host then waits for the turn around the whole send.
+    pub fn publish_turn_hooks(&self) -> Option<MqbPublishTurnHooks> {
+        if self.struct_size < MQB_VTABLE_SIZE_V1_6 {
+            return None;
+        }
+        Some(MqbPublishTurnHooks {
+            takes_publish_turn: self.publisher_takes_publish_turn?,
+            send_batch_in_turn: self.publisher_send_batch_in_turn?,
+        })
+    }
 }
 
 /// Size of the **1.0** field set: 7 header words (`struct_size`, the packed
@@ -1126,9 +1203,11 @@ pub const MQB_VTABLE_SIZE_V1_4: usize = MQB_VTABLE_SIZE_V1_3 + core::mem::size_o
 /// [`MQB_VTABLE_SIZE_V1_1`].
 pub const MQB_VTABLE_SIZE_V1_5: usize = MQB_VTABLE_SIZE_V1_4 + 3 * core::mem::size_of::<usize>();
 
-/// Size of the **1.6** field set: 1.5 plus [`MqbPluginVTable::middleware_delivery`]. A
-/// feature gate like [`MQB_VTABLE_SIZE_V1_1`].
-pub const MQB_VTABLE_SIZE_V1_6: usize = MQB_VTABLE_SIZE_V1_5 + core::mem::size_of::<usize>();
+/// Size of the **1.6** field set: 1.5 plus [`MqbPluginVTable::middleware_delivery`],
+/// [`MqbPluginVTable::publisher_takes_publish_turn`] and
+/// [`MqbPluginVTable::publisher_send_batch_in_turn`]. A feature gate like
+/// [`MQB_VTABLE_SIZE_V1_1`].
+pub const MQB_VTABLE_SIZE_V1_6: usize = MQB_VTABLE_SIZE_V1_5 + 3 * core::mem::size_of::<usize>();
 
 /// Why a plugin was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1271,7 +1350,7 @@ mod tests {
     fn the_1_6_table_size_matches_the_declared_table() {
         assert_eq!(
             MQB_VTABLE_SIZE_V1_6,
-            MQB_VTABLE_SIZE_V1_5 + size_of::<usize>()
+            MQB_VTABLE_SIZE_V1_5 + 3 * size_of::<usize>()
         );
         assert_eq!(size_of::<MqbPluginVTable>(), MQB_VTABLE_SIZE_V1_6);
     }
@@ -1747,6 +1826,8 @@ mod tests {
             middleware_wrap_publisher: wrap_publisher,
             middleware_apply_async: None,
             middleware_delivery: None,
+            publisher_takes_publish_turn: None,
+            publisher_send_batch_in_turn: None,
         }
     }
 }

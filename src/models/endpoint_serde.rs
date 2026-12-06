@@ -37,9 +37,10 @@ mod untyped {
 
 impl std::fmt::Debug for Endpoint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let middlewares: Vec<_> = self.middlewares.iter().map(ByName).collect();
         f.debug_struct("Endpoint")
-            .field("middlewares", &self.middlewares)
-            .field("endpoint_type", &self.endpoint_type)
+            .field("middlewares", &middlewares)
+            .field("endpoint_type", &ByName(&self.endpoint_type))
             .field(
                 "handler",
                 &if self.handler.is_some() {
@@ -49,6 +50,35 @@ impl std::fmt::Debug for Endpoint {
                 },
             )
             .finish()
+    }
+}
+
+/// Shows a `custom` endpoint or middleware by its name only: its opaque config may hold
+/// credentials.
+struct ByName<'a, T>(&'a T);
+
+impl std::fmt::Debug for ByName<'_, EndpointType> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            EndpointType::Custom { name, .. } => f
+                .debug_struct("Custom")
+                .field("name", name)
+                .finish_non_exhaustive(),
+            other => other.fmt(f),
+        }
+    }
+}
+
+impl std::fmt::Debug for ByName<'_, Middleware> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Middleware::Custom { name, .. } => f
+                .debug_struct("Custom")
+                .field("name", name)
+                .finish_non_exhaustive(),
+            #[allow(unreachable_patterns)]
+            other => other.fmt(f),
+        }
     }
 }
 

@@ -752,6 +752,25 @@ annotation, which crosses the plugin boundary unchanged:
 A middleware linked into the program can override
 `CustomMiddlewareFactory::can_run_in_parallel` instead, which receives its `config`.
 
+On an output in front of an ordered sink, the route hands each batch its turn, and the
+marker waits for it where it sits. When the marker is inside a plugin, the turn crosses the
+ABI with the send (1.6): the plugin reports `publisher_takes_publish_turn`, the host sends
+through `publisher_send_batch_in_turn` with an `MqbPublishTurn`, and the plugin waits on it
+through its callbacks. The SDK fills in both entries. A plugin built before 1.6 has neither,
+and the host waits for the turn around the whole send, so the marker has no effect there.
+
+### Retrying and dead-lettering
+
+When a send fails, the route decides from the output's middlewares what happens next: behind
+a `retry`, a batch that still fails is redelivered and the route goes on instead of
+reconnecting; behind a `dlq`, a message whose dead-lettering failed is redelivered instead
+of dropped. A middleware that retries or dead-letters says so through
+`CustomMiddlewareFactory::retries` and `dead_letters`, which receive its `config`. A plugin
+answers both through `middleware_delivery` (ABI 1.6) with the bits `MQB_MIDDLEWARE_RETRIES`
+and `MQB_MIDDLEWARE_DEAD_LETTERS`; the SDK fills it in for a `wrap_middleware:` entry. The
+entry may be null, and a plugin built before 1.6 has none: its middleware then counts as
+neither.
+
 ### Asking for a batch size
 
 `mqb copy` sends 1,024 messages per batch unless `--batch-size` says otherwise. A
@@ -1167,6 +1186,7 @@ Minor versions so far:
 | 1.3 | `publisher_disconnect`, which hands a publisher the route's outcome (`MQB_DISCONNECT_COMPLETED`, `_STOPPED`, `_FAILED`) before it is closed, so `disconnect_outcome()` works inside a loaded plugin. |
 | 1.4 | `publisher_deferred_commit_interval_ms`, with which a publisher asks the route to commit the source only after its next successful flush; `factory_delivery` bits `MQB_DELIVERY_REQUIRES_FULL_REPLAY` and `MQB_DELIVERY_REPLAYS_FROM_START`, checked at route start. |
 | 1.5 | `middleware_wrap_consumer` / `middleware_wrap_publisher` with `MQB_CAP_MIDDLEWARE_WRAP`: the host lends a middleware the inner endpoint through its own function table, so a plugin middleware can do anything a built-in one does. |
+| 1.6 | `middleware_delivery`, nullable, with the bits `MQB_MIDDLEWARE_RETRIES` and `MQB_MIDDLEWARE_DEAD_LETTERS`: a middleware says that it retries or dead-letters failed sends, so the route handles a failure behind it as it does behind `retry` or `dlq`. `publisher_takes_publish_turn` and `publisher_send_batch_in_turn`, both nullable, with `MqbPublishTurn`: a send carries its batch's turn, so a `parallel` marker inside a plugin waits where it sits. |
 
 Publish the supported ABI range in your package metadata, and test each packaged
 plugin against the oldest and newest mq-bridge you claim to support.

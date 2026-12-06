@@ -10,7 +10,9 @@
  *  - Every function pointer in the table must be non-null, including ones the
  *    plugin does not support: point those at a stub returning
  *    MQB_ERR_UNSUPPORTED (or doing nothing, for the *_free entries).
- *    The one exception is middleware_apply_async, which may be NULL.
+ *    The exceptions are the last four, middleware_apply_async,
+ *    middleware_delivery, publisher_takes_publish_turn and
+ *    publisher_send_batch_in_turn, which may be NULL.
  *  - Host -> plugin data (arguments) is borrowed for the call only; copy what
  *    you keep. Plugin -> host data stays valid until its handle is freed.
  *    middleware_apply's output may point into its input.
@@ -58,7 +60,12 @@ struct MqbPluginVTable;
 //   whole inner endpoint instead of mapping messages (`MQB_CAP_MIDDLEWARE_WRAP`), and
 //   `MqbPluginVTable::middleware_apply_async`, a `middleware_apply` that writes its
 //   verdicts into host buffers and completes inline or later (`MQB_PENDING`).
-#define MQB_PLUGIN_ABI_MINOR 5
+// * **1.6** appended `MqbPluginVTable::middleware_delivery`, with which a middleware says
+//   that it retries or dead-letters failed sends (`MQB_MIDDLEWARE_RETRIES`,
+//   `MQB_MIDDLEWARE_DEAD_LETTERS`), and `MqbPluginVTable::publisher_takes_publish_turn`
+//   and `MqbPluginVTable::publisher_send_batch_in_turn`, with which a send carries its
+//   batch's place in an ordered sink's sequence (`MqbPublishTurn`) to a `parallel` marker.
+#define MQB_PLUGIN_ABI_MINOR 6
 
 // The route pass drained its input to the end.
 #define MQB_DISCONNECT_COMPLETED 0
@@ -143,6 +150,15 @@ struct MqbPluginVTable;
 // `MqbPluginVTable::factory_delivery` flag (ABI 1.4): a consumer built from the config
 // reads the full data set from the start on every run.
 #define MQB_DELIVERY_REPLAYS_FROM_START (1 << 3)
+
+// `MqbPluginVTable::middleware_delivery` flag (ABI 1.6): the middleware retries failed
+// sends, so the route redelivers a batch that still fails instead of reconnecting.
+#define MQB_MIDDLEWARE_RETRIES (1 << 0)
+
+// `MqbPluginVTable::middleware_delivery` flag (ABI 1.6): the middleware dead-letters
+// failed sends, so the route redelivers a message whose dead-lettering failed instead of
+// dropping it.
+#define MQB_MIDDLEWARE_DEAD_LETTERS (1 << 1)
 
 // `MQB_LOG_*`: severity of an event passed to `MqbHostVTable::log` (ABI 1.2).
 #define MQB_LOG_ERROR 1
@@ -247,6 +263,21 @@ typedef struct MqbCompletion {
   void (*callback)(void *ctx, MqbStatus status);
   void *ctx;
 } MqbCompletion;
+
+// A batch's place in the sequence of an ordered sink, lent for one
+// `MqbPluginVTable::publisher_send_batch_in_turn` call (ABI 1.6). Both functions
+// may be called from any thread until that call completes, never after.
+typedef struct MqbPublishTurn {
+  // Passed back to both functions.
+  void *ctx;
+  // Waits until the batches before this one were sent. `MQB_OK`: the turn is here.
+  // `MQB_PENDING`: `completion` is called with `MQB_OK` once it is, or with an error
+  // if it never comes; then the batch must not be sent. Wait again only after that; it
+  // returns at once.
+  MqbStatus (*wait)(void *ctx, struct MqbCompletion completion);
+  // Non-zero once an earlier batch stopped the route: this one must not be sent.
+  uint8_t (*failed)(void *ctx);
+} MqbPublishTurn;
 
 // What a crash handler learns about the fatal signal (ABI 1.2).
 typedef struct MqbCrashInfo {
@@ -399,6 +430,27 @@ typedef MqbStatus (*MqbMiddlewareApplyAsync)(MqbMiddlewareHandle middleware,
                                              const struct MqbMessage **out_replaced,
                                              struct MqbBuffer *err,
                                              struct MqbCompletion completion);
+
+// Signature of `MqbPluginVTable::middleware_delivery`, a nullable pointer.
+typedef MqbStatus (*MqbMiddlewareDelivery)(MqbFactoryHandle factory,
+                                           struct MqbSlice config_json,
+                                           uint8_t *out_flags,
+                                           struct MqbBuffer *err);
+
+// Signature of `MqbPluginVTable::publisher_takes_publish_turn`, a nullable pointer.
+typedef uint8_t (*MqbPublisherTakesPublishTurn)(MqbPublisherHandle publisher);
+
+// Signature of `MqbPluginVTable::publisher_send_batch_in_turn`, a nullable pointer.
+typedef MqbStatus (*MqbPublisherSendBatchInTurn)(MqbPublisherHandle publisher,
+                                                 const struct MqbMessage *messages,
+                                                 size_t len,
+                                                 const struct MqbPublishTurn *turn,
+                                                 uint8_t *out_outcomes,
+                                                 MqbResponsesHandle *out_result,
+                                                 const struct MqbMessage **out_responses,
+                                                 size_t *out_responses_len,
+                                                 struct MqbBuffer *err,
+                                                 struct MqbCompletion completion);
 
 // The function table a plugin exports through `MQB_PLUGIN_ENTRY_SYMBOL`.
 //
@@ -647,6 +699,17 @@ typedef struct MqbPluginVTable {
   // then. May be null, and `MQB_ERR_UNSUPPORTED` falls back to `middleware_apply`.
   // Read it through `MqbPluginVTable::middleware_apply_async_hook`.
   MqbMiddlewareApplyAsync middleware_apply_async;
+  // Writes the `MQB_MIDDLEWARE_*` flags for a send-side middleware built from
+  // `config_json`. May be null, which means no flag.
+  MqbMiddlewareDelivery middleware_delivery;
+  // Non-zero if the publisher waits for its batch's turn itself, at a `parallel` marker
+  // inside it; the host then lends the turn with each send instead of waiting around it.
+  // May be null, which means zero. Read through `publish_turn_hooks`.
+  MqbPublisherTakesPublishTurn publisher_takes_publish_turn;
+  // Publishes like `publisher_send_batch_async`, with
+  // `turn` lent for the call; the plugin waits on it where its marker sits. May be null;
+  // set, it never answers `MQB_ERR_UNSUPPORTED`.
+  MqbPublisherSendBatchInTurn publisher_send_batch_in_turn;
 } MqbPluginVTable;
 
 // Signature of the exported discovery symbol.
@@ -700,6 +763,7 @@ typedef const struct MqbPluginVTable *(*MqbPluginListEntry)(size_t index);
 #define MQB_VTABLE_SIZE_V1_3 (MQB_VTABLE_SIZE_V1_2 + sizeof(size_t))
 #define MQB_VTABLE_SIZE_V1_4 (MQB_VTABLE_SIZE_V1_3 + sizeof(size_t))
 #define MQB_VTABLE_SIZE_V1_5 (MQB_VTABLE_SIZE_V1_4 + 3 * sizeof(size_t))
+#define MQB_VTABLE_SIZE_V1_6 (MQB_VTABLE_SIZE_V1_5 + 3 * sizeof(size_t))
 #define MQB_HOST_VTABLE_SIZE_V1_2 (5 * sizeof(size_t))
 
 #if defined(_WIN32)
@@ -725,7 +789,7 @@ MQB_PLUGIN_EXPORT const MqbPluginVTable *mq_bridge_plugin_v1(void);
 MQB_STATIC_ASSERT(sizeof(size_t) == 8, "the plugin ABI layout is defined for 64-bit targets");
 MQB_STATIC_ASSERT(sizeof(MqbMessage) == 16 + 4 * sizeof(size_t), "MqbMessage layout");
 MQB_STATIC_ASSERT(sizeof(MqbHostVTable) == MQB_HOST_VTABLE_SIZE_V1_2, "MqbHostVTable layout");
-MQB_STATIC_ASSERT(sizeof(MqbPluginVTable) == MQB_VTABLE_SIZE_V1_5,
+MQB_STATIC_ASSERT(sizeof(MqbPluginVTable) == MQB_VTABLE_SIZE_V1_6,
                   "MqbPluginVTable grew: add the new MQB_VTABLE_SIZE_* to bindings/c/include/cbindgen.toml");
 
 #endif /* MQ_BRIDGE_PLUGIN_H */

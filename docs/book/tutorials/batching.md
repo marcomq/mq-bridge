@@ -90,8 +90,9 @@ let users = Caller::builder("users")
   concurrent calls. Give the pool enough connections for the batches in flight.
 - With `parallel`, calls that are in flight at the same time can run in any order. A caller
   that waits for each answer before the next call keeps its own order. Leave `parallel` out
-  when concurrent calls must apply in the order they were made, e.g. an update and a delete
-  of the same row.
+  and keep `concurrency` at 1, the default, when concurrent calls must apply in the order
+  they were made, e.g. an update and a delete of the same row: with `concurrency` above 1, a
+  sink that does not keep source order can apply batches out of order too.
 - `into: $` makes the row the answer. Without it the row is written under a path of the
   request.
 

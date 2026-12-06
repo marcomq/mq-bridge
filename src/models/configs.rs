@@ -1617,7 +1617,7 @@ pub struct MemoryConfig {
     /// (Consumer only) If true, act as a **Subscriber** (fan-out). Defaults to false (queue).
     #[serde(default)]
     pub subscribe_mode: bool,
-    /// (Consumer only) Redelivers a nacked message unless a requester waits for its answer. Keeps a copy of each message. Defaults to true.
+    /// (Consumer only) Redelivers a nacked message. A waiting requester gets the rejection instead; on a `request_reply` input, a request whose requester no longer waits (e.g. timed out) is dropped. Keeps a copy of each message. Defaults to true.
     #[serde(default = "default_true")]
     pub enable_nack: bool,
     /// Whether the config sets `enable_nack`.

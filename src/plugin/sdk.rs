@@ -77,7 +77,7 @@ use crate::support::plugin_abi::{
     MQB_PENDING, MQB_PLUGIN_ABI_MAJOR, MQB_PLUGIN_ABI_MINOR, MQB_SCHEMA_ENDPOINT,
     MQB_SCHEMA_MIDDLEWARE, MqbBatchHandle, MqbBuffer, MqbCompletion, MqbConsumerHandle,
     MqbFactoryHandle, MqbFilterHandle, MqbKeyValue, MqbMessage, MqbMiddlewareHandle,
-    MqbPluginVTable, MqbPublisherHandle, MqbResponsesHandle, MqbSlice, MqbStatus,
+    MqbPluginVTable, MqbPublishTurn, MqbPublisherHandle, MqbResponsesHandle, MqbSlice, MqbStatus,
 };
 use crate::traits::{
     BatchCommitFunc, CustomEndpointFactory, CustomMiddlewareFactory, DisconnectOutcome,
@@ -1267,6 +1267,58 @@ unsafe extern "C" fn publisher_send_batch_async(
             )
         })
     })
+}
+
+/// The 1.6 send that carries the batch's publish turn: a `parallel` marker in the publisher
+/// waits on the turn the host lent.
+unsafe extern "C" fn publisher_send_batch_in_turn(
+    publisher: MqbPublisherHandle,
+    messages: *const MqbMessage,
+    len: usize,
+    turn: *const MqbPublishTurn,
+    out_outcomes: *mut u8,
+    out_result: *mut MqbResponsesHandle,
+    out_responses: *mut *const MqbMessage,
+    out_responses_len: *mut usize,
+    err: *mut MqbBuffer,
+    completion: MqbCompletion,
+) -> MqbStatus {
+    guarded(err, || {
+        // SAFETY: the host passes a handle from `publisher_create`, or null.
+        let Some(state) = (unsafe { borrow::<PublisherState>(publisher.0) }) else {
+            // SAFETY: the host's error slot, valid for this call.
+            unsafe {
+                set_error(
+                    err,
+                    "publisher_send_batch_in_turn called with a null handle",
+                )
+            };
+            return MQB_ERR_PERMANENT;
+        };
+        // SAFETY: the host passes `turn` valid for this call, and `from_abi` copies it.
+        let turn = unsafe { super::turn::Borrowed::from_abi(turn) };
+        // SAFETY: the host passes `len` valid messages for this call; `send` copies them.
+        let (ids, send) = unsafe { send(state, messages, len) };
+        let send = crate::route::TURN.scope(std::cell::Cell::new(turn), send);
+        // SAFETY: the host keeps the out slots valid until the completion runs.
+        start(&state.runtime, send, err, completion, move |sent| unsafe {
+            write_sent(
+                sent,
+                &ids,
+                out_outcomes,
+                out_result,
+                out_responses,
+                out_responses_len,
+                err,
+            )
+        })
+    })
+}
+
+unsafe extern "C" fn publisher_takes_publish_turn(publisher: MqbPublisherHandle) -> u8 {
+    // SAFETY: the host passes a handle from `publisher_create`, or null.
+    unsafe { borrow::<PublisherState>(publisher.0) }
+        .map_or(0, |state| u8::from(state.publisher.takes_publish_turn()))
 }
 
 /// Copies the borrowed messages into the publish future, returning their ids too.
@@ -2493,6 +2545,8 @@ where
         middleware_wrap_publisher: no_wrap_publisher,
         middleware_apply_async: Some(middleware_apply_async),
         middleware_delivery: None,
+        publisher_takes_publish_turn: Some(publisher_takes_publish_turn),
+        publisher_send_batch_in_turn: Some(publisher_send_batch_in_turn),
     })
 }
 

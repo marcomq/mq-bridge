@@ -392,13 +392,21 @@ async fn file_sink_follows_a_rotated_or_deleted_file() {
         send(1).await.unwrap();
         std::fs::rename(&path, &rotated).unwrap();
         send(2).await.unwrap();
+        let recreated = std::fs::read_to_string(&path).unwrap();
+        assert!(recreated.contains("v2"), "{format:?}: {recreated}");
         std::fs::remove_file(&path).unwrap();
         send(3).await.unwrap();
 
         let rotated = std::fs::read_to_string(&rotated).unwrap();
         let current = std::fs::read_to_string(&path).unwrap();
-        assert!(rotated.contains("v1") && !rotated.contains("v2"), "{format:?}: {rotated}");
-        assert!(current.contains("v3") && !current.contains("v2"), "{format:?}: {current}");
+        assert!(
+            rotated.contains("v1") && !rotated.contains("v2"),
+            "{format:?}: {rotated}"
+        );
+        assert!(
+            current.contains("v3") && !current.contains("v2"),
+            "{format:?}: {current}"
+        );
     }
 }
 

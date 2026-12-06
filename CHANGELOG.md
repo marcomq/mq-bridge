@@ -127,6 +127,16 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
   new `CustomMiddlewareFactory::can_run_in_parallel`. The default is `false`, so existing middlewares
   are still refused there. A plugin declares it with `"x-mqb-parallel": true` at the top of its
   middleware schema.
+- **A `custom` middleware can say that it retries or dead-letters (plugin ABI 1.6).** The new
+  `CustomMiddlewareFactory::retries` and `dead_letters` default to `false`. When one returns `true`,
+  the route handles a failed send as it does behind `retry` or `dlq`: it redelivers a batch that
+  still fails instead of reconnecting, and a message whose dead-lettering failed instead of
+  dropping it. A plugin answers through the new nullable `middleware_delivery` entry. The full
+  plugin uses it for `retry` and `dlq`, so a route without `config` handles them as one with `config` does.
+- **`parallel` on an output works inside a plugin (plugin ABI 1.6).** A send now carries its
+  batch's turn across the ABI (`publisher_takes_publish_turn`, `publisher_send_batch_in_turn`,
+  `MqbPublishTurn`), so a marker that the plugin applies waits for the turn where it sits.
+  Before, the host waited around the whole send, so a marker inside a plugin had no effect.
 - **The `object_store` sink can collect several batches into one object** with `roll_interval_ms`
   and `roll_bytes` (default 64 MiB). It needs `name_by: write_time`; the source is committed only
   after the object is written. Off by default.

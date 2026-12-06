@@ -142,18 +142,22 @@ pub(crate) use hooks::{
 pub(crate) use names::route_display_name;
 pub use names::set_route_display_name;
 pub use options::{DeliveryGuarantee, RouteOptions};
+#[cfg(feature = "plugin-host")]
+pub(crate) use order::LentTurn;
+#[cfg(test)]
+pub(crate) use order::PublishTurn;
 #[cfg(test)]
 pub(crate) use order::with_publish_turn;
-pub(crate) use order::{OrderTicket, PublishTurn, TURN, send_in_turn};
+pub(crate) use order::{OrderTicket, TURN, Turn, send_in_turn};
 #[cfg(test)]
 pub(crate) use reconnect::run_with_connect;
 #[cfg(any(feature = "sqlite", feature = "sqlx"))]
 pub(crate) use reconnect::{RUN_POSITIONS, RunPositions};
-pub(crate) use registry::resolve_endpoint;
 pub use registry::{
     get_endpoint, get_route, list_routes, register_endpoint, route_outcome, route_status,
     stop_all_routes, stop_route, unregister_endpoint, with_endpoint_overrides,
 };
+pub(crate) use registry::{resolve_endpoint, resolve_output};
 pub(crate) use send::TransientPublishFailurePolicy;
 #[cfg(not(feature = "config"))]
 use untyped::{check_load_mode, forget_caller, is_auth_failure, prepare_start, run_attempt};

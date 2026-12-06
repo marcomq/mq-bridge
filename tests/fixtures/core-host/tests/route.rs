@@ -12,7 +12,7 @@ use mq_bridge::extensions::{register_endpoint_factory, register_middleware_facto
 use mq_bridge::models::{Endpoint, EndpointType};
 use mq_bridge::traits::{
     ConsumerError, CustomEndpointFactory, CustomMiddlewareFactory, MessageConsumer,
-    MessagePublisher, PublisherError,
+    MessageDisposition, MessagePublisher, PublisherError,
 };
 use mq_bridge::{CanonicalMessage, ReceivedBatch, Route, SentBatch, register_endpoint};
 use serde_json::{Value, json};
@@ -268,4 +268,107 @@ async fn a_ref_names_a_registered_endpoint() {
     route.run("core_ref").await.unwrap().join().await.unwrap();
 
     assert_eq!(seen(&factory), ["r"]);
+}
+
+/// Hands out one message once and records how the route answered it.
+struct Answered(
+    Option<CanonicalMessage>,
+    Arc<Mutex<Vec<MessageDisposition>>>,
+);
+
+#[async_trait]
+impl MessageConsumer for Answered {
+    async fn receive_batch(&mut self, _max: usize) -> Result<ReceivedBatch, ConsumerError> {
+        let Some(message) = self.0.take() else {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            return Ok(ReceivedBatch::empty());
+        };
+        let answers = Arc::clone(&self.1);
+        Ok(ReceivedBatch {
+            messages: vec![message],
+            commit: Box::new(move |dispositions| {
+                answers.lock().unwrap().extend(dispositions);
+                Box::pin(async { Ok(()) })
+            }),
+        })
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Rejects every batch for good.
+struct Rejects;
+
+#[async_trait]
+impl MessagePublisher for Rejects {
+    async fn send_batch(&self, _: Vec<CanonicalMessage>) -> Result<SentBatch, PublisherError> {
+        Err(PublisherError::NonRetryable(anyhow::anyhow!("bad row")))
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+#[derive(Debug, Default)]
+struct RejectingFactory(Arc<Mutex<Vec<MessageDisposition>>>);
+
+#[async_trait]
+impl CustomEndpointFactory for RejectingFactory {
+    async fn create_consumer(
+        &self,
+        _: &str,
+        _: &Value,
+    ) -> anyhow::Result<Box<dyn MessageConsumer>> {
+        let message = CanonicalMessage::from("row");
+        Ok(Box::new(Answered(Some(message), Arc::clone(&self.0))))
+    }
+
+    async fn create_publisher(
+        &self,
+        _: &str,
+        _: &Value,
+    ) -> anyhow::Result<Box<dyn MessagePublisher>> {
+        Ok(Box::new(Rejects))
+    }
+}
+
+/// Passes everything through, but says it dead-letters, as the full plugin's `dlq` does.
+#[derive(Debug)]
+struct DeadLetters;
+
+#[async_trait]
+impl CustomMiddlewareFactory for DeadLetters {
+    fn dead_letters(&self, _config: &Value) -> bool {
+        true
+    }
+}
+
+/// How the route answers a message its sink rejects for good, with `middlewares` on the output.
+async fn answer_to_a_rejected_message(name: &str, middlewares: Value) -> MessageDisposition {
+    let factory = Arc::new(RejectingFactory::default());
+    register_endpoint_factory(name, factory.clone()).unwrap();
+    let input = endpoint(json!({ name: {} }));
+    let output = endpoint(json!({ name: {}, "middlewares": middlewares }));
+    let handle = Route::new(input, output).run(name).await.unwrap();
+    for _ in 0..400 {
+        let answer = factory.0.lock().unwrap().first().cloned();
+        if let Some(answer) = answer {
+            handle.stop().await;
+            return answer;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("the route never answered the message");
+}
+
+#[tokio::test]
+async fn a_middleware_that_dead_letters_keeps_a_rejected_message() {
+    register_middleware_factory("dead_letters", Arc::new(DeadLetters)).unwrap();
+    let kept = answer_to_a_rejected_message("rejects_dlq", json!([{ "dead_letters": {} }])).await;
+    assert!(matches!(kept, MessageDisposition::Nack), "{kept:?}");
+    let dropped = answer_to_a_rejected_message("rejects_plain", json!([])).await;
+    assert!(matches!(dropped, MessageDisposition::Ack), "{dropped:?}");
 }

@@ -171,7 +171,7 @@ impl Route {
             no_resume,
         )
         .await?;
-        let middlewares = resolve_endpoint(&self.output, name)?.middlewares;
+        let middlewares = crate::route::resolve_output(&self.output, name)?.middlewares;
         let has = |matches: fn(&Middleware) -> bool| middlewares.iter().any(matches);
         let custom_says =
             |says: fn(&dyn crate::traits::CustomMiddlewareFactory, &serde_json::Value) -> bool| {

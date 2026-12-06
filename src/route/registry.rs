@@ -284,6 +284,19 @@ pub(crate) fn resolve_endpoint(endpoint: &Endpoint, route_name: &str) -> anyhow:
     resolve_endpoint_recursive(endpoint, route_name, &mut visited)
 }
 
+/// Resolves an output like [`resolve_endpoint`], except that a `ref` to a registered
+/// publisher, with no endpoint of that name, stays as it is with its own middlewares.
+pub(crate) fn resolve_output(endpoint: &Endpoint, route_name: &str) -> anyhow::Result<Endpoint> {
+    match &endpoint.endpoint_type {
+        EndpointType::Ref(name)
+            if get_endpoint(name).is_none() && crate::publisher::get_publisher(name).is_some() =>
+        {
+            Ok(endpoint.clone())
+        }
+        _ => resolve_endpoint(endpoint, route_name),
+    }
+}
+
 fn resolve_endpoint_recursive(
     endpoint: &Endpoint,
     route_name: &str,

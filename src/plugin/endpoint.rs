@@ -33,7 +33,8 @@ use crate::support::plugin_abi::{
     MQB_END_OF_STREAM, MQB_ERR_CONNECTION, MQB_ERR_INVALID_CONFIG, MQB_ERR_PANIC,
     MQB_ERR_PERMANENT, MQB_ERR_RETRYABLE, MQB_ERR_UNSUPPORTED, MQB_OK, MQB_OUTCOME_OK,
     MQB_OUTCOME_PERMANENT, MqbAsyncHooks, MqbBatchHandle, MqbBuffer, MqbConsumerHandle, MqbMessage,
-    MqbPublisherHandle, MqbResponsesHandle, MqbSlice, MqbStatus, MqbStatusHooks,
+    MqbPublishTurnHooks, MqbPublisherHandle, MqbResponsesHandle, MqbSlice, MqbStatus,
+    MqbStatusHooks,
 };
 use anyhow::anyhow;
 use async_trait::async_trait;
@@ -407,6 +408,8 @@ impl completion::Slots for ReceiveSlots {
 
 struct SendSlots {
     publisher: Arc<PublisherHandle>,
+    /// The turn lent with the send, kept alive because the plugin may use it until it completes.
+    _lent: Option<Arc<super::turn::Lending>>,
     outcomes: Vec<u8>,
     result: MqbResponsesHandle,
     responses: *const MqbMessage,
@@ -825,11 +828,28 @@ impl MessagePublisher for PluginPublisher {
             return Ok(SentBatch::Ack);
         }
         let publisher = Arc::clone(&self.publisher);
+        let lent = (publisher.plugin.table().publish_turn_hooks())
+            .and_then(|hooks| Some((hooks, super::turn::Lending::take()?)));
+        if let Some((hooks, lending)) = lent {
+            let entry = SendEntry::InTurn(hooks, Arc::clone(&lending));
+            let sent = send_async(Arc::clone(&publisher), messages, entry).await;
+            lending.give_back().await;
+            return sent.unwrap_or_else(|_| {
+                Err(PublisherError::NonRetryable(anyhow!(
+                    "the plugin answered MQB_ERR_UNSUPPORTED to publisher_send_batch_in_turn"
+                )))
+            });
+        }
         let messages = match publisher.async_hooks() {
-            Some(hooks) => match send_async(Arc::clone(&publisher), hooks, messages).await {
-                Ok(sent) => return sent,
-                Err(messages) => messages,
-            },
+            Some(hooks) => {
+                match send_async(Arc::clone(&publisher), messages, SendEntry::Async(hooks)).await {
+                    Ok(sent) => return sent,
+                    Err(messages) => {
+                        publisher.blocking.store(true, Ordering::Relaxed);
+                        messages
+                    }
+                }
+            }
             None => messages,
         };
         tokio::task::spawn_blocking(move || {
@@ -1023,6 +1043,18 @@ impl MessagePublisher for PluginPublisher {
         .await
     }
 
+    /// Asks the plugin whether a `parallel` marker inside it waits for the batch's turn.
+    /// A plugin before ABI 1.6 can't, so the route waits around the whole send.
+    fn takes_publish_turn(&self) -> bool {
+        let publisher = &self.publisher;
+        match publisher.plugin.table().publish_turn_hooks() {
+            // SAFETY: the hook comes from the plugin's table, gated on its size, and the
+            // handle stays valid while `self` owns it.
+            Some(hooks) => unsafe { (hooks.takes_publish_turn)(publisher.handle) != 0 },
+            None => false,
+        }
+    }
+
     /// Asks the plugin whether its sends must stay in source order.
     ///
     /// A plugin built against ABI 1.0 has no such entry, and answering `true`
@@ -1050,37 +1082,71 @@ impl MessagePublisher for PluginPublisher {
     }
 }
 
+/// The plugin entry a non-blocking send goes through.
+enum SendEntry {
+    /// The 1.2 send.
+    Async(MqbAsyncHooks),
+    /// The 1.6 send that lends the batch's turn.
+    InTurn(MqbPublishTurnHooks, Arc<super::turn::Lending>),
+}
+
 /// The 1.2 publish: awaited on the plugin's runtime, no blocking thread.
 /// `Err` hands the messages back when the plugin has no non-blocking send.
 async fn send_async(
     publisher: Arc<PublisherHandle>,
-    hooks: MqbAsyncHooks,
     messages: Vec<CanonicalMessage>,
+    entry: SendEntry,
 ) -> Result<Result<SentBatch, PublisherError>, Vec<CanonicalMessage>> {
     let len = messages.len();
     let handle = AssertSend(publisher.handle);
     let (pending, messages) = {
         let messages = super::message::AbiMessages::new(messages);
+        let lent = match &entry {
+            SendEntry::InTurn(_, lending) => Some(Arc::clone(lending)),
+            SendEntry::Async(_) => None,
+        };
         let slots = SendSlots {
             publisher,
+            _lent: lent,
             outcomes: vec![MQB_OUTCOME_OK; len],
             result: MqbResponsesHandle::NULL,
             responses: std::ptr::null(),
             responses_len: 0,
             err: MqbBuffer::EMPTY,
         };
+        // SAFETY: the entries come from the plugin's table, gated on its size; the messages
+        // and the turn stay valid for the call, the slots, which keep the turn's `Lending`
+        // alive, until the completion runs.
         let pending = completion::call(slots, |slots, completion| unsafe {
-            (hooks.send_batch)(
-                handle.0,
-                messages.as_ptr(),
-                len,
-                (*slots).outcomes.as_mut_ptr(),
-                std::ptr::addr_of_mut!((*slots).result),
-                std::ptr::addr_of_mut!((*slots).responses),
-                std::ptr::addr_of_mut!((*slots).responses_len),
-                std::ptr::addr_of_mut!((*slots).err),
-                completion,
-            )
+            let (outcomes, result) = ((*slots).outcomes.as_mut_ptr(), &raw mut (*slots).result);
+            let (responses, responses_len) =
+                (&raw mut (*slots).responses, &raw mut (*slots).responses_len);
+            let (ptr, err) = (messages.as_ptr(), &raw mut (*slots).err);
+            match entry {
+                SendEntry::Async(hooks) => (hooks.send_batch)(
+                    handle.0,
+                    ptr,
+                    len,
+                    outcomes,
+                    result,
+                    responses,
+                    responses_len,
+                    err,
+                    completion,
+                ),
+                SendEntry::InTurn(hooks, lending) => (hooks.send_batch_in_turn)(
+                    handle.0,
+                    ptr,
+                    len,
+                    &lending.abi(),
+                    outcomes,
+                    result,
+                    responses,
+                    responses_len,
+                    err,
+                    completion,
+                ),
+            }
         });
         // The plugin copied the input before returning.
         (pending, messages.into_messages())
@@ -1090,7 +1156,6 @@ async fn send_async(
         Err(err) => return Ok(Err(PublisherError::Retryable(err))),
     };
     if status == MQB_ERR_UNSUPPORTED {
-        slots.publisher.blocking.store(true, Ordering::Relaxed);
         completion::Slots::abandon(slots);
         return Err(messages);
     }

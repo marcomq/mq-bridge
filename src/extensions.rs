@@ -179,18 +179,24 @@ pub(crate) fn discover_endpoint_factory(
 
 /// Resolves a `custom` middleware name, loading an installed plugin that
 /// provides it when no factory is registered under the name yet.
+/// The middleware factory registered under `name`, or one a plugin of that name provides.
+/// `None` if there is none; an error if a matching plugin fails to load.
+pub(crate) fn find_middleware_factory(
+    name: &str,
+) -> anyhow::Result<Option<Arc<dyn CustomMiddlewareFactory>>> {
+    if let Some(factory) = get_middleware_factory(name) {
+        return Ok(Some(factory));
+    }
+    #[cfg(feature = "plugin-host")]
+    crate::plugin::discover_middleware_plugin_or_scan(name)?;
+    Ok(get_middleware_factory(name))
+}
+
 pub(crate) fn custom_middleware_factory(
     name: &str,
 ) -> anyhow::Result<Arc<dyn CustomMiddlewareFactory>> {
-    if let Some(factory) = get_middleware_factory(name) {
+    if let Some(factory) = find_middleware_factory(name)? {
         return Ok(factory);
-    }
-    #[cfg(feature = "plugin-host")]
-    {
-        crate::plugin::discover_middleware_plugin_or_scan(name)?;
-        if let Some(factory) = get_middleware_factory(name) {
-            return Ok(factory);
-        }
     }
     Err(anyhow::anyhow!(
         "Custom middleware factory '{name}' not found{}",

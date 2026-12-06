@@ -11,11 +11,32 @@ use super::*;
 
 pub(super) fn prepare_start(route: &Route, name: &str, _no_resume: bool) -> anyhow::Result<bool> {
     route.options.validate()?;
+    check_load_mode(route, name)?;
+    Ok(false)
+}
+
+/// The checks that hold for every start, `run_until_err` included.
+pub(super) fn check_load_mode(route: &Route, name: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         route.options.required_delivery.is_none(),
         "[route:{name}] required_delivery needs the `config` feature to derive the delivery guarantee"
     );
-    Ok(false)
+    if !route.options.allow_fault_injection {
+        for (role, endpoint) in [("input", &route.input), ("output", &route.output)] {
+            let endpoint = crate::route::resolve_output(endpoint, name)?;
+            anyhow::ensure!(
+                !endpoint.middlewares.iter().any(injects_faults),
+                "[route:{name}] random_panic middleware is disabled by default for {role} endpoints; set allow_fault_injection: true to enable it"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// An enabled `random_panic`, which the full plugin applies as a built-in middleware.
+fn injects_faults(middleware: &crate::models::Middleware) -> bool {
+    let crate::models::Middleware::Custom { name, config } = middleware;
+    name == "random_panic" && config.get("enabled") != Some(&serde_json::Value::Bool(false))
 }
 
 /// There are no callers without `config`.
@@ -23,10 +44,6 @@ pub(super) fn forget_caller(_: &str) {}
 
 pub(super) fn is_auth_failure(_: &anyhow::Error) -> bool {
     false
-}
-
-pub(super) fn check_load_mode(_: &Route, _: &str) -> anyhow::Result<()> {
-    Ok(())
 }
 
 pub(super) async fn run_attempt(

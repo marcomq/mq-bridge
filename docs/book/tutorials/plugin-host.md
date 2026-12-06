@@ -64,7 +64,9 @@ async fn main() -> mq_bridge::anyhow::Result<()> {
   is `custom` and the plugin serves it by name. With `config`, the same code reads it into
   `KafkaConfig`.
 - `Route` is the same as with `config`: `run`, `deploy`, `with_handler` and the `with_*`
-  options work, and so do `middlewares` in the JSON, applied by the plugin.
+  options work, and so do `middlewares` in the JSON, applied by the plugin. The exception
+  is `with_required_delivery`: deriving a delivery guarantee needs `config`, so such a route
+  fails to start.
 - `exit_on_empty` ends the route once the topic is drained, so the program exits. Without it,
   the route keeps running until `stop()` on the handle `run` returns.
 - `"format": "json"` stores each payload as a document instead of bytes.

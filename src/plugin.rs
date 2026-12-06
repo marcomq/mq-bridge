@@ -101,6 +101,7 @@ mod message;
 mod middleware;
 #[cfg(feature = "plugin-sdk")]
 pub mod sdk;
+mod turn;
 // The host lends endpoints to wrapping middleware through the same export code.
 #[cfg(not(feature = "plugin-sdk"))]
 #[allow(dead_code, unused_imports)]

@@ -10,7 +10,8 @@
 
 use super::{Endpoint, EndpointType, Middleware};
 use crate::extensions::{
-    custom_middleware_factory, endpoint_factory_or_plugin, get_endpoint_factory,
+    custom_middleware_factory, endpoint_factory_or_plugin, find_middleware_factory,
+    get_endpoint_factory,
 };
 use crate::publisher::null::NullPublisher;
 use crate::traits::{
@@ -132,7 +133,7 @@ pub(crate) fn retries_and_dead_letters(
     route_name: &str,
     endpoint: &Endpoint,
 ) -> Result<(bool, bool)> {
-    let endpoint = crate::route::resolve_endpoint(endpoint, route_name)?;
+    let endpoint = crate::route::resolve_output(endpoint, route_name)?;
     let steps = steps(&endpoint.middlewares)?;
     let any = |says: fn(&dyn CustomMiddlewareFactory, &serde_json::Value) -> bool| {
         steps
@@ -166,15 +167,15 @@ fn steps(middlewares: &[Middleware]) -> Result<Vec<Step>> {
     let mut builtin: Vec<serde_json::Value> = Vec::new();
     for middleware in middlewares {
         let Middleware::Custom { name, config } = middleware;
-        match custom_middleware_factory(name) {
-            Ok(factory) => {
+        match find_middleware_factory(name)? {
+            Some(factory) => {
                 flush_builtin(&mut steps, &mut builtin)?;
                 steps.push(Step {
                     factory,
                     config: config.clone(),
                 });
             }
-            Err(_) => builtin.push(serde_json::json!({ name.as_str(): config })),
+            None => builtin.push(serde_json::json!({ name.as_str(): config })),
         }
     }
     flush_builtin(&mut steps, &mut builtin)?;

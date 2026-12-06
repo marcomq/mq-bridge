@@ -623,8 +623,9 @@ actually pays. Nothing reaches into the process.
   bracket the job cost ~0.02 ms each at p50. The client polls
   `route_status` every 50 ms (`POLL_INTERVAL_S` in `mcp_bench.py`), so completion is
   seen 0–50 ms late; the harness spawns a fresh `mqb copy` process for every CLI run,
-  while the MCP server is spawned once and reused. The poll lag outweighs the spawn,
-  so the remaining ~17 ms is the poll, not the interface.
+  while the MCP server is spawned once and reused. The remaining ~17 ms median gap is
+  observed, not attributed: these runs don't separate the poll lag from process startup
+  and run-to-run variation.
 - **Up to 0.4.20 the MCP path was ~86 ms slower** (0.405 s against 0.319 s). That was
   not a fixed cost: `start_route` counts rows through a handler, and the handler paid
   a per-message clone, future and `correlation_id`. Since 1.2.0 a handler that only

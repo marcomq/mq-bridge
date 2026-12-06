@@ -73,6 +73,9 @@ impl Route {
     /// This is intended for deliberate full copies. It suppresses resume setup,
     /// warnings, and errors for cursor-based sources without changing native
     /// broker offsets or other consumption semantics.
+    ///
+    /// Without the feature `config`, a `custom` source's factory gets no resume policy:
+    /// reset its own cursor or checkpoint state for a full copy.
     pub async fn run_without_resume(&self, name_str: &str) -> anyhow::Result<RouteHandle> {
         self.run_with_resume_policy(name_str, true).await
     }

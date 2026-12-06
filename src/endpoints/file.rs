@@ -30,11 +30,11 @@ use tokio::sync::Mutex;
 use tracing::{info, instrument, trace, warn};
 
 pub(crate) use crate::codec::CsvDialect;
+use crate::codec::CsvSyntax;
 use crate::codec::csv::{CsvHeader, csv_append_record, parse_delimiter};
 use crate::codec::format::{
     RecordSpan, append_record, decode_records, pack_records, parse_message, strip_leading_bom,
 };
-use crate::codec::CsvSyntax;
 use crate::codec::framing::{complete_lines, record_quotes};
 
 /// A sink that writes messages to a file, one per line.
@@ -515,7 +515,10 @@ impl FilePublisher {
 
     /// The handle kept from the last batch; a failed batch keeps none, so the next one reopens.
     fn take_kept_file(&self) -> KeptFile {
-        self.kept_file.lock().unwrap_or_else(|e| e.into_inner()).take()
+        self.kept_file
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
     async fn keep_file(&self, file: File, id: Option<(u64, u64)>) {
@@ -870,10 +873,7 @@ type Opened = (std::fs::File, Option<u64>, Option<(u64, u64)>);
 /// Reuses `kept` while `path` still names the file it was opened on, else opens `path` for
 /// appending, so a deleted, rotated or replaced file is reopened. Also returns the file's
 /// length and identity; without an identity (Windows) the file is opened every batch.
-fn open_append(
-    path: &str,
-    kept: KeptFile,
-) -> std::io::Result<Opened> {
+fn open_append(path: &str, kept: KeptFile) -> std::io::Result<Opened> {
     let current = std::fs::metadata(path).ok().and_then(|m| file_identity(&m));
     let file = match kept {
         Some((file, id)) if current == Some(id) => file,
@@ -955,9 +955,9 @@ impl MessagePublisher for FilePublisher {
         let path = self.path.clone();
         let kept = self.take_kept_file();
         let (file, pre_len, id) = tokio::task::spawn_blocking(move || open_append(&path, kept))
-        .await
-        .context("Failed to open file for writing batch")?
-        .context("Failed to open file for writing batch")?;
+            .await
+            .context("Failed to open file for writing batch")?
+            .context("Failed to open file for writing batch")?;
         let mut file = File::from_std(file);
         let file_is_empty = matches!(self.format, FileFormat::Csv) && pre_len == Some(0);
         let mut failed_messages = Vec::new();
@@ -1925,6 +1925,9 @@ fn run_file_tail_task_sync(
                     break; // Consumer dropped, exit thread
                 }
                 signaled_eof = true;
+            }
+            if msg_tx.is_closed() {
+                break; // Consumer dropped while the file is idle
             }
             std::thread::sleep(current_sleep);
             current_sleep = std::cmp::min(current_sleep * 2, MAX_SLEEP);

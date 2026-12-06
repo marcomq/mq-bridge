@@ -29,8 +29,55 @@ pub(crate) struct PublishTurn {
     pub(crate) reached: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
+/// A turn lent across a plugin boundary: this side waits for it through the other's callbacks.
+pub(crate) trait LentTurn: Send {
+    /// Resolves once the batches before this one were sent.
+    fn wait(&mut self) -> crate::traits::BoxFuture<'_, ()>;
+    /// Whether an earlier batch stopped the route.
+    fn failed(&self) -> bool;
+}
+
+/// The turn a send carries: the route's own, or one lent from the other side of a plugin.
+pub(crate) enum Turn {
+    Own(PublishTurn),
+    #[cfg_attr(not(feature = "plugin-host"), allow(dead_code))]
+    Lent(Box<dyn LentTurn>),
+}
+
+impl Turn {
+    /// Waits for the turn, telling the route when the wait starts and ends.
+    pub(crate) async fn wait(&mut self) {
+        match self {
+            Turn::Own(turn) => {
+                if let Some(prev) = turn.ticket.prev.take() {
+                    turn.waiting.take().map(|tx| tx.send(()));
+                    let _ = prev.await;
+                    turn.reached.take().map(|tx| tx.send(()));
+                }
+            }
+            Turn::Lent(turn) => turn.wait().await,
+        }
+    }
+
+    /// Whether the wait is over already, so [`Turn::wait`] returns at once.
+    #[cfg_attr(not(feature = "plugin-host"), allow(dead_code))]
+    pub(crate) fn ready(&self) -> bool {
+        match self {
+            Turn::Own(turn) => turn.ticket.prev.is_none(),
+            Turn::Lent(_) => false,
+        }
+    }
+
+    pub(crate) fn failed(&self) -> bool {
+        match self {
+            Turn::Own(turn) => turn.ticket.failed.load(Ordering::Relaxed),
+            Turn::Lent(turn) => turn.failed(),
+        }
+    }
+}
+
 tokio::task_local! {
-    pub(crate) static TURN: Cell<Option<PublishTurn>>;
+    pub(crate) static TURN: Cell<Option<Turn>>;
 }
 
 /// Runs `send` with `turn` handed to the output marker inside it. The turn always comes back,
@@ -40,9 +87,12 @@ pub(crate) async fn with_publish_turn<F: Future>(
     turn: PublishTurn,
     send: F,
 ) -> (F::Output, Option<PublishTurn>) {
-    TURN.scope(Cell::new(Some(turn)), async {
+    TURN.scope(Cell::new(Some(Turn::Own(turn))), async {
         let sent = send.await;
-        let mut turn = TURN.with(Cell::take);
+        let mut turn = match TURN.with(Cell::take) {
+            Some(Turn::Own(turn)) => Some(turn),
+            _ => None,
+        };
         // A batch that never reached the marker hasn't waited yet; its release must not
         // let the next batch overtake one that is still sending. Queued, it isn't sending.
         if let Some(turn) = turn.as_mut()
@@ -69,11 +119,11 @@ pub(crate) fn send_failed(sent: &Result<SentBatch, PublisherError>) -> bool {
 
 /// Sends `messages`, unless an earlier batch already stopped the route.
 pub(crate) async fn send_in_turn(
-    ticket: Option<&OrderTicket>,
+    earlier_failed: bool,
     publisher: &dyn MessagePublisher,
     messages: Vec<crate::CanonicalMessage>,
 ) -> Result<SentBatch, PublisherError> {
-    if ticket.is_some_and(|ticket| ticket.failed.load(Ordering::Relaxed)) {
+    if earlier_failed {
         return Err(PublisherError::Retryable(anyhow::anyhow!(
             "An earlier batch failed; this one is not sent, to keep the output in source order"
         )));
@@ -133,7 +183,10 @@ pub(super) async fn send_with_turn(
                 let _ = prev.await;
             }
             let _pending = send_slot.and_then(|(sends, index)| sends.begin(index));
-            let sent = send_in_turn(turn.as_ref(), publisher, messages).await;
+            let failed = turn
+                .as_ref()
+                .is_some_and(|turn| turn.failed.load(Ordering::Relaxed));
+            let sent = send_in_turn(failed, publisher, messages).await;
             if send_failed(&sent) {
                 *ticket = turn;
             }
