@@ -392,10 +392,9 @@ pub(super) fn dash_as_stream(uri: &str, device: &str) -> String {
         return uri.to_string();
     };
     let (query, middleware) = rest.split_at(rest.find('|').unwrap_or(rest.len()));
-    let has_format = query
-        .trim_start_matches('?')
-        .split('&')
-        .any(|pair| pair.split('=').next() == Some("format"));
+    // Decoded as the URI parser decodes it, so `%66ormat` counts too.
+    let has_format = url::form_urlencoded::parse(query.trim_start_matches('?').as_bytes())
+        .any(|(key, _)| key == "format");
     let query = match (has_format, query.is_empty()) {
         (true, _) => query.to_string(),
         (false, true) => "?format=payload".to_string(),
@@ -875,6 +874,7 @@ mod dash_tests {
             "file:///dev/stdin?format=payload|limiter"
         );
         assert_eq!(stdin("-?format=csv"), "file:///dev/stdin?format=csv");
+        assert_eq!(stdin("-?%66ormat=csv"), "file:///dev/stdin?%66ormat=csv");
         assert_eq!(
             stdin("-?a=1&format=normal"),
             "file:///dev/stdin?a=1&format=normal"

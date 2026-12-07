@@ -73,8 +73,10 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
 ### Added
 
 - **`dlq` takes `handler_errors: true`,** which also dead-letters a message the output's handler
-  rejects with a `NonRetryable` error. Without it, as before, such a message is dropped and
-  counted when the output has no `dlq`, and fails the route when it has one.
+  rejects with a `NonRetryable` error, into the same endpoint as its send failures. Without it,
+  as before, such a message is dropped and counted when the output has no `dlq`; when it has
+  one, the message is nacked and the route goes on, so a source that redelivers delivers it
+  again and again.
 - **Message templates are written `%{payload:id}`.** `${payload:id}` still works, so no config
   has to change; the docs and examples use the new form, which Docker Compose, Spring and shell
   tools don't try to expand. `%%{…}` writes a literal `%{…}`, like `$${…}` does for `${…}`. A
@@ -239,9 +241,11 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
   longer starts a thread pool per object.
 - **Python and C: `Route.stop()` and `mqb_route_stop` return once the route has ended,** so a
   route with the same name can start right after it. They used to return at once, and a
-  `start()` that followed could fail with "A route named '…' is already running". Node's
-  `stop()` still returns at once, so as not to block the event loop; `await route.wait()` frees
-  the name.
+  `start()` that followed could fail with "A route named '…' is already running". Called from
+  a handler of any route (in C, from inside any Tokio runtime) they still only ask and return
+  at once, since waiting there could block the route: the name stays reserved until the route
+  has shut down. Node's `stop()` still returns at once, so as not to block the event loop;
+  `await route.wait()` frees the name.
 - **A core NATS input (`no_jetstream: true`) starts without `stream`,** as the docs showed. It
   names its queue group after the subject then; with a `stream` the name stays as it was.
 - **If `connect` panics before it returns, the route reconnects instead of ending.**

@@ -116,7 +116,7 @@ impl RouteParts {
             seq = reader.seq;
             drop(reader);
             let result = senders.close(stopped, &signals.shutdown_rx).await;
-            let nacked = (context.nacked_for_redelivery).swap(false, Ordering::Relaxed);
+            let nacked = context.take_awaiting_redelivery();
             if !nacked || !matches!(result, Ok(RunEnd::Drained)) {
                 break result;
             }
@@ -215,7 +215,8 @@ impl RunSetup {
             drops: signals.drops.take(),
             sends: signals.sends.take(),
             nacked_in_a_row: Default::default(),
-            nacked_for_redelivery: Default::default(),
+            awaiting_redelivery: Default::default(),
+            any_awaiting_redelivery: Default::default(),
         });
         if let Some(tx) = signals.ready_tx.take() {
             let _ = tx.send(()).await;

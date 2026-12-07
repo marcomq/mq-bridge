@@ -250,7 +250,8 @@ work:
 and the route does not start without it (or set `auto_create_table: true`). A table or
 schema that goes missing later, or a write the user is not allowed (SQLSTATE `42501`), is
 retried and acknowledged only once the write succeeds; a copy with `--drain` stops with the
-error. A row the table refuses, such as a constraint violation or a missing column, fails on
+error. The exception is a `retry` middleware followed by a `dlq`: once the retries are used
+up, the rows go to the `dlq` and the source is acknowledged, in a `--drain` copy too. A row the table refuses, such as a constraint violation or a missing column, fails on
 its own and goes to the `dlq` if there is one.
 
 ### Fast bulk loads

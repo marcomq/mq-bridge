@@ -196,7 +196,7 @@ class Route:
 
     def stop(self) -> None:
         """Stop the route and return once it has ended and its name is free. Called
-        from one of the route's handlers, it returns at once."""
+        from a handler of any route, it returns at once."""
         ...
 
     def __enter__(self) -> "Route": ...

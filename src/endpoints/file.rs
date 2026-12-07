@@ -1407,6 +1407,8 @@ type Chunk = (Vec<CanonicalMessage>, Vec<u64>);
 struct RunPosition {
     positions: crate::route::RunPositions,
     key: Arc<str>,
+    /// The opened file, so a file replaced under the same path starts at byte 0.
+    identity: Option<Arc<str>>,
     /// Set by the first nack: what follows it may be committed while it is not.
     nacked: Arc<AtomicBool>,
     /// The end of each message taken from the channel and not yet handed out.
@@ -1420,29 +1422,42 @@ impl RunPosition {
         Some(Self {
             positions,
             key: format!("file\n{path}").into(),
+            identity: (std::fs::metadata(path).ok().as_ref())
+                .and_then(file_identity)
+                .map(|(dev, ino)| format!("{dev}:{ino}").into()),
             nacked: Default::default(),
             ends: Default::default(),
         })
     }
 
-    fn saved(&self) -> Option<u64> {
+    /// The committed end and the index of the record after it, if saved for this same file.
+    fn saved(&self) -> Option<(u64, u64)> {
+        let identity = self.identity.as_deref()?;
         let positions = self.positions.lock().unwrap_or_else(|e| e.into_inner());
-        positions.get(&*self.key)?.parse().ok()
+        let mut saved = positions.get(&*self.key)?.splitn(3, ' ');
+        let (end, record) = (saved.next()?.parse().ok()?, saved.next()?.parse().ok()?);
+        (saved.next()? == identity).then_some((end, record))
     }
 
-    /// The last known end among the next `count` messages handed out.
-    fn serve(&mut self, count: usize) -> Option<u64> {
+    /// The last known end among the next `count` messages handed out, and how many of them
+    /// follow the message it ends.
+    fn serve(&mut self, count: usize) -> Option<(u64, u64)> {
         let count = count.min(self.ends.len());
-        self.ends.drain(..count).rev().find(|&end| end > 0)
+        let mut served = self.ends.drain(..count).rev().enumerate();
+        served
+            .find(|&(_, end)| end > 0)
+            .map(|(after, end)| (end, after as u64))
     }
 
-    /// Records the position of a committed batch. Commits run in order, so it only grows.
+    /// Records the position of a committed batch, and the index of the record after it.
+    /// Commits run in order, so it only grows.
     fn commit(
         positions: &crate::route::RunPositions,
         key: &str,
+        identity: Option<&str>,
         nacked: &AtomicBool,
         dispositions: &[crate::traits::MessageDisposition],
-        end: Option<u64>,
+        end: Option<(u64, u64)>,
     ) {
         if dispositions
             .iter()
@@ -1450,9 +1465,10 @@ impl RunPosition {
         {
             nacked.store(true, Ordering::Relaxed);
         }
-        if let Some(end) = end.filter(|_| !nacked.load(Ordering::Relaxed)) {
+        let Some(identity) = identity else { return };
+        if let Some((end, record)) = end.filter(|_| !nacked.load(Ordering::Relaxed)) {
             let mut positions = positions.lock().unwrap_or_else(|e| e.into_inner());
-            positions.insert(key.to_string(), end.to_string());
+            positions.insert(key.to_string(), format!("{end} {record} {identity}"));
         }
     }
 }
@@ -1484,6 +1500,10 @@ struct FileTailConsumer {
     packs: bool,
     /// Nacked messages, read again before anything new.
     requeue: Arc<StdMutex<Vec<CanonicalMessage>>>,
+    /// Nacked messages at the front of `buffer`, which keep the record index they had.
+    redelivered: usize,
+    /// The index of the first record read, past what this run already committed.
+    first_record: u64,
     /// Whether the route needs nacked messages back, which takes a copy of each batch.
     redelivery_needed: bool,
     /// The end of the file was reported: once the nacked messages read after it are served,
@@ -2710,6 +2730,31 @@ fn next_run_epoch() -> u64 {
     }
 }
 
+/// The `mqb.src.file_*` keys a record is named by.
+struct RecordStamp<'a> {
+    path: &'a str,
+    epoch: Option<String>,
+}
+
+impl<'a> RecordStamp<'a> {
+    fn new(path: &'a str, epoch: Option<u64>) -> Self {
+        let epoch = epoch.map(|epoch| epoch.to_string());
+        Self { path, epoch }
+    }
+
+    /// Numbers `messages` on from `next_record`.
+    fn apply(&self, messages: &mut [CanonicalMessage], next_record: &mut u64) {
+        for message in messages {
+            message.set_metadata("mqb.src.file_path", self.path);
+            message.set_metadata("mqb.src.file_record", next_record.to_string());
+            if let Some(epoch) = &self.epoch {
+                message.set_metadata("mqb.src.file_epoch", epoch);
+            }
+            *next_record += 1;
+        }
+    }
+}
+
 impl FileConsumer {
     fn wrap(backend: ConsumerBackend) -> Self {
         Self {
@@ -2738,6 +2783,9 @@ impl FileConsumer {
         consumer.path = config.path.clone();
         consumer.startup_open_error = startup_open_error;
         consumer.source_metadata = source_metadata;
+        if let ConsumerBackend::Tail(tail) = &consumer.backend {
+            consumer.next_record = tail.first_record;
+        }
         // `consume` always reads from byte 0, so its record index is reproducible and two
         // runs deliberately produce the same names — that is what makes the sink idempotent.
         // `subscribe` starts at the current end and `group_subscribe` resumes at a stored
@@ -2984,6 +3032,8 @@ impl FileConsumer {
             decide_packing: None,
             packs: false,
             requeue: Default::default(),
+            redelivered: 0,
+            first_record: 0,
             eof_reported: false,
             redelivery_needed: true,
             run_position: None,
@@ -3034,7 +3084,8 @@ impl FileConsumer {
             .then(|| RunPosition::for_file(path))
             .flatten();
         let resumed = run_position.as_ref().and_then(RunPosition::saved);
-        if let Some(position) = resumed {
+        let first_record = resumed.map_or(0, |(_, record)| record);
+        if let Some((position, _)) = resumed {
             initial_offset = position;
             info!(path = %path, position, "Resuming the file where this run's commits ended");
         }
@@ -3086,6 +3137,8 @@ impl FileConsumer {
             decide_packing: packable.then_some(decide_packing),
             packs: false,
             requeue: Default::default(),
+            redelivered: 0,
+            first_record,
             eof_reported: false,
             redelivery_needed: true,
             run_position,
@@ -3121,15 +3174,10 @@ impl MessageConsumer for FileConsumer {
     // commits could advance the offset past un-acked messages and lose them.
     async fn receive_batch(&mut self, max_messages: usize) -> Result<ReceivedBatch, ConsumerError> {
         let mut batch = self.receive_batch_inner(max_messages).await?;
-        if self.source_metadata {
-            for message in &mut batch.messages {
-                message.set_metadata("mqb.src.file_path", &self.path);
-                message.set_metadata("mqb.src.file_record", self.next_record.to_string());
-                if let Some(epoch) = self.run_epoch {
-                    message.set_metadata("mqb.src.file_epoch", epoch.to_string());
-                }
-                self.next_record += 1;
-            }
+        // The tail reader stamps its own, before it keeps a copy for redelivery.
+        if self.source_metadata && !matches!(self.backend, ConsumerBackend::Tail(_)) {
+            let stamp = RecordStamp::new(&self.path, self.run_epoch);
+            stamp.apply(&mut batch.messages, &mut self.next_record);
         }
         Ok(batch)
     }
@@ -3181,6 +3229,7 @@ impl FileConsumer {
                 let nacked =
                     std::mem::take(&mut *c.requeue.lock().unwrap_or_else(|e| e.into_inner()));
                 if !nacked.is_empty() {
+                    c.redelivered += nacked.len();
                     c.buffer.splice(0..0, nacked);
                 }
                 // A previous greedy fill saw the end-of-file marker trailing the
@@ -3257,13 +3306,23 @@ impl FileConsumer {
                         })
                         .count()
                 };
-                let messages: Vec<_> = c.buffer.drain(0..count).collect();
+                let mut messages: Vec<_> = c.buffer.drain(0..count).collect();
                 c.eof_reported |= messages.is_empty();
+                // Stamped before the copy kept for a nack, so a redelivery keeps its index.
+                let again = c.redelivered.min(messages.len());
+                c.redelivered -= again;
+                if self.source_metadata {
+                    let stamp = RecordStamp::new(&self.path, self.run_epoch);
+                    stamp.apply(&mut messages[again..], &mut self.next_record);
+                }
+                let next_record = self.next_record;
                 let run_position = c.run_position.as_mut().map(|run| {
-                    let end = run.serve(messages.len());
+                    let served = run.serve(messages.len());
+                    let end = served.map(|(end, after)| (end, next_record.saturating_sub(after)));
                     (
                         Arc::clone(&run.positions),
                         Arc::clone(&run.key),
+                        run.identity.clone(),
                         Arc::clone(&run.nacked),
                         end,
                     )
@@ -3316,8 +3375,16 @@ impl FileConsumer {
                     Box::new(
                         move |dispositions: Vec<crate::traits::MessageDisposition>| {
                             requeue_nacked(&requeue, &dispositions, &captured_messages);
-                            if let Some((positions, key, nacked, end)) = &run_position {
-                                RunPosition::commit(positions, key, nacked, &dispositions, *end);
+                            if let Some((positions, key, identity, nacked, end)) = &run_position {
+                                let identity = identity.as_deref();
+                                RunPosition::commit(
+                                    positions,
+                                    key,
+                                    identity,
+                                    nacked,
+                                    &dispositions,
+                                    *end,
+                                );
                             }
                             Box::pin(async move { Ok(()) })
                                 as crate::traits::BoxFuture<'static, anyhow::Result<()>>

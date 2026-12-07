@@ -54,8 +54,8 @@ pub(in crate::route) fn prepare_start(
 /// the last to see a message, to the end of the output's, the first. There a CSV or JSON
 /// source hands it whole blocks, and the senders run it in parallel. Returns false and
 /// changes nothing where the move could change what the route does: with a handler, which
-/// would see the rows before the schema, a `dlq`, which would take the rows it rejects, a
-/// `parallel` input, or a `ref`.
+/// would see the rows before the schema, a `dlq` or a custom middleware that dead-letters,
+/// which would take the rows it rejects, a `parallel` input, or a `ref`.
 pub fn schema_transform_to_output(input: &mut Endpoint, output: &mut Endpoint) -> bool {
     let schema_only = matches!(
         input.middlewares.first(),
@@ -70,10 +70,14 @@ pub fn schema_transform_to_output(input: &mut Endpoint, output: &mut Endpoint) -
             .middlewares
             .iter()
             .any(|m| matches!(m, Middleware::Parallel(_)))
-        || output
-            .middlewares
-            .iter()
-            .any(|m| matches!(m, Middleware::Dlq(_)));
+        || output.middlewares.iter().any(|m| match m {
+            Middleware::Dlq(_) => true,
+            Middleware::Custom { name, config } => {
+                crate::extensions::custom_middleware_factory(name)
+                    .is_ok_and(|factory| factory.dead_letters(config))
+            }
+            _ => false,
+        });
     if !schema_only || blocked {
         return false;
     }

@@ -64,6 +64,9 @@ create_exception!(mq_bridge, NonRetryableError, PyException);
 #[derive(Default)]
 struct RouteRunState {
     running: bool,
+    /// Runs started and runs ended, so `stop()` waits for its own run, not a later one.
+    started: u64,
+    ended: u64,
     stop_tx: Option<oneshot::Sender<()>>,
     join_handle: Option<thread::JoinHandle<()>>,
     /// Set when a route started with `start()` ended on a permanent failure, so
@@ -1484,14 +1487,17 @@ impl Route {
     /// Stop the route and return once it has ended and its name is free again. Called
     /// from a handler of a route, it returns at once: waiting there would block the route.
     fn stop(&self, py: Python<'_>) -> PyResult<()> {
-        let stop_tx = self.lock_run_state()?.stop_tx.take();
-        if let Some(stop_tx) = stop_tx {
-            let _ = stop_tx.send(());
-        }
-        if !may_wait_for_stop() {
+        let run = {
+            let mut state = self.lock_run_state()?;
+            if let Some(stop_tx) = state.stop_tx.take() {
+                let _ = stop_tx.send(());
+            }
+            state.running.then_some(state.started)
+        };
+        let Some(run) = run.filter(|_| may_wait_for_stop()) else {
             return Ok(());
-        }
-        while self.lock_run_state()?.running {
+        };
+        while self.lock_run_state()?.ended < run {
             py.detach(|| thread::sleep(STOP_POLL_INTERVAL));
             py.check_signals()?;
         }
@@ -1538,6 +1544,7 @@ impl Route {
         active_route_names.insert(self.name.clone());
         let (stop_tx, stop_rx) = oneshot::channel();
         state.running = true;
+        state.started += 1;
         state.stop_tx = Some(stop_tx);
         // Drop any failure left unclaimed by a previous run, so `join()` cannot
         // report a stale error for this one.
@@ -3407,12 +3414,13 @@ fn outcome_to_result(name: &str, outcome: Option<core::RouteOutcome>) -> anyhow:
 /// Clear a route's running state and release its reserved name once it has
 /// stopped. Called from whichever thread drives the route to completion.
 fn finish_run(run_state: &Arc<Mutex<RouteRunState>>, name: &str) {
-    // The name goes first: `stop()` returns once `running` is false.
+    // The name goes first: `stop()` returns once `ended` counts its run.
     if let Ok(mut active_route_names) = active_route_names().lock() {
         active_route_names.remove(name);
     }
     if let Ok(mut state) = run_state.lock() {
         state.running = false;
+        state.ended = state.started;
         state.stop_tx = None;
     }
 }

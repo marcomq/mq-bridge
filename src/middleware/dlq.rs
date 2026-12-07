@@ -67,6 +67,62 @@ impl DlqPublisher {
     }
 }
 
+impl DlqPublisher {
+    /// Dead-letters what a handler rejects into this middleware's own target, so the
+    /// destination is opened, connected and closed once.
+    pub(crate) fn handler_rejects(&self) -> crate::command_handler::HandlerRejects {
+        let target = Arc::clone(&self.dlq_publisher);
+        let route_name = self.route_name.clone();
+        Arc::new(move |rejected: Vec<(CanonicalMessage, PublisherError)>| {
+            let target = Arc::clone(&target);
+            let route_name = route_name.clone();
+            Box::pin(async move { dead_letter(target.as_ref(), &route_name, rejected).await })
+        })
+    }
+}
+
+/// Sends each message with its own error to the DLQ; returns those it could not take.
+async fn dead_letter(
+    target: &dyn MessagePublisher,
+    route_name: &str,
+    rejected: Vec<(CanonicalMessage, PublisherError)>,
+) -> Result<Vec<(CanonicalMessage, PublisherError)>, PublisherError> {
+    error!(
+        "{} messages rejected by the handler. Sending to DLQ.",
+        rejected.len()
+    );
+    let now = now_ms();
+    let tagged: Vec<CanonicalMessage> = rejected
+        .iter()
+        .map(|(msg, err)| {
+            let mut msg = msg.clone();
+            tag_dlq_failure_at(&mut msg, &err.to_string(), route_name, &now);
+            msg
+        })
+        .collect();
+    let count = tagged.len();
+    match target.send_batch(tagged).await {
+        Ok(SentBatch::Ack) => {
+            super::note_dead_lettered(count);
+            Ok(Vec::new())
+        }
+        Ok(SentBatch::Partial { failed, .. }) => {
+            super::note_dead_lettered(count.saturating_sub(failed.len()));
+            Ok(failed)
+        }
+        Err(dlq_error @ PublisherError::Connection(_)) => Err(dlq_error),
+        Err(dlq_error) => Ok(rejected
+            .into_iter()
+            .map(|(msg, err)| {
+                let failed = anyhow::anyhow!(
+                    "Handler rejected the message: '{err}'. DLQ send also failed: {dlq_error}"
+                );
+                (msg, PublisherError::NonRetryable(failed))
+            })
+            .collect()),
+    }
+}
+
 #[async_trait]
 impl MessagePublisher for DlqPublisher {
     fn on_connect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {

@@ -2159,19 +2159,13 @@ fn create_publisher_with_depth(
                 if let Some(pub_instance) = crate::publisher::get_publisher(name) {
                     let inner = pub_instance.inner();
                     let publisher: Box<dyn MessagePublisher> = Box::new(inner);
-                    let publisher = crate::middleware::apply_middlewares_to_publisher(
+                    let (publisher, rejects) = crate::middleware::wrap_publisher_chain(
                         publisher,
                         &endpoint,
                         &route_name,
                     )
                     .await?;
-                    let publisher = wrap_handler(publisher, &endpoint);
-                    return crate::middleware::dead_letter_handler_errors(
-                        publisher,
-                        &endpoint,
-                        &route_name,
-                    )
-                    .await;
+                    return Ok(wrap_handler(publisher, &endpoint, rejects));
                 }
             }
 
@@ -2210,11 +2204,9 @@ fn create_publisher_with_depth(
             source_has_position,
         )
         .await?;
-        let publisher =
-            crate::middleware::apply_middlewares_to_publisher(publisher, &endpoint, &route_name)
-                .await?;
-        let publisher = wrap_handler(publisher, &endpoint);
-        crate::middleware::dead_letter_handler_errors(publisher, &endpoint, &route_name).await
+        let (publisher, rejects) =
+            crate::middleware::wrap_publisher_chain(publisher, &endpoint, &route_name).await?;
+        Ok(wrap_handler(publisher, &endpoint, rejects))
     })
 }
 
@@ -2226,17 +2218,18 @@ fn create_publisher_with_depth(
 /// capture, an enrichment call) fired N times for one message. Retrying only the publish
 /// is what comparable pipelines do. The trade, accepted deliberately: a `dlq` on the
 /// output captures only send failures, unless it sets `handler_errors`. Otherwise a handler's
-/// `NonRetryable` error goes to the route: dropped and counted without a `dlq`, a route
-/// error with one.
+/// `NonRetryable` error goes to the route: dropped and counted without a `dlq`, nacked for
+/// redelivery with one.
 fn wrap_handler(
     publisher: Arc<dyn MessagePublisher>,
     endpoint: &Endpoint,
+    rejects: Option<crate::command_handler::HandlerRejects>,
 ) -> Arc<dyn MessagePublisher> {
     match &endpoint.handler {
-        Some(handler) => Arc::new(crate::command_handler::CommandPublisher::new(
-            publisher,
-            handler.clone(),
-        )),
+        Some(handler) => Arc::new(
+            crate::command_handler::CommandPublisher::new(publisher, handler.clone())
+                .with_rejects(rejects),
+        ),
         None => publisher,
     }
 }

@@ -4740,3 +4740,31 @@ fn the_first_record_skips_leading_blank_lines() {
     );
     assert_eq!(first.as_deref(), Some(&b"id,name"[..]));
 }
+
+/// A nacked record comes back with its own index, so a part file keeps naming it right.
+#[tokio::test]
+async fn a_redelivered_record_keeps_its_index() {
+    use crate::traits::MessageDisposition::{Ack, Nack};
+
+    let dir = tempdir().unwrap();
+    let input = dir.path().join("orders.jsonl");
+    std::fs::write(&input, "{\"id\":1}\n{\"id\":2}\n{\"id\":3}\n").unwrap();
+    let source = FileConfig {
+        path: input.to_string_lossy().into_owned(),
+        source_metadata: true,
+        ..Default::default()
+    };
+    let mut consumer = FileConsumer::new(&source).await.unwrap();
+    let records = |batch: &crate::traits::ReceivedBatch| -> Vec<String> {
+        let record =
+            |m: &crate::CanonicalMessage| m.get_metadata("mqb.src.file_record").map(str::to_owned);
+        batch.messages.iter().filter_map(record).collect()
+    };
+
+    let first = consumer.receive_batch(2).await.unwrap();
+    assert_eq!(records(&first), ["0", "1"]);
+    (first.commit)(vec![Ack, Nack]).await.unwrap();
+
+    let again = consumer.receive_batch(10).await.unwrap();
+    assert_eq!(records(&again), ["1", "2"]);
+}

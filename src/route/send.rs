@@ -54,8 +54,26 @@ pub(super) struct SendContext {
     pub(super) sends: Option<Arc<PendingSends>>,
     /// Batches in a row that were nacked as a whole while the route kept running.
     pub(super) nacked_in_a_row: std::sync::atomic::AtomicU32,
-    /// Set when messages were nacked for the source to deliver again while the run went on.
-    pub(super) nacked_for_redelivery: std::sync::atomic::AtomicBool,
+    /// Messages nacked for the source to deliver again while the run went on, until delivered.
+    pub(super) awaiting_redelivery: std::sync::Mutex<Awaiting>,
+    /// Whether `awaiting_redelivery` has any, so a send checks it without the lock.
+    pub(super) any_awaiting_redelivery: std::sync::atomic::AtomicBool,
+}
+
+/// Ids of nacked messages not delivered since. Past `AWAITING_LIMIT` it only remembers that
+/// some are, so a long-running route that nacks often doesn't grow without bound.
+#[derive(Default)]
+pub(super) struct Awaiting {
+    ids: HashSet<u128>,
+    overflowed: bool,
+}
+
+const AWAITING_LIMIT: usize = 65_536;
+
+impl Awaiting {
+    fn any(&self) -> bool {
+        self.overflowed || !self.ids.is_empty()
+    }
 }
 
 /// How long a send waits after its whole batch was nacked, so that an input that redelivers
@@ -239,6 +257,7 @@ pub(super) async fn send_batch_and_commit(
     let send_slot = context.sends.as_deref().map(|sends| (sends, slot));
     let sent = send_with_turn(context.publisher.as_ref(), messages, ticket, send_slot).await;
     let accepted = accepted(&sent, rows);
+    context.note_delivered(&sent, &scratch.message_ids);
     if accepted {
         context.made_progress();
     }
@@ -368,6 +387,60 @@ impl BatchScratch {
 
 impl SendContext {
     /// Read-mostly: written only on a change, so workers do not contend on them.
+    /// Takes whether this pass left messages nacked and not delivered since.
+    pub(super) fn take_awaiting_redelivery(&self) -> bool {
+        if !self.any_awaiting_redelivery.load(Ordering::Relaxed) {
+            return false;
+        }
+        let mut awaiting = self
+            .awaiting_redelivery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let pending = awaiting.any();
+        *awaiting = Awaiting::default();
+        self.any_awaiting_redelivery.store(false, Ordering::Relaxed);
+        pending
+    }
+
+    fn note_awaiting_redelivery(&self, ids: impl IntoIterator<Item = u128>) {
+        let mut awaiting = self
+            .awaiting_redelivery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for id in ids {
+            if awaiting.ids.len() >= AWAITING_LIMIT {
+                awaiting.overflowed = true;
+                break;
+            }
+            awaiting.ids.insert(id);
+        }
+        self.any_awaiting_redelivery
+            .store(awaiting.any(), Ordering::Relaxed);
+    }
+
+    /// A message nacked earlier in the pass that has now gone through is no longer awaited.
+    fn note_delivered(&self, sent: &Result<SentBatch, PublisherError>, ids: &[u128]) {
+        if !self.any_awaiting_redelivery.load(Ordering::Relaxed) {
+            return;
+        }
+        let failed: HashSet<u128> = match sent {
+            Ok(SentBatch::Ack) => HashSet::new(),
+            Ok(SentBatch::Partial { failed, .. }) => {
+                failed.iter().map(|(msg, _)| msg.message_id).collect()
+            }
+            Err(_) => return,
+        };
+        let mut awaiting = self
+            .awaiting_redelivery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for id in ids.iter().filter(|id| !failed.contains(id)) {
+            awaiting.ids.remove(id);
+        }
+        self.any_awaiting_redelivery
+            .store(awaiting.any(), Ordering::Relaxed);
+    }
+
     fn made_progress(&self) {
         if let Some(sends) = self
             .sends
@@ -415,6 +488,13 @@ impl SendContext {
             &scratch.message_ids,
             &mut dispositions,
         );
+        let nacked: Vec<u128> = scratch
+            .message_ids
+            .iter()
+            .zip(&dispositions)
+            .filter(|(_, d)| matches!(d, MessageDisposition::Nack))
+            .map(|(id, _)| *id)
+            .collect();
         if let Err(commit_err) = commit(dispositions).await {
             warn!("Commit after transient failure also failed: {}", commit_err);
         }
@@ -433,7 +513,7 @@ impl SendContext {
             "Transient error in batch, message(s) Nack'ed for re-delivery: {}",
             err
         );
-        self.nacked_for_redelivery.store(true, Ordering::Relaxed);
+        self.note_awaiting_redelivery(nacked);
         if !accepted {
             let nacked = self.nacked_in_a_row.fetch_add(1, Ordering::Relaxed);
             tokio::time::sleep(nack_pause(nacked)).await;

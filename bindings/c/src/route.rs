@@ -154,6 +154,9 @@ impl Handler for CBatchHandler {
 #[derive(Default)]
 struct RunState {
     running: bool,
+    // Runs started and runs ended, so `stop` waits for its own run, not a later one.
+    started: u64,
+    ended: u64,
     stop_tx: Option<oneshot::Sender<()>>,
     join_handle: Option<thread::JoinHandle<()>>,
     // Why a started route ended on a permanent failure; taken by join.
@@ -188,6 +191,7 @@ fn finish_run(run_state: &Mutex<RunState>, name: &str) {
     }
     if let Ok(mut state) = run_state.lock() {
         state.running = false;
+        state.ended = state.started;
         state.stop_tx = None;
     }
 }
@@ -254,6 +258,7 @@ impl mqb_route_t {
         active.insert(self.name.clone());
         let (stop_tx, stop_rx) = oneshot::channel();
         state.running = true;
+        state.started += 1;
         state.stop_tx = Some(stop_tx);
         state.failure = None;
         Ok(stop_rx)
@@ -320,16 +325,20 @@ impl mqb_route_t {
         Ok((Arc::clone(&self.runtime), route, self.name.clone()))
     }
 
-    /// Returns once the route has ended and its name is free. Called from one of the route's
-    /// handlers, which run on its runtime, it returns at once: waiting would block the route.
+    /// Returns once the route has ended and its name is free. Called inside a Tokio runtime,
+    /// such as from a handler of any route, it returns at once: waiting could block a route.
     fn stop(&self) -> anyhow::Result<()> {
-        if let Some(stop_tx) = self.lock_state()?.stop_tx.take() {
-            let _ = stop_tx.send(());
-        }
-        if tokio::runtime::Handle::try_current().is_ok() {
+        let run = {
+            let mut state = self.lock_state()?;
+            if let Some(stop_tx) = state.stop_tx.take() {
+                let _ = stop_tx.send(());
+            }
+            state.running.then_some(state.started)
+        };
+        let Some(run) = run.filter(|_| tokio::runtime::Handle::try_current().is_err()) else {
             return Ok(());
-        }
-        while self.lock_state()?.running {
+        };
+        while self.lock_state()?.ended < run {
             thread::sleep(STOP_POLL_INTERVAL);
         }
         Ok(())
@@ -451,8 +460,9 @@ pub unsafe extern "C" fn mqb_route_start(route: *const mqb_route_t) -> MqbStatus
     guard(|| unsafe { handle(route) }?.start())
 }
 
-/// Stops a running route and returns once it has ended and its name is free; called from
-/// one of its handlers, it only asks. `mqb_route_join` reports how it ended.
+/// Stops a running route and returns once it has ended and its name is free. Called inside a
+/// Tokio runtime, such as from a handler of any route, it only asks and returns at once.
+/// `mqb_route_join` reports how it ended.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mqb_route_stop(route: *const mqb_route_t) -> MqbStatus {
     guard(|| unsafe { handle(route) }?.stop())
