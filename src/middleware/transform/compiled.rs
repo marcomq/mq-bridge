@@ -195,7 +195,8 @@ fn render_defaults(schema: &mut CompiledSchema, opts: Opts) {
     }
 }
 
-/// Writes `"name":` and the property's default as `apply` leaves it.
+/// Writes `"name":` and the property's default as `apply` leaves it. The error only makes
+/// the fast path fall back; the normal path then reports the real one.
 fn write_default(
     name: &str,
     sub: &CompiledSchema,

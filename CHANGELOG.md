@@ -194,7 +194,9 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
   about a quarter less memory.
 - **`transform` with a `schema` is faster on objects whose keys repeat the previous one's order**
   (up to a quarter on 30 columns): it remembers where each key was found. Any order works as long
-  as it repeats; only keys in a new order in every row are about 2 % slower.
+  as it repeats; only keys in a new order in every row are about 2 % slower. This also holds for
+  objects with keys the schema doesn't declare (about 8 % faster), and defaults are rendered once
+  rather than per message (about 8 % faster when two are filled).
 - **CSV -> `transform` (schema) -> Parquet in `object_store` takes blocks of rows**, as the JSONL file
   sink already does: about 15 % less CPU with the same output; less memory at batch 1024, more at 32768.
 - **The `file` sink copies less.** Each batch goes straight into one buffer, which is written in parts of
