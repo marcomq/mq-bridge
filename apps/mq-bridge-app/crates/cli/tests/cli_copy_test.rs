@@ -3888,6 +3888,7 @@ fn copy_load_mode_replaces_a_table_as_one_unit() {
 }
 
 /// Runs a `--config` whose routes all drain, so the process exits by itself.
+#[cfg(any(feature = "full", feature = "full-dynamic"))]
 fn run_config(dir: &TestDir, name: &str, yaml: &str) {
     let config = dir.path().join(name);
     std::fs::write(&config, yaml).expect("write config");
@@ -3901,6 +3902,7 @@ fn run_config(dir: &TestDir, name: &str, yaml: &str) {
 
 /// CSV typed by a schema goes to Parquet as Arrow blocks; reading the objects back
 /// must give the schema's types, with quoting and non-ASCII text intact.
+#[cfg(any(feature = "full", feature = "full-dynamic"))]
 #[test]
 fn a_csv_copy_to_parquet_reads_back_with_the_schema_types() {
     let dir = TestDir::new();

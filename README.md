@@ -194,7 +194,7 @@ What you get from one engine, whichever language you call it from:
 
 ### When to use mq-bridge
 *   **Fast, lightweight data movement**: millions of rows per second between files, databases, CDC and brokers, in one binary or inside your service. No JVM, cluster or daemon.
-*   **Enrichment and calls on the hot path**: `lookup` enriches messages from SQL, MongoDB, HTTP or gRPC, with one query per batch where the query allows it; `request` / `response` and `Caller` do request/reply.
+*   **Enrichment and calls on the hot path**: `lookup` enriches messages from SQL, MongoDB, HTTP or gRPC, and where the query allows it, one query looks up many messages at once; `request` / `response` and `Caller` do request/reply.
 *   **Pipelines by configuration**: transform, filter, switch, fanout, aggregate, retry, DLQ, dedup and [more](docs/REFERENCE.md) in YAML; code only for business logic.
 *   **Hybrid messaging**: connect systems that speak different protocols (e.g. MQTT to Kafka), different frameworks or even different programming languages.
 *   **Transport-independent code and tests**: write logic against `CanonicalMessage`s, swap the transport later, test without a broker.

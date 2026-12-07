@@ -223,7 +223,7 @@ pub(super) async fn send_batch_and_commit(
     slot: usize,
     ticket: &mut Option<OrderTicket>,
 ) -> anyhow::Result<()> {
-    let rows = row_count(&messages);
+    let rows = crate::canonical_message::packed_rows(&messages);
     scratch.fill_from(&messages);
     scratch.rows = rows;
     let send_slot = context.sends.as_deref().map(|sends| (sends, slot));
@@ -273,20 +273,6 @@ pub(super) async fn send_batch_and_commit(
             Ok(())
         }
         Err(e) => context.after_failed_send(e, commit, scratch).await,
-    }
-}
-
-/// Rows in a batch: a source packs whole batches, so the first message says whether to count.
-fn row_count(messages: &[crate::CanonicalMessage]) -> usize {
-    match messages.first() {
-        Some(first)
-            if first
-                .get_metadata(crate::canonical_message::PACK_COUNT_KEY)
-                .is_some() =>
-        {
-            crate::canonical_message::packed_rows(messages)
-        }
-        _ => messages.len(),
     }
 }
 

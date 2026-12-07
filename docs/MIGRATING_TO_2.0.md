@@ -171,7 +171,7 @@ empty, an aggregate starts over, and a broker subscription starts at its initial
 
 A `sqlite://` store URL can't name a table, so for a deduplication or aggregate store in SQLite,
 rename the table instead while the app is stopped. `<route>` is the route name with every
-character other than a letter, digit or `_` replaced by `_`:
+character other than an ASCII letter, ASCII digit or `_` replaced by `_`:
 
 ```sql
 ALTER TABLE mqb_dedup_ui_collector_route_<hex> RENAME TO mqb_dedup_<route>;
@@ -179,17 +179,37 @@ ALTER TABLE mqb_aggregate_ui_collector_route_<hex> RENAME TO mqb_aggregate_<rout
 ```
 
 If 2.0 already ran the route, it created the new table and the rename fails. Back up the
-database file first. If the new table is empty (`SELECT COUNT(*) FROM mqb_dedup_<route>;`
-returns 0), drop it and rename. If it has entries, keep it and copy the old entries into it:
+database file first, then handle each store on its own. If its new table is empty
+(`SELECT COUNT(*) FROM mqb_dedup_<route>;`, or `mqb_aggregate_<route>` for an aggregate,
+returns 0), drop it and rename. If it has entries, keep it and merge the old entries into it.
+
+For deduplication, a key in both tables keeps the later expiry. A negative `expire_at` marks an
+in-flight claim and its expiry is the absolute value. If the old table has a `response` column
+(`replay_response`), add it to the new one if it's missing
+(`ALTER TABLE mqb_dedup_<route> ADD COLUMN response BLOB;`) and merge with:
 
 ```sql
-INSERT OR IGNORE INTO mqb_dedup_<route> SELECT dedup_key, expire_at
-  FROM mqb_dedup_ui_collector_route_<hex>;
-INSERT OR IGNORE INTO mqb_aggregate_<route> SELECT agg_key, state, version
-  FROM mqb_aggregate_ui_collector_route_<hex>;
+INSERT INTO mqb_dedup_<route> (dedup_key, expire_at, response)
+  SELECT dedup_key, expire_at, response FROM mqb_dedup_ui_collector_route_<hex> WHERE true
+  ON CONFLICT (dedup_key) DO UPDATE
+  SET expire_at = excluded.expire_at, response = excluded.response
+  WHERE abs(excluded.expire_at) > abs(mqb_dedup_<route>.expire_at);
 ```
 
-Then drop the old tables. For deduplication this keeps every key either version saw. For an
-aggregate, a key 2.0 already wrote keeps the state 2.0 started over with, and that key's 1.x state is lost.
+Without a `response` column in the old table, leave `response` out of both column lists and
+the `SET`. Then drop the old table.
+
+For an aggregate, first list the keys 2.0 has already written, then copy the others:
+
+```sql
+SELECT agg_key FROM mqb_aggregate_ui_collector_route_<hex>
+  WHERE agg_key IN (SELECT agg_key FROM mqb_aggregate_<route>);
+INSERT OR IGNORE INTO mqb_aggregate_<route> (agg_key, state, version)
+  SELECT agg_key, state, version FROM mqb_aggregate_ui_collector_route_<hex>;
+```
+
+For each listed key, 2.0 started over and the 1.x state is only in the old table. Keep the old
+table until you have reconciled these keys or accepted losing their 1.x state, and only then
+drop it.
 
 A `sled` deduplication store doesn't depend on the route name and needs nothing.
