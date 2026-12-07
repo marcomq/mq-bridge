@@ -42,6 +42,8 @@ pub(super) struct Compiled {
     pub(super) take_inputs: bool,
     /// Decided once: see `map_sorts_keys`.
     pub(super) sort_keys: bool,
+    /// Distinguishes this configuration's root layouts from others on the same thread.
+    id: u64,
 }
 
 /// How messages are processed, decided once from the configuration. `Walk` and `Project`
@@ -128,10 +130,88 @@ fn compile_projection(
         .collect()
 }
 
+/// What `walk_root` remembers of the previous root object.
+#[derive(Default)]
+struct Layout {
+    /// The `Compiled` it was built for, 0 while it holds nothing.
+    owner: u64,
+    /// Each key followed by `"`, which a borrowed (unescaped) key cannot contain.
+    keys: Vec<u8>,
+    /// The schema index of each member, `u32::MAX` when undeclared.
+    index: Vec<u32>,
+    /// The schema indices of the absent properties whose defaults are filled in.
+    defaults: Vec<u32>,
+}
+
+impl Layout {
+    fn repeats(&self, owner: u64, pairs: &[(&str, &RawValue)]) -> bool {
+        if self.owner != owner || self.index.len() != pairs.len() {
+            return false;
+        }
+        let mut rest = self.keys.as_slice();
+        let same = pairs.iter().all(|(key, _)| {
+            let key = key.as_bytes();
+            let matches = rest.get(key.len()) == Some(&b'"') && rest.starts_with(key);
+            if matches {
+                rest = &rest[key.len() + 1..];
+            }
+            matches
+        });
+        same && rest.is_empty()
+    }
+}
+
 thread_local! {
-    /// The layout `walk_members` remembers between root objects, one per thread so that
-    /// parallel lanes and route workers never share it.
-    static LAYOUT: std::cell::Cell<Vec<u32>> = const { std::cell::Cell::new(Vec::new()) };
+    /// One per thread, so that parallel lanes and route workers never share it.
+    static LAYOUT: std::cell::Cell<Layout> = const {
+        std::cell::Cell::new(Layout {
+            owner: 0,
+            keys: Vec::new(),
+            index: Vec::new(),
+            defaults: Vec::new(),
+        })
+    };
+}
+
+/// Gives each `Compiled` the id its root layouts are filed under.
+static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Renders each property's default once, for `write_default` to copy. One that fails
+/// `apply` stays unrendered: the fast path then falls back, and the normal path reports it.
+fn render_defaults(schema: &mut CompiledSchema, opts: Opts) {
+    for (name, sub) in &mut schema.properties {
+        render_defaults(sub, opts);
+        let rendered = sub.default.clone().and_then(|mut value| {
+            sub.apply(&mut value, &mut Vec::new(), opts).ok()?;
+            let mut out = serde_json::to_vec(name).ok()?;
+            out.push(b':');
+            serde_json::to_writer(&mut out, &value).ok()?;
+            Some(out.into_boxed_slice())
+        });
+        sub.rendered_default = rendered;
+    }
+    if let Some(items) = &mut schema.items {
+        render_defaults(items, opts);
+    }
+}
+
+/// Writes `"name":` and the property's default as `apply` leaves it.
+fn write_default(
+    name: &str,
+    sub: &CompiledSchema,
+    out: &mut Vec<u8>,
+) -> Result<(), TransformError> {
+    let rendered = sub.rendered_default.as_deref().ok_or_else(|| {
+        TransformError::new(name.to_string(), ErrorKind::TypeMismatch, "invalid default")
+    })?;
+    out.extend_from_slice(rendered);
+    Ok(())
+}
+
+fn property_index(schema: &CompiledSchema, key: &str) -> Option<usize> {
+    (schema.properties)
+        .binary_search_by(|(name, _)| name.as_str().cmp(key))
+        .ok()
 }
 
 /// Key lookups over one object's members without allocating for the common narrow case:
@@ -257,15 +337,18 @@ impl Compiled {
             }
             _ => None,
         };
-        let schema = match &schema_value {
-            Some(v) => Some(CompiledSchema::compile(v)?),
-            None => None,
-        };
-
         let opts = Opts {
             coerce: config.coerce,
             apply_defaults: config.apply_defaults,
             coerce_empty_as_null: config.coerce_empty_as_null,
+        };
+        let schema = match &schema_value {
+            Some(v) => {
+                let mut schema = CompiledSchema::compile(v)?;
+                render_defaults(&mut schema, opts);
+                Some(schema)
+            }
+            None => None,
         };
         #[cfg(feature = "zen")]
         let expression = config
@@ -293,6 +376,7 @@ impl Compiled {
             strategy: Strategy::new(&rules, schema.as_ref(), config.expression.is_some()),
             take_inputs: paths_are_disjoint(&rules),
             sort_keys: map_sorts_keys(),
+            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             rules,
             #[cfg(feature = "zen")]
             expression,
@@ -573,144 +657,144 @@ impl Compiled {
         if self.sort_keys {
             pairs.sort_by(|a, b| a.0.cmp(b.0));
         }
-        let root = crumbs.is_empty();
-        let mut layout = if root { LAYOUT.take() } else { Vec::new() };
-        let result = self.walk_members(schema, &pairs, &mut layout, root, crumbs, out);
-        if root {
-            LAYOUT.set(layout);
+        if !crumbs.is_empty() {
+            let mut defaults = Vec::new();
+            if let Err(e) = self.plan_members(schema, &pairs, &mut defaults, crumbs)? {
+                return Some(Err(e));
+            }
+            return Some(self.write_members(schema, &pairs, None, &defaults, crumbs, out));
         }
+        let mut layout = LAYOUT.take();
+        let result = self.walk_root(schema, &pairs, &mut layout, crumbs, out);
+        LAYOUT.set(layout);
         result
     }
 
-    /// `layout` holds the schema index of each member of the previous root object. When this
-    /// one has the same keys in the same order, they are known to be distinct and declared,
-    /// so the duplicate check and the per-key search are skipped. Otherwise it is rebuilt.
-    fn walk_members<'a>(
+    /// A root object with the previous one's keys, in the same order, reuses its layout:
+    /// the keys are known to be distinct, their schema indices and the defaults to fill
+    /// are known, and `required` is known to hold. Otherwise the layout is rebuilt.
+    fn walk_root<'a>(
         &self,
         schema: &'a CompiledSchema,
         pairs: &[(&'a str, &'a RawValue)],
-        layout: &mut Vec<u32>,
-        root: bool,
+        layout: &mut Layout,
         crumbs: &mut Vec<Crumb<'a>>,
         out: &mut Vec<u8>,
     ) -> Option<Result<(), TransformError>> {
-        let repeated = root
-            && layout.len() == pairs.len()
-            && pairs.iter().zip(layout.iter()).all(|((key, _), &i)| {
-                schema
-                    .properties
-                    .get(i as usize)
-                    .is_some_and(|(name, _)| name == key)
-            });
-        let all_present = repeated && pairs.len() == schema.properties.len();
-        let keys = (!all_present).then(|| Keys::new(pairs, self.sort_keys));
-        // A `Value` parse collapses duplicate keys (last wins) where copying spans would
-        // emit both, so those rare objects are parsed instead.
-        if !repeated {
-            layout.clear();
-            if keys.as_ref().is_some_and(Keys::has_duplicates) {
-                return None;
+        if !layout.repeats(self.id, pairs) {
+            layout.owner = 0;
+            layout.defaults.clear();
+            if let Err(e) = self.plan_members(schema, pairs, &mut layout.defaults, crumbs)? {
+                return Some(Err(e));
             }
+            layout.keys.clear();
+            layout.index.clear();
+            for (key, _) in pairs {
+                layout.keys.extend_from_slice(key.as_bytes());
+                layout.keys.push(b'"');
+                let at = property_index(schema, key);
+                layout.index.push(at.map_or(u32::MAX, |at| at as u32));
+            }
+            layout.owner = self.id;
         }
-        let present = |name: &str| match &keys {
-            Some(keys) => keys.contains(name),
-            None => schema
-                .properties
-                .binary_search_by(|(declared, _)| declared.as_str().cmp(name))
-                .is_ok(),
-        };
+        Some(self.write_members(
+            schema,
+            pairs,
+            Some(&layout.index),
+            &layout.defaults,
+            crumbs,
+            out,
+        ))
+    }
 
-        let defaults: Vec<(&'a str, &'a CompiledSchema, &'a Value)> = if self.opts.apply_defaults {
-            schema
-                .properties
-                .iter()
-                .filter_map(|(name, sub)| Some((name.as_str(), sub, sub.default.as_ref()?)))
-                .filter(|(name, _, _)| !present(name))
-                .collect()
-        } else {
-            Vec::new()
-        };
+    /// Mirrors `apply` on an object's keys: fills `defaults` with the schema indices of the
+    /// absent properties that get one, then checks `required`. `None` when a key repeats: a
+    /// `Value` parse collapses duplicates (last wins) where copying spans would emit both.
+    fn plan_members<'a>(
+        &self,
+        schema: &'a CompiledSchema,
+        pairs: &[(&'a str, &'a RawValue)],
+        defaults: &mut Vec<u32>,
+        crumbs: &mut Vec<Crumb<'a>>,
+    ) -> Option<Result<(), TransformError>> {
+        let keys = Keys::new(pairs, self.sort_keys);
+        if keys.has_duplicates() {
+            return None;
+        }
+        if self.opts.apply_defaults {
+            defaults.extend(
+                (schema.properties.iter().enumerate())
+                    .filter(|(_, (name, sub))| sub.default.is_some() && !keys.contains(name))
+                    .map(|(at, _)| at as u32),
+            );
+        }
         for name in &schema.required {
-            if !present(name) && !defaults.iter().any(|(filled, _, _)| filled == name) {
+            let filled = || {
+                defaults
+                    .iter()
+                    .any(|&at| schema.properties[at as usize].0 == *name)
+            };
+            if !keys.contains(name) && !filled() {
                 crumbs.push(Crumb::Key(name));
                 let path = render_path(crumbs);
                 crumbs.pop();
                 return Some(Err(TransformError::missing_field(path)));
             }
         }
+        Some(Ok(()))
+    }
 
+    /// Writes the members, each rewritten by its property's schema, with the planned
+    /// `defaults`. `index` holds each member's schema index when the caller knows them.
+    fn write_members<'a>(
+        &self,
+        schema: &'a CompiledSchema,
+        pairs: &[(&'a str, &'a RawValue)],
+        index: Option<&[u32]>,
+        defaults: &[u32],
+        crumbs: &mut Vec<Crumb<'a>>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), TransformError> {
         let mut first = true;
         let mut separate = |out: &mut Vec<u8>| {
             out.push(if first { b'{' } else { b',' });
             first = false;
         };
         // Sorted keys interleave the defaults; insertion order appends them, as `Map` does.
-        let mut defaults = defaults.into_iter().peekable();
+        let mut defaults = (defaults.iter())
+            .map(|&at| {
+                let (name, sub) = &schema.properties[at as usize];
+                (name.as_str(), sub)
+            })
+            .peekable();
         for (position, (key, raw)) in pairs.iter().enumerate() {
-            while let Some((name, sub, default)) =
-                defaults.next_if(|(name, _, _)| self.sort_keys && name < key)
+            while let Some((name, sub)) = defaults.next_if(|(name, _)| self.sort_keys && name < key)
             {
                 separate(out);
-                if let Err(e) = self.write_default(name, sub, default, crumbs, out) {
-                    return Some(Err(e));
-                }
+                write_default(name, sub, out)?;
             }
             separate(out);
             out.push(b'"');
             out.extend_from_slice(key.as_bytes());
             out.extend_from_slice(b"\":");
-            let index = if repeated {
-                Some(layout[position] as usize)
-            } else {
-                let index = (schema.properties)
-                    .binary_search_by(|(name, _)| name.as_str().cmp(key))
-                    .ok();
-                if root {
-                    layout.push(index.map_or(u32::MAX, |index| index as u32));
-                }
-                index
+            let at = match index {
+                Some(index) => Some(index[position] as usize),
+                None => property_index(schema, key),
             };
-            match index.map(|index| &schema.properties[index].1) {
-                Some(sub) => {
-                    if let Err(e) = self.rewrite(sub, raw.get(), Crumb::Key(key), crumbs, out) {
-                        return Some(Err(e));
-                    }
-                }
+            match at.and_then(|at| schema.properties.get(at)) {
+                Some((_, sub)) => self.rewrite(sub, raw.get(), Crumb::Key(key), crumbs, out)?,
                 None => out.extend_from_slice(raw.get().as_bytes()),
             }
         }
-        for (name, sub, default) in defaults {
+        for (name, sub) in defaults {
             separate(out);
-            if let Err(e) = self.write_default(name, sub, default, crumbs, out) {
-                return Some(Err(e));
-            }
+            write_default(name, sub, out)?;
         }
         if first {
             out.push(b'{');
         }
         out.push(b'}');
-        Some(Ok(()))
-    }
-
-    /// Writes `"name":` followed by `default` with the property's schema applied to it,
-    /// as `apply` does to a default it has just filled in.
-    fn write_default<'a>(
-        &self,
-        name: &'a str,
-        sub: &'a CompiledSchema,
-        default: &Value,
-        crumbs: &mut Vec<Crumb<'a>>,
-        out: &mut Vec<u8>,
-    ) -> Result<(), TransformError> {
-        crumbs.push(Crumb::Key(name));
-        let mut value = default.clone();
-        let result = sub.apply(&mut value, crumbs, self.opts).and_then(|()| {
-            write_value(name, crumbs, out)?;
-            out.push(b':');
-            write_value(&value, crumbs, out)
-        });
-        crumbs.pop();
-        result
+        Ok(())
     }
 
     /// Assembles a projection from the input's top-level spans: each picked field's

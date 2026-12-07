@@ -1363,6 +1363,34 @@ mod fast_path_equivalence {
         }
     }
 
+    /// The remembered root layout belongs to one configuration. Two schemas that place the
+    /// same keys at different schema indices, run in turn on one thread, must not reuse
+    /// each other's: `a` would then be checked against `b`'s schema.
+    #[test]
+    fn root_layouts_are_not_shared_between_configurations() {
+        let config = |properties: Value| TransformMiddleware {
+            schema: Some(json!({ "type": "object", "properties": properties })),
+            ..Default::default()
+        };
+        let both = Compiled::new(&config(
+            json!({ "a": { "type": "integer" }, "b": { "type": "string" } }),
+        ))
+        .unwrap();
+        let only_b = Compiled::new(&config(json!({ "b": { "type": "integer" } }))).unwrap();
+        assert!(matches!(both.strategy, Strategy::Walk));
+        assert!(matches!(only_b.strategy, Strategy::Walk));
+
+        let run = |compiled: &Compiled| {
+            let mut message = CanonicalMessage::new(br#"{"a":"1","b":"2"}"#.to_vec(), None);
+            compiled.transform(&mut message).unwrap();
+            String::from_utf8(message.payload.to_vec()).unwrap()
+        };
+        for _ in 0..3 {
+            assert_eq!(run(&both), r#"{"a":1,"b":"2"}"#);
+            assert_eq!(run(&only_b), r#"{"a":"1","b":2}"#);
+        }
+    }
+
     /// A text-typed column rewritten straight from its raw span must be byte-identical to
     /// what building a `Value` for the field and re-serializing it produces — for the
     /// values that convert *and* for the ones that must still fail with the same error.

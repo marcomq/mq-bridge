@@ -92,8 +92,22 @@ fn bench_transform(c: &mut Criterion) {
         })),
         ..Default::default()
     };
+    // `schema_defaults` fills two properties every row lacks.
+    let mut defaults = schema_transform();
+    let properties = defaults.schema.as_mut().unwrap()["properties"]
+        .as_object_mut()
+        .unwrap();
+    properties.insert(
+        "currency".into(),
+        serde_json::json!({ "type": "string", "default": "EUR" }),
+    );
+    properties.insert(
+        "source".into(),
+        serde_json::json!({ "type": "string", "default": "import" }),
+    );
     let cases = [
         ("schema", schema_transform()),
+        ("schema_defaults", defaults),
         ("schema_passthrough", passthrough),
         ("expression", expression_transform()),
     ];
