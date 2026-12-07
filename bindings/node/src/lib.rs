@@ -901,6 +901,10 @@ impl MessageConsumer for JsMiddlewareConsumer {
         self.inner.set_exit_on_empty(exit_on_empty);
     }
 
+    fn set_redelivery_needed(&mut self, needed: bool) {
+        self.inner.set_redelivery_needed(needed);
+    }
+
     fn on_connect_hook(&self) -> Option<core::traits::BoxFuture<'_, anyhow::Result<()>>> {
         self.inner.on_connect_hook()
     }
@@ -1314,6 +1318,9 @@ impl Route {
         Ok(())
     }
 
+    /// Asks the route to stop and returns at once. Await `wait()` before starting a route with
+    /// the same name: the name is free once it resolves. Blocking here could hold the event
+    /// loop that a running JS handler needs to finish.
     #[napi]
     pub fn stop(&self) -> Result<()> {
         let stop_tx = self.lock_run_state()?.stop_tx.take();
@@ -1361,7 +1368,7 @@ impl Route {
 impl Route {
     fn build(route: CoreRoute, name: String) -> Result<Self> {
         Ok(Self {
-            runtime: Arc::new(common::build_runtime().map_err(to_napi_error)?),
+            runtime: common::shared_runtime().map_err(to_napi_error)?,
             route: Arc::new(Mutex::new(route)),
             name,
             run_state: Arc::new(Mutex::new(RouteRunState::default())),
@@ -1687,7 +1694,7 @@ impl Publisher {
 
 impl Publisher {
     fn build(endpoint: Endpoint) -> Result<Self> {
-        let runtime = Arc::new(common::build_runtime().map_err(to_napi_error)?);
+        let runtime = common::shared_runtime().map_err(to_napi_error)?;
         let publisher = runtime
             .block_on(CorePublisher::new(endpoint))
             .map_err(to_napi_error)?;
@@ -1999,7 +2006,7 @@ impl Consumer {
 
 impl Consumer {
     fn build(name: String, endpoint: Endpoint) -> Result<Self> {
-        let runtime = Arc::new(common::build_runtime().map_err(to_napi_error)?);
+        let runtime = common::shared_runtime().map_err(to_napi_error)?;
         let consumer = runtime
             .block_on(core::endpoints::create_consumer_from_route(
                 &name, &endpoint,

@@ -344,11 +344,15 @@ pub(crate) fn pack_records(
     csv_header: Option<&CsvHeader>,
 ) -> Option<Vec<CanonicalMessage>> {
     let header = csv_header.filter(|header| pending_csv_dialect(Some(header)).is_none())?;
-    let chunks = crate::support::parallel::decode_chunk_count(spans.len());
-    spans
-        .chunks(spans.len().div_ceil(chunks).max(1))
+    pack_parts(spans)
         .map(|part| super::csv::csv_block(header, buf, part))
         .collect()
+}
+
+/// The records of each block [`pack_records`] makes.
+pub(crate) fn pack_parts(spans: &[RecordSpan]) -> std::slice::Chunks<'_, RecordSpan> {
+    let chunks = crate::support::parallel::decode_chunk_count(spans.len());
+    spans.chunks(spans.len().div_ceil(chunks).max(1))
 }
 
 pub(crate) fn parse_message(

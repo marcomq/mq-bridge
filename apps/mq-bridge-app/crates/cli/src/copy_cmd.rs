@@ -78,6 +78,11 @@ pub(super) async fn run_copy(args: CopyArgs, stop_when: StopWhen) -> anyhow::Res
     copy_pipeline::name_dedup_tables(&mut input, &copy_id);
     // The label names the steady-state source, not the `sequence` wrapper below.
     let input_endpoint_label = endpoint_type_label(&input.endpoint_type);
+    // Before the counters wrap it, which would hide it from the route; after the ids above,
+    // which name the copy as written. `--limit` counts rows that passed it, so it stays.
+    if args.limit.is_none() {
+        mq_bridge::route::schema_transform_to_output(&mut input, &mut output);
+    }
     // Attached outside every other source middleware, so it sees only what the
     // whole chain let through — past the filter below and past any URI-configured
     // `transform` that rejects rows: what was copied.
@@ -96,7 +101,10 @@ pub(super) async fn run_copy(args: CopyArgs, stop_when: StopWhen) -> anyhow::Res
     // listener can slip through.
     // A load commits when the drain completes, so `?load_mode=` drains like `--load-mode`.
     let atomic_load = copy_pipeline::loads_atomically(&output);
-    let drain = (drains(&args) || atomic_load) && stop_when == StopWhen::SourceDrained;
+    // Stdin ends with its input. Redirected from a regular file (`< data.csv`) it reads
+    // like that file, which a continuous copy would keep tailing.
+    let stdin = dash_rest(from).is_some();
+    let drain = (drains(&args) || atomic_load || stdin) && stop_when == StopWhen::SourceDrained;
     let options = RouteOptions {
         concurrency: args.concurrency.unwrap_or(DEFAULT_CONCURRENCY),
         batch_size: args
@@ -377,14 +385,28 @@ pub(super) fn clear_progress() {
 pub(super) static SUMMARY_TO_STDERR: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// `-`, alone or followed by `?params` or `|middleware`, names stdin or stdout.
+/// `-`, alone or followed by `?params` or `|middleware`, names stdin or stdout. Without a
+/// `format` it carries the bare payload, one line each, so `mqb` sits in a pipe like `cat`.
 pub(super) fn dash_as_stream(uri: &str, device: &str) -> String {
-    match uri.strip_prefix('-') {
-        Some(rest) if rest.is_empty() || rest.starts_with(['?', '|']) => {
-            format!("file://{device}{rest}")
-        }
-        _ => uri.to_string(),
-    }
+    let Some(rest) = dash_rest(uri) else {
+        return uri.to_string();
+    };
+    let (query, middleware) = rest.split_at(rest.find('|').unwrap_or(rest.len()));
+    let has_format = query
+        .trim_start_matches('?')
+        .split('&')
+        .any(|pair| pair.split('=').next() == Some("format"));
+    let query = match (has_format, query.is_empty()) {
+        (true, _) => query.to_string(),
+        (false, true) => "?format=payload".to_string(),
+        (false, false) => format!("{query}&format=payload"),
+    };
+    format!("file://{device}{query}{middleware}")
+}
+
+fn dash_rest(uri: &str) -> Option<&str> {
+    uri.strip_prefix('-')
+        .filter(|rest| rest.is_empty() || rest.starts_with(['?', '|']))
 }
 
 pub(super) fn copy_endpoints(args: &CopyArgs) -> anyhow::Result<(&str, &str)> {
@@ -833,5 +855,30 @@ mod copy_result_tests {
 
         let err = drain_result(&clean, 1).unwrap_err().to_string();
         assert!(err.contains("1 route(s) did not start"), "got: {err}");
+    }
+}
+
+#[cfg(test)]
+mod dash_tests {
+    use super::dash_as_stream;
+
+    #[test]
+    fn a_dash_carries_the_bare_payload_unless_a_format_is_named() {
+        let stdin = |uri| dash_as_stream(uri, "/dev/stdin");
+        assert_eq!(stdin("-"), "file:///dev/stdin?format=payload");
+        assert_eq!(
+            stdin("-?skip=1|limiter"),
+            "file:///dev/stdin?skip=1&format=payload|limiter"
+        );
+        assert_eq!(
+            stdin("-|limiter"),
+            "file:///dev/stdin?format=payload|limiter"
+        );
+        assert_eq!(stdin("-?format=csv"), "file:///dev/stdin?format=csv");
+        assert_eq!(
+            stdin("-?a=1&format=normal"),
+            "file:///dev/stdin?a=1&format=normal"
+        );
+        assert_eq!(stdin("-x"), "-x");
     }
 }

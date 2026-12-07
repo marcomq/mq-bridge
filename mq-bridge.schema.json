@@ -1223,6 +1223,11 @@
         "endpoint": {
           "description": "The endpoint to send failed messages to.",
           "$ref": "#/$defs/Endpoint"
+        },
+        "handler_errors": {
+          "description": "Also dead-letter messages the output's handler rejects permanently. Defaults to false.",
+          "type": "boolean",
+          "default": false
         }
       },
       "additionalProperties": false,
@@ -2184,7 +2189,7 @@
           ]
         },
         "stream": {
-          "description": "The JetStream stream name. Required for Consumers, even with\n`no_jetstream: true` (unused there, but still validated).",
+          "description": "The JetStream stream name. Required for JetStream consumers. With `no_jetstream: true`\na consumer only names its queue group after it, or after the subject when unset.",
           "type": [
             "string",
             "null"
@@ -2284,7 +2289,7 @@
           ]
         },
         "stream_max_bytes": {
-          "description": "(Publisher only) Maximum total bytes in the stream (if created by the bridge). Defaults to 1GB.",
+          "description": "Maximum total bytes of a stream the bridge creates. Defaults to 1 GiB, which the server reserves.",
           "type": [
             "integer",
             "null"

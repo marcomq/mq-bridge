@@ -346,9 +346,14 @@ impl NatsConsumer {
         let subject = config.subject.as_deref().ok_or_else(|| {
             crate::errors::InvalidConfig(anyhow!("Subject is required for NATS consumer"))
         })?;
-        let stream_name = config.stream.as_deref().ok_or_else(|| {
-            crate::errors::InvalidConfig(anyhow!("Stream name is required for NATS consumer"))
-        })?;
+        // Core NATS uses `stream` only to name the queue group, so the subject stands in for it.
+        let stream_name = match config.stream.as_deref() {
+            Some(stream) => stream,
+            None if config.no_jetstream => subject,
+            None => Err(crate::errors::InvalidConfig(anyhow!(
+                "Stream name is required for a JetStream consumer: set `stream`, or `no_jetstream: true` for core NATS"
+            )))?,
+        };
 
         let deliver_policy = match config.deliver_policy {
             Some(crate::models::NatsDeliverPolicy::All) | None => {
@@ -367,7 +372,7 @@ impl NatsConsumer {
             (None, None)
         } else {
             let durable = durable_name(stream_name, subject);
-            let queue = format!("{}-{}", APP_NAME, stream_name.replace('.', "-"));
+            let queue = format!("{}-{}", APP_NAME, stream_name.replace(['.', '*', '>'], "-"));
             (Some(durable), Some(queue))
         };
 

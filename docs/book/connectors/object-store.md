@@ -317,7 +317,9 @@ text. A `string` with `contentMediaType: application/json` is kept as the docume
 record that doesn't convert fails alone, with the error the row path gives; that includes an
 integer beyond the signed 64-bit range and a record whose cells don't match the header. A schema
 that uses `enum`, `default`, nested properties or `contentSchema` on a top-level field keeps the
-NDJSON blocks, whose column types are taken from the values.
+NDJSON blocks, whose column types are taken from the values. The `transform` can sit on either
+side: as the first entry of the input it runs on the output, unless the route has a handler, a
+`dlq` or a `parallel` input.
 
 ## Reading (source)
 

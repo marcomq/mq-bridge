@@ -374,6 +374,9 @@ pub enum AggregateConsistency {
 pub struct DeadLetterQueueMiddleware {
     /// The endpoint to send failed messages to.
     pub endpoint: Endpoint,
+    /// Also dead-letter messages the output's handler rejects permanently. Defaults to false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub handler_errors: bool,
 }
 
 /// Retry middleware configuration.
@@ -1527,8 +1530,8 @@ pub struct NatsConfig {
     /// The NATS subject to publish to or subscribe to. If a stream is
     /// auto-created, it's scoped to `{stream}.>`, so prefix accordingly.
     pub subject: Option<String>,
-    /// The JetStream stream name. Required for Consumers, even with
-    /// `no_jetstream: true` (unused there, but still validated).
+    /// The JetStream stream name. Required for JetStream consumers. With `no_jetstream: true`
+    /// a consumer only names its queue group after it, or after the subject when unset.
     pub stream: Option<String>,
     /// Optional username for authentication.
     pub username: Option<String>,
@@ -1568,7 +1571,7 @@ pub struct NatsConfig {
     pub stream_max_messages: Option<i64>,
     /// (Consumer only) The delivery policy for the consumer. Defaults to "all".
     pub deliver_policy: Option<NatsDeliverPolicy>,
-    /// (Publisher only) Maximum total bytes in the stream (if created by the bridge). Defaults to 1GB.
+    /// Maximum total bytes of a stream the bridge creates. Defaults to 1 GiB, which the server reserves.
     pub stream_max_bytes: Option<i64>,
     /// (Consumer only) Number of messages to prefetch from the consumer. Defaults to 10000.
     pub prefetch_count: Option<usize>,

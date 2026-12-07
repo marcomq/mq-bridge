@@ -50,6 +50,38 @@ pub(in crate::route) fn prepare_start(
     Ok(route.output_load_mode().is_some())
 }
 
+/// Moves a `transform` that only applies a schema from the front of the input's middlewares,
+/// the last to see a message, to the end of the output's, the first. There a CSV or JSON
+/// source hands it whole blocks, and the senders run it in parallel. Returns false and
+/// changes nothing where the move could change what the route does: with a handler, which
+/// would see the rows before the schema, a `dlq`, which would take the rows it rejects, a
+/// `parallel` input, or a `ref`.
+pub fn schema_transform_to_output(input: &mut Endpoint, output: &mut Endpoint) -> bool {
+    let schema_only = matches!(
+        input.middlewares.first(),
+        Some(Middleware::Transform(t)) if t.mapping.is_empty()
+            && t.expression.is_none()
+            && (t.schema.is_some() || t.schema_file.is_some())
+    );
+    let blocked = matches!(input.endpoint_type, EndpointType::Ref(_))
+        || matches!(output.endpoint_type, EndpointType::Ref(_))
+        || output.handler.is_some()
+        || input
+            .middlewares
+            .iter()
+            .any(|m| matches!(m, Middleware::Parallel(_)))
+        || output
+            .middlewares
+            .iter()
+            .any(|m| matches!(m, Middleware::Dlq(_)));
+    if !schema_only || blocked {
+        return false;
+    }
+    let transform = input.middlewares.remove(0);
+    output.middlewares.push(transform);
+    true
+}
+
 /// Drops the caller registered under `name`, whose route is about to be replaced.
 pub(in crate::route) fn forget_caller(name: &str) {
     crate::caller::forget(name);
@@ -98,20 +130,30 @@ impl Route {
     /// Settles this run's output, then creates the publisher and consumer.
     async fn connect(&self, name: &str, no_resume: bool) -> anyhow::Result<RouteParts> {
         let source_has_position = self.source_has_position();
+        let (mut input, mut output) = (self.input.clone(), self.output.clone());
+        let (input, output) = if schema_transform_to_output(&mut input, &mut output) {
+            debug!(
+                route = name,
+                "The input's schema transform runs on the output"
+            );
+            (&input, &output)
+        } else {
+            (&self.input, &self.output)
+        };
+        let base_output = output;
         let relaxed_output;
-        let output =
-            match relax_object_naming(name, source_has_position, &self.input, &self.output)? {
-                Some((endpoint, reason)) => {
-                    warn!(route = name, "{reason}");
-                    relaxed_output = endpoint;
-                    &relaxed_output
-                }
-                None => &self.output,
-            };
+        let output = match relax_object_naming(name, source_has_position, input, output)? {
+            Some((endpoint, reason)) => {
+                warn!(route = name, "{reason}");
+                relaxed_output = endpoint;
+                &relaxed_output
+            }
+            None => base_output,
+        };
         let synced_output;
         let output = match sync_file_sinks_behind_saved_position(
             name,
-            &self.input,
+            input,
             output,
             source_has_position,
             no_resume,
@@ -123,22 +165,17 @@ impl Route {
             None => output,
         };
         let unsynced_output;
-        let output = match relax_object_store_fsync(
-            name,
-            &self.input,
-            output,
-            source_has_position,
-            no_resume,
-        ) {
-            Some(endpoint) => {
-                unsynced_output = endpoint;
-                &unsynced_output
-            }
-            None => output,
-        };
+        let output =
+            match relax_object_store_fsync(name, input, output, source_has_position, no_resume) {
+                Some(endpoint) => {
+                    unsynced_output = endpoint;
+                    &unsynced_output
+                }
+                None => output,
+            };
         let source_metadata_required =
             output_requires_source_metadata(name, output, source_has_position)?;
-        check_source_position_available(name, &self.input, source_metadata_required)?;
+        check_source_position_available(name, input, source_metadata_required)?;
         let source_metadata_required = source_metadata_required
             || (source_has_position && output_keys_on_source_position(name, output)?);
         // A write-time name is minted inside the worker pool, so it is arrival order here
@@ -161,17 +198,17 @@ impl Route {
             create_publisher_from_route_with_source_position(name, output, source_has_position)
                 .await?;
         let transient_failure_policy = transient_publish_failure_policy(
-            &self.input,
+            input,
             output_passes_through_http_status(name, output)?,
         );
         let consumer = create_consumer_from_route_with_policy(
             name,
-            &self.input,
+            input,
             source_metadata_required,
             no_resume,
         )
         .await?;
-        let middlewares = crate::route::resolve_output(&self.output, name)?.middlewares;
+        let middlewares = crate::route::resolve_output(base_output, name)?.middlewares;
         let has = |matches: fn(&Middleware) -> bool| middlewares.iter().any(matches);
         let custom_says =
             |says: fn(&dyn crate::traits::CustomMiddlewareFactory, &serde_json::Value) -> bool| {

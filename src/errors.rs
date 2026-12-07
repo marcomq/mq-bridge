@@ -3,11 +3,21 @@ use thiserror::Error;
 /// Render an `anyhow` cause chain like `{:#}` does, but skip a link whose text an
 /// earlier one already contains. Some client errors display their own source verbatim
 /// (`sqlx::Error::Database` is `"error returned from database: {source}"`), so the plain
-/// chain form printed every database error twice, joined by `: `.
-fn chain(err: &anyhow::Error) -> String {
+/// chain form printed every database error twice, joined by `: `. A classified error
+/// wrapped in another one is named by its class alone, and not at all when the class
+/// before it is the same.
+fn chain(outer: &str, err: &anyhow::Error) -> String {
     let mut out = String::new();
+    let mut class = outer;
     for cause in err.chain() {
-        let text = cause.to_string();
+        let text = match class_of(cause) {
+            Some(inner) if inner == class => continue,
+            Some(inner) => {
+                class = inner;
+                inner.to_string()
+            }
+            None => cause.to_string(),
+        };
         if out.is_empty() {
             out = text;
         } else if !out.contains(&text) {
@@ -18,6 +28,26 @@ fn chain(err: &anyhow::Error) -> String {
     out
 }
 
+/// The class a classified error with a cause names itself by, as in its `Display`.
+fn class_of(cause: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
+    match cause.downcast_ref::<ProcessingError>() {
+        Some(ProcessingError::Retryable(_)) => Some(RETRYABLE),
+        Some(ProcessingError::NonRetryable(_)) => Some(NON_RETRYABLE),
+        Some(ProcessingError::Connection(_)) => Some(CONNECTION),
+        None => match cause.downcast_ref::<ConsumerError>() {
+            Some(ConsumerError::Connection(_)) => Some(CONSUMER_CONNECTION),
+            Some(ConsumerError::Permanent(_)) => Some(PERMANENT),
+            _ => None,
+        },
+    }
+}
+
+const RETRYABLE: &str = "retryable error";
+const NON_RETRYABLE: &str = "non-retryable error";
+const CONNECTION: &str = "connection error";
+const CONSUMER_CONNECTION: &str = "consumer connection error";
+const PERMANENT: &str = "permanent consumer error";
+
 /// Errors that can occur during message processing (handling or publishing).
 ///
 /// Every variant formats its whole cause chain. A plain `{}` prints
@@ -27,13 +57,13 @@ fn chain(err: &anyhow::Error) -> String {
 #[derive(Error, Debug)]
 pub enum ProcessingError {
     /// A transient error occurred. The operation should be retried.
-    #[error("retryable error: {}", chain(.0))]
+    #[error("{}: {}", RETRYABLE, chain(RETRYABLE, .0))]
     Retryable(#[source] anyhow::Error),
     /// A permanent error occurred. The operation should not be retried.
-    #[error("non-retryable error: {}", chain(.0))]
+    #[error("{}: {}", NON_RETRYABLE, chain(NON_RETRYABLE, .0))]
     NonRetryable(#[source] anyhow::Error),
     /// A connection-level error occurred. Used to signal broker disconnects, etc.
-    #[error("connection error: {}", chain(.0))]
+    #[error("{}: {}", CONNECTION, chain(CONNECTION, .0))]
     Connection(#[source] anyhow::Error),
 }
 impl ProcessingError {
@@ -50,7 +80,7 @@ pub type PublisherError = ProcessingError;
 #[derive(Error, Debug)]
 pub enum ConsumerError {
     /// A transport-level or other error occurred that should trigger a reconnect.
-    #[error("consumer connection error: {}", chain(.0))]
+    #[error("{}: {}", CONSUMER_CONNECTION, chain(CONSUMER_CONNECTION, .0))]
     Connection(#[source] anyhow::Error),
 
     /// A consumer gap was detected: the requested events were already garbage-collected.
@@ -63,7 +93,7 @@ pub enum ConsumerError {
 
     /// A permanent, non-retryable error: the message cannot be processed and must
     /// not be re-read (e.g. failed AEAD decryption/authentication of a payload).
-    #[error("permanent consumer error: {}", chain(.0))]
+    #[error("{}: {}", PERMANENT, chain(PERMANENT, .0))]
     Permanent(#[source] anyhow::Error),
 }
 
@@ -190,6 +220,28 @@ mod tests {
             rendered,
             "non-retryable error: error returned from database: column \"blob\" is of type bytea \
              but expression is of type text at line 586"
+        );
+    }
+
+    #[test]
+    fn a_wrapped_classification_is_named_once() {
+        let inner = ProcessingError::NonRetryable(anyhow::anyhow!("Arrow: bad cast"));
+        let twice = ProcessingError::NonRetryable(anyhow::Error::new(inner));
+        let thrice = ProcessingError::NonRetryable(anyhow::Error::new(twice));
+        assert_eq!(thrice.to_string(), "non-retryable error: Arrow: bad cast");
+
+        let end = ProcessingError::NonRetryable(anyhow::Error::new(ConsumerError::EndOfStream));
+        assert_eq!(
+            end.to_string(),
+            "non-retryable error: consumer reached end of stream"
+        );
+
+        let other = ProcessingError::NonRetryable(anyhow::Error::new(ProcessingError::Connection(
+            anyhow::anyhow!("reset"),
+        )));
+        assert_eq!(
+            other.to_string(),
+            "non-retryable error: connection error: reset"
         );
     }
 

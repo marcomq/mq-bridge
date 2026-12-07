@@ -12,6 +12,7 @@ pub mod logging;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
 use mq_bridge::Route;
@@ -32,13 +33,29 @@ struct NamedPublisher {
     endpoint: Endpoint,
 }
 
-/// Build the multi-threaded Tokio runtime the bindings drive their transports
-/// on.
-pub fn build_runtime() -> anyhow::Result<Runtime> {
-    Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .context("failed to build Tokio runtime")
+/// The multi-threaded Tokio runtime every binding object runs on, built on first use and
+/// kept for the life of the process. Objects share connections, and a shared connection runs
+/// on the runtime that opened it: with one runtime per object, dropping that object took the
+/// connection down for the others. A forked child builds its own, since the parent's copy has
+/// no worker threads there.
+pub fn shared_runtime() -> anyhow::Result<Arc<Runtime>> {
+    static SHARED: Mutex<Option<(u32, Arc<Runtime>)>> = Mutex::new(None);
+    let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    let pid = std::process::id();
+    if let Some((_, runtime)) = shared.as_ref().filter(|(owner, _)| *owner == pid) {
+        return Ok(Arc::clone(runtime));
+    }
+    let runtime = Arc::new(
+        Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .context("failed to build Tokio runtime")?,
+    );
+    // The parent's runtime cannot shut down in the child: its threads are not there.
+    if let Some((_, inherited)) = shared.replace((pid, Arc::clone(&runtime))) {
+        std::mem::forget(inherited);
+    }
+    Ok(runtime)
 }
 
 /// Read and parse a YAML/JSON config file, unwrapping a `config:` export root

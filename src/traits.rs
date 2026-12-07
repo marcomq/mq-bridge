@@ -440,6 +440,12 @@ pub trait MessageConsumer: Send + Sync {
     /// send: the route logs why a declined one was declined.
     fn offer_packed(&mut self, _accepts: &dyn Fn(&str) -> PackSupport) {}
 
+    /// Called once by the route right after creation: whether a message it nacks must come
+    /// back within this run, as when an output with `retry` nacks what still failed and goes
+    /// on. A source that redelivers only from a copy of each batch may skip the copy when
+    /// `false`. Without the call it may be needed.
+    fn set_redelivery_needed(&mut self, _needed: bool) {}
+
     /// Whether this consumer's commits (acks) must be applied in the order the
     /// batches were received.
     ///
@@ -865,6 +871,37 @@ macro_rules! forward_publisher_meta {
     };
 }
 pub(crate) use forward_publisher_meta;
+
+/// Forwards the pass-through [`MessageConsumer`] methods of a wrapper to the consumer in
+/// `$field`: `set_exit_on_empty`, `set_redelivery_needed`, `commit_requires_order` and both
+/// lifecycle hooks. `flags;` forwards only the first three, for a wrapper with its own hooks.
+macro_rules! forward_consumer_meta {
+    (flags; $($field:ident).+) => {
+        fn set_exit_on_empty(&mut self, exit_on_empty: bool) {
+            self.$($field).+.set_exit_on_empty(exit_on_empty);
+        }
+
+        fn set_redelivery_needed(&mut self, needed: bool) {
+            self.$($field).+.set_redelivery_needed(needed);
+        }
+
+        fn commit_requires_order(&self) -> bool {
+            self.$($field).+.commit_requires_order()
+        }
+    };
+    ($($field:ident).+) => {
+        $crate::traits::forward_consumer_meta!(flags; $($field).+);
+
+        fn on_connect_hook(&self) -> Option<$crate::traits::BoxFuture<'_, anyhow::Result<()>>> {
+            self.$($field).+.on_connect_hook()
+        }
+
+        fn on_disconnect_hook(&self) -> Option<$crate::traits::BoxFuture<'_, anyhow::Result<()>>> {
+            self.$($field).+.on_disconnect_hook()
+        }
+    };
+}
+pub(crate) use forward_consumer_meta;
 
 /// Factory for creating custom endpoints (consumers and publishers).
 #[async_trait]

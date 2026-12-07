@@ -53,6 +53,7 @@ const MAX_JSON_DEPTH: usize = 64;
 const ROUTE_END_POLL_INTERVAL: Duration = Duration::from_millis(25);
 /// How often a blocking `run()`/`join()` returns to Python to run signal handlers.
 const SIGNAL_CHECK_INTERVAL: Duration = Duration::from_millis(50);
+const STOP_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 static PYTHON_HANDLER_CONCURRENCY: OnceLock<Option<Arc<Semaphore>>> = OnceLock::new();
 static ACTIVE_ROUTE_NAMES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
@@ -960,6 +961,10 @@ impl MessageConsumer for PyMiddlewareConsumer {
         self.inner.set_exit_on_empty(exit_on_empty);
     }
 
+    fn set_redelivery_needed(&mut self, needed: bool) {
+        self.inner.set_redelivery_needed(needed);
+    }
+
     fn on_connect_hook(&self) -> Option<core::traits::BoxFuture<'_, anyhow::Result<()>>> {
         self.inner.on_connect_hook()
     }
@@ -1386,7 +1391,7 @@ impl Route {
                     .map_err(to_py_runtime_error);
             }
             if let Err(interrupt) = py.check_signals() {
-                self.stop()?;
+                self.stop(py)?;
                 let _ = py.detach(|| runtime.block_on(task));
                 return Err(interrupt);
             }
@@ -1462,7 +1467,7 @@ impl Route {
             while !handle.is_finished() {
                 py.detach(|| thread::sleep(SIGNAL_CHECK_INTERVAL));
                 if let Err(interrupt) = py.check_signals() {
-                    self.stop()?;
+                    self.stop(py)?;
                     let _ = py.detach(|| handle.join());
                     return Err(interrupt);
                 }
@@ -1476,10 +1481,19 @@ impl Route {
         Ok(())
     }
 
-    fn stop(&self) -> PyResult<()> {
+    /// Stop the route and return once it has ended and its name is free again. Called
+    /// from a handler of a route, it returns at once: waiting there would block the route.
+    fn stop(&self, py: Python<'_>) -> PyResult<()> {
         let stop_tx = self.lock_run_state()?.stop_tx.take();
         if let Some(stop_tx) = stop_tx {
             let _ = stop_tx.send(());
+        }
+        if !may_wait_for_stop() {
+            return Ok(());
+        }
+        while self.lock_run_state()?.running {
+            py.detach(|| thread::sleep(STOP_POLL_INTERVAL));
+            py.check_signals()?;
         }
         Ok(())
     }
@@ -1491,7 +1505,7 @@ impl Route {
 
     #[pyo3(signature = (*_args))]
     fn __exit__(&self, py: Python<'_>, _args: &Bound<'_, PyTuple>) -> PyResult<bool> {
-        self.stop()?;
+        self.stop(py)?;
         self.join(py)?;
         Ok(false)
     }
@@ -1500,7 +1514,7 @@ impl Route {
 impl Route {
     fn build(route: CoreRoute, name: String) -> anyhow::Result<Self> {
         Ok(Self {
-            runtime: Arc::new(common::build_runtime()?),
+            runtime: common::shared_runtime()?,
             route: Arc::new(Mutex::new(route)),
             name,
             run_state: Arc::new(Mutex::new(RouteRunState::default())),
@@ -1933,7 +1947,7 @@ struct Publisher {
 
 impl Publisher {
     fn build(endpoint: Endpoint) -> anyhow::Result<Self> {
-        let runtime = Arc::new(common::build_runtime()?);
+        let runtime = common::shared_runtime()?;
         let publisher = runtime.block_on(CorePublisher::new(endpoint))?;
         Ok(Self { runtime, publisher })
     }
@@ -2136,7 +2150,7 @@ impl MemoryDrainer {
         let topic = topic.to_string();
         py.detach(move || -> anyhow::Result<Self> {
             Ok(Self {
-                runtime: Arc::new(common::build_runtime()?),
+                runtime: common::shared_runtime()?,
                 consumer: Arc::new(tokio::sync::Mutex::new(MemoryConsumer::new_local(
                     &topic, capacity,
                 ))),
@@ -2239,7 +2253,7 @@ struct Consumer {
 
 impl Consumer {
     fn build(name: String, endpoint: Endpoint) -> anyhow::Result<Self> {
-        let runtime = Arc::new(common::build_runtime()?);
+        let runtime = common::shared_runtime()?;
         let consumer = runtime.block_on(core::endpoints::create_consumer_from_route(
             &name, &endpoint,
         ))?;
@@ -3393,13 +3407,22 @@ fn outcome_to_result(name: &str, outcome: Option<core::RouteOutcome>) -> anyhow:
 /// Clear a route's running state and release its reserved name once it has
 /// stopped. Called from whichever thread drives the route to completion.
 fn finish_run(run_state: &Arc<Mutex<RouteRunState>>, name: &str) {
+    // The name goes first: `stop()` returns once `running` is false.
+    if let Ok(mut active_route_names) = active_route_names().lock() {
+        active_route_names.remove(name);
+    }
     if let Ok(mut state) = run_state.lock() {
         state.running = false;
         state.stop_tx = None;
     }
-    if let Ok(mut active_route_names) = active_route_names().lock() {
-        active_route_names.remove(name);
-    }
+}
+
+/// False on a thread that runs a route's work: a Tokio worker or a Python handler thread.
+fn may_wait_for_stop() -> bool {
+    let route_thread = thread::current()
+        .name()
+        .is_some_and(|name| name.starts_with("mqb-py") || name.starts_with("mq-bridge-py"));
+    tokio::runtime::Handle::try_current().is_err() && !route_thread
 }
 
 /// Register a Python endpoint factory under `name`, making `name` usable as an
@@ -4348,7 +4371,7 @@ routes:
         });
 
         std::thread::sleep(Duration::from_millis(200));
-        route.stop().unwrap();
+        Python::attach(|py| route.stop(py)).unwrap();
         thread.join().unwrap();
     }
 
@@ -4385,7 +4408,13 @@ routes:
             "unexpected error: {err}"
         );
 
-        first.stop().unwrap();
+        Python::attach(|py| first.stop(py)).unwrap();
+        // Once `stop()` returns, the name is free for another route.
+        Python::attach(|py| {
+            second.start(py)?;
+            second.stop(py)
+        })
+        .unwrap();
         thread.join().unwrap();
     }
 }

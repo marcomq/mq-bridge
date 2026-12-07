@@ -375,6 +375,14 @@ impl MessageConsumer for WeakJoinConsumer {
         self.forward_exit_on_empty();
     }
 
+    /// Its own nacks only pass on the route's, so the source needs what the route needs.
+    /// Called before the first receive, when the source is free.
+    fn set_redelivery_needed(&mut self, needed: bool) {
+        if let Ok(mut inner) = self.inner.try_lock() {
+            inner.set_redelivery_needed(needed);
+        }
+    }
+
     fn commit_requires_order(&self) -> bool {
         self.commit_requires_order
     }

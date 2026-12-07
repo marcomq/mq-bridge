@@ -178,7 +178,7 @@ arrive as text:
 | Database | As a string | As JSON |
 |---|---|---|
 | PostgreSQL | `numeric`, `uuid`, dates and timestamps, `interval`, `inet`, enums | `json` / `jsonb` and arrays, embedded as they are |
-| MySQL / MariaDB | `decimal`, dates and times, `json`, `bit`, and `tinyint` (so a `BOOLEAN` is `"0"` / `"1"`) | |
+| MySQL / MariaDB | `decimal`, dates and times, `json`, and `tinyint` (so a `BOOLEAN` is `"0"` / `"1"`) | |
 | SQLite | columns declared `BOOLEAN`, `DATE`, `TIME`, `DATETIME`, `TIMESTAMP` | |
 
 Binary columns (`bytea`, `blob`) are written as a hex string. To get numbers or timestamps in
@@ -245,6 +245,13 @@ work:
 | The whole payload in one column | neither; see [Queue tables](#queue-tables) |
 | Readers see the old rows or all new ones, never half a load | `load_mode`; see [Loading as one unit](#loading-as-one-unit) |
 | Delete or update the row a message names, e.g. a CDC `delete` | `insert_query` with `DELETE` or `UPDATE`; see [Deleting rows](#deleting-rows) |
+
+**When the table is missing.** Without `insert_query` the sink checks its `table` at start,
+and the route does not start without it (or set `auto_create_table: true`). A table or
+schema that goes missing later, or a write the user is not allowed (SQLSTATE `42501`), is
+retried and acknowledged only once the write succeeds; a copy with `--drain` stops with the
+error. A row the table refuses, such as a constraint violation or a missing column, fails on
+its own and goes to the `dlq` if there is one.
 
 ### Fast bulk loads
 
@@ -419,7 +426,10 @@ unchanged, and the copy exits non-zero.
 - **PostgreSQL.** A table in another schema is `table: "sales.orders"`. `bulk_copy` and the
   type casts of `columns: auto` exist only here.
 - **MySQL / MariaDB.** Both schemes use the same driver. A `key` needs a `UNIQUE` or
-  `PRIMARY KEY` index and becomes `ON DUPLICATE KEY UPDATE`.
+  `PRIMARY KEY` index and becomes `ON DUPLICATE KEY UPDATE`. Two column types are read
+  wrong, without an error: a `BIGINT UNSIGNED` above 9223372036854775807 arrives as a negative
+  number, and a `BIT` column as `null` or a raw byte. Read such a table through a view that
+  casts them, e.g. `CAST(u AS CHAR) AS u` and `b + 0 AS b`.
 - **SQLite.** `sqlite:///var/data/app.db` is an absolute path, `sqlite://app.db` a relative
   one. A sink creates the file when it does not exist.
 

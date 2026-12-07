@@ -3784,6 +3784,7 @@ async fn test_fanout_leg_middleware_dead_letters_its_own_failures() {
         }),
         crate::models::Middleware::Dlq(Box::new(crate::models::DeadLetterQueueMiddleware {
             endpoint: raw_file(&dlq_path),
+            ..Default::default()
         })),
     ];
 
@@ -3855,6 +3856,7 @@ async fn test_fanout_http_leg_dead_letters_a_connection_refusal() {
         }),
         crate::models::Middleware::Dlq(Box::new(crate::models::DeadLetterQueueMiddleware {
             endpoint: raw_file(&dlq_path),
+            ..Default::default()
         })),
     ];
 
@@ -3939,6 +3941,7 @@ async fn test_connection_failures_bypass_the_dlq_identically_in_and_out_of_a_fan
             }),
             crate::models::Middleware::Dlq(Box::new(crate::models::DeadLetterQueueMiddleware {
                 endpoint: raw_file(&dlq_path),
+                ..Default::default()
             })),
         ];
         let output = if in_fanout {
@@ -4017,6 +4020,7 @@ async fn test_fanout_leg_dlq_works_behind_an_http_webhook_input() {
         }),
         crate::models::Middleware::Dlq(Box::new(crate::models::DeadLetterQueueMiddleware {
             endpoint: raw_file(&dlq_path),
+            ..Default::default()
         })),
     ];
     let output = Endpoint::new(EndpointType::Fanout(vec![raw_file(&good_path), dead_leg]));
@@ -4333,6 +4337,61 @@ async fn test_non_retryable_handler_error_does_not_crash_route() {
     Route::stop("test_invalid_input").await;
 }
 
+/// `handler_errors` sends a message the handler rejects to the `dlq`; without it the
+/// `dlq` only sees send failures, as before.
+#[tokio::test]
+async fn a_dlq_with_handler_errors_takes_what_the_handler_rejects() {
+    for handler_errors in [true, false] {
+        let id = fast_uuid_v7::gen_id().to_string();
+        let input = Endpoint::new_memory(&format!("hdlq_in_{id}"), 10);
+        let dlq = Endpoint::new_memory(&format!("hdlq_dlq_{id}"), 10);
+        let mut output = Endpoint::new_memory(&format!("hdlq_out_{id}"), 10);
+        output.middlewares = vec![Middleware::Dlq(Box::new(
+            crate::models::DeadLetterQueueMiddleware {
+                endpoint: dlq.clone(),
+                handler_errors,
+            },
+        ))];
+        let handler = |msg: crate::CanonicalMessage| async move {
+            if msg.get_payload_str() == "poison" {
+                Err(HandlerError::NonRetryable(anyhow::anyhow!("Invalid input")))
+            } else {
+                Ok(crate::Handled::Publish(msg))
+            }
+        };
+        let route = Route::new(input.clone(), output).with_handler(handler);
+        let name = format!("handler_dlq_{id}");
+        route.deploy(&name).await.unwrap();
+        let input_ch = input.channel().unwrap();
+        input_ch.send_message("poison".into()).await.unwrap();
+        input_ch.send_message("valid".into()).await.unwrap();
+
+        let out_channel = route.output.channel().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while out_channel.drain_messages().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the valid message was not published");
+        Route::stop(&name).await;
+
+        let dead: Vec<_> = dlq.channel().unwrap().drain_messages();
+        if handler_errors {
+            assert_eq!(dead.len(), 1);
+            assert_eq!(dead[0].get_payload_str(), "poison");
+            assert!(
+                dead[0]
+                    .metadata
+                    .get("mq_bridge.dlq.error")
+                    .is_some_and(|e| e.contains("Invalid input"))
+            );
+        } else {
+            assert!(dead.is_empty());
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_dlq_and_retry_batch_integration() {
     use crate::models::{DeadLetterQueueMiddleware, Middleware, RetryMiddleware};
@@ -4407,6 +4466,7 @@ async fn test_dlq_and_retry_batch_integration() {
         }),
         Middleware::Dlq(Box::new(DeadLetterQueueMiddleware {
             endpoint: dlq_endpoint.clone(),
+            ..Default::default()
         })),
     ];
 
@@ -4588,6 +4648,7 @@ async fn test_route_dlq_integration() {
         // Outer-most: DLQ
         Middleware::Dlq(Box::new(crate::models::DeadLetterQueueMiddleware {
             endpoint: dlq_endpoint.clone(),
+            ..Default::default()
         })),
     ];
 
@@ -5432,4 +5493,252 @@ async fn a_panic_during_shutdown_shows_in_the_status() {
     assert!(!status.healthy);
     let error = status.error.unwrap_or_default();
     assert!(error.contains("disconnect hook panicked"), "{error}");
+}
+
+#[test]
+fn a_schema_only_input_transform_moves_to_the_output_unless_that_changes_the_route() {
+    use crate::route::schema_transform_to_output;
+    let transform = |config: serde_json::Value| -> Middleware {
+        serde_json::from_value(serde_json::json!({ "transform": config })).unwrap()
+    };
+    let schema = || transform(serde_json::json!({ "schema": { "type": "object" } }));
+    let endpoints = || {
+        let mut input = Endpoint::new_memory("schema_move_in", 1);
+        input.middlewares = vec![schema()];
+        (input, Endpoint::new_memory("schema_move_out", 1))
+    };
+
+    let (mut input, mut output) = endpoints();
+    assert!(schema_transform_to_output(&mut input, &mut output));
+    assert!(input.middlewares.is_empty());
+    assert!(matches!(
+        output.middlewares.last(),
+        Some(Middleware::Transform(_))
+    ));
+
+    let (mut input, mut output) = endpoints();
+    input.middlewares = vec![transform(
+        serde_json::json!({ "mapping": { "a": "$.b" }, "schema": { "type": "object" } }),
+    )];
+    assert!(!schema_transform_to_output(&mut input, &mut output));
+
+    let (mut input, mut output) = endpoints();
+    output.middlewares = vec![Middleware::Dlq(Box::new(
+        crate::models::DeadLetterQueueMiddleware {
+            endpoint: Endpoint::new_memory("schema_move_dlq", 1),
+            ..Default::default()
+        },
+    ))];
+    assert!(!schema_transform_to_output(&mut input, &mut output));
+    assert_eq!(input.middlewares.len(), 1);
+
+    let (mut input, mut output) = endpoints();
+    output.handler = Some(Arc::new(|msg: crate::CanonicalMessage| async move {
+        Ok(crate::Handled::Publish(msg))
+    }));
+    assert!(!schema_transform_to_output(&mut input, &mut output));
+}
+
+/// A sink that fails one message of the last batch transiently, once, while the route reads the
+/// end of the file: with `retry` the route nacks it and goes on, and reads it again.
+#[tokio::test]
+async fn a_message_nacked_after_a_file_drains_is_read_again() {
+    struct FailsOnceSink {
+        failed: AtomicBool,
+        delivered: Arc<Mutex<Vec<String>>>,
+    }
+    #[async_trait::async_trait]
+    impl MessagePublisher for FailsOnceSink {
+        async fn send_batch(
+            &self,
+            messages: Vec<CanonicalMessage>,
+        ) -> Result<SentBatch, PublisherError> {
+            let fails = !self.failed.load(Ordering::SeqCst)
+                && messages.iter().any(|m| m.get_payload_str() == "18");
+            if fails {
+                // Long enough for the route to read the end of the file meanwhile.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let mut failed = Vec::new();
+            let mut delivered = self.delivered.lock().unwrap();
+            for message in messages {
+                if message.get_payload_str() == "18" && !self.failed.swap(true, Ordering::SeqCst) {
+                    let err = PublisherError::Retryable(anyhow::anyhow!("busy"));
+                    failed.push((message, err));
+                } else {
+                    delivered.push(message.get_payload_str().to_string());
+                }
+            }
+            Ok(match failed.is_empty() {
+                true => SentBatch::Ack,
+                false => SentBatch::Partial {
+                    responses: None,
+                    failed,
+                },
+            })
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    let id = fast_uuid_v7::gen_id().to_string();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rows.jsonl");
+    let lines: Vec<String> = (0..20).map(|i| i.to_string()).collect();
+    std::fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
+
+    let delivered = Arc::new(Mutex::new(Vec::new()));
+    let mut factory = MockEndpointFactory::new();
+    let sink_delivered = Arc::clone(&delivered);
+    factory.publisher_behavior = Arc::new(Mutex::new(move || {
+        Ok(Box::new(FailsOnceSink {
+            failed: AtomicBool::new(false),
+            delivered: Arc::clone(&sink_delivered),
+        }) as Box<dyn MessagePublisher>)
+    }));
+    let factory_name = format!("fails_once_{id}");
+    register_endpoint_factory(&factory_name, Arc::new(factory)).unwrap();
+
+    let input: Endpoint = serde_json::from_value(serde_json::json!({
+        "file": { "path": path.to_str().unwrap(), "format": "payload" }
+    }))
+    .unwrap();
+    let mut output = Endpoint::new(EndpointType::Custom {
+        name: factory_name,
+        config: serde_json::Value::Null,
+    });
+    output.middlewares = vec![
+        serde_json::from_value(serde_json::json!({ "retry": { "max_attempts": 1 } })).unwrap(),
+    ];
+    let mut route = Route::new(input, output).with_batch_size(4);
+    route.options.exit_on_empty = true;
+
+    let handle = route.run(&format!("nack_after_drain_{id}")).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while handle.outcome().is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the route did not finish");
+    assert_eq!(handle.outcome(), Some(RouteOutcome::Completed));
+    let mut delivered = delivered.lock().unwrap().clone();
+    delivered.sort_by_key(|p| p.parse::<usize>().unwrap());
+    assert_eq!(delivered, lines);
+}
+
+/// A file drain whose sink breaks after two batches: the route reconnects and the file goes on
+/// after what was committed, so every row arrives once and the CSV header stays a header,
+/// in rows and in packed `text/csv` blocks.
+#[tokio::test]
+async fn a_reconnect_resumes_a_file_after_its_committed_rows() {
+    struct BreakingSink {
+        first: bool,
+        sends: AtomicUsize,
+        packed: bool,
+        delivered: Arc<Mutex<Vec<u64>>>,
+        blocks: Arc<AtomicUsize>,
+    }
+    #[async_trait::async_trait]
+    impl MessagePublisher for BreakingSink {
+        async fn send_batch(
+            &self,
+            messages: Vec<CanonicalMessage>,
+        ) -> Result<SentBatch, PublisherError> {
+            if self.first && self.sends.fetch_add(1, Ordering::SeqCst) >= 2 {
+                return Err(PublisherError::Connection(anyhow::anyhow!(
+                    "broker restarted"
+                )));
+            }
+            let mut delivered = self.delivered.lock().unwrap();
+            for message in &messages {
+                let payload = message.get_payload_str();
+                if crate::support::pack::is_block(message, crate::support::pack::CSV) {
+                    self.blocks.fetch_add(1, Ordering::SeqCst);
+                    let rows = payload.lines().skip(1);
+                    delivered.extend(
+                        rows.map(|row| row.split(',').next().unwrap().parse::<u64>().unwrap()),
+                    );
+                } else {
+                    let row: serde_json::Value = serde_json::from_str(&payload).unwrap();
+                    delivered.push(row["id"].as_str().unwrap().parse().unwrap());
+                }
+            }
+            Ok(SentBatch::Ack)
+        }
+
+        fn accepts_packed(&self, format: &str) -> crate::traits::PackSupport {
+            match self.packed && format == crate::support::pack::CSV {
+                true => crate::traits::PackSupport::Accept,
+                false => crate::traits::PackSupport::Unsupported("test sink".into()),
+            }
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    for (concurrency, packed) in [(1, false), (4, false), (1, true), (4, true)] {
+        let id = fast_uuid_v7::gen_id().to_string();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rows.csv");
+        let rows: Vec<String> = (0..30).map(|i| format!("{i},row {i}")).collect();
+        std::fs::write(&path, format!("id,name\n{}\n", rows.join("\n"))).unwrap();
+
+        let (builds, delivered) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(Mutex::new(Vec::new())),
+        );
+        let blocks = Arc::new(AtomicUsize::new(0));
+        let mut factory = MockEndpointFactory::new();
+        let (sink_builds, sink_delivered) = (Arc::clone(&builds), Arc::clone(&delivered));
+        let sink_blocks = Arc::clone(&blocks);
+        factory.publisher_behavior = Arc::new(Mutex::new(move || {
+            Ok(Box::new(BreakingSink {
+                first: sink_builds.fetch_add(1, Ordering::SeqCst) == 0,
+                sends: AtomicUsize::new(0),
+                packed,
+                delivered: Arc::clone(&sink_delivered),
+                blocks: Arc::clone(&sink_blocks),
+            }) as Box<dyn MessagePublisher>)
+        }));
+        let factory_name = format!("breaking_sink_{id}");
+        register_endpoint_factory(&factory_name, Arc::new(factory)).unwrap();
+
+        let input: Endpoint = serde_json::from_value(serde_json::json!({
+            "file": { "path": path.to_str().unwrap(), "format": "csv" }
+        }))
+        .unwrap();
+        let output = Endpoint::new(EndpointType::Custom {
+            name: factory_name,
+            config: serde_json::Value::Null,
+        });
+        let mut route = Route::new(input, output)
+            .with_batch_size(4)
+            .with_concurrency(concurrency);
+        route.options.exit_on_empty = true;
+        route.options.reconnect_interval_ms = 10;
+
+        let handle = route.run(&format!("resume_file_{id}")).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while handle.outcome().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the route did not finish");
+        assert_eq!(handle.outcome(), Some(RouteOutcome::Completed));
+        assert!(builds.load(Ordering::SeqCst) >= 2, "the sink never failed");
+        let mut ids = delivered.lock().unwrap().clone();
+        assert_eq!(blocks.load(Ordering::SeqCst) > 0, packed, "packed {packed}");
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            (0..30).collect::<Vec<u64>>(),
+            "concurrency {concurrency}, packed {packed}"
+        );
+    }
 }

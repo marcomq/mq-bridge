@@ -302,6 +302,7 @@ async fn publisher_middleware_wraps_last_entry_outermost() {
         Middleware::RandomPanic(always_fail),
         Middleware::Dlq(Box::new(DeadLetterQueueMiddleware {
             endpoint: dlq_endpoint.clone(),
+            ..Default::default()
         })),
     ];
 

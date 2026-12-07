@@ -1169,7 +1169,7 @@
           "format": "int64"
         },
         "stream_max_bytes": {
-          "description": "(Publisher only) Maximum total bytes in the stream (if created by the bridge). Defaults to 1GB.",
+          "description": "Maximum total bytes of a stream the bridge creates. Defaults to 1 GiB, which the server reserves.",
           "type": [
             "integer",
             "null"

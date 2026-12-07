@@ -33,7 +33,8 @@ pub(crate) use crate::codec::CsvDialect;
 use crate::codec::CsvSyntax;
 use crate::codec::csv::{CsvHeader, csv_append_record, parse_delimiter};
 use crate::codec::format::{
-    RecordSpan, append_record, decode_records, pack_records, parse_message, strip_leading_bom,
+    RecordSpan, append_record, decode_records, pack_parts, pack_records, parse_message,
+    strip_leading_bom,
 };
 use crate::codec::framing::{complete_lines, record_quotes};
 
@@ -1399,8 +1400,65 @@ async fn remove_lines_from_file(
 
     Ok(())
 }
+/// Decoded messages, each with the file position after its last record; 0 where unknown.
+type Chunk = (Vec<CanonicalMessage>, Vec<u64>);
+
+/// Where this route run resumes a file after a reconnect: the end of what is committed.
+struct RunPosition {
+    positions: crate::route::RunPositions,
+    key: Arc<str>,
+    /// Set by the first nack: what follows it may be committed while it is not.
+    nacked: Arc<AtomicBool>,
+    /// The end of each message taken from the channel and not yet handed out.
+    ends: std::collections::VecDeque<u64>,
+}
+
+impl RunPosition {
+    /// Inside a route run, for a plain file without a durable offset of its own.
+    fn for_file(path: &str) -> Option<Self> {
+        let positions = crate::route::RUN_POSITIONS.try_with(Arc::clone).ok()?;
+        Some(Self {
+            positions,
+            key: format!("file\n{path}").into(),
+            nacked: Default::default(),
+            ends: Default::default(),
+        })
+    }
+
+    fn saved(&self) -> Option<u64> {
+        let positions = self.positions.lock().unwrap_or_else(|e| e.into_inner());
+        positions.get(&*self.key)?.parse().ok()
+    }
+
+    /// The last known end among the next `count` messages handed out.
+    fn serve(&mut self, count: usize) -> Option<u64> {
+        let count = count.min(self.ends.len());
+        self.ends.drain(..count).rev().find(|&end| end > 0)
+    }
+
+    /// Records the position of a committed batch. Commits run in order, so it only grows.
+    fn commit(
+        positions: &crate::route::RunPositions,
+        key: &str,
+        nacked: &AtomicBool,
+        dispositions: &[crate::traits::MessageDisposition],
+        end: Option<u64>,
+    ) {
+        if dispositions
+            .iter()
+            .any(|d| matches!(d, crate::traits::MessageDisposition::Nack))
+        {
+            nacked.store(true, Ordering::Relaxed);
+        }
+        if let Some(end) = end.filter(|_| !nacked.load(Ordering::Relaxed)) {
+            let mut positions = positions.lock().unwrap_or_else(|e| e.into_inner());
+            positions.insert(key.to_string(), end.to_string());
+        }
+    }
+}
+
 struct FileTailConsumer {
-    msg_rx: async_channel::Receiver<Vec<CanonicalMessage>>,
+    msg_rx: async_channel::Receiver<Chunk>,
     buffer: Vec<CanonicalMessage>,
     offset_file: Option<Arc<Mutex<tokio::fs::File>>>,
     ready: Arc<AtomicBool>,
@@ -1424,6 +1482,28 @@ struct FileTailConsumer {
     decide_packing: Option<std::sync::mpsc::SyncSender<usize>>,
     /// Set by `offer_packed`: the sink takes `text/csv` blocks.
     packs: bool,
+    /// Nacked messages, read again before anything new.
+    requeue: Arc<StdMutex<Vec<CanonicalMessage>>>,
+    /// Whether the route needs nacked messages back, which takes a copy of each batch.
+    redelivery_needed: bool,
+    /// The end of the file was reported: once the nacked messages read after it are served,
+    /// it is reported again instead of waiting for data.
+    eof_reported: bool,
+    run_position: Option<RunPosition>,
+}
+
+/// Puts the nacked messages of a batch back, to be read again in their order.
+fn requeue_nacked(
+    requeue: &StdMutex<Vec<CanonicalMessage>>,
+    dispositions: &[crate::traits::MessageDisposition],
+    messages: &[CanonicalMessage],
+) {
+    let nacked = dispositions
+        .iter()
+        .zip(messages)
+        .filter(|(d, _)| matches!(d, crate::traits::MessageDisposition::Nack));
+    let mut requeue = requeue.lock().unwrap_or_else(|e| e.into_inner());
+    requeue.extend(nacked.map(|(_, m)| m.clone()));
 }
 
 /// Returns the `compression` codec name if the file at `path` begins with that
@@ -1618,6 +1698,8 @@ enum Staged {
     },
     /// The file was replaced or truncated, so its first line is a header again.
     NewFile,
+    /// The file's first record, read before a reader that resumes past it: the CSV header.
+    Header(Vec<u8>),
     /// The empty end-of-file marker.
     Eof,
 }
@@ -1631,7 +1713,7 @@ fn new_csv_header(format: &FileFormat, csv: &CsvDialect) -> Option<Arc<CsvHeader
 fn run_decode_stage(
     staged: std::sync::mpsc::Receiver<Staged>,
     spare: std::sync::mpsc::Sender<(Vec<u8>, Vec<RecordSpan>)>,
-    msg_tx: async_channel::Sender<Vec<CanonicalMessage>>,
+    msg_tx: async_channel::Sender<Chunk>,
     format: FileFormat,
     csv: CsvDialect,
     with_offset: bool,
@@ -1643,7 +1725,14 @@ fn run_decode_stage(
                 csv_header = new_csv_header(&format, &csv);
                 continue;
             }
-            Staged::Eof => Vec::new(),
+            Staged::Header(first) => {
+                if let Some(dialect) = crate::codec::csv::pending_csv_dialect(csv_header.as_deref())
+                {
+                    csv_header = Some(Arc::new(CsvHeader::establish(&dialect, &first).0));
+                }
+                continue;
+            }
+            Staged::Eof => (Vec::new(), Vec::new()),
             Staged::Records {
                 mut buf,
                 spans,
@@ -1652,14 +1741,24 @@ fn run_decode_stage(
                 let packed = pack
                     .then(|| pack_records(&buf, &spans, csv_header.as_deref()))
                     .flatten();
-                let batch = packed.unwrap_or_else(|| {
-                    decode_records(&mut buf, &spans, &format, &mut csv_header, with_offset)
-                });
+                let (batch, ends) = match packed {
+                    Some(blocks) => {
+                        let ends = pack_parts(&spans).map(|part| part[part.len() - 1].2);
+                        (blocks, ends.collect())
+                    }
+                    None => {
+                        let skipped = header_records(&buf, &spans, &format, csv_header.as_deref());
+                        let batch =
+                            decode_records(&mut buf, &spans, &format, &mut csv_header, with_offset);
+                        let ends = message_ends(&spans[skipped..], batch.len());
+                        (batch, ends)
+                    }
+                };
                 let _ = spare.send((buf, spans));
                 if batch.is_empty() {
                     continue;
                 }
-                batch
+                (batch, ends)
             }
         };
         if msg_tx.send_blocking(batch).is_err() {
@@ -1668,11 +1767,89 @@ fn run_decode_stage(
     }
 }
 
+/// The records at the start of `spans` that [`decode_records`] reads without making a
+/// message: the blank ones before a CSV header, and the header.
+fn header_records(
+    buf: &[u8],
+    spans: &[RecordSpan],
+    format: &FileFormat,
+    csv_header: Option<&CsvHeader>,
+) -> usize {
+    let FileFormat::Csv = format else {
+        return 0;
+    };
+    let Some(dialect) = crate::codec::csv::pending_csv_dialect(csv_header) else {
+        return 0;
+    };
+    let blank = spans
+        .iter()
+        .take_while(|&&(start, end, _)| start == end)
+        .count();
+    match spans.get(blank) {
+        Some(&(start, end, _)) => {
+            let first = String::from_utf8_lossy(&buf[start..end]);
+            let is_data = CsvHeader::establish(&dialect, first.as_bytes()).1;
+            blank + usize::from(!is_data)
+        }
+        None => blank,
+    }
+}
+
+/// The file position after each message, where each record became one. Otherwise only the
+/// last message has one, the end of `spans`, and the others 0: a dropped record shifts them.
+fn message_ends(spans: &[RecordSpan], messages: usize) -> Vec<u64> {
+    if spans.len() == messages {
+        return spans.iter().map(|&(_, _, end)| end).collect();
+    }
+    let mut ends = vec![0; messages];
+    if let (Some(last), Some(&(_, _, end))) = (ends.last_mut(), spans.last()) {
+        *last = end;
+    }
+    ends
+}
+
+/// The file's first non-blank record without its delimiter, for a reader that resumes past
+/// it. Blank records before it are skipped, as [`header_records`] skips them.
+fn read_first_record(
+    path: &str,
+    delimiter: &[u8],
+    format: &FileFormat,
+    csv: &CsvDialect,
+) -> Option<Vec<u8>> {
+    let mut reader = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    let (mut first, mut open_quote) = (Vec::new(), false);
+    loop {
+        first.clear();
+        let read = read_record_sync_checked(
+            &mut reader,
+            delimiter,
+            format,
+            csv,
+            &mut first,
+            &mut open_quote,
+        )
+        .ok()?;
+        if read == 0 {
+            return None;
+        }
+        if first.ends_with(delimiter) {
+            first.truncate(first.len() - delimiter.len());
+        }
+        if delimiter == b"\n" && first.ends_with(b"\r") {
+            first.pop();
+        }
+        if !first.is_empty() {
+            return Some(first);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_file_tail_task_sync(
     path: String,
-    msg_tx: async_channel::Sender<Vec<CanonicalMessage>>,
+    msg_tx: async_channel::Sender<Chunk>,
     initial_offset: u64,
+    read_header_first: bool,
     group_id: Option<String>,
     delimiter: Vec<u8>,
     format: FileFormat,
@@ -1709,6 +1886,12 @@ fn run_file_tail_task_sync(
             .name("mqb-file-decode".to_string())
             .spawn(move || run_decode_stage(staged, spare_tx, msg_tx, format, csv, with_offset))
             .expect("file decode thread");
+    }
+    if read_header_first {
+        let first = read_first_record(&path, &delimiter, &format, &csv);
+        if first.is_some_and(|first| stage_tx.send(Staged::Header(first)).is_err()) {
+            return;
+        }
     }
 
     loop {
@@ -2141,7 +2324,7 @@ fn run_file_queue_task(
 #[allow(clippy::too_many_arguments)]
 fn run_file_member_consume_task_sync<F>(
     path: String,
-    msg_tx: async_channel::Sender<Vec<CanonicalMessage>>,
+    msg_tx: async_channel::Sender<Chunk>,
     delimiter: Vec<u8>,
     format: FileFormat,
     csv: CsvDialect,
@@ -2201,7 +2384,7 @@ fn run_file_member_consume_task_sync<F>(
                 }
                 None => {
                     if !signaled_eof {
-                        if msg_tx.send_blocking(Vec::new()).is_err() {
+                        if msg_tx.send_blocking((Vec::new(), Vec::new())).is_err() {
                             break;
                         }
                         signaled_eof = true;
@@ -2296,7 +2479,10 @@ fn run_file_member_consume_task_sync<F>(
                     }
                     new_count += 1;
                     if batch.len() >= BATCH_SIZE {
-                        if msg_tx.send_blocking(std::mem::take(&mut batch)).is_err() {
+                        if msg_tx
+                            .send_blocking((std::mem::take(&mut batch), Vec::new()))
+                            .is_err()
+                        {
                             return;
                         }
                         batch = Vec::with_capacity(256);
@@ -2310,7 +2496,7 @@ fn run_file_member_consume_task_sync<F>(
                 }
             }
         }
-        if !batch.is_empty() && msg_tx.send_blocking(batch).is_err() {
+        if !batch.is_empty() && msg_tx.send_blocking((batch, Vec::new())).is_err() {
             return;
         }
 
@@ -2797,6 +2983,10 @@ impl FileConsumer {
             drain_on_empty: Arc::new(AtomicBool::new(false)),
             decide_packing: None,
             packs: false,
+            requeue: Default::default(),
+            eof_reported: false,
+            redelivery_needed: true,
+            run_position: None,
         })))
     }
 
@@ -2835,12 +3025,27 @@ impl FileConsumer {
                 .await?;
             offset_file = Some(Arc::new(Mutex::new(file)));
         }
+        // A pipe or stdin can't be read again: it goes on where it is, without a position.
+        let seekable = tokio::fs::metadata(path)
+            .await
+            .map_or(true, |metadata| metadata.is_file());
+        // Without an offset file, a reconnect in this run goes on after what was committed.
+        let run_position = (group_id.is_none() && seekable)
+            .then(|| RunPosition::for_file(path))
+            .flatten();
+        let resumed = run_position.as_ref().and_then(RunPosition::saved);
+        if let Some(position) = resumed {
+            initial_offset = position;
+            info!(path = %path, position, "Resuming the file where this run's commits ended");
+        }
 
         if initial_offset == 0 && start_at_end {
             if let Ok(metadata) = tokio::fs::metadata(path).await {
                 initial_offset = metadata.len();
             }
         }
+        // Past the first record, a CSV reader still needs the file's header.
+        let read_header_first = seekable && initial_offset > 0 && matches!(format, FileFormat::Csv);
 
         let path_clone = path.to_string();
         // A block splits on `\n`, so another delimiter could cut a record holding one.
@@ -2856,6 +3061,7 @@ impl FileConsumer {
                 path_clone,
                 msg_tx,
                 initial_offset,
+                read_header_first,
                 group_id,
                 delimiter,
                 format_clone,
@@ -2879,6 +3085,10 @@ impl FileConsumer {
             drain_on_empty,
             decide_packing: packable.then_some(decide_packing),
             packs: false,
+            requeue: Default::default(),
+            eof_reported: false,
+            redelivery_needed: true,
+            run_position,
         })))
     }
 
@@ -2924,6 +3134,12 @@ impl MessageConsumer for FileConsumer {
         Ok(batch)
     }
 
+    fn set_redelivery_needed(&mut self, needed: bool) {
+        if let ConsumerBackend::Tail(c) = &mut self.backend {
+            c.redelivery_needed = needed;
+        }
+    }
+
     /// Packs CSV records into `text/csv` blocks when the sink takes them and nothing needs a
     /// row of its own: no source metadata, no offsets to commit per row.
     fn offer_packed(&mut self, accepts: &dyn Fn(&str) -> crate::traits::PackSupport) {
@@ -2962,10 +3178,20 @@ impl FileConsumer {
                 if let Some(decide) = c.decide_packing.take() {
                     let _ = decide.send(if c.packs { max_messages } else { 0 });
                 }
+                let nacked =
+                    std::mem::take(&mut *c.requeue.lock().unwrap_or_else(|e| e.into_inner()));
+                if !nacked.is_empty() {
+                    c.buffer.splice(0..0, nacked);
+                }
                 // A previous greedy fill saw the end-of-file marker trailing the
                 // data it returned; surface it as an empty batch once that data is served.
-                if c.pending_eof && c.buffer.is_empty() {
+                let eof_again = c.eof_reported
+                    && c.drain_on_empty.load(Ordering::Relaxed)
+                    && c.buffer.is_empty()
+                    && c.msg_rx.is_empty();
+                if (c.pending_eof || eof_again) && c.buffer.is_empty() {
                     c.pending_eof = false;
+                    c.eof_reported = true;
                     return Ok(ReceivedBatch {
                         messages: Vec::new(),
                         commit: Box::new(|_| Box::pin(async { Ok(()) })),
@@ -2976,7 +3202,12 @@ impl FileConsumer {
                     match c.msg_rx.recv().await {
                         // An empty batch is the watcher's end-of-file marker; fall
                         // through to return it as an empty batch.
-                        Ok(batch) => c.buffer = batch,
+                        Ok((batch, ends)) => {
+                            if let Some(run) = c.run_position.as_mut() {
+                                run.ends.extend(ends);
+                            }
+                            c.buffer = batch;
+                        }
                         // Channel closed. For a member reader, a recorded decode
                         // error means the codec/key didn't match — fail the route
                         // rather than masquerade as a clean end-of-stream.
@@ -3002,11 +3233,16 @@ impl FileConsumer {
                     match c.msg_rx.try_recv() {
                         // Stop at the end-of-file marker; remember it so the next
                         // call surfaces the empty batch after this data is served.
-                        Ok(next_batch) if next_batch.is_empty() => {
+                        Ok((next_batch, _)) if next_batch.is_empty() => {
                             c.pending_eof = true;
                             break;
                         }
-                        Ok(mut next_batch) => c.buffer.append(&mut next_batch),
+                        Ok((mut next_batch, ends)) => {
+                            if let Some(run) = c.run_position.as_mut() {
+                                run.ends.extend(ends);
+                            }
+                            c.buffer.append(&mut next_batch);
+                        }
                         Err(_) => break, // Channel is empty or disconnected
                     }
                 }
@@ -3022,50 +3258,72 @@ impl FileConsumer {
                         .count()
                 };
                 let messages: Vec<_> = c.buffer.drain(0..count).collect();
+                c.eof_reported |= messages.is_empty();
+                let run_position = c.run_position.as_mut().map(|run| {
+                    let end = run.serve(messages.len());
+                    (
+                        Arc::clone(&run.positions),
+                        Arc::clone(&run.key),
+                        Arc::clone(&run.nacked),
+                        end,
+                    )
+                });
+                let requeue = Arc::clone(&c.requeue);
+                let captured_messages = match c.redelivery_needed || c.offset_file.is_some() {
+                    true => messages.clone(),
+                    false => Vec::new(),
+                };
 
-                let commit: crate::traits::BatchCommitFunc =
-                    if let Some(offset_file) = &c.offset_file {
-                        let offset_file = offset_file.clone();
-                        let captured_messages = messages.clone();
+                let commit: crate::traits::BatchCommitFunc = if let Some(offset_file) =
+                    &c.offset_file
+                {
+                    let offset_file = offset_file.clone();
 
-                        Box::new(
-                            move |dispositions: Vec<crate::traits::MessageDisposition>| {
-                                Box::pin(async move {
-                                    // The offset stops before the first nack, so a restart
-                                    // reads that message again.
-                                    let max_offset = dispositions
-                                        .iter()
-                                        .zip(captured_messages.iter())
-                                        .take_while(|(d, _)| {
-                                            !matches!(d, crate::traits::MessageDisposition::Nack)
-                                        })
-                                        .filter_map(|(_, m)| {
-                                            m.get_metadata("file_offset")
-                                                .and_then(|s| s.parse::<u64>().ok())
-                                        })
-                                        .max();
+                    Box::new(
+                        move |dispositions: Vec<crate::traits::MessageDisposition>| {
+                            Box::pin(async move {
+                                requeue_nacked(&requeue, &dispositions, &captured_messages);
+                                // The offset stops before the first nack, so a restart
+                                // reads that message again.
+                                let max_offset = dispositions
+                                    .iter()
+                                    .zip(captured_messages.iter())
+                                    .take_while(|(d, _)| {
+                                        !matches!(d, crate::traits::MessageDisposition::Nack)
+                                    })
+                                    .filter_map(|(_, m)| {
+                                        m.get_metadata("file_offset")
+                                            .and_then(|s| s.parse::<u64>().ok())
+                                    })
+                                    .max();
 
-                                    if let Some(offset) = max_offset {
-                                        // Fixed width, written in place: the file is never
-                                        // empty, which would read as offset 0.
-                                        let mut file = offset_file.lock().await;
-                                        file.rewind().await?;
-                                        file.write_all(format!("{offset:020}").as_bytes()).await?;
-                                        file.flush().await?;
-                                        file.sync_data().await?;
-                                    }
-                                    Ok(())
-                                })
-                                    as crate::traits::BoxFuture<'static, anyhow::Result<()>>
-                            },
-                        )
-                    } else {
-                        // No-op commit since we are not deleting and no group_id to track
-                        Box::new(|_dispositions: Vec<crate::traits::MessageDisposition>| {
+                                if let Some(offset) = max_offset {
+                                    // Fixed width, written in place: the file is never
+                                    // empty, which would read as offset 0.
+                                    let mut file = offset_file.lock().await;
+                                    file.rewind().await?;
+                                    file.write_all(format!("{offset:020}").as_bytes()).await?;
+                                    file.flush().await?;
+                                    file.sync_data().await?;
+                                }
+                                Ok(())
+                            })
+                                as crate::traits::BoxFuture<'static, anyhow::Result<()>>
+                        },
+                    )
+                } else {
+                    // Nothing to delete: the nacked messages go back, the run notes the end.
+                    Box::new(
+                        move |dispositions: Vec<crate::traits::MessageDisposition>| {
+                            requeue_nacked(&requeue, &dispositions, &captured_messages);
+                            if let Some((positions, key, nacked, end)) = &run_position {
+                                RunPosition::commit(positions, key, nacked, &dispositions, *end);
+                            }
                             Box::pin(async move { Ok(()) })
                                 as crate::traits::BoxFuture<'static, anyhow::Result<()>>
-                        })
-                    };
+                        },
+                    )
+                };
 
                 Ok(ReceivedBatch { messages, commit })
             }

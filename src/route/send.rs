@@ -36,6 +36,14 @@ pub(super) struct OutputPolicy {
     pub(super) transient_failure_policy: TransientPublishFailurePolicy,
 }
 
+impl OutputPolicy {
+    /// Whether a failed send nacks its messages and the run goes on, expecting them back.
+    pub(super) fn nacks_and_goes_on(&self) -> bool {
+        self.has_retry_middleware
+            || self.transient_failure_policy != TransientPublishFailurePolicy::StopRoute
+    }
+}
+
 /// What a sequential send needs, owned so it can run in its own task.
 pub(super) struct SendContext {
     pub(super) publisher: Arc<dyn MessagePublisher>,
@@ -46,6 +54,8 @@ pub(super) struct SendContext {
     pub(super) sends: Option<Arc<PendingSends>>,
     /// Batches in a row that were nacked as a whole while the route kept running.
     pub(super) nacked_in_a_row: std::sync::atomic::AtomicU32,
+    /// Set when messages were nacked for the source to deliver again while the run went on.
+    pub(super) nacked_for_redelivery: std::sync::atomic::AtomicBool,
 }
 
 /// How long a send waits after its whole batch was nacked, so that an input that redelivers
@@ -423,6 +433,7 @@ impl SendContext {
             "Transient error in batch, message(s) Nack'ed for re-delivery: {}",
             err
         );
+        self.nacked_for_redelivery.store(true, Ordering::Relaxed);
         if !accepted {
             let nacked = self.nacked_in_a_row.fetch_add(1, Ordering::Relaxed);
             tokio::time::sleep(nack_pause(nacked)).await;

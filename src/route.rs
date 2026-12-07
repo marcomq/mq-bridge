@@ -55,7 +55,7 @@
 //! | named endpoints | `ENDPOINT_REF_REGISTRY` (`config/registry.rs`) | name → endpoint for `ref:`, see [`register_endpoint`] |
 //! | ref overlay | `ENDPOINT_REF_OVERLAY` (`config/registry.rs`, thread-local) | see [`with_endpoint_overrides`] |
 //! | display names | `ROUTE_DISPLAY_NAMES` (`names.rs`) | key → name shown in logs and errors |
-//! | read positions | `RUN_POSITIONS` (`reconnect.rs`, task-local) | per run: where a source without a checkpoint resumes after a reconnect |
+//! | read positions | `RUN_POSITIONS` (`reconnect.rs`, task-local) | per run: where a source without a checkpoint resumes after a reconnect; sinks that connected once |
 //! | per-route status | [`RouteHandle`] | health, outcome, dropped messages, sends in flight |
 //!
 //! [`Route::run`] does not register the route; only [`Route::deploy`] does.
@@ -151,7 +151,7 @@ pub(crate) use order::with_publish_turn;
 pub(crate) use order::{OrderTicket, TURN, Turn, send_in_turn};
 #[cfg(test)]
 pub(crate) use reconnect::run_with_connect;
-#[cfg(any(feature = "sqlite", feature = "sqlx"))]
+#[cfg(any(feature = "sqlite", feature = "sqlx", feature = "file"))]
 pub(crate) use reconnect::{RUN_POSITIONS, RunPositions};
 pub use registry::{
     get_endpoint, get_route, list_routes, register_endpoint, route_outcome, route_status,

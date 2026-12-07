@@ -440,6 +440,16 @@ fn rows_to_batch(rows: &[serde_json::Value]) -> anyhow::Result<arrow_array::Reco
             field.name()
         ));
     }
+    if let Some(field) = schema
+        .fields()
+        .iter()
+        .find(|field| has_empty_struct(field.data_type()))
+    {
+        return Err(anyhow!(
+            "field '{}' holds an object without fields, which parquet can't store",
+            field.name()
+        ));
+    }
     let mut decoder = ReaderBuilder::new(Arc::new(schema))
         .with_batch_size(rows.len().max(1))
         .with_coerce_primitive(true)
@@ -459,6 +469,17 @@ fn widens_lossily(field: &arrow_schema::Field, rows: &[serde_json::Value]) -> bo
         })
 }
 
+fn has_empty_struct(data_type: &arrow_schema::DataType) -> bool {
+    use arrow_schema::DataType;
+    match data_type {
+        DataType::Struct(fields) => {
+            fields.is_empty() || fields.iter().any(|f| has_empty_struct(f.data_type()))
+        }
+        DataType::List(field) | DataType::LargeList(field) => has_empty_struct(field.data_type()),
+        _ => false,
+    }
+}
+
 /// Rewrites every top-level field that has no single lossless Arrow type as JSON text.
 fn stringify_conflicting_fields(rows: &[serde_json::Value]) -> Vec<serde_json::Value> {
     let names: std::collections::BTreeSet<&String> = rows
@@ -475,10 +496,9 @@ fn stringify_conflicting_fields(rows: &[serde_json::Value]) -> Vec<serde_json::V
                 .map(|value| serde_json::json!({ name.as_str(): value }))
                 .collect();
             match infer_json_schema_from_iterator(column.iter().map(Ok)) {
-                Ok(schema) => schema
-                    .fields()
-                    .iter()
-                    .any(|field| widens_lossily(field, &column)),
+                Ok(schema) => schema.fields().iter().any(|field| {
+                    widens_lossily(field, &column) || has_empty_struct(field.data_type())
+                }),
                 Err(_) => true,
             }
         })
@@ -683,6 +703,19 @@ mod tests {
             decoded(buffer(&mixed).encode(Compression::None).unwrap()).len(),
             2
         );
+    }
+
+    #[test]
+    fn a_field_that_is_always_an_empty_object_is_written_as_text() {
+        let rows = vec![
+            serde_json::json!({"id": 1, "e": {}, "n": {"inner": {}}, "l": [{}]}),
+            serde_json::json!({"id": 2, "e": {}, "n": {"inner": {}}, "l": []}),
+        ];
+        let rows = decoded(buffer(&rows).encode(Compression::None).unwrap());
+        assert_eq!(rows[0]["id"], 1);
+        assert_eq!(rows[0]["e"], "{}");
+        assert_eq!(rows[0]["n"], r#"{"inner":{}}"#);
+        assert_eq!(rows[1]["l"], "[]");
     }
 
     fn buffer(rows: &[serde_json::Value]) -> RowBuffer {

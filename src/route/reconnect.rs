@@ -26,7 +26,8 @@ tokio::task_local! {
 }
 
 /// Read positions of sources without a durable checkpoint, kept for one route run so a
-/// reconnect continues where it was instead of starting over.
+/// reconnect continues where it was instead of starting over. A sink may also mark here
+/// that it connected once in this run (the SQL sink's table check).
 pub(crate) type RunPositions = Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>;
 
 /// Runs a route on a consumer and a publisher that `connect` makes, once at the start and again

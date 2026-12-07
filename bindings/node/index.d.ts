@@ -153,6 +153,10 @@ export class Route {
   withBatchHandler(handler: BatchHandler): void;
   addHandler(kind: string, handler: JsonHandler): void;
   start(): void;
+  /**
+   * Asks the route to stop and returns at once. Await {@link Route.wait} before
+   * starting a route with the same name: the name is free once it resolves.
+   */
   stop(): void;
   /** Blocks the event loop until the route stops; prefer {@link Route.wait}. */
   join(): void;

@@ -23,6 +23,7 @@ mod replay;
 mod tests;
 mod topology;
 
+pub use connect::schema_transform_to_output;
 pub(super) use connect::{
     check_load_mode, forget_caller, is_auth_failure, prepare_start, run_attempt,
 };

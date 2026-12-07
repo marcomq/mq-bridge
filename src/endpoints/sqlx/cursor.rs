@@ -699,6 +699,7 @@ pub(crate) async fn build_sql_checkpoint_store(
     cursor_id: &str,
 ) -> anyhow::Result<Arc<dyn crate::checkpoint::CheckpointStore>> {
     super::install_sqlx_drivers();
+    let url = &super::sqlite_url_creating_missing_file(url).unwrap_or_else(|| url.to_string());
     let pool = AnyPool::connect(url).await.with_context(|| {
         format!(
             "Failed to connect checkpoint store at '{}'",
@@ -1538,6 +1539,21 @@ impl SqlxCursorReader {
     }
 }
 
+/// A pooled connection for one `COPY ... TO STDOUT`. sqlx leaves the rest of a `COPY` that
+/// wasn't read to its end (an aborted range read, a failed query) on the connection, and the
+/// next `COPY` there fails with a protocol error. Such a connection is closed, not pooled.
+#[cfg(feature = "sqlx")]
+struct CloseUnlessRead(Option<sqlx::pool::PoolConnection<sqlx::Postgres>>);
+
+#[cfg(feature = "sqlx")]
+impl Drop for CloseUnlessRead {
+    fn drop(&mut self) {
+        if let Some(conn) = self.0.as_mut() {
+            conn.close_on_drop();
+        }
+    }
+}
+
 impl PageReader {
     /// Runs one page query and encodes each row as it arrives, so the driver fetches the next
     /// rows while this one is encoded, and each row is freed at once.
@@ -1593,7 +1609,6 @@ impl PageReader {
     /// sharing the read buffer.
     #[cfg(feature = "sqlx")]
     async fn read_copy(&self, copy: &CopyRead, mut sql: String, binds: &[SqlCursor]) -> Page {
-        use sqlx::postgres::PgPoolCopyExt;
         // Last first, so a text cursor put in is never searched for a marker.
         for (index, bind) in binds.iter().enumerate().rev() {
             let literal = match bind {
@@ -1602,11 +1617,17 @@ impl PageReader {
             };
             sql = sql.replace(&copy_marker(index + 1), &literal);
         }
-        let mut stream = (copy.pool.copy_out_raw(&sql).await).map_err(|e| self.page_error(e))?;
+        let conn = copy.pool.acquire().await.map_err(|e| self.page_error(e))?;
+        let mut conn = CloseUnlessRead(Some(conn));
         let mut data = bytes::BytesMut::new();
-        while let Some(chunk) = stream.try_next().await.map_err(|e| self.page_error(e))? {
-            data.extend_from_slice(&chunk);
+        {
+            let held = conn.0.as_mut().expect("held until read");
+            let mut stream = (held.copy_out_raw(&sql).await).map_err(|e| self.page_error(e))?;
+            while let Some(chunk) = stream.try_next().await.map_err(|e| self.page_error(e))? {
+                data.extend_from_slice(&chunk);
+            }
         }
+        conn.0.take();
         let tuples = super::copy::copy_tuples(&data.freeze()).map_err(ConsumerError::Connection)?;
         let mut size_hint = 256usize;
         tuples

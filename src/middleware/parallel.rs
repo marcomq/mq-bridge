@@ -314,6 +314,9 @@ impl MessageConsumer for ParallelConsumer {
         }
     }
 
+    /// Not passed on: a lane's middlewares may nack on their own, so the source must redeliver.
+    fn set_redelivery_needed(&mut self, _needed: bool) {}
+
     fn commit_requires_order(&self) -> bool {
         self.ordered
     }

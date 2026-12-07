@@ -866,6 +866,7 @@ async fn test_rejected_message_reaches_the_dlq_through_the_config_wiring() {
         }))),
         Middleware::Dlq(Box::new(DeadLetterQueueMiddleware {
             endpoint: dlq_endpoint.clone(),
+            ..Default::default()
         })),
     ];
 

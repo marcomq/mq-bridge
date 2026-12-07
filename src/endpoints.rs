@@ -351,9 +351,9 @@ fn check_consumer_recursive(
         ],
         #[cfg(feature = "nats")]
         EndpointType::Nats(cfg) => {
-            if cfg.stream.is_none() {
+            if cfg.stream.is_none() && !cfg.no_jetstream {
                 return Err(anyhow!(
-                    "[route:{}] NATS consumer must specify a 'stream'",
+                    "[route:{}] NATS consumer must specify a 'stream', or 'no_jetstream: true' for core NATS",
                     route_name
                 ));
             }
@@ -2165,7 +2165,13 @@ fn create_publisher_with_depth(
                         &route_name,
                     )
                     .await?;
-                    return Ok(wrap_handler(publisher, &endpoint));
+                    let publisher = wrap_handler(publisher, &endpoint);
+                    return crate::middleware::dead_letter_handler_errors(
+                        publisher,
+                        &endpoint,
+                        &route_name,
+                    )
+                    .await;
                 }
             }
 
@@ -2207,7 +2213,8 @@ fn create_publisher_with_depth(
         let publisher =
             crate::middleware::apply_middlewares_to_publisher(publisher, &endpoint, &route_name)
                 .await?;
-        Ok(wrap_handler(publisher, &endpoint))
+        let publisher = wrap_handler(publisher, &endpoint);
+        crate::middleware::dead_letter_handler_errors(publisher, &endpoint, &route_name).await
     })
 }
 
@@ -2218,8 +2225,9 @@ fn create_publisher_with_depth(
 /// four times ran the handler four times, so any handler with a side effect (a counter, a
 /// capture, an enrichment call) fired N times for one message. Retrying only the publish
 /// is what comparable pipelines do. The trade, accepted deliberately: a `dlq` on the
-/// output no longer captures handler failures, only send failures — a handler error now
-/// propagates to the route.
+/// output captures only send failures, unless it sets `handler_errors`. Otherwise a handler's
+/// `NonRetryable` error goes to the route: dropped and counted without a `dlq`, a route
+/// error with one.
 fn wrap_handler(
     publisher: Arc<dyn MessagePublisher>,
     endpoint: &Endpoint,
@@ -3573,6 +3581,7 @@ mod tests {
             });
             let dlq = Middleware::Dlq(Box::new(crate::models::DeadLetterQueueMiddleware {
                 endpoint: custom.clone(),
+                ..Default::default()
             }));
             let lookup = Middleware::Lookup(Box::new(crate::models::LookupMiddleware {
                 from: Some(custom),

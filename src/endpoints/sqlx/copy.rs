@@ -38,7 +38,10 @@ impl CursorField {
 
 /// The column name Postgres reads `cursor_column` as: a quoted name as written, else lowercased.
 pub(super) fn cursor_name(cursor_column: &str) -> String {
-    match cursor_column.strip_prefix('"').and_then(|c| c.strip_suffix('"')) {
+    match cursor_column
+        .strip_prefix('"')
+        .and_then(|c| c.strip_suffix('"'))
+    {
         Some(quoted) => quoted.replace("\"\"", "\""),
         None => cursor_column.to_ascii_lowercase(),
     }

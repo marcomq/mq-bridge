@@ -4647,3 +4647,96 @@ async fn read_acked(source: &mut FileConsumer, n: usize) -> Vec<bytes::Bytes> {
     }
     got
 }
+
+/// Reads until a batch with messages arrives; a tail reader may report empty first.
+async fn next_rows(consumer: &mut FileConsumer) -> crate::traits::ReceivedBatch {
+    use crate::traits::MessageConsumer;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let batch = consumer.receive_batch(1).await.unwrap();
+            if !batch.messages.is_empty() {
+                break batch;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for a row")
+}
+
+/// A CSV source that resumes past the header, from its offset file, still decodes the rows
+/// with the file's header instead of taking the first row it reads for one.
+#[tokio::test]
+async fn group_subscribe_resumes_csv_with_the_files_header() {
+    let dir = tempdir().unwrap();
+    let input = dir.path().join("rows.csv");
+    std::fs::write(&input, "id,name\n1,a\n2,b\n3,c\n").unwrap();
+    let config = FileConfig {
+        path: input.to_string_lossy().into_owned(),
+        format: FileFormat::Csv,
+        mode: Some(FileConsumerMode::GroupSubscribe {
+            group_id: "g".into(),
+            read_from_tail: false,
+        }),
+        ..Default::default()
+    };
+
+    let mut first = FileConsumer::new(&config).await.unwrap();
+    let batch = next_rows(&mut first).await;
+    assert_eq!(
+        batch.messages[0].get_payload_str(),
+        r#"{"id":"1","name":"a"}"#
+    );
+    (batch.commit)(vec![crate::traits::MessageDisposition::Ack])
+        .await
+        .unwrap();
+    drop(first);
+
+    let mut second = FileConsumer::new(&config).await.unwrap();
+    let batch = next_rows(&mut second).await;
+    assert_eq!(
+        batch.messages[0].get_payload_str(),
+        r#"{"id":"2","name":"b"}"#
+    );
+}
+
+/// A CSV source that starts at the end of the file decodes the rows appended later with the
+/// file's header.
+#[tokio::test]
+async fn subscribe_decodes_appended_csv_rows_with_the_files_header() {
+    let dir = tempdir().unwrap();
+    let input = dir.path().join("rows.csv");
+    std::fs::write(&input, "id,name\n1,a\n").unwrap();
+    let config = FileConfig {
+        path: input.to_string_lossy().into_owned(),
+        format: FileFormat::Csv,
+        mode: Some(FileConsumerMode::Subscribe { delete: false }),
+        ..Default::default()
+    };
+
+    let mut consumer = FileConsumer::new(&config).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    {
+        let mut file = OpenOptions::new().append(true).open(&input).await.unwrap();
+        file.write_all(b"2,b\n3,c\n").await.unwrap();
+    }
+    let batch = next_rows(&mut consumer).await;
+    assert_eq!(
+        batch.messages[0].get_payload_str(),
+        r#"{"id":"2","name":"b"}"#
+    );
+}
+
+/// The header read for a resumed CSV reader skips the blank lines before it.
+#[test]
+fn the_first_record_skips_leading_blank_lines() {
+    let dir = tempdir().unwrap();
+    let input = dir.path().join("rows.csv");
+    std::fs::write(&input, "\r\n\nid,name\r\n1,a\n").unwrap();
+    let first = super::read_first_record(
+        &input.to_string_lossy(),
+        b"\n",
+        &FileFormat::Csv,
+        &super::CsvDialect::default(),
+    );
+    assert_eq!(first.as_deref(), Some(&b"id,name"[..]));
+}

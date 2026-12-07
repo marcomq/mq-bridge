@@ -94,6 +94,7 @@ pub(crate) async fn build_sql_state_store(
     table: String,
 ) -> anyhow::Result<Arc<dyn StateStore>> {
     super::install_sqlx_drivers();
+    let url = &super::sqlite_url_creating_missing_file(url).unwrap_or_else(|| url.to_string());
     let pool = AnyPool::connect(url).await.with_context(|| {
         format!(
             "Failed to connect aggregate store at '{}'",

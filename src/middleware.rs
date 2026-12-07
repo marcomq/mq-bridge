@@ -330,6 +330,25 @@ pub async fn apply_middlewares_to_publisher(
     Ok(wrap_publisher(marker, above, route_name).await?.into())
 }
 
+/// Puts a second `dlq` around the endpoint's handler when one of its `dlq` middlewares sets
+/// `handler_errors`, so a message the handler rejects permanently is dead-lettered too.
+pub(crate) async fn dead_letter_handler_errors(
+    publisher: Arc<dyn MessagePublisher>,
+    endpoint: &Endpoint,
+    route_name: &str,
+) -> Result<Arc<dyn MessagePublisher>> {
+    let dlq = endpoint.middlewares.iter().find_map(|middleware| match middleware {
+        Middleware::Dlq(cfg) if cfg.handler_errors => Some(cfg),
+        _ => None,
+    });
+    match dlq {
+        Some(cfg) if endpoint.handler.is_some() => Ok(Arc::new(
+            DlqPublisher::new(Box::new(publisher), cfg, route_name).await?,
+        )),
+        _ => Ok(publisher),
+    }
+}
+
 async fn wrap_publisher(
     mut publisher: Box<dyn MessagePublisher>,
     middlewares: &[Middleware],

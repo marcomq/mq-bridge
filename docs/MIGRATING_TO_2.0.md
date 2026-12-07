@@ -112,12 +112,19 @@ Set `enable_nack: false` to get the 1.x behaviour of `memory://` back. In Rust, 
 `MemoryConfig::new(topic, capacity).with_enable_nack(false)`. This now turns it off for IPC too.
 `with_smart_defaults` still exists, but returns the config unchanged.
 
+## Rust: `DeadLetterQueueMiddleware` has a second field
+
+`DeadLetterQueueMiddleware` has the field `handler_errors`, so a struct literal with only
+`endpoint` no longer compiles. Use `DeadLetterQueueMiddleware::new(endpoint)`, or add
+`..Default::default()` to the literal. YAML and JSON configs are not affected.
+
 ## The MongoDB sink keeps your metadata key `type`
 
 With `format: json` or `format: text`, 1.x stored `type: json` or `type: text` in a wrapped
 document's `metadata` and replaced a `type` set by the message. 2.0 stores this tag in the
 document field `payload_format`, next to `payload`, and keeps your `type`. Queries that filtered
-on `metadata.type` must use `payload_format` instead.
+on `metadata.type` must use `payload_format` instead. A document whose payload is stored as
+binary has no `payload_format`.
 Documents written by 1.x keep their `type` and are read as before.
 
 ## App: environment references
@@ -150,6 +157,12 @@ otherwise expand `${…}` itself. Two kinds of text that were plain before are n
 templates: `%{payload:…}`, `%{metadata:…}`, `%{message:…}` or `%{gen:…}`, and `%%{`, which
 becomes `%{`.
 
+## App: `-` in `mqb copy` is the bare payload
+
+`mqb copy` reads `-` (stdin) and writes `-` (stdout) as one payload per line, like `cat`. 1.x
+wrote the message envelope, `{"message_id":"…","payload":"…"}`, to stdout. A script that parses
+that envelope uses `-?format=normal`.
+
 ## App: config routes run under their configured name
 
 1.x ran every route of the app's config mode as `ui_collector_route_<hex id>`. 2.0 runs it under
@@ -161,13 +174,15 @@ follow that name. Defaults named after the route change with it, and nothing is 
 |---|---|---|
 | Deduplication store | `mqb_dedup_ui_collector_route_<hex>` | `mqb_dedup_<route>` |
 | Aggregate store | `mqb_aggregate_ui_collector_route_<hex>` | `mqb_aggregate_<route>` |
-| Redis stream, IBM MQ queue, Meilisearch index without a name | the internal name | the route name |
+| Kafka topic, NATS subject, AMQP queue, MQTT topic, Redis stream, gRPC topic, MongoDB collection, IBM MQ queue, Meilisearch index without a name | the internal name | the route name |
 | Pulsar subscription | `mq-bridge-ui_collector_route_<hex>` | `mq-bridge-<route>` |
 | MQTT client id | derived from the internal name | derived from the route name |
+| `route` label of the Prometheus metrics | `ui_collector_route_<hex>` | the route name |
 
 To keep existing state, set these explicitly to the old name before upgrading; the 1.x startup log
 prints it (`Route 'x' runs as 'ui_collector_route_…'`). Otherwise a deduplication store starts
-empty, an aggregate starts over, and a broker subscription starts at its initial position.
+empty, an aggregate starts over, a broker subscription starts at its initial position, and an
+output without a topic or queue name writes to a new one while the old one keeps its messages.
 
 A `sqlite://` store URL can't name a table, so for a deduplication or aggregate store in SQLite,
 rename the table instead while the app is stopped. `<route>` is the route name with every

@@ -1827,6 +1827,9 @@ impl MessageConsumer for AggregateConsumer {
         self.inner.set_exit_on_empty(exit_on_empty);
     }
 
+    /// Not passed on: `on_error: fail` nacks and goes on, so the source must redeliver.
+    fn set_redelivery_needed(&mut self, _needed: bool) {}
+
     fn commit_requires_order(&self) -> bool {
         self.inner.commit_requires_order()
     }
