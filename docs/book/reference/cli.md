@@ -171,13 +171,14 @@ processes share one port; a second process started by mistake raises no error.
 
 ### Pipes: stdin and stdout
 
-`-` as SOURCE reads stdin, `-` as TARGET writes stdout. Parameters follow as usual
-(`-?format=csv`). The copy ends when the input does, with or without `--drain`, and the
+`-` as SOURCE reads stdin, `-` as TARGET writes stdout, one bare payload per line
+(`format=payload`). Parameters follow as usual (`-?format=csv`; `-?format=normal` writes the
+message envelope). The copy ends when the input does, with or without `--drain`, and the
 `copied …` summary goes to stderr so it does not land among the rows.
 
 ```bash
-pg_dump_rows | mqb copy '-?format=payload' 'kafka://localhost:9092?topic=rows'
-mqb copy 'postgres://…/shop?table=orders&cursor_column=id' '-?format=payload' --limit 5
+pg_dump_rows | mqb copy - 'kafka://localhost:9092?topic=rows'
+mqb copy 'postgres://…/shop?table=orders&cursor_column=id' - --limit 5
 ```
 
 When the reader of stdout goes away (`mqb copy … - | head -2`), the copy ends with one

@@ -1208,6 +1208,24 @@ impl DeduplicationMiddleware {
     }
 }
 
+impl DeadLetterQueueMiddleware {
+    /// Sends messages that failed on the way to the sink, or that the output's handler
+    /// rejected permanently, to `endpoint`.
+    pub fn new(endpoint: impl Into<Endpoint>) -> Self {
+        Self {
+            endpoint: endpoint.into(),
+            handler_errors: true,
+        }
+    }
+
+    /// Whether to dead-letter messages the output's handler rejects permanently; `false`
+    /// leaves them to the route, which drops and counts them.
+    pub fn with_handler_errors(mut self, handler_errors: bool) -> Self {
+        self.handler_errors = handler_errors;
+        self
+    }
+}
+
 impl LookupMiddleware {
     /// Asks `from` about each message, e.g. `LookupMiddleware::new(db)` with a `SqlxConfig`.
     pub fn new(from: impl Into<Endpoint>) -> Self {
@@ -1373,8 +1391,11 @@ mod tests {
         ];
         for config in configs {
             let mut endpoint: Endpoint = serde_json::from_value(config.clone()).unwrap();
-            let shared: Vec<*const Endpoint> =
-                endpoint.nested().into_iter().map(std::ptr::from_ref).collect();
+            let shared: Vec<*const Endpoint> = endpoint
+                .nested()
+                .into_iter()
+                .map(std::ptr::from_ref)
+                .collect();
             let mutable: Vec<*const Endpoint> = endpoint
                 .nested_mut()
                 .into_iter()

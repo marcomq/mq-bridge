@@ -759,6 +759,12 @@ To make a handler *effectively*-once, its own effect has to be idempotent:
 - **Fencing on checkpoint stores.** The `file`/`s3`/`mongodb`/`postgres` checkpoint stores have no
   lease, owner id or epoch. Kafka consumer groups and Postgres replication slots fence structurally;
   the checkpoint stores do not, so a zombie instance after a partial partition can re-emit.
+- **Resuming a re-read source after a reconnect.** A plain `file` source goes on after the rows
+  its route committed, for the rest of that run. A compressed or encrypted file starts over
+  after a reconnect, so a sink outage repeats what was already sent. A pipe or piped stdin cannot
+  be read again: after a reconnect it goes on where the reader stopped, and what the earlier reader
+  had taken from it but not delivered is lost. Stdin redirected from a regular file resumes like
+  any other file.
 - **A transactional outbox.** When source position and sink write live in the same database, they
   could be committed together — `mq-bridge` has no way to express that today.
 

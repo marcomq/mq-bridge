@@ -12,7 +12,7 @@
 
 use crate::CanonicalMessage;
 use crate::traits::{
-    BatchCommitFunc, BoxFuture, ConsumerError, EndpointStatus, MessageConsumer, MessageDisposition,
+    BatchCommitFunc, ConsumerError, EndpointStatus, MessageConsumer, MessageDisposition,
     MessagePublisher, PublisherError, ReceivedBatch, Sent, SentBatch,
 };
 use async_trait::async_trait;
@@ -151,21 +151,7 @@ impl OtelConsumer {
 
 #[async_trait]
 impl MessageConsumer for OtelConsumer {
-    fn set_exit_on_empty(&mut self, exit_on_empty: bool) {
-        self.inner.set_exit_on_empty(exit_on_empty);
-    }
-
-    fn commit_requires_order(&self) -> bool {
-        self.inner.commit_requires_order()
-    }
-
-    fn on_connect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
-        self.inner.on_connect_hook()
-    }
-
-    fn on_disconnect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
-        self.inner.on_disconnect_hook()
-    }
+    crate::traits::forward_consumer_meta!(inner);
 
     /// Each span lasts until the message is committed, so it covers the whole pass
     /// through the route; a Nack marks it as an error.

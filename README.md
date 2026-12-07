@@ -39,8 +39,8 @@
 Version 2.0 is built around three goals:
 
 *   **A minimal core.** Without features, the core is routes, batching, acks and commits on Tokio and serde: 64 lightweight crates in the whole dependency tree, a list CI checks on every pull request ([core manifest](scripts/ci/core-manifest.txt)). Every connector, format and middleware sits behind its own Cargo feature.
-*   **Maximum throughput, learned from DuckDB and Apache Arrow.** Records stay bytes and are parsed late, or not at all. Typed CSV, Parquet and Postgres data travel as column blocks in Arrow IPC instead of one message per row, buffers are reused, and large batches decode on all cores. On CSV → JSONL, mq-bridge reaches 4.5M rows/s, about 1.1x DuckDB on the same file with ~21x less memory, and a typing `transform` runs ~24x faster than Redpanda Connect ([benchmarks](#benchmarks)). Python sinks can take the same Arrow blocks straight into Polars or pandas.
-*   **Connectors as plugins, loaded at runtime.** An application built with only the `plugin` feature compiles none of the connectors. A prebuilt plugin such as `libmq_bridge_full` adds them when the process starts, under the same names, so the same YAML runs either way, while build time and binary size stay those of the lean core ([all built-in endpoints as one plugin](https://marcomq.github.io/mq-bridge/engine/plugins.html#all-built-in-endpoints-as-one-plugin)).
+*   **Maximum throughput, learned from DuckDB and Apache Arrow.** Records stay bytes and are parsed late, or not at all. Typed CSV, Parquet and Postgres data travel as column blocks in Arrow IPC instead of one message per row, buffers are reused, and large batches decode on all cores. On CSV → JSONL, mq-bridge reaches 6.9M rows/s, about 1.7x DuckDB on the same file with ~19x less memory, and a typing `transform` runs ~26x faster than Redpanda Connect ([benchmarks](#benchmarks)). Python sinks can take the same Arrow blocks straight into Polars or pandas.
+*   **Connectors as plugins, loaded at runtime.** An application built with only the `plugin` feature compiles none of the connectors. A prebuilt plugin such as `libmq_bridge_full` adds them when the process starts, under the same names, so the same YAML runs either way, while build time and binary size stay those of the lean core ([all built-in endpoints as one plugin](https://marcomq.github.io/mq-bridge/engine/plugins.html#all-built-in-endpoints-as-one-plugin); [minimal example with Kafka and MongoDB](https://marcomq.github.io/mq-bridge/tutorials/plugin-host.html), with `plugin-host`: 68 crates, a clean release build in 11 s).
 
 A **route** connects one input to one output and shapes the data on the way: transform, filter, switch, fan out, enrich, retry, rate-limit, deduplicate, or answer a request, all by configuration. Structural endpoints such as `switch`, `fanout` and `sequence` nest freely inside a route, and wrong delivery combinations fail when the route starts, not in production. Where configuration isn't enough, you add a handler in Rust, Python or Node.js. Batching, ack/nack, commit ordering and broker I/O stay in the Tokio-based core, so your code works with plain `CanonicalMessage`s and doesn't handle Kafka offsets or AMQP nacks.
 
@@ -162,8 +162,8 @@ Like-for-like ETL comparisons, measured through the zero-code [`mq-bridge-app`](
 
 | Scenario | mq-bridge | Compared with |
 | :--- | :--- | :--- |
-| CSV → JSONL, 1M mixed-type rows (~116 MiB) | **4,484,304 rows/s**, ~31 MiB RAM | Meltano (`tap-csv` → `target-jsonl`): 16,933 rows/s, ~1.1 GiB RAM — mq-bridge **~265x faster**<br>DuckDB 2.0.1, all cores: 4,000,000 rows/s — mq-bridge **~1.1x faster**, ~21x less memory |
-| CSV → JSONL, 1M rows, typing `transform` | **2,717,391 rows/s** | Redpanda Connect 4.112.0, Bloblang `mapping`: 113,700 rows/s — mq-bridge **~24x faster**, outputs asserted identical |
+| CSV → JSONL, 1M mixed-type rows (~116 MiB) | **6,896,551 rows/s**, ~34 MiB RAM | Meltano (`tap-csv` → `target-jsonl`): 16,933 rows/s, ~1.1 GiB RAM — mq-bridge **~407x faster**<br>DuckDB 2.0.1, all cores: 4,000,000 rows/s — mq-bridge **~1.7x faster**, ~19x less memory |
+| CSV → JSONL, 1M rows, typing `transform` | **2,906,976 rows/s** | Redpanda Connect 4.112.0, Bloblang `mapping`: 113,700 rows/s — mq-bridge **~26x faster**, outputs asserted identical |
 | Kafka → file, 1M rows, no transform | **1,402,688 rows/s**, ~116 MiB RAM | Sea Streamer, mimalloc build, same Kafka consumer options: 724,480 rows/s, ~1.0 GiB RAM — mq-bridge **~1.9x faster** (~2.2x vs. its default-allocator build) |
 | Kafka → JSONL, 1M rows, projection | **1,407,702 rows/s** | Redpanda Connect 4.112.0: 60,392 rows/s — mq-bridge **~23x faster**, about a quarter of the memory, identical sink bytes |
 
@@ -193,17 +193,17 @@ What you get from one engine, whichever language you call it from:
 **Prefer not to write code?** [`mq-bridge-app`](apps/mq-bridge-app) runs the exact same engine as a **standalone, zero-code ETL service** configured entirely by **YAML or environment variables**. It ships a **Postman-style UI** to build, send, and inspect messages against a route, and can **import Postman collections and AsyncAPI documents** to scaffold routes and endpoints. Everything about the app — install, CLI, UI, cookbook, tuning — is in the [📖 book](https://marcomq.github.io/mq-bridge/).
 
 ### When to use mq-bridge
-*   **Hybrid Messaging**: Connect systems speaking different protocols (e.g., MQTT to Kafka) without writing a custom adapter for every pair.
-*   **Batch-heavy Pipelines**: Increase throughput by moving messages in batches while keeping per-message ack/nack decisions.
-*   **Infrastructure Abstraction**: Write business logic against `CanonicalMessage`s and swap the underlying transport later.
-*   **Resilient Pipelines**: Apply retry, DLQ, deduplication, limiter, and cookie/session behavior consistently around endpoints.
-*   **Database Integration**: Combine databases with message brokers, for example by ingesting messages into SQL/MongoDB or forwarding outbox rows to a broker.
-*   **Sidecar / Gateway**: Run the bridge beside another service to ingest, filter, and route messages before they reach the core application.
+*   **Fast, lightweight data movement**: millions of rows per second between files, databases, CDC and brokers, in one binary or inside your service. No JVM, cluster or daemon.
+*   **Enrichment and calls on the hot path**: `lookup` enriches messages from SQL, MongoDB, HTTP or gRPC, and where the query allows it, one query looks up many messages at once; `request` / `response` and `Caller` do request/reply.
+*   **Pipelines by configuration**: transform, filter, switch, fanout, aggregate, retry, DLQ, dedup and [more](docs/REFERENCE.md) in YAML; code only for business logic.
+*   **Hybrid messaging**: connect systems that speak different protocols (e.g. MQTT to Kafka), different frameworks or even different programming languages.
+*   **Transport-independent code and tests**: write logic against `CanonicalMessage`s, swap the transport later, test without a broker.
 
 ### When NOT to use mq-bridge
-*   **Stateful Stream Processing**: For windowing, joins, or complex aggregations over time, dedicated stream processing engines are more suitable.
-*   **Domain Aggregate Management**: If you need a framework to manage the lifecycle, versioning, and replay of domain aggregates (Event Sourcing), use a specialized library. `mq-bridge` handles the *bus*, not the *entity*.
-*   **Protocol-Specific Power Features**: `mq-bridge` intentionally exposes a common subset: publish/consume, pub/sub where possible, request-reply where possible, batching, middleware, and ack/nack handling. If your application depends on highly specific broker features, using that broker's native client directly may be better.
+*   **Stateful stream processing**: for event-time windows, complex aggregations over time, watermarks or joins over large state, use a stream processing engine. 
+*   **Analytical queries**: mq-bridge moves and reshapes data; to query it, use DuckDB or your warehouse.
+*   **Domain aggregates / event sourcing**: `mq-bridge` handles the *bus*, not the *entity*.
+*   **Protocol-specific power features**: mq-bridge exposes a common subset of each broker. If you depend on one broker's special features, use its native client.
 
 ## Documentation
 
@@ -240,7 +240,7 @@ A minor release may add a configuration field, a variant of a configuration or e
 
 The minimum Rust version is 1.91. The features `aws`, `sqlx` and `postgres-cdc`, and so `full`, need 1.94.1; `zeromq-omq` needs 1.93.
 
-`default-features = false` leaves only the core: messages, traits, handlers and the route loop (`RouteOptions::run`). Add the feature `config` for configurations with their endpoints and middlewares; the features for endpoints and middlewares and `plugin` turn it on themselves. `plugin-host` is `plugin` without it. Without default features the crate pulls 65 crates (67 with `plugin-host`), and with `config` 99 (101 with `plugin`). With `config`, pinning `idna_adapter = "=1.0.0"` in your own `Cargo.toml` drops that to 81 (ASCII-only host names in URLs, and `xn--` Punycode labels are no longer checked against UTS 46, so an invalid internationalized host name is accepted). Endpoints you don't compile in can come from the prebuilt full plugin at runtime, see [PLUGINS.md](docs/PLUGINS.md#all-built-in-endpoints-as-one-plugin).
+`default-features = false` leaves only the core: messages, traits, handlers, and `Route` and `Endpoint` with endpoints and middlewares from factories or plugins. Add the feature `config` for typed configurations with the built-in endpoints and middlewares; the features for endpoints and middlewares and `plugin` turn it on themselves. `plugin-host` is `plugin` without it. Without default features the crate pulls 65 crates (67 with `plugin-host`), and with `config` 99 (101 with `plugin`). With `config`, pinning `idna_adapter = "=1.0.0"` in your own `Cargo.toml` drops that to 81 (ASCII-only host names in URLs, and `xn--` Punycode labels are no longer checked against UTS 46, so an invalid internationalized host name is accepted). Endpoints you don't compile in can come from the prebuilt full plugin at runtime, see [PLUGINS.md](docs/PLUGINS.md#all-built-in-endpoints-as-one-plugin).
 
 ## Running Tests
 The project includes integration and performance tests. Most backend tests require Docker.

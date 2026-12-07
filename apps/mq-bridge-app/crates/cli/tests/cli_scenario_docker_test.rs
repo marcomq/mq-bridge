@@ -870,6 +870,7 @@ mod postgres {
         );
 
         let first = dir.path().join("first.jsonl");
+        // Small pages keep the snapshot slow enough for the kill to land mid-snapshot.
         let mut child = cli()
             .args([
                 "copy",
@@ -878,14 +879,22 @@ mod postgres {
                 "--to",
                 &raw_uri(&first),
                 "--drain",
+                "--batch-size",
+                "100",
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .expect("start copy");
+        // Counts newlines, not parsed rows: parsing the growing file let the snapshot outrun the kill.
+        let written = || {
+            std::fs::read(&first)
+                .map(|bytes| bytes.iter().filter(|&&b| b == b'\n').count())
+                .unwrap_or(0)
+        };
         let wait_for = |rows: usize, child: &mut Child| {
             let deadline = Instant::now() + Duration::from_secs(120);
-            while complete_rows(&first).len() < rows {
+            while written() < rows {
                 assert!(
                     Instant::now() < deadline,
                     "first run stalled below {rows} rows"
@@ -911,7 +920,7 @@ mod postgres {
                     ),
                 )
             });
-            wait_for(SEEDED as usize / 4, &mut child);
+            wait_for(SEEDED as usize / 20, &mut child);
             signal(&child, "KILL");
         });
         let _ = child.wait();

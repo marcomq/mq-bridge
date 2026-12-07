@@ -55,7 +55,7 @@
 //! | named endpoints | `ENDPOINT_REF_REGISTRY` (`config/registry.rs`) | name → endpoint for `ref:`, see [`register_endpoint`] |
 //! | ref overlay | `ENDPOINT_REF_OVERLAY` (`config/registry.rs`, thread-local) | see [`with_endpoint_overrides`] |
 //! | display names | `ROUTE_DISPLAY_NAMES` (`names.rs`) | key → name shown in logs and errors |
-//! | read positions | `RUN_POSITIONS` (`reconnect.rs`, task-local) | per run: where a source without a checkpoint resumes after a reconnect |
+//! | read positions | `RUN_POSITIONS` (`reconnect.rs`, task-local) | per run: where a source without a checkpoint resumes after a reconnect; sinks that connected once |
 //! | per-route status | [`RouteHandle`] | health, outcome, dropped messages, sends in flight |
 //!
 //! [`Route::run`] does not register the route; only [`Route::deploy`] does.
@@ -95,6 +95,7 @@ use tokio::{
 };
 use tracing::{debug, error, info, trace, warn};
 
+mod builder;
 mod commit;
 #[cfg(feature = "config")]
 mod config;
@@ -105,9 +106,13 @@ mod names;
 mod options;
 mod order;
 mod reconnect;
+mod registry;
 mod run;
 mod send;
 mod senders;
+mod start;
+#[cfg(not(feature = "config"))]
+mod untyped;
 
 use commit::*;
 use flush_gate::FlushGate;
@@ -119,11 +124,16 @@ use run::*;
 use send::*;
 use senders::Senders;
 
+pub use crate::models::Route;
+use crate::models::{Endpoint, EndpointType};
+use crate::traits::Handler;
 #[cfg(feature = "config")]
 pub use config::*;
+#[cfg(feature = "config")]
+use config::{check_load_mode, forget_caller, is_auth_failure, prepare_start, run_attempt};
 use handle::OutcomeGuard;
 pub(crate) use handle::{DropReport, PendingSends};
-pub use handle::{RouteHandle, RouteOutcome};
+pub use handle::{DroppedMessages, RouteHandle, RouteOutcome};
 use hooks::disconnect_outcome;
 pub(crate) use hooks::{
     publisher_disconnect_result, run_consumer_connect_hook, run_consumer_disconnect_hook,
@@ -132,12 +142,25 @@ pub(crate) use hooks::{
 pub(crate) use names::route_display_name;
 pub use names::set_route_display_name;
 pub use options::{DeliveryGuarantee, RouteOptions};
+#[cfg(feature = "plugin-host")]
+pub(crate) use order::LentTurn;
+#[cfg(test)]
+pub(crate) use order::PublishTurn;
 #[cfg(test)]
 pub(crate) use order::with_publish_turn;
-pub(crate) use order::{OrderTicket, PublishTurn, TURN, send_in_turn};
-#[cfg(any(feature = "sqlite", feature = "sqlx"))]
+pub(crate) use order::{OrderTicket, TURN, Turn, send_in_turn};
+#[cfg(test)]
+pub(crate) use reconnect::run_with_connect;
+#[cfg(any(feature = "sqlite", feature = "sqlx", feature = "file"))]
 pub(crate) use reconnect::{RUN_POSITIONS, RunPositions};
+pub use registry::{
+    get_endpoint, get_route, list_routes, register_endpoint, route_outcome, route_status,
+    stop_all_routes, stop_route, unregister_endpoint, with_endpoint_overrides,
+};
+pub(crate) use registry::{resolve_endpoint, resolve_output};
 pub(crate) use send::TransientPublishFailurePolicy;
+#[cfg(not(feature = "config"))]
+use untyped::{check_load_mode, forget_caller, is_auth_failure, prepare_start, run_attempt};
 
 // Re-export extensions for backward compatibility and internal usage
 pub use crate::extensions::{

@@ -85,7 +85,14 @@ let users = Caller::builder("users")
 - On Postgres, `IN (…)` runs as `= ANY($1)` with an array, so every batch size shares one
   prepared statement.
 - `parallel` keeps several batches in flight while one waits for the database. It pays off
-  only with many concurrent calls, about 256 and more; with fewer, leave it out.
+  only with many concurrent calls, about 256 and more; with fewer, leave it out. Without it, a
+  caller runs one batch at a time and stays several times below a DataLoader at thousands of
+  concurrent calls. Give the pool enough connections for the batches in flight.
+- With `parallel`, calls that are in flight at the same time can run in any order. A caller
+  that waits for each answer before the next call keeps its own order. Leave `parallel` out
+  and keep `concurrency` at 1, the default, when concurrent calls must apply in the order
+  they were made, e.g. an update and a delete of the same row: with `concurrency` above 1, a
+  sink that does not keep source order can apply batches out of order too.
 - `into: $` makes the row the answer. Without it the row is written under a path of the
   request.
 

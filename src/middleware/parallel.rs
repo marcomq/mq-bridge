@@ -15,7 +15,7 @@ use crate::CanonicalMessage;
 use crate::errors::InvalidConfig;
 use crate::extensions::get_middleware_factory;
 use crate::models::{Middleware, ParallelMiddleware};
-use crate::route::{PublishTurn, TURN, send_in_turn};
+use crate::route::{TURN, Turn, send_in_turn};
 use crate::support::deferred_commit::{DeferredCommits, run_all, run_all_keeping_nacks};
 use crate::traits::{
     BatchCommitFunc, BoxFuture, ConsumerError, EndpointStatus, MessageConsumer, MessageDisposition,
@@ -27,7 +27,6 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use tokio::task::JoinHandle;
@@ -315,6 +314,9 @@ impl MessageConsumer for ParallelConsumer {
         }
     }
 
+    /// Not passed on: a lane's middlewares may nack on their own, so the source must redeliver.
+    fn set_redelivery_needed(&mut self, _needed: bool) {}
+
     fn commit_requires_order(&self) -> bool {
         self.ordered
     }
@@ -543,17 +545,13 @@ impl TurnPublisher {
     }
 }
 
-async fn wait_for_turn() -> Option<PublishTurn> {
+async fn wait_for_turn() -> Option<Turn> {
     let mut turn = TURN.try_with(Cell::take).ok().flatten()?;
-    if let Some(prev) = turn.ticket.prev.take() {
-        turn.waiting.take().map(|tx| tx.send(()));
-        let _ = prev.await;
-        turn.reached.take().map(|tx| tx.send(()));
-    }
+    turn.wait().await;
     Some(turn)
 }
 
-fn keep_turn(turn: Option<PublishTurn>) {
+fn keep_turn(turn: Option<Turn>) {
     if turn.is_some() {
         let _ = TURN.try_with(|cell| cell.set(turn));
     }
@@ -565,7 +563,7 @@ impl MessagePublisher for TurnPublisher {
     /// back after each one and is only released when the outer `send_batch` returns.
     async fn send(&self, message: CanonicalMessage) -> Result<Sent, PublisherError> {
         let turn = wait_for_turn().await;
-        let failed = (turn.as_ref()).is_some_and(|turn| turn.ticket.failed.load(Relaxed));
+        let failed = turn.as_ref().is_some_and(Turn::failed);
         let sent = match failed {
             true => Err(PublisherError::Retryable(anyhow::anyhow!(
                 "An earlier batch failed; this message is not sent, to keep the output in source order"
@@ -581,8 +579,8 @@ impl MessagePublisher for TurnPublisher {
         messages: Vec<CanonicalMessage>,
     ) -> Result<SentBatch, PublisherError> {
         let turn = wait_for_turn().await;
-        let ticket = turn.as_ref().map(|turn| &turn.ticket);
-        let sent = send_in_turn(ticket, self.inner.as_ref(), messages).await;
+        let failed = turn.as_ref().is_some_and(Turn::failed);
+        let sent = send_in_turn(failed, self.inner.as_ref(), messages).await;
         keep_turn(turn);
         sent
     }
@@ -620,7 +618,7 @@ impl MessagePublisher for TurnPublisher {
 mod tests {
     use super::*;
     use crate::CanonicalMessage;
-    use crate::route::{OrderTicket, with_publish_turn};
+    use crate::route::{OrderTicket, PublishTurn, with_publish_turn};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 

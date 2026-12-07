@@ -67,6 +67,44 @@ where
 pub struct CommandPublisher {
     inner: Box<dyn MessagePublisher>,
     handler: Arc<dyn Handler>,
+    rejects: Option<Rejects>,
+}
+
+/// Where a handler's permanent rejections go, on an output that dead-letters.
+pub(crate) enum Rejects {
+    /// To the dead-letter middleware that takes them.
+    DeadLetter(HandlerRejects),
+    /// Back to the route, marked [`Unclaimed`]: no dead-letter middleware takes them.
+    Unclaimed,
+}
+
+/// Takes the messages the handler rejected permanently; returns those it could not take.
+pub(crate) type HandlerRejects = Arc<
+    dyn Fn(
+            Vec<(CanonicalMessage, PublisherError)>,
+        ) -> crate::traits::BoxFuture<
+            'static,
+            Result<Vec<(CanonicalMessage, PublisherError)>, PublisherError>,
+        > + Send
+        + Sync,
+>;
+
+/// A handler's permanent rejection that no dead-letter middleware took. The route drops it
+/// even when the output dead-letters, instead of redelivering it forever.
+#[derive(Debug, thiserror::Error)]
+#[error("{0:#}")]
+pub(crate) struct Unclaimed(anyhow::Error);
+
+/// Whether `error` is a handler rejection no dead-letter middleware took.
+pub(crate) fn is_unclaimed(error: &PublisherError) -> bool {
+    matches!(error, PublisherError::NonRetryable(e) if e.is::<Unclaimed>())
+}
+
+fn unclaimed(error: PublisherError) -> PublisherError {
+    match error {
+        PublisherError::NonRetryable(e) => PublisherError::NonRetryable(Unclaimed(e).into()),
+        other => other,
+    }
 }
 
 impl CommandPublisher {
@@ -74,6 +112,29 @@ impl CommandPublisher {
         Self {
             inner: Box::new(inner),
             handler: Arc::new(handler),
+            rejects: None,
+        }
+    }
+
+    /// Hands what the handler rejects with `NonRetryable` to `rejects` rather than the route.
+    #[cfg_attr(not(feature = "config"), allow(dead_code))]
+    pub(crate) fn with_rejects(mut self, rejects: Option<Rejects>) -> Self {
+        self.rejects = rejects;
+        self
+    }
+
+    /// Hands permanent rejections to where they go; returns the failures left for the route.
+    async fn settle_rejects(
+        &self,
+        rejected: Vec<(CanonicalMessage, PublisherError)>,
+    ) -> Result<Vec<(CanonicalMessage, PublisherError)>, PublisherError> {
+        match &self.rejects {
+            Some(Rejects::DeadLetter(rejects)) => rejects(rejected).await,
+            Some(Rejects::Unclaimed) => Ok(rejected
+                .into_iter()
+                .map(|(message, error)| (message, unclaimed(error)))
+                .collect()),
+            None => Ok(rejected),
         }
     }
 }
@@ -89,6 +150,8 @@ impl MessagePublisher for CommandPublisher {
         let inbound_correlation_id = message.get_correlation_id().map(str::to_owned);
         let original_id = message.message_id;
         let source = source_metadata(&message);
+        let original =
+            matches!(self.rejects, Some(Rejects::DeadLetter(_))).then(|| message.clone());
         match self.handler.handle(message).await {
             Ok(Handled::Publish(mut response_msg)) => {
                 // For internal correlation, set the response message's ID to the original.
@@ -103,7 +166,16 @@ impl MessagePublisher for CommandPublisher {
                 self.inner.send(response_msg).await
             }
             Ok(Handled::Ack) => Ok(Sent::Ack),
-            Err(e) => Err(e), // Converts HandlerError to PublisherError
+            Err(HandlerError::NonRetryable(err)) => match original {
+                Some(message) => {
+                    let rejected = vec![(message, PublisherError::NonRetryable(err))];
+                    let mut left = self.settle_rejects(rejected).await?;
+                    left.pop().map_or(Ok(Sent::Ack), |(_, err)| Err(err))
+                }
+                None if self.rejects.is_some() => Err(unclaimed(HandlerError::NonRetryable(err))),
+                None => Err(HandlerError::NonRetryable(err)),
+            },
+            Err(e) => Err(e),
         }
     }
 
@@ -119,11 +191,21 @@ impl MessagePublisher for CommandPublisher {
         let handler_results = self.handler.handle_many(messages.clone()).await;
 
         if handler_results.len() != messages.len() {
-            return Err(PublisherError::NonRetryable(anyhow::anyhow!(
+            let err = anyhow::anyhow!(
                 "handler returned {} results for {} messages",
                 handler_results.len(),
                 messages.len()
-            )));
+            );
+            if self.rejects.is_none() {
+                return Err(PublisherError::NonRetryable(err));
+            }
+            let rejected = messages
+                .into_iter()
+                .map(|m| (m, PublisherError::NonRetryable(anyhow::anyhow!("{err:#}"))))
+                .collect();
+            return Ok(SentBatch::from_failures(
+                self.settle_rejects(rejected).await?,
+            ));
         }
 
         // Sort handler output into messages to publish vs. already failed/ack'd, then hand
@@ -159,10 +241,28 @@ impl MessagePublisher for CommandPublisher {
             }
         }
 
+        // Once the handler failed or dead-lettered a message, a failed send must not take it along.
+        let handler_failed = !failed.is_empty();
+        if self.rejects.is_some() {
+            let (rejected, kept): (Vec<_>, Vec<_>) = failed
+                .into_iter()
+                .partition(|(_, e)| matches!(e, PublisherError::NonRetryable(_)));
+            failed = kept;
+            if !rejected.is_empty() {
+                // A failed settlement fails only the rejected messages, not the handled ones.
+                let kept: Vec<_> = rejected.iter().map(|(m, _)| m.clone()).collect();
+                match self.settle_rejects(rejected).await {
+                    Ok(left) => failed.extend(left),
+                    Err(err) => failed.extend(kept.into_iter().map(|m| (m, same_kind(&err)))),
+                }
+            }
+        }
+
         if to_publish.is_empty() {
             return Ok(SentBatch::from_failures(failed));
         }
 
+        let submitted = handler_failed.then(|| to_publish.clone());
         match self.inner.send_batch(to_publish).await {
             Ok(SentBatch::Ack) => Ok(SentBatch::from_failures(failed)),
             Ok(SentBatch::Partial {
@@ -172,9 +272,18 @@ impl MessagePublisher for CommandPublisher {
                 failed.extend(inner_failed);
                 Ok(SentBatch::Partial { responses, failed })
             }
-            // An outright batch send failure is a batch-level error; propagate it
-            // directly rather than synthesizing a per-message failure for each one.
-            Err(err) => Err(err),
+            // An outright batch send failure is a batch-level error, unless the handler
+            // already settled some messages: then it fails only those that were sent.
+            Err(err) => match submitted {
+                Some(submitted) => {
+                    failed.extend(submitted.into_iter().map(|m| (m, same_kind(&err))));
+                    Ok(SentBatch::Partial {
+                        responses: None,
+                        failed,
+                    })
+                }
+                None => Err(err),
+            },
         }
     }
 
@@ -194,6 +303,15 @@ impl MessagePublisher for CommandPublisher {
 
     fn as_any(&self) -> &dyn Any {
         self
+    }
+}
+
+/// One message's share of a whole batch's failure.
+fn same_kind(err: &PublisherError) -> PublisherError {
+    match err {
+        PublisherError::Retryable(e) => PublisherError::Retryable(anyhow::anyhow!("{e:#}")),
+        PublisherError::NonRetryable(e) => PublisherError::NonRetryable(anyhow::anyhow!("{e:#}")),
+        PublisherError::Connection(e) => PublisherError::Connection(anyhow::anyhow!("{e:#}")),
     }
 }
 
@@ -408,6 +526,157 @@ mod tests {
         let result = publisher.send("test".into()).await;
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("inner fail"));
+    }
+
+    /// A failed sink send fails only what was sent: a message the handler rejected keeps
+    /// its own error, and one it dead-lettered is not sent along to be redelivered.
+    #[tokio::test]
+    async fn a_failed_send_fails_only_the_messages_sent() {
+        struct DownSink;
+        #[async_trait]
+        impl MessagePublisher for DownSink {
+            async fn send(&self, _msg: CanonicalMessage) -> Result<Sent, PublisherError> {
+                Err(PublisherError::Retryable(anyhow::anyhow!("sink down")))
+            }
+            async fn send_batch(
+                &self,
+                _msgs: Vec<CanonicalMessage>,
+            ) -> Result<SentBatch, PublisherError> {
+                Err(PublisherError::Retryable(anyhow::anyhow!("sink down")))
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+        let handler = |msg: CanonicalMessage| async move {
+            match msg.get_payload_str().as_ref() {
+                "b" => Err(HandlerError::NonRetryable(anyhow::anyhow!("rejected"))),
+                _ => Ok(Handled::Publish(msg)),
+            }
+        };
+        let batch = || {
+            vec![
+                CanonicalMessage::new(b"a".to_vec(), Some(1)),
+                CanonicalMessage::new(b"b".to_vec(), Some(2)),
+            ]
+        };
+        let failures = |sent: SentBatch| match sent {
+            SentBatch::Partial { failed, .. } => failed
+                .iter()
+                .map(|(m, e)| (m.message_id, matches!(e, PublisherError::Retryable(_))))
+                .collect::<Vec<_>>(),
+            SentBatch::Ack => Vec::new(),
+        };
+
+        let plain = CommandPublisher::new(DownSink, handler);
+        let sent = plain.send_batch(batch()).await.unwrap();
+        let mut failed = failures(sent);
+        failed.sort();
+        assert_eq!(failed, [(1, true), (2, false)]);
+
+        let dead = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let taken = Arc::clone(&dead);
+        let rejects: HandlerRejects =
+            Arc::new(move |rejected: Vec<(CanonicalMessage, PublisherError)>| {
+                taken
+                    .lock()
+                    .unwrap()
+                    .extend(rejected.into_iter().map(|(m, _)| m.message_id));
+                Box::pin(async { Ok(Vec::new()) })
+            });
+        let with_dlq = CommandPublisher::new(DownSink, handler)
+            .with_rejects(Some(Rejects::DeadLetter(rejects)));
+        let sent = with_dlq.send_batch(batch()).await.unwrap();
+        assert_eq!(failures(sent), [(1, true)]);
+        assert_eq!(*dead.lock().unwrap(), [2]);
+    }
+
+    /// A dead-letter target that is down fails only the rejected messages; the others are sent.
+    #[tokio::test]
+    async fn a_failed_settlement_keeps_the_handled_messages() {
+        let handler = |msg: CanonicalMessage| async move {
+            match msg.get_payload_str().as_ref() {
+                "b" => Err(HandlerError::NonRetryable(anyhow::anyhow!("rejected"))),
+                _ => Ok(Handled::Publish(msg)),
+            }
+        };
+        let rejects: HandlerRejects = Arc::new(|_| {
+            Box::pin(async { Err(PublisherError::Connection(anyhow::anyhow!("dlq down"))) })
+        });
+        let out = MemoryPublisher::new_local("test_command_settle_fails", 10);
+        let channel = out.channel();
+        let publisher =
+            CommandPublisher::new(out, handler).with_rejects(Some(Rejects::DeadLetter(rejects)));
+        let batch = vec![
+            CanonicalMessage::new(b"a".to_vec(), Some(1)),
+            CanonicalMessage::new(b"b".to_vec(), Some(2)),
+        ];
+        let SentBatch::Partial { failed, .. } = publisher.send_batch(batch).await.unwrap() else {
+            panic!("the rejection was not reported");
+        };
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].0.message_id, 2);
+        assert!(matches!(failed[0].1, PublisherError::Connection(_)));
+        assert_eq!(channel.drain_messages().len(), 1);
+    }
+
+    /// With a dead-letter middleware that cannot take them, a handler's rejections come back
+    /// marked, so the route drops them instead of nacking them for redelivery forever.
+    #[tokio::test]
+    async fn unclaimed_handler_rejections_are_marked() {
+        let handler = |msg: CanonicalMessage| async move {
+            match msg.get_payload_str().as_ref() {
+                "b" => Err(HandlerError::NonRetryable(anyhow::anyhow!("rejected"))),
+                _ => Ok(Handled::Publish(msg)),
+            }
+        };
+        let out = MemoryPublisher::new_local("test_command_unclaimed", 10);
+        let publisher = CommandPublisher::new(out, handler).with_rejects(Some(Rejects::Unclaimed));
+        let batch = vec![
+            CanonicalMessage::new(b"a".to_vec(), Some(1)),
+            CanonicalMessage::new(b"b".to_vec(), Some(2)),
+        ];
+        let SentBatch::Partial { failed, .. } = publisher.send_batch(batch).await.unwrap() else {
+            panic!("the rejection was not reported");
+        };
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].0.message_id, 2);
+        assert!(is_unclaimed(&failed[0].1));
+        assert!(failed[0].1.to_string().contains("rejected"));
+
+        let single = publisher.send("b".into()).await.unwrap_err();
+        assert!(is_unclaimed(&single));
+    }
+
+    /// A handler that loses results fails each message as a rejection, so an output that
+    /// dead-letters does not nack the batch for redelivery forever.
+    #[tokio::test]
+    async fn a_short_handler_result_is_rejected_per_message() {
+        struct Short;
+        #[async_trait]
+        impl Handler for Short {
+            async fn handle(&self, msg: CanonicalMessage) -> Result<Handled, HandlerError> {
+                Ok(Handled::Publish(msg))
+            }
+
+            async fn handle_many(
+                &self,
+                _: Vec<CanonicalMessage>,
+            ) -> Vec<Result<Handled, HandlerError>> {
+                Vec::new()
+            }
+        }
+        let out = MemoryPublisher::new_local("test_command_short", 10);
+        let publisher = CommandPublisher::new(out, Short).with_rejects(Some(Rejects::Unclaimed));
+        let batch = vec![
+            CanonicalMessage::new(b"a".to_vec(), Some(1)),
+            CanonicalMessage::new(b"b".to_vec(), Some(2)),
+        ];
+        let SentBatch::Partial { failed, .. } = publisher.send_batch(batch).await.unwrap() else {
+            panic!("the lost results were not reported");
+        };
+        assert_eq!(failed.len(), 2);
+        assert!(failed.iter().all(|(_, e)| is_unclaimed(e)));
     }
 
     // A handler must not hide an output `parallel` marker, or the route serializes the chain.

@@ -39,6 +39,7 @@ members = [
     "tests/fixtures/plugin-fixture-bad-abi",
     "tests/fixtures/plugin-fixture-middleware",
     "tests/fixtures/grpc-config-compat",
+    "tests/fixtures/core-host",
 ]
 # apps/mq-bridge-app is its own workspace with its own Cargo.lock; see its manifest.
 exclude = ["apps", "examples/test-without-a-broker"]
@@ -417,7 +418,7 @@ url = ["dep:url", "dep:percent-encoding"]
 
 # Endpoint features
 # `file` endpoint (CSV/JSONL/raw files); `object-store` reuses its codecs.
-file = ["config", "dep:libc"]
+file = ["config", "dep:libc", "dep:windows-sys"]
 # `dir_spool` endpoint: crash-safe directory FIFO queue.
 dir-spool = ["config"]
 kafka = ["config", "rdkafka", "rdkafka/libz-static"]
@@ -548,6 +549,10 @@ required-features = ["test-utils"]
 [target.'cfg(unix)'.dependencies]
 # The effective uid for the plugin discovery trust check (`plugin` feature).
 libc = { version = "0.2", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+# A file's volume serial number and index (`file` feature), which std only offers unstably.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"], optional = true }
 
 [target.'cfg(windows)'.dependencies.rdkafka]
 version = "0.40"

@@ -78,6 +78,11 @@ pub(super) async fn run_copy(args: CopyArgs, stop_when: StopWhen) -> anyhow::Res
     copy_pipeline::name_dedup_tables(&mut input, &copy_id);
     // The label names the steady-state source, not the `sequence` wrapper below.
     let input_endpoint_label = endpoint_type_label(&input.endpoint_type);
+    // Before the counters wrap it, which would hide it from the route; after the ids above,
+    // which name the copy as written. `--limit` counts rows that passed it, so it stays.
+    if args.limit.is_none() {
+        mq_bridge::route::schema_transform_to_output(&mut input, &mut output);
+    }
     // Attached outside every other source middleware, so it sees only what the
     // whole chain let through — past the filter below and past any URI-configured
     // `transform` that rejects rows: what was copied.
@@ -96,7 +101,10 @@ pub(super) async fn run_copy(args: CopyArgs, stop_when: StopWhen) -> anyhow::Res
     // listener can slip through.
     // A load commits when the drain completes, so `?load_mode=` drains like `--load-mode`.
     let atomic_load = copy_pipeline::loads_atomically(&output);
-    let drain = (drains(&args) || atomic_load) && stop_when == StopWhen::SourceDrained;
+    // Stdin ends with its input. Redirected from a regular file (`< data.csv`) it reads
+    // like that file, which a continuous copy would keep tailing.
+    let stdin = dash_rest(from).is_some();
+    let drain = (drains(&args) || atomic_load || stdin) && stop_when == StopWhen::SourceDrained;
     let options = RouteOptions {
         concurrency: args.concurrency.unwrap_or(DEFAULT_CONCURRENCY),
         batch_size: args
@@ -114,7 +122,11 @@ pub(super) async fn run_copy(args: CopyArgs, stop_when: StopWhen) -> anyhow::Res
     let wait_until = args.wait.map(|secs| started + Duration::from_secs(secs));
     let _progress = CopyProgress::start(Arc::clone(&copied), args.verbose);
     let rate = || throughput(&copied, &read, started);
-    let finish = |outcome, error| copy_result(outcome, error, &rate());
+    let finish = |outcome, handle: &mq_bridge::route::RouteHandle| {
+        let mut moved = rate();
+        moved.dropped = handle.dropped();
+        copy_result(outcome, handle.status().error, &moved)
+    };
 
     info!(
         // Redacted: this line is the one that reaches journald, Docker logs and CI.
@@ -154,11 +166,7 @@ pub(super) async fn run_copy(args: CopyArgs, stop_when: StopWhen) -> anyhow::Res
                 _ = sleep_until(wait_until) => info!("nothing arrived within the wait budget"),
                 _ = copy_interrupted() => info!("Shutdown requested; stopping listen"),
             }
-            let outcome = stop_and_settle(&handle).await;
-            return finish(
-                outcome.or(Some(RouteOutcome::Stopped)),
-                handle.status().error,
-            );
+            return finish(stop_and_settle(&handle).await, &handle);
         }
 
         if !drain {
@@ -170,13 +178,8 @@ pub(super) async fn run_copy(args: CopyArgs, stop_when: StopWhen) -> anyhow::Res
             }
             // Through the same reporting as the drained branch: a bridge that dropped
             // rows did not run clean either, and a supervisor restarting it needs to
-            // hear that from the exit status. The fallback only guards against a
-            // route that outlasts `COPY_STOP_TIMEOUT` without resolving.
-            let outcome = stop_and_settle(&handle).await;
-            return finish(
-                outcome.or(Some(RouteOutcome::Stopped)),
-                handle.status().error,
-            );
+            // hear that from the exit status.
+            return finish(stop_and_settle(&handle).await, &handle);
         }
 
         // One-shot: run until the source is drained, or abort on Ctrl-C.
@@ -213,7 +216,7 @@ pub(super) async fn run_copy(args: CopyArgs, stop_when: StopWhen) -> anyhow::Res
                     rate().rows_display()
                 );
             }
-            return finish(settled, handle.status().error);
+            return finish(settled, &handle);
         }
 
         // Drained with nothing to show and budget left: drop this route and look
@@ -229,12 +232,12 @@ pub(super) async fn run_copy(args: CopyArgs, stop_when: StopWhen) -> anyhow::Res
                 _ = tokio::time::sleep(COPY_WAIT_RETRY_INTERVAL) => continue,
                 _ = copy_interrupted() => {
                     info!("Shutdown requested; aborting copy");
-                    return finish(None, None);
+                    return finish(None, &handle);
                 }
             }
         }
 
-        return finish(outcome, handle.status().error);
+        return finish(outcome, &handle);
     }
 }
 
@@ -382,14 +385,27 @@ pub(super) fn clear_progress() {
 pub(super) static SUMMARY_TO_STDERR: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// `-`, alone or followed by `?params` or `|middleware`, names stdin or stdout.
+/// `-`, alone or followed by `?params` or `|middleware`, names stdin or stdout. Without a
+/// `format` it carries the bare payload, one line each, so `mqb` sits in a pipe like `cat`.
 pub(super) fn dash_as_stream(uri: &str, device: &str) -> String {
-    match uri.strip_prefix('-') {
-        Some(rest) if rest.is_empty() || rest.starts_with(['?', '|']) => {
-            format!("file://{device}{rest}")
-        }
-        _ => uri.to_string(),
-    }
+    let Some(rest) = dash_rest(uri) else {
+        return uri.to_string();
+    };
+    let (query, middleware) = rest.split_at(rest.find('|').unwrap_or(rest.len()));
+    // Decoded as the URI parser decodes it, so `%66ormat` counts too.
+    let has_format = url::form_urlencoded::parse(query.trim_start_matches('?').as_bytes())
+        .any(|(key, _)| key == "format");
+    let query = match (has_format, query.is_empty()) {
+        (true, _) => query.to_string(),
+        (false, true) => "?format=payload".to_string(),
+        (false, false) => format!("{query}&format=payload"),
+    };
+    format!("file://{device}{query}{middleware}")
+}
+
+fn dash_rest(uri: &str) -> Option<&str> {
+    uri.strip_prefix('-')
+        .filter(|rest| rest.is_empty() || rest.starts_with(['?', '|']))
 }
 
 pub(super) fn copy_endpoints(args: &CopyArgs) -> anyhow::Result<(&str, &str)> {
@@ -495,6 +511,8 @@ pub(super) struct Throughput {
     pub(crate) rejected: u64,
     /// Rows a `dlq` middleware diverted to its dead-letter target.
     pub(crate) dead_lettered: u64,
+    /// Rows the sink refused permanently with no `dlq` to catch them.
+    pub(crate) dropped: mq_bridge::route::DroppedMessages,
     pub(crate) elapsed_s: f64,
     pub(crate) rows_per_second: u64,
 }
@@ -503,9 +521,11 @@ impl Throughput {
     /// `copied 333_495 of 1_000_000 rows` when a filter dropped some, plain
     /// `copied 1_000_000 rows` when nothing was dropped.
     pub(crate) fn rows_display(&self) -> String {
-        // Dead-lettered rows left the source like any other but did not reach the target.
-        let rows = self.rows.saturating_sub(self.dead_lettered);
-        let mut display = if self.read > self.rows {
+        // Dropped rows count as not copied, like filtered ones. Dead-lettered rows left the
+        // source like any other but did not reach the target; they are named on their own.
+        let reached = self.rows.saturating_sub(self.dropped.rows);
+        let rows = reached.saturating_sub(self.dead_lettered);
+        let mut display = if self.read > reached {
             format!("{} of {} rows", grouped(rows), grouped(self.read))
         } else {
             format!("{} rows", grouped(rows))
@@ -590,6 +610,7 @@ pub(super) fn throughput(
         read,
         rejected: mq_bridge::middleware::rejected_input_messages(),
         dead_lettered: mq_bridge::middleware::dead_lettered_messages(),
+        dropped: Default::default(),
         elapsed_s,
         rows_per_second,
     }
@@ -597,7 +618,8 @@ pub(super) fn throughput(
 
 /// Maps a finished `copy` route to the process result: a route killed by a
 /// permanent error must not exit 0, or a cron/timer job reports success while having
-/// copied nothing. `None` means Ctrl-C interrupted the wait.
+/// copied nothing. `None` means the route did not end: Ctrl-C interrupted the wait, or
+/// it outlasted `COPY_STOP_TIMEOUT`.
 ///
 /// A route that reached its end can *also* have thrown data away, and that case
 /// does not arrive as `Failed`: a sink that rejects a message permanently with no
@@ -621,12 +643,14 @@ pub(super) fn copy_result(
         let cause = error.unwrap_or_else(|| "no error reported".to_string());
         anyhow::bail!("copy failed after {}: {cause}", moved.rows_display());
     }
-    // Reported for a run that ended any other way, so the count above it is the
-    // rows the copy *read*, not the rows that arrived — the cause says how many
-    // did not. A route that merely recovered from a transient fault can leave a
-    // cause behind too; erring towards a non-zero exit is the safe direction when
-    // the alternative is calling a lossy copy a success.
-    if let Some(cause) = error {
+    // A row a `transform` schema rejected before the sink counts as not copied, as on the
+    // source side; any other cause, even a recovered transient fault, fails the copy: a
+    // non-zero exit is the safe side when the alternative is calling a lossy copy a success.
+    // Only a route that ended has replaced its status error with the drop report.
+    let only_invalid = outcome.is_some()
+        && moved.dropped.total > 0
+        && moved.dropped.total == moved.dropped.invalid;
+    if let Some(cause) = error.filter(|_| !only_invalid) {
         anyhow::bail!(
             "copy did not deliver every row it read ({}): {cause}",
             moved.rows_display()
@@ -644,8 +668,7 @@ pub(super) fn copy_result(
     match outcome {
         Some(RouteOutcome::Stopped) => moved.report("stopped after copying"),
         Some(RouteOutcome::Completed) => moved.report("copied"),
-        // Ctrl-C before the drain finished: the rows already copied are the
-        // answer, reported the way the continuous branch reports a Ctrl-C.
+        // The route did not end: the rows already copied are the answer.
         None => moved.report("stopped after copying"),
         // Already returned above.
         Some(RouteOutcome::Failed) => {}
@@ -677,6 +700,7 @@ mod copy_result_tests {
             read: rows,
             rejected: 0,
             dead_lettered: 0,
+            dropped: Default::default(),
             elapsed_s: 1.0,
             rows_per_second: rows,
         }
@@ -706,6 +730,7 @@ mod copy_result_tests {
             read: 1_000_000,
             rejected: 0,
             dead_lettered: 0,
+            dropped: Default::default(),
             elapsed_s: 1.05,
             rows_per_second: 952_380,
         };
@@ -713,6 +738,40 @@ mod copy_result_tests {
         assert_eq!(filtered.rate_display(), "952_380");
         // Nothing dropped: no second number to explain.
         assert_eq!(moved(1_000).rows_display(), "1_000 rows");
+    }
+
+    /// Rows the sink dropped did not arrive, so they leave the copied count.
+    #[test]
+    fn dropped_rows_are_not_counted_as_copied() {
+        let mut lossy = moved(4);
+        lossy.dropped.total = 1;
+        lossy.dropped.rows = 2;
+        assert_eq!(lossy.rows_display(), "2 of 4 rows");
+        let only_invalid = super::mq_bridge::route::DroppedMessages {
+            total: 1,
+            invalid: 1,
+            rows: 1,
+        };
+        lossy.dropped = only_invalid;
+        assert!(
+            copy_result(
+                Some(RouteOutcome::Completed),
+                Some("dropped".into()),
+                &lossy
+            )
+            .is_ok()
+        );
+        // A route that did not end still reports its own error, such as a pending send.
+        assert!(copy_result(None, Some("send pending".into()), &lossy).is_err());
+        lossy.dropped.invalid = 0;
+        assert!(
+            copy_result(
+                Some(RouteOutcome::Completed),
+                Some("dropped".into()),
+                &lossy
+            )
+            .is_err()
+        );
     }
 
     /// A route killed by a permanent error ends its task exactly like a real drain
@@ -795,5 +854,31 @@ mod copy_result_tests {
 
         let err = drain_result(&clean, 1).unwrap_err().to_string();
         assert!(err.contains("1 route(s) did not start"), "got: {err}");
+    }
+}
+
+#[cfg(test)]
+mod dash_tests {
+    use super::dash_as_stream;
+
+    #[test]
+    fn a_dash_carries_the_bare_payload_unless_a_format_is_named() {
+        let stdin = |uri| dash_as_stream(uri, "/dev/stdin");
+        assert_eq!(stdin("-"), "file:///dev/stdin?format=payload");
+        assert_eq!(
+            stdin("-?skip=1|limiter"),
+            "file:///dev/stdin?skip=1&format=payload|limiter"
+        );
+        assert_eq!(
+            stdin("-|limiter"),
+            "file:///dev/stdin?format=payload|limiter"
+        );
+        assert_eq!(stdin("-?format=csv"), "file:///dev/stdin?format=csv");
+        assert_eq!(stdin("-?%66ormat=csv"), "file:///dev/stdin?%66ormat=csv");
+        assert_eq!(
+            stdin("-?a=1&format=normal"),
+            "file:///dev/stdin?a=1&format=normal"
+        );
+        assert_eq!(stdin("-x"), "-x");
     }
 }

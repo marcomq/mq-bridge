@@ -8,29 +8,24 @@
 use super::*;
 use crate::endpoints::delivery::*;
 use crate::endpoints::{
-    check_source_position_available, create_consumer_from_route,
-    create_consumer_from_route_with_policy, create_publisher_from_route_with_source_position,
-    output_has_write_time_named_object_store, output_keys_on_source_position,
-    output_passes_through_http_status, output_requires_source_metadata, relax_object_naming,
-    resolve_endpoint, supports_source_metadata,
+    check_source_position_available, create_consumer_from_route_with_policy,
+    create_publisher_from_route_with_source_position, output_has_write_time_named_object_store,
+    output_keys_on_source_position, output_passes_through_http_status,
+    output_requires_source_metadata, relax_object_naming, resolve_endpoint,
+    supports_source_metadata,
 };
-pub use crate::models::Route;
-use crate::models::{Endpoint, EndpointType, Middleware};
-use crate::traits::{Handler, HandlerError};
-use serde::de::DeserializeOwned;
+use crate::models::Middleware;
 
-mod builder;
 mod checks;
 mod connect;
-mod registry;
 mod replay;
 #[cfg(test)]
 mod tests;
 mod topology;
 
-pub use registry::{
-    get_endpoint, get_route, list_routes, register_endpoint, route_outcome, route_status,
-    stop_all_routes, stop_route, unregister_endpoint, with_endpoint_overrides,
+pub use connect::schema_transform_to_output;
+pub(super) use connect::{
+    check_load_mode, forget_caller, is_auth_failure, prepare_start, run_attempt,
 };
 pub(crate) use topology::endpoint_label;
 pub use topology::{DeployedTopology, Topology, TopologyError};

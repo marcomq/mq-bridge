@@ -177,7 +177,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [cli_copy_test, web_ui_test]
+        include:
+          # The small CLI suites ride along with cli_copy_test: same build, a few seconds.
+          - target: cli_copy_test
+            tests: --test cli_copy_test --test cli_middleware_test --test cli_headless_test
+          - target: web_ui_test
+            tests: --test web_ui_test
     steps:
       - uses: actions/checkout@v7
 
@@ -202,7 +207,7 @@ jobs:
 
       - name: Run integration suite
         working-directory: apps/mq-bridge-app
-        run: cargo test -p mq-bridge-app --test ${{ matrix.target }}
+        run: cargo test -p mq-bridge-app ${{ matrix.tests }}
 
   # Compile the docker suite ONCE. Nine runners each rebuilding the engine cost
   # ~25 runner-minutes for ~3 minutes of tests, and held slots the rest of the

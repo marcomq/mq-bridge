@@ -210,13 +210,13 @@ fn message_to_document(
         MongoDbFormat::Normal | MongoDbFormat::Raw => None,
     };
     let (payload_bson, payload_format) = match typed {
-        Some((bson, kind)) => (bson, Bson::from(kind)),
+        Some((bson, kind)) => (bson, Some(kind)),
         None => (
             Bson::Binary(mongodb::bson::Binary {
                 subtype: mongodb::bson::spec::BinarySubtype::Generic,
                 bytes: message.payload.to_vec(),
             }),
-            Bson::Null,
+            None,
         ),
     };
 
@@ -225,15 +225,18 @@ fn message_to_document(
 
     let id_bson = explicit_id.unwrap_or_else(|| Bson::from(id_uuid));
 
-    Ok(doc! {
+    let mut doc = doc! {
         "_id": id_bson,
         "payload": payload_bson,
-        "payload_format": payload_format,
-        "metadata": metadata_doc,
-        INSERT_ORDER_FIELD: next_insert_order(),
-        "locked_until": null,
-        "created_at": mongodb::bson::DateTime::now()
-    })
+    };
+    if let Some(kind) = payload_format {
+        doc.insert("payload_format", kind);
+    }
+    doc.insert("metadata", metadata_doc);
+    doc.insert(INSERT_ORDER_FIELD, next_insert_order());
+    doc.insert("locked_until", Bson::Null);
+    doc.insert("created_at", mongodb::bson::DateTime::now());
+    Ok(doc)
 }
 
 /// True when `doc` is a wrapped mq-bridge message whose fields are already known to

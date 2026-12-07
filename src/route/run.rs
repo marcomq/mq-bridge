@@ -24,6 +24,7 @@
 //! | empty-batch pause | an idle source isn't polled in a busy loop | `idle` and `pause_after_empty_batch` |
 //! | cooperative yield | a hot route doesn't starve other tasks | `Cooperative` |
 
+use super::reconnect::DRAIN_MAX_RECONNECT_ATTEMPTS;
 use super::*;
 use crate::traits::PackSupport;
 use std::ops::ControlFlow;
@@ -63,6 +64,8 @@ impl RouteParts {
         mut signals: RunSignals,
     ) -> anyhow::Result<bool> {
         self.consumer.set_exit_on_empty(options.exit_on_empty);
+        self.consumer
+            .set_redelivery_needed(self.policy.nacks_and_goes_on());
         negotiate_packing(name, self.consumer.as_mut(), &self.publisher);
         self.connect(name).await?;
         let ordered_commits = self.consumer.commit_requires_order();
@@ -76,34 +79,58 @@ impl RouteParts {
             &mut signals,
         )
         .await;
+        let context = &setup.send_context;
         let mut consumer = self.consumer;
-        let mut senders = Senders::start(&setup, name, options);
-        let mut reader = Reader::new(&mut *consumer, name, options, &setup);
-        let mut idle = false;
-        let stopped = loop {
-            select! {
-                biased;
-                Ok(err) = setup.err_rx.recv() => break Err(err),
-                err = senders.failed() => break Err(err),
-                _ = signals.shutdown_rx.recv() => {
-                    let name = route_display_name(name);
-                    info!("Shutdown signal received in the run loop of route '{name}'.");
-                    break Ok(RunEnd::Stopped);
-                }
-                _ = pause_after_empty_batch(options.empty_batch_delay_ms), if idle => idle = false,
-                read = reader.next(), if !idle => match read {
-                    Read::Batch(messages, commit) => {
-                        if let ControlFlow::Break(end) = senders.send(messages, commit).await {
-                            break end;
-                        }
+        let mut seq = 0;
+        let mut passes = 0;
+        // A drained source is read again for the messages nacked for redelivery meanwhile.
+        // The flush gate stays closing after the first pass, so a later pass flushes each batch.
+        let result = loop {
+            let mut senders = Senders::start(&setup, name, options);
+            let mut reader = Reader::new(&mut *consumer, name, options, &setup);
+            reader.seq = seq;
+            let mut idle = false;
+            let stopped = loop {
+                select! {
+                    biased;
+                    Ok(err) = setup.err_rx.recv() => break Err(err),
+                    err = senders.failed() => break Err(err),
+                    _ = signals.shutdown_rx.recv() => {
+                        let name = route_display_name(name);
+                        info!("Shutdown signal received in the run loop of route '{name}'.");
+                        break Ok(RunEnd::Stopped);
                     }
-                    Read::Idle => idle = true,
-                    Read::End(end) => break end,
-                },
+                    _ = pause_after_empty_batch(options.empty_batch_delay_ms), if idle => idle = false,
+                    read = reader.next(), if !idle => match read {
+                        Read::Batch(messages, commit) => {
+                            if let ControlFlow::Break(end) = senders.send(messages, commit).await {
+                                break end;
+                            }
+                        }
+                        Read::Idle => idle = true,
+                        Read::End(end) => break end,
+                    },
+                }
+            };
+            // The next pass numbers its commits on from here, for the ordered commits.
+            seq = reader.seq;
+            drop(reader);
+            let result = senders.close(stopped, &signals.shutdown_rx).await;
+            let nacked = context.take_awaiting_redelivery();
+            if !nacked || !matches!(result, Ok(RunEnd::Drained)) {
+                break result;
             }
+            let shown = route_display_name(name);
+            passes += 1;
+            if passes == DRAIN_MAX_RECONNECT_ATTEMPTS {
+                break Err(anyhow::anyhow!(
+                    "Route '{shown}' drained its source, but messages it nacked for redelivery are still unsent"
+                ));
+            }
+            info!(
+                "Route '{shown}' drained its source; reading it again for the messages it nacked for redelivery."
+            );
         };
-        drop(reader);
-        let result = senders.close(stopped, &signals.shutdown_rx).await;
         // The reconnect loop and `run_until_err` take `true` for a stopped run.
         let end = setup.finish(name, &*consumer, result).await;
         end.map(|end| end == RunEnd::Stopped)
@@ -188,6 +215,8 @@ impl RunSetup {
             drops: signals.drops.take(),
             sends: signals.sends.take(),
             nacked_in_a_row: Default::default(),
+            awaiting_redelivery: Default::default(),
+            any_awaiting_redelivery: Default::default(),
         });
         if let Some(tx) = signals.ready_tx.take() {
             let _ = tx.send(()).await;

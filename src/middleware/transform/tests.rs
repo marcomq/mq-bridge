@@ -866,6 +866,7 @@ async fn test_rejected_message_reaches_the_dlq_through_the_config_wiring() {
         }))),
         Middleware::Dlq(Box::new(DeadLetterQueueMiddleware {
             endpoint: dlq_endpoint.clone(),
+            ..Default::default()
         })),
     ];
 
@@ -1359,6 +1360,40 @@ mod fast_path_equivalence {
                     }
                 }
             }
+        }
+    }
+
+    /// The remembered root layout belongs to one configuration. Two schemas that place the
+    /// same keys at different schema indices, run in turn on one thread, must not reuse
+    /// each other's: `a` would then be checked against `b`'s schema.
+    #[test]
+    fn root_layouts_are_not_shared_between_configurations() {
+        let config = |properties: Value| TransformMiddleware {
+            schema: Some(json!({ "type": "object", "properties": properties })),
+            ..Default::default()
+        };
+        let both = Compiled::new(&config(
+            json!({ "a": { "type": "integer" }, "b": { "type": "string" } }),
+        ))
+        .unwrap();
+        let only_b = Compiled::new(&config(json!({ "b": { "type": "integer" } }))).unwrap();
+        assert!(matches!(both.strategy, Strategy::Walk));
+        assert!(matches!(only_b.strategy, Strategy::Walk));
+
+        let run = |compiled: &Compiled| {
+            let payload = br#"{"a":"1","b":"2"}"#;
+            let schema = compiled.schema.as_ref().unwrap();
+            let Some(Ok(walked)) = compiled.transform_fast(schema, payload) else {
+                panic!("the fast walk did not handle the payload");
+            };
+            let mut message = CanonicalMessage::new(payload.to_vec(), None);
+            compiled.transform(&mut message).unwrap();
+            assert_eq!(message.payload, walked);
+            String::from_utf8(walked).unwrap()
+        };
+        for _ in 0..3 {
+            assert_eq!(run(&both), r#"{"a":1,"b":"2"}"#);
+            assert_eq!(run(&only_b), r#"{"a":"1","b":2}"#);
         }
     }
 

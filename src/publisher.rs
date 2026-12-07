@@ -11,11 +11,35 @@ pub struct Publisher {
     publisher: std::sync::Arc<dyn traits::MessagePublisher>,
     runtime: Option<tokio::runtime::Handle>,
     label: std::sync::Arc<str>,
+    /// The middlewares of the endpoint it was built from; `None` when built from a bare publisher.
+    middlewares: Option<std::sync::Arc<[crate::models::Middleware]>>,
 }
 
 static PUBLISHER_REGISTRY: OnceLock<RwLock<HashMap<String, Publisher>>> = OnceLock::new();
 
 impl Publisher {
+    /// Creates a new publisher for the given endpoint configuration.
+    pub async fn new(endpoint: crate::models::Endpoint) -> anyhow::Result<Self> {
+        let publisher = crate::models::create_publisher("publisher", &endpoint).await?;
+        let middlewares = crate::route::resolve_output(&endpoint, "publisher")?.middlewares;
+        Ok(Self {
+            publisher,
+            runtime: tokio::runtime::Handle::try_current().ok(),
+            label: crate::models::endpoint_label(&endpoint).into(),
+            middlewares: Some(middlewares.into()),
+        })
+    }
+
+    /// Creates a publisher from a JSON endpoint configuration.
+    ///
+    /// Convenience over [`Publisher::new`] for callers that hold a
+    /// `serde_json::Value` (e.g. loaded from a config file or built at runtime),
+    /// mirroring the `from_config` constructor exposed by the language bindings.
+    /// The value is the endpoint body keyed by type, e.g. `{"kafka": { ... }}`.
+    pub async fn from_config(config: serde_json::Value) -> anyhow::Result<Self> {
+        Self::new(crate::models::Endpoint::from_json(config)?).await
+    }
+
     /// Sends a message and expects a response message from the endpoint.
     /// Returns an error if the endpoint does not support responses (e.g. returns a simple Ack).
     pub async fn request(&self, message: CanonicalMessage) -> anyhow::Result<CanonicalMessage> {
@@ -94,6 +118,11 @@ impl Publisher {
             .map_err(|e| anyhow::anyhow!(e))
     }
 
+    /// The middlewares of the endpoint it was built from, `None` for a bare publisher.
+    pub(crate) fn middlewares(&self) -> Option<&[crate::models::Middleware]> {
+        self.middlewares.as_deref()
+    }
+
     pub fn inner(&self) -> std::sync::Arc<dyn traits::MessagePublisher> {
         self.publisher.clone()
     }
@@ -136,6 +165,7 @@ where
             publisher: std::sync::Arc::new(p),
             runtime: tokio::runtime::Handle::try_current().ok(),
             label: "publisher".into(),
+            middlewares: None,
         }
     }
 }
@@ -166,6 +196,7 @@ pub fn unregister_publisher(name: &str) -> Option<Publisher> {
 mod config;
 #[cfg(feature = "config")]
 pub use config::apply_middlewares;
+pub(crate) mod null;
 
 #[cfg(test)]
 mod tests {

@@ -13,7 +13,7 @@ use crate::{guard, guard_new, handle, optional_name, parse_config, text};
 
 /// Publishes to one output endpoint. Safe to use from several threads.
 pub struct mqb_publisher_t {
-    runtime: Runtime,
+    runtime: std::sync::Arc<Runtime>,
     publisher: Publisher,
 }
 

@@ -21,6 +21,8 @@ pub(crate) enum TransientPublishFailurePolicy {
 pub(super) struct BatchScratch {
     pub(super) message_ids: Vec<u128>,
     pub(super) request_ids: HashSet<u128>,
+    /// Rows in the batch, which a packed block makes more than its messages.
+    pub(super) rows: usize,
 }
 
 /// What the route's configuration says about its output.
@@ -34,6 +36,14 @@ pub(super) struct OutputPolicy {
     pub(super) transient_failure_policy: TransientPublishFailurePolicy,
 }
 
+impl OutputPolicy {
+    /// Whether a failed send nacks its messages and the run goes on, expecting them back.
+    pub(super) fn nacks_and_goes_on(&self) -> bool {
+        self.has_retry_middleware
+            || self.transient_failure_policy != TransientPublishFailurePolicy::StopRoute
+    }
+}
+
 /// What a sequential send needs, owned so it can run in its own task.
 pub(super) struct SendContext {
     pub(super) publisher: Arc<dyn MessagePublisher>,
@@ -44,6 +54,26 @@ pub(super) struct SendContext {
     pub(super) sends: Option<Arc<PendingSends>>,
     /// Batches in a row that were nacked as a whole while the route kept running.
     pub(super) nacked_in_a_row: std::sync::atomic::AtomicU32,
+    /// Messages nacked for the source to deliver again while the run went on, until delivered.
+    pub(super) awaiting_redelivery: std::sync::Mutex<Awaiting>,
+    /// Whether `awaiting_redelivery` has any, so a send checks it without the lock.
+    pub(super) any_awaiting_redelivery: std::sync::atomic::AtomicBool,
+}
+
+/// Ids of nacked messages not delivered since. Past `AWAITING_LIMIT` it only remembers that
+/// some are, so a long-running route that nacks often doesn't grow without bound.
+#[derive(Default)]
+pub(super) struct Awaiting {
+    ids: HashSet<u128>,
+    overflowed: bool,
+}
+
+const AWAITING_LIMIT: usize = 65_536;
+
+impl Awaiting {
+    fn any(&self) -> bool {
+        self.overflowed || !self.ids.is_empty()
+    }
 }
 
 /// How long a send waits after its whole batch was nacked, so that an input that redelivers
@@ -129,15 +159,19 @@ pub(super) fn apply_server_failure_policy(
 ///
 /// Only the first [`LOGGED_DROPS`] are logged one by one: a load with a bad column would
 /// otherwise print a line per row. The rest are counted into the route's error.
+///
+/// `rows` is how many rows the dropped messages hold, which a packed block makes larger.
 pub(super) fn record_dropped<'a>(
     drops: Option<&Arc<RwLock<DropReport>>>,
     dropped: impl Iterator<Item = (u128, &'a PublisherError)>,
+    rows: usize,
 ) {
     let Some(drops) = drops else {
         dropped.for_each(|(id, cause)| log_drop(id, cause));
         return;
     };
     let mut report = recover_write_lock(drops, "route_drop_report");
+    report.rows += rows as u64;
     for (id, cause) in dropped {
         if report.count < LOGGED_DROPS {
             log_drop(id, cause);
@@ -168,6 +202,7 @@ impl BatchScratch {
         Self {
             message_ids: Vec::with_capacity(capacity),
             request_ids: HashSet::with_capacity(capacity),
+            rows: 0,
         }
     }
 
@@ -216,11 +251,13 @@ pub(super) async fn send_batch_and_commit(
     slot: usize,
     ticket: &mut Option<OrderTicket>,
 ) -> anyhow::Result<()> {
-    let rows = row_count(&messages);
+    let rows = crate::canonical_message::packed_rows(&messages);
     scratch.fill_from(&messages);
+    scratch.rows = rows;
     let send_slot = context.sends.as_deref().map(|sends| (sends, slot));
     let sent = send_with_turn(context.publisher.as_ref(), messages, ticket, send_slot).await;
     let accepted = accepted(&sent, rows);
+    context.note_delivered(&sent, &scratch.message_ids);
     if accepted {
         context.made_progress();
     }
@@ -253,31 +290,18 @@ pub(super) async fn send_batch_and_commit(
                     )
                     .await;
             }
-            let failed_ids = failed.iter().map(|(msg, e)| (msg.message_id, e));
-            if policy.has_dlq_middleware {
-                failed_ids.for_each(|(id, e)| log_drop(id, e));
-            } else {
-                record_dropped(context.drops.as_ref(), failed_ids);
-            }
+            let (dropped, logged): (Vec<_>, Vec<_>) = failed
+                .iter()
+                .partition(|(_, e)| route_drops(e, policy.has_dlq_middleware));
+            logged.iter().for_each(|(m, e)| log_drop(m.message_id, e));
+            let rows = crate::canonical_message::packed_rows(dropped.iter().map(|(m, _)| m));
+            let dropped = dropped.iter().map(|(m, e)| (m.message_id, e));
+            record_dropped(context.drops.as_ref(), dropped, rows);
             let dispositions = scratch.dispositions(responses, &failed, policy.has_dlq_middleware);
             spawn_commit(context, commit_tasks, commit, dispositions).await;
             Ok(())
         }
         Err(e) => context.after_failed_send(e, commit, scratch).await,
-    }
-}
-
-/// Rows in a batch: a source packs whole batches, so the first message says whether to count.
-fn row_count(messages: &[crate::CanonicalMessage]) -> usize {
-    match messages.first() {
-        Some(first)
-            if first
-                .get_metadata(crate::canonical_message::PACK_COUNT_KEY)
-                .is_some() =>
-        {
-            crate::canonical_message::packed_rows(messages)
-        }
-        _ => messages.len(),
     }
 }
 
@@ -363,6 +387,60 @@ impl BatchScratch {
 
 impl SendContext {
     /// Read-mostly: written only on a change, so workers do not contend on them.
+    /// Takes whether this pass left messages nacked and not delivered since.
+    pub(super) fn take_awaiting_redelivery(&self) -> bool {
+        if !self.any_awaiting_redelivery.load(Ordering::Relaxed) {
+            return false;
+        }
+        let mut awaiting = self
+            .awaiting_redelivery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let pending = awaiting.any();
+        *awaiting = Awaiting::default();
+        self.any_awaiting_redelivery.store(false, Ordering::Relaxed);
+        pending
+    }
+
+    fn note_awaiting_redelivery(&self, ids: impl IntoIterator<Item = u128>) {
+        let mut awaiting = self
+            .awaiting_redelivery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for id in ids {
+            if awaiting.ids.len() >= AWAITING_LIMIT {
+                awaiting.overflowed = true;
+                break;
+            }
+            awaiting.ids.insert(id);
+        }
+        self.any_awaiting_redelivery
+            .store(awaiting.any(), Ordering::Relaxed);
+    }
+
+    /// A message nacked earlier in the pass that has now gone through is no longer awaited.
+    fn note_delivered(&self, sent: &Result<SentBatch, PublisherError>, ids: &[u128]) {
+        if !self.any_awaiting_redelivery.load(Ordering::Relaxed) {
+            return;
+        }
+        let failed: HashSet<u128> = match sent {
+            Ok(SentBatch::Ack) => HashSet::new(),
+            Ok(SentBatch::Partial { failed, .. }) => {
+                failed.iter().map(|(msg, _)| msg.message_id).collect()
+            }
+            Err(_) => return,
+        };
+        let mut awaiting = self
+            .awaiting_redelivery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for id in ids.iter().filter(|id| !failed.contains(id)) {
+            awaiting.ids.remove(id);
+        }
+        self.any_awaiting_redelivery
+            .store(awaiting.any(), Ordering::Relaxed);
+    }
+
     fn made_progress(&self) {
         if let Some(sends) = self
             .sends
@@ -390,23 +468,34 @@ impl SendContext {
         accepted: bool,
     ) -> anyhow::Result<()> {
         let policy = &self.policy;
+        let lost_connection = failed
+            .iter()
+            .any(|(_, e)| matches!(e, PublisherError::Connection(_)));
         // Non-retryable entries in a mixed batch are Ack'ed (dropped) below,
         // so account for them here before the transient path returns.
-        if !policy.has_dlq_middleware {
-            record_dropped(
-                self.drops.as_ref(),
-                failed
-                    .iter()
-                    .filter(|(_, e)| matches!(e, PublisherError::NonRetryable(_)))
-                    .map(|(msg, e)| (msg.message_id, e)),
-            );
-        }
+        let permanent = || {
+            failed
+                .iter()
+                .filter(|(_, e)| route_drops(e, policy.has_dlq_middleware))
+        };
+        record_dropped(
+            self.drops.as_ref(),
+            permanent().map(|(msg, e)| (msg.message_id, e)),
+            crate::canonical_message::packed_rows(permanent().map(|(msg, _)| msg)),
+        );
         let mut dispositions = scratch.dispositions(responses, &failed, policy.has_dlq_middleware);
         apply_server_failure_policy(
             policy.transient_failure_policy,
             &scratch.message_ids,
             &mut dispositions,
         );
+        let nacked: Vec<u128> = scratch
+            .message_ids
+            .iter()
+            .zip(&dispositions)
+            .filter(|(_, d)| matches!(d, MessageDisposition::Nack))
+            .map(|(id, _)| *id)
+            .collect();
         if let Err(commit_err) = commit(dispositions).await {
             warn!("Commit after transient failure also failed: {}", commit_err);
         }
@@ -417,14 +506,16 @@ impl SendContext {
             );
             return Ok(());
         }
-        // An ordered sink must not take later batches ahead of the redelivered ones.
-        if !policy.has_retry_middleware || ordered {
+        // An ordered sink must not take later batches ahead of the redelivered ones, and a
+        // lost connection reconnects as it does when the whole send fails.
+        if !policy.has_retry_middleware || ordered || lost_connection {
             return Err(err);
         }
         warn!(
             "Transient error in batch, message(s) Nack'ed for re-delivery: {}",
             err
         );
+        self.note_awaiting_redelivery(nacked);
         if !accepted {
             let nacked = self.nacked_in_a_row.fetch_add(1, Ordering::Relaxed);
             tokio::time::sleep(nack_pause(nacked)).await;
@@ -441,7 +532,7 @@ impl SendContext {
         scratch: &BatchScratch,
     ) -> anyhow::Result<()> {
         let policy = &self.policy;
-        let non_retryable = matches!(e, PublisherError::NonRetryable(_));
+        let dropped = route_drops(&e, policy.has_dlq_middleware);
         let transient = matches!(
             e,
             PublisherError::Retryable(_) | PublisherError::Connection(_)
@@ -468,7 +559,7 @@ impl SendContext {
             );
             return Ok(());
         }
-        if non_retryable && !policy.has_dlq_middleware {
+        if dropped {
             commit_result?;
             // Acking a permanently-rejected batch keeps the route from
             // re-reading the same poison messages forever, but the data is
@@ -477,6 +568,7 @@ impl SendContext {
             record_dropped(
                 self.drops.as_ref(),
                 scratch.message_ids.iter().map(|id| (*id, &e)),
+                scratch.rows,
             );
             Ok(())
         } else {

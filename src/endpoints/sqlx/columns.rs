@@ -936,7 +936,8 @@ impl AutoColumns {
                     parts.extend([(middle, to), (from, middle)]);
                 }
                 Err(PublisherError::NonRetryable(e)) => {
-                    let row = arrow_row_block(&batches, from).map_err(PublisherError::NonRetryable)?;
+                    let row =
+                        arrow_row_block(&batches, from).map_err(PublisherError::NonRetryable)?;
                     failed.push((row, PublisherError::NonRetryable(e)));
                 }
                 Err(e) => return Err(e),

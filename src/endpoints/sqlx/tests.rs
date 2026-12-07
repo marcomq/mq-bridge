@@ -741,6 +741,29 @@ async fn a_qualified_source_keeps_an_existing_meta_table_and_hashes_a_new_one() 
 }
 
 #[tokio::test]
+async fn a_sink_without_its_table_does_not_start() {
+    let (_dir, url) = setup_db_file().await;
+    let config = SqlxConfig {
+        url,
+        table: "not_created".to_string(),
+        ..Default::default()
+    };
+    let err = SqlxPublisher::new(&config).await.err().unwrap();
+    assert!(err.to_string().contains("auto_create_table"), "{err}");
+    assert!(err.is::<crate::errors::InvalidConfig>(), "{err}");
+
+    let positions = crate::route::RunPositions::default();
+    let reconnect = crate::route::RUN_POSITIONS.scope(positions, async {
+        assert!(SqlxPublisher::new(&config).await.is_err());
+        SqlxPublisher::new(&config).await
+    });
+    assert!(
+        reconnect.await.is_ok(),
+        "a reconnect of a route that ran waits for the table"
+    );
+}
+
+#[tokio::test]
 async fn test_sqlx_roundtrip_delete() {
     let (_dir, url) = setup_db_file().await;
 
@@ -1382,16 +1405,26 @@ async fn test_classify_sql_error_constraint_is_nonretryable_others_retryable() {
         PublisherError::NonRetryable(_)
     ));
 
-    // A missing table is a deterministic schema error: every retry fails identically, so it
-    // dead-letters instead of wedging the route -> NonRetryable. (SQLite reports it as a bare
-    // SQLITE_ERROR with no SQLSTATE, so this exercises the message-based fallback.)
-    let schema = sqlx::query("INSERT INTO no_such_table (id) VALUES (1)")
+    // A missing table is the route's fault, not the message's: dropping and acking every
+    // row would lose them all, so it is retried until the table exists. (SQLite reports it
+    // as a bare SQLITE_ERROR with no SQLSTATE, so this exercises the message fallback.)
+    let table = sqlx::query("INSERT INTO no_such_table (id) VALUES (1)")
         .execute(&pool)
         .await
         .unwrap_err();
-    assert!(schema.as_database_error().is_some());
+    assert!(table.as_database_error().is_some());
     assert!(matches!(
-        classify_sql_error(schema),
+        classify_sql_error(table),
+        PublisherError::Retryable(_)
+    ));
+
+    // A missing column can depend on the message, so it stays a per-message failure.
+    let column = sqlx::query("INSERT INTO t (no_such_column) VALUES (1)")
+        .execute(&pool)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        classify_sql_error(column),
         PublisherError::NonRetryable(_)
     ));
 
@@ -1513,6 +1546,19 @@ async fn sql_dedup_store_reserve_mark_and_expire() {
         store.reserve(&other, now + lease).await.unwrap(),
         Reservation::Claimed
     );
+}
+
+#[cfg(feature = "dedup")]
+#[tokio::test(flavor = "multi_thread")]
+async fn sql_dedup_store_creates_a_missing_sqlite_file() {
+    sqlx::any::install_default_drivers();
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("dedup_new.db");
+    let store = build_sql_dedup_store(&sqlite_url(&path), None, 60, "new_route", false)
+        .await
+        .unwrap();
+    store.reserve(b"k", 1_000).await.unwrap();
+    assert!(path.exists());
 }
 
 #[cfg(feature = "dedup")]

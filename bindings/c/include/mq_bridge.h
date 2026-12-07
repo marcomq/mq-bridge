@@ -297,7 +297,9 @@ MqbStatus mqb_route_add_handler(const struct mqb_route_t *route,
 // Connects both endpoints and starts moving messages in the background.
 MqbStatus mqb_route_start(const struct mqb_route_t *route);
 
-// Asks a running route to stop; `mqb_route_join` waits for it.
+// Stops a running route and returns once it has ended and its name is free. Called inside a
+// Tokio runtime, such as from a handler of any route, it only asks and returns at once.
+// `mqb_route_join` reports how it ended.
 MqbStatus mqb_route_stop(const struct mqb_route_t *route);
 
 // Blocks until the route has stopped, by `mqb_route_stop` or on its own (a

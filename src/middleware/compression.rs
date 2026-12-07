@@ -12,7 +12,7 @@ use crate::CanonicalMessage;
 use crate::models::{Compression, CompressionMiddleware, InputErrorPolicy};
 use crate::support::compression::{compress_member, decompress_all};
 use crate::traits::{
-    BatchCommitFunc, BoxFuture, ConsumerError, MessageConsumer, MessageDisposition,
+    BatchCommitFunc, ConsumerError, MessageConsumer, MessageDisposition,
     MessagePublisher, PublisherError, Received, ReceivedBatch, Sent, SentBatch,
 };
 use async_trait::async_trait;
@@ -170,21 +170,7 @@ impl CompressionConsumer {
 
 #[async_trait]
 impl MessageConsumer for CompressionConsumer {
-    fn set_exit_on_empty(&mut self, exit_on_empty: bool) {
-        self.inner.set_exit_on_empty(exit_on_empty);
-    }
-
-    fn commit_requires_order(&self) -> bool {
-        self.inner.commit_requires_order()
-    }
-
-    fn on_connect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
-        self.inner.on_connect_hook()
-    }
-
-    fn on_disconnect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
-        self.inner.on_disconnect_hook()
-    }
+    crate::traits::forward_consumer_meta!(inner);
 
     async fn receive(&mut self) -> Result<Received, ConsumerError> {
         loop {

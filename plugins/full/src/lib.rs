@@ -147,4 +147,11 @@ impl CustomMiddlewareFactory for BuiltinMiddleware {
             apply_middlewares_to_publisher(publisher, &middlewares(config)?, route_name).await?;
         Ok(Box::new(publisher))
     }
+    fn retries(&self, config: &Value) -> bool {
+        middlewares(config).is_ok_and(|list| list.has_retry_middleware())
+    }
+
+    fn dead_letters(&self, config: &Value) -> bool {
+        middlewares(config).is_ok_and(|list| list.has_dlq_middleware())
+    }
 }

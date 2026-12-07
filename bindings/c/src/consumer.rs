@@ -21,7 +21,7 @@ type Pending = BTreeMap<u32, (BatchCommitFunc, usize)>;
 /// A pull-based consumer over one input endpoint. `mqb_consumer_poll` does not
 /// acknowledge: each batch stays outstanding until it is acked, nacked or committed.
 pub struct mqb_consumer_t {
-    runtime: Runtime,
+    runtime: std::sync::Arc<Runtime>,
     // `None` once closed.
     consumer: tokio::sync::Mutex<Option<Box<dyn MessageConsumer>>>,
     // Outstanding batches by token; ordered so commit acks oldest-first.

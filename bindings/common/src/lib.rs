@@ -12,6 +12,8 @@ pub mod logging;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
 use mq_bridge::Route;
@@ -32,13 +34,59 @@ struct NamedPublisher {
     endpoint: Endpoint,
 }
 
-/// Build the multi-threaded Tokio runtime the bindings drive their transports
-/// on.
-pub fn build_runtime() -> anyhow::Result<Runtime> {
-    Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .context("failed to build Tokio runtime")
+/// The multi-threaded Tokio runtime every binding object runs on, built on first use and
+/// kept for the life of the process. Objects share connections, and a shared connection runs
+/// on the runtime that opened it: with one runtime per object, dropping that object took the
+/// connection down for the others. A forked child builds its own, since the parent's copy has
+/// no worker threads there.
+pub fn shared_runtime() -> anyhow::Result<Arc<Runtime>> {
+    let mut shared = process_runtime_cache()
+        .runtime
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(runtime) = shared.as_ref() {
+        return Ok(Arc::clone(runtime));
+    }
+    let runtime = Arc::new(
+        Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .context("failed to build Tokio runtime")?,
+    );
+    *shared = Some(Arc::clone(&runtime));
+    Ok(runtime)
+}
+
+struct RuntimeCache {
+    pid: u32,
+    runtime: Mutex<Option<Arc<Runtime>>>,
+}
+
+/// This process's cache. A forked child gets a fresh one rather than the parent's, whose lock
+/// another parent thread may have held at the fork and nobody in the child will release.
+fn process_runtime_cache() -> &'static RuntimeCache {
+    static CACHE: AtomicPtr<RuntimeCache> = AtomicPtr::new(std::ptr::null_mut());
+    let pid = std::process::id();
+    let current = CACHE.load(Ordering::Acquire);
+    // SAFETY: CACHE only ever holds null or a leaked `Box`, which is never freed.
+    if let Some(cache) = unsafe { current.as_ref() }.filter(|cache| cache.pid == pid) {
+        return cache;
+    }
+    let fresh = Box::into_raw(Box::new(RuntimeCache {
+        pid,
+        runtime: Mutex::new(None),
+    }));
+    // The parent's cache is leaked: its runtime cannot shut down here, its threads are gone.
+    match CACHE.compare_exchange(current, fresh, Ordering::AcqRel, Ordering::Acquire) {
+        // SAFETY: `fresh` is now published and, like every published cache, never freed.
+        Ok(_) => unsafe { &*fresh },
+        Err(winner) => {
+            // SAFETY: `fresh` lost the race and was never published, so this is its only owner;
+            // `winner` was published by another thread of this process and is never freed.
+            drop(unsafe { Box::from_raw(fresh) });
+            unsafe { &*winner }
+        }
+    }
 }
 
 /// Read and parse a YAML/JSON config file, unwrapping a `config:` export root

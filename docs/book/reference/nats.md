@@ -18,8 +18,8 @@ Query parameters recognised as config fields for this connector. The object-type
 | `request_timeout_ms` | integer | no | — | (Publisher only) Timeout for request-reply operations in milliseconds. Defaults to 30000ms. |
 | `shared` | boolean | no | `true` | Share one NATS client per connection (default: true); false forces a dedicated connection. |
 | `source_metadata` | boolean | no | `false` | (Consumer only) Include authoritative `mqb.src.nats_*` source positions. Defaults to false. |
-| `stream` | string | no | — | The JetStream stream name. Required for Consumers, even with `no_jetstream: true` (unused there, but still validated). |
-| `stream_max_bytes` | integer | no | — | (Publisher only) Maximum total bytes in the stream (if created by the bridge). Defaults to 1GB. |
+| `stream` | string | no | — | The JetStream stream name. Required for JetStream consumers. With `no_jetstream: true` a consumer only names its queue group after it, or after the subject when unset. |
+| `stream_max_bytes` | integer | no | — | Maximum total bytes of a stream the bridge creates. Defaults to 1 GiB, which the server reserves. |
 | `stream_max_messages` | integer | no | — | (Publisher only) Maximum number of messages in the stream (if created by the bridge). Defaults to 1,000,000. |
 | `subject` | string | no | — | The NATS subject to publish to or subscribe to. If a stream is auto-created, it's scoped to `{stream}.>`, so prefix accordingly. |
 | `subscriber_mode` | boolean | no | `false` | (Consumer only) If true, use ephemeral **Subscriber mode**. Defaults to false (durable consumer). |

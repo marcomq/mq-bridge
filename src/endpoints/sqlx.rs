@@ -217,8 +217,8 @@ fn url_enforces_tls(url: &url::Url) -> bool {
         .unwrap_or(false)
 }
 
-/// For a SQLite sink whose file does not exist and whose URL names no `mode`: the URL
-/// with `mode=rwc`, so the sink creates the file instead of failing to open it.
+/// For a SQLite sink or store whose file does not exist and whose URL names no `mode`: the
+/// URL with `mode=rwc`, so it creates the file instead of failing to open it.
 fn sqlite_url_creating_missing_file(url: &str) -> Option<String> {
     let rest = url.strip_prefix("sqlite:")?;
     let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
@@ -557,7 +557,31 @@ fn sql_error_text(e: sqlx::Error) -> anyhow::Error {
     }
 }
 
+/// A missing table or schema: SQLSTATE `42P01`, `42S02` (MySQL), `3F000`, or SQLite's message.
+fn sql_error_names_missing_table(e: &sqlx::Error) -> bool {
+    e.as_database_error().is_some_and(|db_err| {
+        db_err
+            .code()
+            .is_some_and(|code| matches!(code.as_ref(), "42P01" | "42S02" | "3F000"))
+            || db_err
+                .message()
+                .to_ascii_lowercase()
+                .contains("no such table")
+    })
+}
+
 fn classify_sql_error(e: sqlx::Error) -> PublisherError {
+    // The route's target, not the message, is wrong: retried without an ack until it is fixed.
+    let denied = e
+        .as_database_error()
+        .and_then(|db_err| db_err.code())
+        .is_some_and(|code| code == "42501");
+    if denied || sql_error_names_missing_table(&e) {
+        return PublisherError::Retryable(sql_error_text(e).context(
+            "the table or schema is missing, or the user may not write to it; \
+             nothing is acknowledged until that is fixed",
+        ));
+    }
     if sql_error_is_deterministic(&e) {
         let mismatch = e
             .as_database_error()
@@ -824,6 +848,9 @@ impl SqlxPublisher {
         }
         if config.auto_create_table {
             auto_create_payload_table(&base.pool, driver_name, &config.table).await;
+        } else if config.insert_query.is_none() && first_connect_of_run(&config.url, &config.table)
+        {
+            refuse_missing_table(&base.pool, &config.table).await?;
         }
 
         let copy = if config.bulk_copy {
@@ -901,6 +928,32 @@ fn id_placeholders(driver_name: &str, n: usize) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// Whether this sink connects for the first time in its route. A route that ran refuses
+/// nothing on a reconnect: a table dropped meanwhile is a retryable send error, so the
+/// route waits for it instead of stopping.
+fn first_connect_of_run(url: &str, table: &str) -> bool {
+    crate::route::RUN_POSITIONS
+        .try_with(|positions| {
+            let key = format!("sqlx sink\n{url}\n{table}");
+            positions
+                .lock()
+                .map_or(true, |mut seen| seen.insert(key, String::new()).is_none())
+        })
+        .unwrap_or(true)
+}
+
+/// A sink whose table is missing does not start: every row would fail the same way.
+/// Other probe errors, such as a user without `SELECT`, are left to the first send.
+async fn refuse_missing_table(pool: &AnyPool, table: &str) -> anyhow::Result<()> {
+    let probe = format!("SELECT 1 FROM {table} WHERE 1 = 0");
+    match sqlx::query(audited_sql(&probe)).execute(pool).await {
+        Err(e) if sql_error_names_missing_table(&e) => Err(invalid(format!(
+            "table `{table}` does not exist: create it, or set `auto_create_table: true`"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// Creates the default `payload` table and its `locked_until` index; a failure only warns,

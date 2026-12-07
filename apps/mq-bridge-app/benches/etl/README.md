@@ -43,8 +43,8 @@ These rules hold for every table on this page unless a cell says otherwise.
   portable figures.
 - **Never quote a number without its mq-bridge version.**
 - **`--concurrency 1` does not mean one thread.** It is one route *worker*. CSV
-  decoding is spread across a shared pool, so the untyped CSV run uses ~2.9 cores
-  (0.66 s user + 0.15 s sys against 0.28 s wall) and the typed run ~4.5. Any comparison
+  decoding is spread across a shared pool, so the untyped CSV run uses ~4.3 cores
+  (0.41 s user + 0.11 s sys against 0.12 s wall) and the typed run ~4.8. Any comparison
   against a baseline pinned to one thread has to say so.
 - **Every mq-bridge-app number is a mimalloc number.** mimalloc is a cargo feature,
   on by default and also pulled in by the `bench` feature. To measure the system
@@ -59,18 +59,18 @@ These rules hold for every table on this page unless a cell says otherwise.
 mq-bridge-app 2.0.0 (default release build) and every compared tool, measured on an Apple M5
 (10 cores: 4 performance, 6 efficiency; 16 GB).
 1M rows, batch 1024, a 4-partition Kafka topic. Each mq-bridge-app row is the fastest of a
-concurrency sweep (CSV: 1, 2, 4, 8; Kafka: 1, 4, 8): CSV at 1, where all four land within 2 %;
+concurrency sweep (CSV: 1, 2, 4, 8; Kafka: 1, 4, 8): CSV at 1, where all four land within 2 % untyped and within 3 % typed;
 Kafka passthrough at 4 and projection at 1, each within ~1 % of the other concurrency.
 Peak RSS of the CSV rows comes from separate `/usr/bin/time -l` runs.
 
 | Job | Tool | Config | rows/s | Median | Runs | Peak RSS |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
-| CSV → JSONL, untyped | mq-bridge-app | no middleware | **4,484,304** | 0.223 s ±0.002 | 5 | ~31 MiB |
+| CSV → JSONL, untyped | mq-bridge-app | no middleware | **6,896,551** | 0.145 s ±0.001 | 5 | ~34 MiB |
 | CSV → JSONL, untyped | DuckDB 2.0.1 | all cores, `all_varchar` | 4,000,000 | 0.250 s ±0.006 | 5 | ~662 MiB |
 | CSV → JSONL, untyped | Redpanda Connect 4.112.0 | `connect/csv_untyped.yaml` | 133,368 | 7.498 s ±0.028 | 2 | — |
 | CSV → JSONL, untyped | mq-bridge-app + Connect plugin 0.3.0 | Connect `file` in and out | 127,258 | 7.858 s ±0.063 | 2 | — |
 | CSV → JSONL, untyped | Meltano 4.4.0 | `tap-csv` → `target-jsonl` | 16,933 | 59.055 s ±0.171 | 2 | ~1,135 MiB |
-| CSV → JSONL, typed | mq-bridge-app | native `transform` | **2,717,391** | 0.368 s ±0.002 | 5 | ~75 MiB |
+| CSV → JSONL, typed | mq-bridge-app | native `transform` | **2,906,976** | 0.344 s ±0.009 | 5 | ~78 MiB |
 | CSV → JSONL, typed | mq-bridge-app + Connect plugin 0.3.0 | native endpoints, `connect_mapping` | 240,096 | 4.165 s ±0.001 | 2 | — |
 | CSV → JSONL, typed | Redpanda Connect 4.112.0 | Bloblang `mapping` | 113,700 | 8.795 s ±0.014 | 2 | — |
 | CSV → JSONL, typed | mq-bridge-app + Connect plugin 0.3.0 | mapping in the Connect input's `pipeline` | 108,330 | 9.231 s ±0.106 | 2 | — |
@@ -99,9 +99,9 @@ these M5 figures, as do scenarios 1, 3 and 4. Scenarios 2, 8, 9a and 11 are stil
 <!-- ANCHOR: reference_numbers -->
 | Scenario | Batch | Conc. | Throughput | Peak RSS | Version |
 |---|---|---|---|---|---|
-| CSV → JSONL (strings passthrough, 1M rows ~116 MiB) | 1024 | 1 | **4,484,304 rows/s** | ~31 MiB | 2.0.0, Apple M5 |
-| CSV → JSONL, same job driven through an MCP tool call | 1024 | 1 | **4,636,207 rows/s** | — | 2.0.0, Apple M5 |
-| CSV → JSONL with typing `transform` (id→int, embedded JSON) | 1024 | 1 | **2,717,391 rows/s** | ~75 MiB | 2.0.0, Apple M5 |
+| CSV → JSONL (strings passthrough, 1M rows ~116 MiB) | 1024 | 1 | **6,896,551 rows/s** | ~34 MiB | 2.0.0, Apple M5 |
+| CSV → JSONL, same job driven through an MCP tool call | 1024 | 1 | **6,179,126 rows/s** | — | 2.0.0, Apple M5 |
+| CSV → JSONL with typing `transform` (id→int, embedded JSON) | 1024 | 1 | **2,906,976 rows/s** | ~78 MiB | 2.0.0, Apple M5 |
 | Postgres → JSONL (1M rows, 7 mixed-type cols) | 1024 | 1 | **1,024,590 rows/s** | ~69–79 MiB | 2.0.0, Apple M5 |
 | IPC forward (`static` → `memory`, Unix socket) | 1024 | 1 | **4,224,648 rows/s** | — | 2.0.0, Apple M5 (60 s window) |
 <!-- ANCHOR_END: reference_numbers -->
@@ -113,29 +113,29 @@ other rows.
 Three things the table shows:
 
 - **Typing has a real but modest cost.** A `transform` that coerces `id` to an integer
-  and decodes an embedded JSON document costs ~0.19 µs/row. CSV → JSONL drops from
-  4.48M to 2.43M rows/s (about 1.84x), but every output record is fully typed.
+  and decodes an embedded JSON document costs ~0.20 µs/row. CSV → JSONL drops from
+  6.90M to 2.91M rows/s (about 2.37x), but every output record is fully typed.
 - **Postgres → JSONL is bound by the Postgres read**, not by the file sink: four route
   workers ran no faster than one.
 - **Peak RSS does not scale with dataset size**, because rows stream in batches rather
-  than being buffered whole: ~31 MiB for a passthrough copy however large the input.
+  than being buffered whole: ~34 MiB for a passthrough copy however large the input.
   It is not a constant. Batch size, connector-side buffering, allocator retention and
-  transforms all move it; the typing `transform` raises it to ~75 MiB through per-row
+  transforms all move it; the typing `transform` raises it to ~78 MiB through per-row
   JSON decode and buffering.
 
 ### Against other tools
 
 | Job | mq-bridge-app | Other tool | Result | Read it with this attached | § |
 | --- | ---: | ---: | --- | --- | --- |
-| CSV → JSONL, typed | 2,717,391 rows/s | Sling: 123,304 | **~22x** faster | equal work; outputs asserted identical | [6](#6--csv--jsonl-vs-sling-and-meltano) |
-| CSV → JSONL, untyped | 4,484,304 rows/s | Meltano: 16,933 | **~265x** faster | equal work; both emit strings | [6](#6--csv--jsonl-vs-sling-and-meltano) |
-| CSV → JSONL, untyped | 4,484,304 rows/s | DuckDB 2.0.1: 4,000,000 | **~1.1x** faster, ~21x less memory | DuckDB is a ceiling, not an ETL tool | [6](#duckdb-as-a-ceiling) |
+| CSV → JSONL, typed | 2,906,976 rows/s | Sling: 123,304 | **~24x** faster | equal work; outputs asserted identical | [6](#6--csv--jsonl-vs-sling-and-meltano) |
+| CSV → JSONL, untyped | 6,896,551 rows/s | Meltano: 16,933 | **~407x** faster | equal work; both emit strings | [6](#6--csv--jsonl-vs-sling-and-meltano) |
+| CSV → JSONL, untyped | 6,896,551 rows/s | DuckDB 2.0.1: 4,000,000 | **~1.7x** faster, ~19x less memory | DuckDB is a ceiling, not an ETL tool | [6](#duckdb-as-a-ceiling) |
 | Postgres → JSONL | 1,024,590 rows/s | Sling: 116,522 | **~8.8x** faster | *not* equal work: Sling types, mq-bridge-app does not | [5](#5--postgres--jsonl-vs-sling-and-meltano) |
 | Postgres → JSONL | 1,024,590 rows/s | Meltano: 14,792 | **~69x** faster, ~19x less memory | default Singer config | [5](#5--postgres--jsonl-vs-sling-and-meltano) |
 | Postgres → CSV | 495,540 rows/s | `psql \copy`: 587,199 | psql **~1.18x** faster | psql is a byte pump; expected | [8](#8--postgres--file-vs-the-tools-that-ship-with-postgres) |
 | Kafka → JSONL, projection | 599,031 rows/s | Arroyo: 566,991 | within noise, half the memory | both in containers; mq-bridge-app image 0.4.19; delivery guarantees differ | [9a](#9a--kafka--jsonl-vs-arroyo) |
 | Kafka → file, passthrough | 1,402,688 rows/s | Sea Streamer: 724,480 | **~1.9x** faster (~2.2x vs. its default-allocator build) | sink formats differ; same Kafka consumer options | [9b](#9b--kafka--file-vs-sea-streamer) |
-| CSV → JSONL, typed | 2,717,391 rows/s | Redpanda Connect: 113,700 | **~24x** faster | equal work; outputs asserted identical | [10a](#10a--csv--jsonl) |
+| CSV → JSONL, typed | 2,906,976 rows/s | Redpanda Connect: 113,700 | **~26x** faster | equal work; outputs asserted identical | [10a](#10a--csv--jsonl) |
 | Kafka → JSONL, projection | 1,407,702 rows/s | Redpanda Connect: 60,392 | **~23x** faster, about a quarter of the memory | both on the host; identical sink bytes | [10b](#10b--kafka--jsonl) |
 | CSV → JSONL, typed | 1,564,945 rows/s | Vector: 56,670 | **~27.6x** faster | equal work; outputs asserted identical; Vector is bound by its sink | [11a](#11a--csv--jsonl) |
 | Kafka → JSONL, projection | 722,337 rows/s | Vector: 57,431 | **~12.6x** faster, about half the memory | both on the host; identical sink bytes; Vector is bound by its sink | [11b](#11b--kafka--jsonl) |
@@ -515,26 +515,26 @@ mqb copy \
 
 | Tool | Config | rows/s | Median wall-clock | Runs | Peak RSS |
 | --- | --- | ---: | ---: | ---: | ---: |
-| mq-bridge-app `copy` (typed) | batch 1024, concurrency 1, `transform` (schemas/bench.json) | **2,717,391** | 0.368 s ±0.002 | 5 | ~75 MiB |
-| mq-bridge-app `copy` (untyped) | batch 1024, concurrency 1, no middleware | **4,484,304** | 0.223 s ±0.002 | 5 | ~31 MiB |
+| mq-bridge-app `copy` (typed) | batch 1024, concurrency 1, `transform` (schemas/bench.json) | **2,906,976** | 0.344 s ±0.009 | 5 | ~78 MiB |
+| mq-bridge-app `copy` (untyped) | batch 1024, concurrency 1, no middleware | **6,896,551** | 0.145 s ±0.001 | 5 | ~34 MiB |
 | Sling | defaults | 123,304 | 8.110 s ±0.184 | 2 | 113.5 MiB |
 | Meltano (`tap-csv` → `target-jsonl`) | default Singer config | 16,933 | 59.055 s ±0.171 | 2 | ~1,135 MiB |
 
-**Typed vs. Sling: ~19.7x**, equal work. **Untyped vs. Meltano: ~265x**, both emit
+**Typed vs. Sling: ~24x**, equal work. **Untyped vs. Meltano: ~407x**, both emit
 strings. Those are the two defensible ratios.
 
 **Notes.**
 
 - **Do not cross the columns.** Quoting the untyped figure against Sling would
-  overstate the margin (it would read ~36x); quoting the typed figure against Meltano
+  overstate the margin (it would read ~56x); quoting the typed figure against Meltano
   understates it. See
   [Typed vs. untyped](#typed-vs-untyped-how-to-read-the-sling-ratios).
-- **The typing cost is explicit.** The transform adds 0.19 s per 1,000,000 rows
-  (~0.19 µs/row, ~46% of the typed wall-clock).
+- **The typing cost is explicit.** The transform adds 0.20 s per 1,000,000 rows
+  (~0.20 µs/row, ~58% of the typed wall-clock).
 - **Memory.** The transform's per-row JSON decode and buffering add ~44 MiB. The typed
-  path is still ~38 MiB under Sling and far under Meltano.
+  path is still ~36 MiB under Sling and far under Meltano.
 - **The number does not scale with concurrency.** Concurrency 1, 2, 4 and 8 landed
-  within 2 % of each other (untyped 4.49M–4.53M, typed 2.44M–2.52M rows/s): a
+  within 2 % of each other untyped and within 3 % typed: a
   `file://` source is one sequential reader, and the `file` sink keeps the input order.
 
 #### Workload definition
@@ -575,11 +575,11 @@ untyped mq-bridge column: strings in, strings out. Run with
 
 | Tool | Threads | Throughput | Peak RSS |
 |---|---|---|---|
-| mq-bridge-app 2.0.0 `copy`, untyped | `--concurrency 1` | **4,484,304 rows/s** (0.223 s ±0.002) | ~31 MiB |
+| mq-bridge-app 2.0.0 `copy`, untyped | `--concurrency 1` | **6,896,551 rows/s** (0.145 s ±0.001) | ~34 MiB |
 | DuckDB 2.0.1 | all cores (default) | 4,000,000 rows/s (0.250 s ±0.006) | ~662 MiB |
 
-mq-bridge was **~1.1x faster than DuckDB running on all of this machine's cores**,
-with ~21x less memory. Both sides are multi-threaded; on the M1 (0.4.20 against
+mq-bridge was **~1.7x faster than DuckDB running on all of this machine's cores**,
+with ~19x less memory. Both sides are multi-threaded; on the M1 (0.4.20 against
 DuckDB 1.5.6) the rates were 3.13M against 2.11M rows/s on ~2.9 and ~4.0 cores.
 
 ### 7 — MCP server: tool-call latency, throughput, token cost
@@ -607,11 +607,11 @@ actually pays. Nothing reaches into the process.
 <!-- ANCHOR: mcp_results -->
 | Measurement | Result |
 | --- | --- |
-| Tool-call round-trip latency (200 calls) | **p50 0.024 ms** · p95 0.031 ms · p99 0.043 ms |
-| 1M-row CSV → JSONL via `start_route` (client wall-clock, 6 runs) | **4,636,207 rows/s** (median 0.216 s, ±0.003) |
+| Tool-call round-trip latency (200 calls) | **p50 0.024 ms** · p95 0.031 ms · p99 0.054 ms |
+| 1M-row CSV → JSONL via `start_route` (client wall-clock, 6 runs) | **6,179,126 rows/s** (median 0.162 s, ±0.020) |
 | Same job, server's own `average_messages_per_second` | not usable at this speed — see the note below |
-| `copy` CLI baseline, same dataset, same day (§6 untyped) | 4,484,304 rows/s (5-run median 0.223 s, ±0.002) |
-| Cost of going through the MCP interface | **none measurable** |
+| `copy` CLI baseline, same dataset, same day (§6 untyped) | 6,896,551 rows/s (5-run median 0.145 s, ±0.001) |
+| Cost of going through the MCP interface | **none per row**; ~17 ms, inside the 50 ms status poll |
 | Agent tool traffic to move the whole dataset | **1,536 bytes** (~384 tokens, 3 calls) |
 | The same 116.3 MiB through a model's context | ~30.5M tokens |
 <!-- ANCHOR_END: mcp_results -->
@@ -619,19 +619,21 @@ actually pays. Nothing reaches into the process.
 **Notes.**
 
 - **The MCP interface costs one round-trip, not a per-row tax.** Client wall-clock is
-  0.216 s against the CLI's 0.223 s on the same dataset. The two round trips that
+  0.162 s against the CLI's 0.145 s on the same dataset. The two round trips that
   bracket the job cost ~0.02 ms each at p50. The client polls
   `route_status` every 50 ms (`POLL_INTERVAL_S` in `mcp_bench.py`), so completion is
   seen 0–50 ms late; the harness spawns a fresh `mqb copy` process for every CLI run,
-  while the MCP server is spawned once and reused. The two roughly cancel out.
+  while the MCP server is spawned once and reused. The remaining ~17 ms median gap is
+  observed, not attributed: these runs don't separate the poll lag from process startup
+  and run-to-run variation.
 - **Up to 0.4.20 the MCP path was ~86 ms slower** (0.405 s against 0.319 s). That was
   not a fixed cost: `start_route` counts rows through a handler, and the handler paid
   a per-message clone, future and `correlation_id`. Since 1.2.0 a handler that only
   observes forwards each batch untouched, so the gap closed.
 - **Run the MCP scenario with enough repeats.** `mcp_bench.py` discards no warm-up.
   Every run is timed, including the cold first one. On 0.4.20 that run read 2.08M
-  rows/s against 2.44M–2.51M for the ones after it; on 2.0.0 all six landed between
-  4.50M and 4.72M. Use 5 or more.
+  rows/s against 2.44M–2.51M for the ones after it; on 2.0.0 five of six landed between
+  6.07M and 6.23M, and one read 9.06M because a poll happened to land right at completion. Use 5 or more.
 - **Ignore the server's own `average_messages_per_second` here.** The route sampler
   ticks every 200 ms and the whole job finishes in about two ticks, so that field
   quantises: it reported anything from 4.9M to 36.8M rows/s across runs of nearly
@@ -977,26 +979,26 @@ plugin. Every row marked **Connect plugin** needs the plugin loaded.
 
 | Tool | Endpoints | Typing | rows/s | Median wall-clock | Peak RSS |
 | --- | --- | --- | ---: | ---: | ---: |
-| mq-bridge-app | native | none | **4,484,304** | 0.223 s ±0.002 | ~31 MiB |
+| mq-bridge-app | native | none | **6,896,551** | 0.145 s ±0.001 | ~34 MiB |
 | mq-bridge-app | **Connect plugin** | none | 127,258 | 7.858 s ±0.063 | 244 MiB |
 | Redpanda Connect | its own | none | 133,368 | 7.498 s ±0.028 | 173 MiB |
-| mq-bridge-app | native | native `transform` (no plugin) | **2,717,391** | 0.368 s ±0.002 | ~75 MiB |
+| mq-bridge-app | native | native `transform` (no plugin) | **2,906,976** | 0.344 s ±0.009 | ~78 MiB |
 | mq-bridge-app | native | **Connect plugin** middleware (`connect_mapping`, Bloblang) | 240,096 | 4.165 s ±0.001 | 212 MiB |
 | mq-bridge-app | **Connect plugin** | **Connect plugin** (mapping in the input's `pipeline`) | 108,330 | 9.231 s ±0.106 | 251 MiB |
 | Redpanda Connect | its own | mapping | 113,700 | 8.795 s ±0.014 | 174 MiB |
 
-**Native mq-bridge-app is ~24x faster than Redpanda Connect typed and ~34x
+**Native mq-bridge-app is ~26x faster than Redpanda Connect typed and ~52x
 untyped.** All four typed outputs hold the same 1,000,000 records.
 
 **Notes.**
 
 - **A Connect component costs one hop into Go per message, and that hop is the
-  price.** The same typing is ~11x slower as `connect_mapping` than as the native
-  `transform` (240,096 against 2,717,391), though still ~2.1x faster than Redpanda
+  price.** The same typing is ~12x slower as `connect_mapping` than as the native
+  `transform` (240,096 against 2,906,976), though still ~2.1x faster than Redpanda
   Connect running the same mapping, because the read and the write stay native.
 - **With Connect components at both ends the route runs within ~5 % of Redpanda
   Connect itself**: every message crosses the plugin boundary twice, which costs about
-  what Redpanda Connect's own stream costs. A native endpoint is ~35x faster, which is
+  what Redpanda Connect's own stream costs. A native endpoint is ~54x faster, which is
   why the book says to prefer a native connector where one exists and to keep the
   plugin for systems mq-bridge has no endpoint for.
 - **Parity is checked after sorting by `id`.** Redpanda Connect runs its pipeline on

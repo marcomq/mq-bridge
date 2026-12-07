@@ -1379,8 +1379,12 @@ async fn a_corrupt_lock_file_is_cleared() {
     let publisher = DirSpoolPublisher::new(&cfg)
         .await
         .expect("a lock file with no readable pid must be cleared");
-    let held = std::fs::read_to_string(dir.path().join("PRODUCER")).unwrap();
-    assert_eq!(held.trim(), std::process::id().to_string());
+    // Windows refuses to read a locked range.
+    #[cfg(unix)]
+    {
+        let held = std::fs::read_to_string(dir.path().join("PRODUCER")).unwrap();
+        assert_eq!(held.trim(), std::process::id().to_string());
+    }
     drop(publisher);
 }
 

@@ -374,6 +374,42 @@ async fn test_file_sink_and_source_integration() {
     assert!(result.is_err(), "Expected timeout waiting for new data");
 }
 
+/// The sink keeps its handle between batches, so it must notice a rotated or deleted file.
+#[tokio::test]
+async fn file_sink_follows_a_rotated_or_deleted_file() {
+    for format in [FileFormat::Raw, FileFormat::Csv] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("out");
+        let rotated = dir.path().join("out.1");
+        let config = FileConfig {
+            path: path.to_str().unwrap().to_string(),
+            format: format.clone(),
+            ..Default::default()
+        };
+        let sink = FilePublisher::new(&config).await.unwrap();
+        let send = |n: u32| sink.send_batch(vec![msg!(json!({"n": format!("v{n}")}))]);
+
+        send(1).await.unwrap();
+        std::fs::rename(&path, &rotated).unwrap();
+        send(2).await.unwrap();
+        let recreated = std::fs::read_to_string(&path).unwrap();
+        assert!(recreated.contains("v2"), "{format:?}: {recreated}");
+        std::fs::remove_file(&path).unwrap();
+        send(3).await.unwrap();
+
+        let rotated = std::fs::read_to_string(&rotated).unwrap();
+        let current = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            rotated.contains("v1") && !rotated.contains("v2"),
+            "{format:?}: {rotated}"
+        );
+        assert!(
+            current.contains("v3") && !current.contains("v2"),
+            "{format:?}: {current}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_file_sink_creates_directory() {
     let dir = tempdir().unwrap();
@@ -4610,4 +4646,125 @@ async fn read_acked(source: &mut FileConsumer, n: usize) -> Vec<bytes::Bytes> {
         (batch.commit)(acks).await.unwrap();
     }
     got
+}
+
+/// Reads until a batch with messages arrives; a tail reader may report empty first.
+async fn next_rows(consumer: &mut FileConsumer) -> crate::traits::ReceivedBatch {
+    use crate::traits::MessageConsumer;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let batch = consumer.receive_batch(1).await.unwrap();
+            if !batch.messages.is_empty() {
+                break batch;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for a row")
+}
+
+/// A CSV source that resumes past the header, from its offset file, still decodes the rows
+/// with the file's header instead of taking the first row it reads for one.
+#[tokio::test]
+async fn group_subscribe_resumes_csv_with_the_files_header() {
+    let dir = tempdir().unwrap();
+    let input = dir.path().join("rows.csv");
+    std::fs::write(&input, "id,name\n1,a\n2,b\n3,c\n").unwrap();
+    let config = FileConfig {
+        path: input.to_string_lossy().into_owned(),
+        format: FileFormat::Csv,
+        mode: Some(FileConsumerMode::GroupSubscribe {
+            group_id: "g".into(),
+            read_from_tail: false,
+        }),
+        ..Default::default()
+    };
+
+    let mut first = FileConsumer::new(&config).await.unwrap();
+    let batch = next_rows(&mut first).await;
+    assert_eq!(
+        batch.messages[0].get_payload_str(),
+        r#"{"id":"1","name":"a"}"#
+    );
+    (batch.commit)(vec![crate::traits::MessageDisposition::Ack])
+        .await
+        .unwrap();
+    drop(first);
+
+    let mut second = FileConsumer::new(&config).await.unwrap();
+    let batch = next_rows(&mut second).await;
+    assert_eq!(
+        batch.messages[0].get_payload_str(),
+        r#"{"id":"2","name":"b"}"#
+    );
+}
+
+/// A CSV source that starts at the end of the file decodes the rows appended later with the
+/// file's header.
+#[tokio::test]
+async fn subscribe_decodes_appended_csv_rows_with_the_files_header() {
+    let dir = tempdir().unwrap();
+    let input = dir.path().join("rows.csv");
+    std::fs::write(&input, "id,name\n1,a\n").unwrap();
+    let config = FileConfig {
+        path: input.to_string_lossy().into_owned(),
+        format: FileFormat::Csv,
+        mode: Some(FileConsumerMode::Subscribe { delete: false }),
+        ..Default::default()
+    };
+
+    let mut consumer = FileConsumer::new(&config).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    {
+        let mut file = OpenOptions::new().append(true).open(&input).await.unwrap();
+        file.write_all(b"2,b\n3,c\n").await.unwrap();
+    }
+    let batch = next_rows(&mut consumer).await;
+    assert_eq!(
+        batch.messages[0].get_payload_str(),
+        r#"{"id":"2","name":"b"}"#
+    );
+}
+
+/// The header read for a resumed CSV reader skips the blank lines before it.
+#[test]
+fn the_first_record_skips_leading_blank_lines() {
+    let dir = tempdir().unwrap();
+    let input = dir.path().join("rows.csv");
+    std::fs::write(&input, "\r\n\nid,name\r\n1,a\n").unwrap();
+    let first = super::read_first_record(
+        &input.to_string_lossy(),
+        b"\n",
+        &FileFormat::Csv,
+        &super::CsvDialect::default(),
+    );
+    assert_eq!(first.as_deref(), Some(&b"id,name"[..]));
+}
+
+/// A nacked record comes back with its own index, so a part file keeps naming it right.
+#[tokio::test]
+async fn a_redelivered_record_keeps_its_index() {
+    use crate::traits::MessageDisposition::{Ack, Nack};
+
+    let dir = tempdir().unwrap();
+    let input = dir.path().join("orders.jsonl");
+    std::fs::write(&input, "{\"id\":1}\n{\"id\":2}\n{\"id\":3}\n").unwrap();
+    let source = FileConfig {
+        path: input.to_string_lossy().into_owned(),
+        source_metadata: true,
+        ..Default::default()
+    };
+    let mut consumer = FileConsumer::new(&source).await.unwrap();
+    let records = |batch: &crate::traits::ReceivedBatch| -> Vec<String> {
+        let record =
+            |m: &crate::CanonicalMessage| m.get_metadata("mqb.src.file_record").map(str::to_owned);
+        batch.messages.iter().filter_map(record).collect()
+    };
+
+    let first = consumer.receive_batch(2).await.unwrap();
+    assert_eq!(records(&first), ["0", "1"]);
+    (first.commit)(vec![Ack, Nack]).await.unwrap();
+
+    let again = consumer.receive_batch(10).await.unwrap();
+    assert_eq!(records(&again), ["1", "2"]);
 }

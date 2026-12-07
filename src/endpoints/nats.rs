@@ -346,9 +346,14 @@ impl NatsConsumer {
         let subject = config.subject.as_deref().ok_or_else(|| {
             crate::errors::InvalidConfig(anyhow!("Subject is required for NATS consumer"))
         })?;
-        let stream_name = config.stream.as_deref().ok_or_else(|| {
-            crate::errors::InvalidConfig(anyhow!("Stream name is required for NATS consumer"))
-        })?;
+        // Core NATS uses `stream` only to name the queue group, so the subject stands in for it.
+        let stream_name = match config.stream.as_deref() {
+            Some(stream) => stream,
+            None if config.no_jetstream => subject,
+            None => Err(crate::errors::InvalidConfig(anyhow!(
+                "Stream name is required for a JetStream consumer: set `stream`, or `no_jetstream: true` for core NATS"
+            )))?,
+        };
 
         let deliver_policy = match config.deliver_policy {
             Some(crate::models::NatsDeliverPolicy::All) | None => {
@@ -367,7 +372,13 @@ impl NatsConsumer {
             (None, None)
         } else {
             let durable = durable_name(stream_name, subject);
-            let queue = format!("{}-{}", APP_NAME, stream_name.replace('.', "-"));
+            // A queue group only refuses whitespace, which no subject has: taken whole, two
+            // subjects such as `orders.*` and `orders.>` never share one. The `.` keeps it
+            // apart from every stream-derived name, which has none.
+            let queue = match config.stream.as_deref() {
+                Some(stream) => format!("{}-{}", APP_NAME, stream.replace(['.', '*', '>'], "-")),
+                None => format!("{APP_NAME}.{subject}"),
+            };
             (Some(durable), Some(queue))
         };
 

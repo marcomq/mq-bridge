@@ -26,51 +26,51 @@ tokio::task_local! {
 }
 
 /// Read positions of sources without a durable checkpoint, kept for one route run so a
-/// reconnect continues where it was instead of starting over.
+/// reconnect continues where it was instead of starting over. A sink may also mark here
+/// that it connected once in this run (the SQL sink's table check).
 pub(crate) type RunPositions = Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>;
 
-impl RouteOptions {
-    /// Runs a route on a consumer and a publisher made in code, without a configuration.
-    /// `connect` makes both: once at the start, and again after each failure that a reconnect
-    /// can fix. Nothing is registered under `name`, and the endpoints aren't checked.
-    ///
-    /// A route that fails temporarily while sending reconnects. [`Self::required_delivery`]
-    /// is refused, because a delivery guarantee can only be derived from a configuration.
-    pub async fn run<F>(
-        &self,
-        name: &str,
-        connect: impl Fn() -> F + Send + Sync + 'static,
-    ) -> anyhow::Result<RouteHandle>
-    where
-        F: Future<Output = anyhow::Result<(Box<dyn MessageConsumer>, Arc<dyn MessagePublisher>)>>
-            + Send
-            + 'static,
-    {
-        self.validate()?;
-        anyhow::ensure!(
-            self.required_delivery.is_none(),
-            "[route:{name}] required_delivery needs a route with a configuration"
-        );
-        let (options, route_name) = (self.clone(), Arc::<str>::from(name));
-        let connect = Arc::new(connect);
-        let attempt = move |signals| {
-            let (options, name) = (options.clone(), Arc::clone(&route_name));
-            let connect = Arc::clone(&connect);
-            async move {
-                let (consumer, publisher) = connect().await?;
-                let policy = OutputPolicy::default();
-                let parts = RouteParts {
-                    publisher,
-                    consumer,
-                    policy,
-                };
-                parts.run(&name, &options, signals).await
-            }
-        };
-        self.run_with_reconnects(name, false, |_| false, attempt)
-            .await
-    }
+/// Runs a route on a consumer and a publisher that `connect` makes, once at the start and again
+/// after each failure that a reconnect can fix. Nothing is registered under `name`.
+/// [`RouteOptions::required_delivery`] is refused: a delivery guarantee needs a configuration.
+#[cfg(test)]
+pub(crate) async fn run_with_connect<F>(
+    name: &str,
+    options: &RouteOptions,
+    connect: impl Fn() -> F + Send + Sync + 'static,
+) -> anyhow::Result<RouteHandle>
+where
+    F: Future<Output = anyhow::Result<(Box<dyn MessageConsumer>, Arc<dyn MessagePublisher>)>>
+        + Send
+        + 'static,
+{
+    options.validate()?;
+    anyhow::ensure!(
+        options.required_delivery.is_none(),
+        "[route:{name}] required_delivery needs a route with a configuration"
+    );
+    let (run_options, route_name) = (options.clone(), Arc::<str>::from(name));
+    let connect = Arc::new(connect);
+    let attempt = move |signals| {
+        let (options, name) = (run_options.clone(), Arc::clone(&route_name));
+        let connect = Arc::clone(&connect);
+        async move {
+            let (consumer, publisher) = connect().await?;
+            let policy = OutputPolicy::default();
+            let parts = RouteParts {
+                publisher,
+                consumer,
+                policy,
+            };
+            parts.run(&name, &options, signals).await
+        }
+    };
+    options
+        .run_with_reconnects(name, false, |_| false, attempt)
+        .await
+}
 
+impl RouteOptions {
     /// Starts a task that calls `attempt` for every connection, again after each failure that a
     /// reconnect can fix, and waits until the first one is ready. `single_attempt` never reconnects.
     pub(super) async fn run_with_reconnects<F>(
@@ -111,7 +111,7 @@ impl RouteOptions {
             outcome: OutcomeGuard {
                 outcome: Arc::clone(&outcome),
                 status: Arc::clone(&status),
-                drops,
+                drops: Arc::clone(&drops),
                 resolved: None,
             },
             ready_tx,
@@ -132,6 +132,7 @@ impl RouteOptions {
                 status,
                 outcome,
                 sends: Some(sends),
+                drops: Some(drops),
             });
         }
         // Read before aborting: the abort drops `OutcomeGuard`, which replaces

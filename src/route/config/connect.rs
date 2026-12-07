@@ -3,148 +3,112 @@
 //  Licensed under MIT OR Apache-2.0, see LICENSE file for more details
 //  git clone https://github.com/marcomq/mq-bridge
 
-//! Builds a run's parts from the route's configuration, then hands them to the loops in `run.rs`.
+//! The typed half of starting a route: the checks on its configuration, and the parts of a
+//! run built from it, handed to the loops in `run.rs`.
 
 use super::*;
 
-impl Route {
-    /// Creates a new Publisher configured for this route's output.
-    /// This is useful if you want to send messages to the same destination as this route.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
-    /// use mq_bridge::{Route, models::Endpoint};
-    ///
-    /// let route = Route::new(Endpoint::new_memory("in", 10), Endpoint::new_memory("out", 10));
-    /// let publisher = route.create_publisher().await;
-    /// assert!(publisher.is_ok());
-    /// # });
-    /// ```
-    pub async fn create_publisher(&self) -> anyhow::Result<crate::Publisher> {
-        crate::Publisher::new(self.output.clone()).await
+/// The checks before a route starts, with their warnings logged. Returns whether the route
+/// runs one attempt only, without reconnecting.
+pub(in crate::route) fn prepare_start(
+    route: &Route,
+    name_str: &str,
+    no_resume: bool,
+) -> anyhow::Result<bool> {
+    let shown = route_display_name(name_str);
+    // The checks take the key; only their text shows the display name.
+    let warnings = route
+        .check_with_resume(name_str, None, no_resume)
+        .map_err(|e| show_route_error(e, name_str, &shown))?;
+    for warning in warnings {
+        let warning = show_route_name(warning, name_str, &shown);
+        tracing::warn!(route = %shown, "Configuration warning: {}", warning);
     }
+    let relaxed_output = relax_object_naming(
+        name_str,
+        route.source_has_position(),
+        &route.input,
+        &route.output,
+    )
+    .map_err(|e| show_route_error(e, name_str, &shown))?
+    .map(|(output, _)| output);
+    let inferred_output = relaxed_output.as_ref().unwrap_or(&route.output);
+    match route.inferred_delivery(inferred_output) {
+        (delivery, Some(mechanism)) => tracing::info!(
+            route = %shown,
+            delivery = %delivery,
+            mechanism,
+            "Inferred delivery guarantee from idempotent sink configuration"
+        ),
+        (delivery, None) => tracing::info!(
+            route = %shown,
+            delivery = %delivery,
+            "Inferred delivery guarantee"
+        ),
+    }
+    // A reconnect would open a fresh transaction while the source resumes past the rolled-back rows.
+    Ok(route.output_load_mode().is_some())
+}
 
-    /// Creates a consumer connected to the route's output.
-    /// This is primarily useful for integration tests to verify messages reaching the destination.
-    pub async fn connect_to_output(
-        &self,
-        name: &str,
-    ) -> anyhow::Result<Box<dyn crate::traits::MessageConsumer>> {
-        create_consumer_from_route(name, &self.output).await
+/// Moves a `transform` that only applies a schema from the front of the input's middlewares,
+/// the last to see a message, to the end of the output's, the first. There a CSV or JSON
+/// source hands it whole blocks, and the senders run it in parallel. Returns false and
+/// changes nothing where the move could change what the route does: with a handler, which
+/// would see the rows before the schema, a `dlq` or a custom middleware that dead-letters,
+/// which would take the rows it rejects, a `parallel` input, or a `ref`.
+pub fn schema_transform_to_output(input: &mut Endpoint, output: &mut Endpoint) -> bool {
+    let schema_only = matches!(
+        input.middlewares.first(),
+        Some(Middleware::Transform(t)) if t.mapping.is_empty()
+            && t.expression.is_none()
+            && (t.schema.is_some() || t.schema_file.is_some())
+    );
+    let blocked = matches!(input.endpoint_type, EndpointType::Ref(_))
+        || matches!(output.endpoint_type, EndpointType::Ref(_))
+        || output.handler.is_some()
+        || input
+            .middlewares
+            .iter()
+            .any(|m| matches!(m, Middleware::Parallel(_)))
+        || output.middlewares.iter().any(|m| match m {
+            Middleware::Dlq(_) => true,
+            Middleware::Custom { name, config } => {
+                crate::extensions::custom_middleware_factory(name)
+                    .is_ok_and(|factory| factory.dead_letters(config))
+            }
+            _ => false,
+        });
+    if !schema_only || blocked {
+        return false;
     }
+    let transform = input.middlewares.remove(0);
+    output.middlewares.push(transform);
+    true
+}
+
+/// Drops the caller registered under `name`, whose route is about to be replaced.
+pub(in crate::route) fn forget_caller(name: &str) {
+    crate::caller::forget(name);
+}
+
+pub(in crate::route) fn is_auth_failure(error: &anyhow::Error) -> bool {
+    crate::endpoints::backends::is_authentication_failure(error)
+}
+
+pub(in crate::route) fn check_load_mode(route: &Route, name: &str) -> anyhow::Result<()> {
+    route.check_load_mode(name, false)
+}
+
+pub(in crate::route) async fn run_attempt(
+    route: &Route,
+    name: &str,
+    signals: RunSignals,
+    no_resume: bool,
+) -> anyhow::Result<bool> {
+    route.run_attempt(name, signals, no_resume).await
 }
 
 impl Route {
-    /// Runs the message processing route with concurrency, error handling, and graceful shutdown.
-    ///
-    /// This function spawns the necessary background tasks to process messages. It waits asynchronously
-    /// until the route is successfully initialized (i.e., connections are established) or until
-    /// a timeout occurs.
-    /// The name_str parameter is just used for logging and tracing.
-    ///
-    /// It returns a [`RouteHandle`]: [`RouteHandle::stop`] signals a graceful shutdown, and
-    /// [`RouteHandle::join`] waits for the route to end.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// # use mq_bridge::{Route, route::RouteHandle, models::Endpoint};
-    /// # async fn example() -> anyhow::Result<()> {
-    /// let route = Route::new(Endpoint::new_memory("in", 10), Endpoint::new_memory("out", 10));
-    ///
-    /// // Start the route and wait until it's initialized
-    /// let handle: RouteHandle = route.run("my_route").await?;
-    ///
-    /// // Stop the route later
-    /// handle.stop().await;
-    /// handle.join().await?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub async fn run(&self, name_str: &str) -> anyhow::Result<RouteHandle> {
-        self.run_with_resume_policy(name_str, false).await
-    }
-
-    /// Runs the route without optional cursor/checkpoint resume state.
-    ///
-    /// This is intended for deliberate full copies. It suppresses resume setup,
-    /// warnings, and errors for cursor-based sources without changing native
-    /// broker offsets or other consumption semantics.
-    pub async fn run_without_resume(&self, name_str: &str) -> anyhow::Result<RouteHandle> {
-        self.run_with_resume_policy(name_str, true).await
-    }
-
-    pub(super) async fn run_with_resume_policy(
-        &self,
-        name_str: &str,
-        no_resume: bool,
-    ) -> anyhow::Result<RouteHandle> {
-        let shown = route_display_name(name_str);
-        // The checks take the key; only their text shows the display name.
-        let warnings = self
-            .check_with_resume(name_str, None, no_resume)
-            .map_err(|e| show_route_error(e, name_str, &shown))?;
-        for warning in warnings {
-            let warning = show_route_name(warning, name_str, &shown);
-            tracing::warn!(route = %shown, "Configuration warning: {}", warning);
-        }
-        let relaxed_output = relax_object_naming(
-            name_str,
-            self.source_has_position(),
-            &self.input,
-            &self.output,
-        )
-        .map_err(|e| show_route_error(e, name_str, &shown))?
-        .map(|(output, _)| output);
-        let inferred_output = relaxed_output.as_ref().unwrap_or(&self.output);
-        match self.inferred_delivery(inferred_output) {
-            (delivery, Some(mechanism)) => tracing::info!(
-                route = %shown,
-                delivery = %delivery,
-                mechanism,
-                "Inferred delivery guarantee from idempotent sink configuration"
-            ),
-            (delivery, None) => tracing::info!(
-                route = %shown,
-                delivery = %delivery,
-                "Inferred delivery guarantee"
-            ),
-        }
-        // A reconnect would open a fresh transaction while the source resumes past the rolled-back rows.
-        let single_attempt = self.output_load_mode().is_some();
-        // Use `Arc` so route/name clones are cheap (pointer copy) in the reconnect loop.
-        let (route, name) = (Arc::new(self.clone()), Arc::new(name_str.to_string()));
-        let attempt = move |signals| {
-            let (route, name) = (Arc::clone(&route), Arc::clone(&name));
-            async move { route.run_attempt(&name, signals, no_resume).await }
-        };
-        let is_auth_failure = crate::endpoints::backends::is_authentication_failure;
-        (self.options)
-            .run_with_reconnects(name_str, single_attempt, is_auth_failure, attempt)
-            .await
-    }
-
-    /// The core logic of running the route, designed to be called within a reconnect loop.
-    pub async fn run_until_err(
-        &self,
-        name: &str,
-        shutdown_rx: Option<async_channel::Receiver<()>>,
-        ready_tx: Option<Sender<()>>,
-    ) -> anyhow::Result<bool> {
-        self.options.validate()?;
-        self.check_load_mode(name, false)?;
-        let (_internal_shutdown_tx, internal_shutdown_rx) = bounded(1);
-        let signals = RunSignals {
-            shutdown_rx: shutdown_rx.unwrap_or(internal_shutdown_rx),
-            ready_tx,
-            drops: None,
-            sends: None,
-        };
-        self.run_attempt(name, signals, false).await
-    }
-
     /// Connects and runs the route once, on the fast path if there is one.
     async fn run_attempt(
         &self,
@@ -170,20 +134,30 @@ impl Route {
     /// Settles this run's output, then creates the publisher and consumer.
     async fn connect(&self, name: &str, no_resume: bool) -> anyhow::Result<RouteParts> {
         let source_has_position = self.source_has_position();
+        let (mut input, mut output) = (self.input.clone(), self.output.clone());
+        let (input, output) = if schema_transform_to_output(&mut input, &mut output) {
+            debug!(
+                route = name,
+                "The input's schema transform runs on the output"
+            );
+            (&input, &output)
+        } else {
+            (&self.input, &self.output)
+        };
+        let base_output = output;
         let relaxed_output;
-        let output =
-            match relax_object_naming(name, source_has_position, &self.input, &self.output)? {
-                Some((endpoint, reason)) => {
-                    warn!(route = name, "{reason}");
-                    relaxed_output = endpoint;
-                    &relaxed_output
-                }
-                None => &self.output,
-            };
+        let output = match relax_object_naming(name, source_has_position, input, output)? {
+            Some((endpoint, reason)) => {
+                warn!(route = name, "{reason}");
+                relaxed_output = endpoint;
+                &relaxed_output
+            }
+            None => base_output,
+        };
         let synced_output;
         let output = match sync_file_sinks_behind_saved_position(
             name,
-            &self.input,
+            input,
             output,
             source_has_position,
             no_resume,
@@ -195,22 +169,17 @@ impl Route {
             None => output,
         };
         let unsynced_output;
-        let output = match relax_object_store_fsync(
-            name,
-            &self.input,
-            output,
-            source_has_position,
-            no_resume,
-        ) {
-            Some(endpoint) => {
-                unsynced_output = endpoint;
-                &unsynced_output
-            }
-            None => output,
-        };
+        let output =
+            match relax_object_store_fsync(name, input, output, source_has_position, no_resume) {
+                Some(endpoint) => {
+                    unsynced_output = endpoint;
+                    &unsynced_output
+                }
+                None => output,
+            };
         let source_metadata_required =
             output_requires_source_metadata(name, output, source_has_position)?;
-        check_source_position_available(name, &self.input, source_metadata_required)?;
+        check_source_position_available(name, input, source_metadata_required)?;
         let source_metadata_required = source_metadata_required
             || (source_has_position && output_keys_on_source_position(name, output)?);
         // A write-time name is minted inside the worker pool, so it is arrival order here
@@ -233,21 +202,33 @@ impl Route {
             create_publisher_from_route_with_source_position(name, output, source_has_position)
                 .await?;
         let transient_failure_policy = transient_publish_failure_policy(
-            &self.input,
+            input,
             output_passes_through_http_status(name, output)?,
         );
         let consumer = create_consumer_from_route_with_policy(
             name,
-            &self.input,
+            input,
             source_metadata_required,
             no_resume,
         )
         .await?;
-        let middlewares = resolve_endpoint(&self.output, name)?.middlewares;
+        let middlewares = crate::route::resolve_output(base_output, name)?.middlewares;
         let has = |matches: fn(&Middleware) -> bool| middlewares.iter().any(matches);
+        let custom_says =
+            |says: fn(&dyn crate::traits::CustomMiddlewareFactory, &serde_json::Value) -> bool| {
+                middlewares.iter().any(|m| match m {
+                    Middleware::Custom { name, config } => {
+                        crate::extensions::custom_middleware_factory(name)
+                            .is_ok_and(|factory| says(factory.as_ref(), config))
+                    }
+                    _ => false,
+                })
+            };
         let policy = OutputPolicy {
-            has_retry_middleware: has(|m| matches!(m, Middleware::Retry(_))),
-            has_dlq_middleware: has(|m| matches!(m, Middleware::Dlq(_))),
+            has_retry_middleware: has(|m| matches!(m, Middleware::Retry(_)))
+                || custom_says(|f, c| f.retries(c)),
+            has_dlq_middleware: has(|m| matches!(m, Middleware::Dlq(_)))
+                || custom_says(|f, c| f.dead_letters(c)),
             has_parallel_marker: has(|m| matches!(m, Middleware::Parallel(_))),
             commits_on_close: self.output_load_mode().is_some(),
             transient_failure_policy,

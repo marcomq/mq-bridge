@@ -20,7 +20,8 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
 - **`enable_nack` now defaults to `true` for `memory://` too,** as it already did for IPC. A
   nacked message, or one that was received but never committed, is redelivered instead of dropped.
   If a requester is still waiting for the answer, it gets the error at once and the message isn't
-  redelivered; this now also applies if `enable_nack: true` is set explicitly. The queue keeps a
+  redelivered; this now also applies if `enable_nack: true` is set explicitly. On a `request_reply`
+  input, a nacked request whose requester already gave up is dropped, not redelivered. The queue keeps a
   copy of each message until its batch is committed; `enable_nack: false` turns this off.
 - **Message metadata has its own type, `Metadata`, instead of `HashMap<String, String>`.**
   It keeps all entries in one buffer, so a few small entries usually need one allocation instead
@@ -67,10 +68,15 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
   `MQB_`/`MQ_BRIDGE_` settings.
 - **The MongoDB sink no longer overwrites the metadata key `type`.** It used to store
   `type: json` or `type: text` there, replacing a user's own `type`. The tag is now the
-  document field `payload_format`, next to `payload`. Documents written by 1.x keep their `type` and are read as before.
+  document field `payload_format`, next to `payload`; a binary payload has none. Documents written by 1.x keep their `type` and are read as before.
 
 ### Added
 
+- **`dlq` also dead-letters what the output's handler rejects** with a `NonRetryable` error,
+  into the same endpoint as its send failures. `handler_errors: false` turns this off; the
+  route then drops and counts such a message, as it does without a `dlq`. Before, a route with
+  a `dlq` nacked it, so a source that redelivers delivered it again and again. The same holds
+  for a custom middleware that dead-letters.
 - **Message templates are written `%{payload:id}`.** `${payload:id}` still works, so no config
   has to change; the docs and examples use the new form, which Docker Compose, Spring and shell
   tools don't try to expand. `%%{…}` writes a literal `%{…}`, like `$${…}` does for `${…}`. A
@@ -93,7 +99,10 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
   about two thirds less CPU and 4.6 to 4.8 times as fast. The types come from the schema, so
   every file has the same ones: `number` is always a double, JSON content is text, and an
   integer beyond 64 bits fails its row. A record that doesn't convert fails alone, as on the
-  row path.
+  row path. A schema-only `transform` written on the input, as its first entry, runs on the
+  output instead when the route has no handler, no `dlq` and no `parallel` input, so it gets
+  the blocks too (`mqb copy 'x.csv|transform…' out.parquet`: 2.9 → 8.5 M rows/s); with
+  `--limit` a copy keeps it on the input.
 - **CSV -> ClickHouse in Arrow blocks.** The `clickhouse` sink without `columns` takes the same
   blocks and inserts each batch as one `FORMAT ArrowStream`: about 40 % less CPU at batch 1024
   (17 % at 32768), and floats arrive exactly. Refused rows still fail alone.
@@ -108,6 +117,8 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
   without blocking the event loop or needing one thread per call. With 1,024 concurrent
   lookups on Postgres it reached ~150k calls/s, against ~45k for 1,024 threads calling
   `call()`.
+- **Python: `Caller.from_str()`** deploys a caller from a YAML or JSON string, as Rust's
+  `Caller::from_str` and `Publisher.from_str` already do.
 - **`CanonicalMessage` has `get_correlation_id`, `set_correlation_id`, `get_original_id` and
   `set_original_id`.** The original id uses the new metadata key `mq_bridge.original_id`. Setting
   it doesn't change `message_id`.
@@ -115,26 +126,59 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
   `MessageConsumer::receive_is_cancel_safe`. The default is `false`, so nothing changes for
   existing consumers.
 - **The feature `plugin-host` is `plugin` without `config`,** for a light host: 67 crates instead of 101.
-- **`RouteOptions::run` runs a route without a configuration.** A function creates the consumer and the
-  publisher, and is called again when the route reconnects.
+- **`Route` and `Endpoint` work without `config`.** There, every endpoint and middleware is `custom`:
+  a registered factory or a plugin serves it by name, and `{"kafka": {..}}` from YAML or JSON
+  becomes `custom` too. `Route::new(..).run(..)`, `deploy`, `ref` and handlers work as with
+  `config`. A middleware with no factory of its own name goes to the full plugin's
+  `builtin_middleware`. `Endpoint::from_json` reads an endpoint in the form a configuration file uses.
 - **A `custom` middleware can run above the `parallel` marker** if its factory returns `true` from the
   new `CustomMiddlewareFactory::can_run_in_parallel`. The default is `false`, so existing middlewares
   are still refused there. A plugin declares it with `"x-mqb-parallel": true` at the top of its
   middleware schema.
+- **A `custom` middleware can say that it retries or dead-letters (plugin ABI 1.6).** The new
+  `CustomMiddlewareFactory::retries` and `dead_letters` default to `false`. When one returns `true`,
+  the route handles a failed send as it does behind `retry` or `dlq`: it redelivers a batch that
+  still fails instead of reconnecting, and a message whose dead-lettering failed instead of
+  dropping it. A plugin answers through the new nullable `middleware_delivery` entry. The full
+  plugin uses it for `retry` and `dlq`, so a route without `config` handles them as one with `config` does.
+- **`parallel` on an output works inside a plugin (plugin ABI 1.6).** A send now carries its
+  batch's turn across the ABI (`publisher_takes_publish_turn`, `publisher_send_batch_in_turn`,
+  `MqbPublishTurn`), so a marker that the plugin applies waits for the turn where it sits.
+  Before, the host waited around the whole send, so a marker inside a plugin had no effect.
+- **A plugin source can send packed blocks (plugin ABI 1.6).** The new nullable entry
+  `consumer_offer_packed` passes `MessageConsumer::offer_packed` across the ABI with an
+  `MqbPackOffer`, so a source in a plugin learns which formats the sink takes, such as Arrow
+  IPC blocks, and sends one message per block. The SDK fills it in; a plugin without it sends
+  one message per record, as before.
 - **The `object_store` sink can collect several batches into one object** with `roll_interval_ms`
   and `roll_bytes` (default 64 MiB). It needs `name_by: write_time`; the source is committed only
   after the object is written. Off by default.
+- **`RouteHandle::dropped`** says how many messages a route dropped after a permanent sink
+  rejection with no `dlq`, and how many of those a `transform` schema rejected as invalid data.
+- **Endpoint traits: `MessageConsumer::set_redelivery_needed`,** with a default. The route
+  tells a source whether a nacked message must come back in the same run; a source that
+  redelivers from a copy of each batch can skip the copy.
 
 ### Changed
 
+- **App: `mqb copy` reads and writes `-` as one bare payload per line,** like `cat`, where it
+  wrote the message envelope (`{"message_id":…,"payload":…}`). `-?format=normal` keeps the
+  envelope.
 - **A `lookup` request dropped by a middleware on `from` skips that entry.** A `filter` (or
   `transform`, or a plugin middleware) on `from` that drops a request used to fail the message
   with "it must be request-capable"; now the entry's field and `found` flag stay as they were,
   as in Redpanda Connect's `branch`.
 - **Small batches to a `file` sink cost about a third less CPU.** A batch of up to 1 MiB in a
   format other than CSV is encoded first, then opened, written and (on failure) rolled back in
-  one blocking call instead of one per step. The file is still opened again for every batch, so
-  rotation and deleted files behave as before (JSONL -> JSONL, batch 1: 47 -> 32 us per message).
+  one blocking call instead of one per step (JSONL -> JSONL, batch 1: 47 -> 32 us per message).
+- **The `file` sink keeps its file open between batches.** Before each batch it checks that the
+  path still names the same file (device and inode), and opens it again after rotation, deletion
+  or replacement, so these behave as before. On Windows it still opens the file for every batch.
+  CSV -> JSONL, 1M rows: batch 128 about 85 % faster, batch 1024 about 25 % faster.
+- **The `file` source reads and decodes at the same time.** One thread reads and finds the record
+  ends, past the first record many at once with SIMD (CSV quotes included), while a second thread
+  decodes the batch before. CSV -> JSONL, 1M rows: 4.48M -> 6.90M rows/s with both changes, for
+  about 3 MiB more memory.
 - **SQLite reads are about twice as fast.** The bundled SQLite is built with
   `SQLITE_DEFAULT_MEMSTATUS=0`, as SQLite recommends, so allocating and freeing a value no longer
   takes a global mutex (SQLite -> JSONL, 1M rows: 2.9 s -> 1.3 s). Builds from this repository,
@@ -155,7 +199,9 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
   about a quarter less memory.
 - **`transform` with a `schema` is faster on objects whose keys repeat the previous one's order**
   (up to a quarter on 30 columns): it remembers where each key was found. Any order works as long
-  as it repeats; only keys in a new order in every row are about 2 % slower.
+  as it repeats; only keys in a new order in every row are about 2 % slower. This also holds for
+  objects with keys the schema doesn't declare (about 8 % faster), and defaults are rendered once
+  rather than per message (about 8 % faster when two are filled).
 - **CSV -> `transform` (schema) -> Parquet in `object_store` takes blocks of rows**, as the JSONL file
   sink already does: about 15 % less CPU with the same output; less memory at batch 1024, more at 32768.
 - **The `file` sink copies less.** Each batch goes straight into one buffer, which is written in parts of
@@ -164,8 +210,51 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
 
 ### Fixed
 
+- **A `file` source goes on where it was after a reconnect.** When a sink failed for a moment,
+  the route reconnected and a `file` source read the file again from its first line (6,400
+  duplicates for a 30,000-line file in a RabbitMQ restart). It now remembers, for the route's
+  run, the end of what was committed and resumes there; a CSV header stays a header. After a
+  nack it stops remembering, so at worst rows come again, never fewer. Compressed or encrypted
+  files still start over, a pipe or piped stdin reads on from where it is, and
+  `group_subscribe` keeps its own offset file.
+- **A CSV `file` source that starts past the header decodes its rows with the file's header.**
+  `group_subscribe` resuming from its offset file and `subscribe`, which starts at the end of
+  the file, took the first row they read for the header: that row was lost and every later row
+  got its values as column names.
+- **A `file` source sends a nacked line again.** It ignored nacks, so with `retry` on the output
+  a line that still failed was lost while the route went on, and the copy reported it as copied.
+  A drain that nacked lines after its source ended now reads the source again for them.
 - **A Parquet batch of only empty objects (`{}`) fails instead of being lost.** The sink wrote
   an object without rows and acked the batch. `{}` next to a row with fields is still kept.
+- **A Parquet field that holds only empty objects is written as JSON text.** A field such as
+  `"meta": {}` (or `{"inner": {}}`, `[{}]`) in every row of a batch failed the whole batch with
+  "Parquet does not support writing empty structs"; it is now written like a field of mixed types.
+- **An error is classified once in its message.** An error passed through several layers read
+  `non-retryable error: non-retryable error: non-retryable error: …`; the class now appears once.
+- **A `sqlite://` dedup, checkpoint or aggregate store creates its file.** It failed to start
+  with "Failed to connect deduplication store" unless the file already existed, as the SQLite
+  sink already did.
+- **`mqb copy - -` ends when stdin ends**, also when stdin is redirected from a regular file
+  (`< data.csv`), which a continuous copy kept tailing.
+- **A SQL sink no longer drops and acknowledges every row when its table is missing.** Without
+  `insert_query` it now checks its `table` at start and the route does not start. A table or
+  schema that goes missing later, or a write that is not allowed (`42501`), is retried without
+  an ack; before, each row failed as a bad message and a Kafka source committed past it.
+- **Python, Node and C: deleting an object no longer breaks the connections it shared.** Every
+  publisher, consumer and route had its own Tokio runtime, and a connection two of them shared
+  ran on the runtime of the one that opened it. Once that one was deleted, the other failed with
+  `publish failed: channel closed` (NATS) or `A Tokio 1.x context was found, but it is being
+  shutdown` (Postgres). All objects of a process now run on one runtime, so a process also no
+  longer starts a thread pool per object.
+- **Python and C: `Route.stop()` and `mqb_route_stop` return once the route has ended,** so a
+  route with the same name can start right after it. They used to return at once, and a
+  `start()` that followed could fail with "A route named '…' is already running". Called from
+  a handler of any route (in C, from inside any Tokio runtime) they still only ask and return
+  at once, since waiting there could block the route: the name stays reserved until the route
+  has shut down. Node's `stop()` still returns at once, so as not to block the event loop;
+  `await route.wait()` frees the name.
+- **A core NATS input (`no_jetstream: true`) starts without `stream`,** as the docs showed. It
+  names its queue group after the subject then; with a `stream` the name stays as it was.
 - **If `connect` panics before it returns, the route reconnects instead of ending.**
 - **An ordered sink behind a `parallel` output marker keeps the batch order when a batch
   doesn't reach the marker,** for example because a handler only acks it. Its turn let the next
@@ -195,6 +284,14 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
 - **App: a consumer that listens, such as a `unix://` IPC socket, starts at boot again.** A status
   check opened a second consumer of the same source while the route started, so the route found
   the socket in use and started only after a 5-second retry. A start now waits for that check.
+- **App: `mqb copy` uses the packed CSV blocks and Arrow blocks** as routes in a config do. Its row
+  counter around the source didn't pass the offer on, so every copy read one message per record.
+  With `--limit` a copy still reads single rows.
+- **App: `mqb copy` no longer counts rows the sink dropped as copied.** The error said
+  `3 of 4 rows` when only two arrived.
+- **App: a `transform` on the `copy` destination that rejects a row counts it as not copied,**
+  as one on the source does, instead of failing the copy: it exits 0, where it exited 1. A row
+  the sink refuses still fails it.
 
 ## 1.7.1
 

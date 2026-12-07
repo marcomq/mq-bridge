@@ -311,7 +311,17 @@ pub struct RedisStreamsConsumer {
     settled: Arc<AtomicU64>,
     /// When the "own PEL non-empty with nothing in flight" state was first seen.
     stuck_since: std::sync::Mutex<Option<Instant>>,
+    /// While draining, the entries the route nacked: they stay pending until the reclaim
+    /// pass redelivers them.
+    nacked: Nacked,
+    block_ms: u64,
 }
+
+/// Each nacked entry's latest nack and how often it was nacked.
+type Nacked = Arc<std::sync::Mutex<HashMap<String, (Instant, u32)>>>;
+
+/// How often a drain lets one entry be nacked before it fails, as the route's drain passes.
+const DRAIN_MAX_NACKS: u32 = 10;
 
 impl RedisStreamsConsumer {
     pub async fn new(config: &RedisStreamsConfig) -> anyhow::Result<Self> {
@@ -459,6 +469,8 @@ impl RedisStreamsConsumer {
             delivered: Arc::new(AtomicU64::new(0)),
             settled: Arc::new(AtomicU64::new(0)),
             stuck_since: std::sync::Mutex::new(None),
+            nacked: Nacked::default(),
+            block_ms: block_ms as u64,
         })
     }
 }
@@ -522,6 +534,68 @@ impl RedisStreamsConsumer {
 }
 
 const TEN_SECONDS: Duration = Duration::from_secs(10);
+
+impl RedisStreamsConsumer {
+    /// An idle drain is only empty once no entry it nacked is still pending under its own
+    /// name. The reclaim pass redelivers one only after `redelivery_ms` idle, between two
+    /// blocking reads, so the drain waits that long after the latest nack. It fails when an
+    /// entry does not come back, or keeps coming back only to be nacked again.
+    async fn drain_must_wait(&mut self) -> Result<bool, ConsumerError> {
+        let Some(group) = self.group.as_deref() else {
+            return Ok(false);
+        };
+        let (latest, most) = {
+            let nacked = self.nacked.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(latest) = nacked.values().map(|(at, _)| *at).max() else {
+                return Ok(false);
+            };
+            (latest, nacked.values().map(|(_, n)| *n).max().unwrap_or(0))
+        };
+        if most >= DRAIN_MAX_NACKS {
+            return Err(ConsumerError::Permanent(anyhow!(
+                "Redis drain of '{}' gave up on an entry nacked {most} times",
+                self.stream
+            )));
+        }
+        // A batch still in flight may nack more; the wait starts once it settled.
+        if self.delivered.load(Ordering::Relaxed) != self.settled.load(Ordering::Relaxed) {
+            return Ok(true);
+        }
+        let mut conn = self.ack_conn.clone();
+        let mut pending = false;
+        for name in &self.consumer_names {
+            let reply: redis::RedisResult<redis::streams::StreamPendingCountReply> = conn
+                .xpending_consumer_count(&self.stream, group, "-", "+", 1, name)
+                .await;
+            // Can't tell: wait, up to the deadline.
+            if reply.map_or(true, |reply| !reply.ids.is_empty()) {
+                pending = true;
+                break;
+            }
+        }
+        if !pending {
+            self.nacked.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            return Ok(false);
+        }
+        if self.redelivery_ms == 0 {
+            return Err(ConsumerError::Permanent(anyhow!(
+                "Redis drain of '{}' ends with nacked entries pending, which \
+                 `redelivery_timeout_ms: 0` never redelivers",
+                self.stream
+            )));
+        }
+        let interval = self.redelivery_ms.min(self.block_ms).max(1000);
+        let wait = Duration::from_millis(self.redelivery_ms + interval + self.block_ms) + READ_GRACE;
+        if latest.elapsed() < wait {
+            trace!(stream = %self.stream, "Redis drain idle, waiting for nacked entries to be reclaimed");
+            return Ok(true);
+        }
+        Err(ConsumerError::Permanent(anyhow!(
+            "Redis drain of '{}' ends with nacked entries still pending {wait:?} after the last nack",
+            self.stream
+        )))
+    }
+}
 
 /// Parameters for a single background stream-reader task.
 struct ReaderCtx {
@@ -734,9 +808,12 @@ impl MessageConsumer for RedisStreamsConsumer {
             }
             // Drain mode times out into an empty batch (async_channel recv is cancel-safe,
             // so no entry is lost); streaming blocks indefinitely for the first entry.
-            let Some(res) = crate::traits::drain_gated(self.exit_on_empty, self.rx.recv()).await
-            else {
-                return Ok(ReceivedBatch::empty());
+            let res = loop {
+                match crate::traits::drain_gated(self.exit_on_empty, self.rx.recv()).await {
+                    Some(res) => break res,
+                    None if self.drain_must_wait().await? => {}
+                    None => return Ok(ReceivedBatch::empty()),
+                }
             };
             let entry = res.map_err(|_| ConsumerError::EndOfStream)??;
             self.buffer.push_back(entry);
@@ -774,6 +851,7 @@ impl MessageConsumer for RedisStreamsConsumer {
         let stream = self.stream.clone();
         let mut ack_conn = self.ack_conn.clone();
         let settled = self.settled.clone();
+        let nacked = self.exit_on_empty.then(|| self.nacked.clone());
         let batch_ids = BatchIds {
             ids,
             held: self.held.clone(),
@@ -786,6 +864,18 @@ impl MessageConsumer for RedisStreamsConsumer {
                 let Some(group) = group else {
                     return Ok(());
                 };
+                if let Some(nacked) = &nacked {
+                    let now = Instant::now();
+                    let mut nacked = nacked.lock().unwrap_or_else(|e| e.into_inner());
+                    for (id, disposition) in batch_ids.ids.iter().zip(&dispositions) {
+                        if matches!(disposition, MessageDisposition::Nack) {
+                            let (at, count) = nacked.entry(id.clone()).or_insert((now, 0));
+                            (*at, *count) = (now, *count + 1);
+                        } else {
+                            nacked.remove(id);
+                        }
+                    }
+                }
                 // Ack successfully handled entries; Nacked ones stay pending so the
                 // group can redeliver them (e.g. via XAUTOCLAIM) later.
                 let ack_ids: Vec<&str> = batch_ids

@@ -79,18 +79,18 @@ and `test-utils` turn it on too. So an application that uses `plugin` doesn't ha
 anything. `plugin-sdk` and the TLS features (`rustls-*`) don't turn it on.
 
 **If you use `default-features = false` with none of the features that turn `config` on, and need
-`Route`, `Endpoint`, `Publisher::new`, `Bridge`, `Caller`, `StreamCaller`, `memory` or a
-middleware, add `config`.** This also applies to a plugin crate that only uses `plugin-sdk`.
+a typed endpoint configuration (`KafkaConfig`, ...), a built-in endpoint or middleware, `memory`,
+`Bridge`, `Caller` or `StreamCaller`, add `config`.** This also applies to a plugin crate that only uses `plugin-sdk`.
 
 The new feature `plugin-host` is `plugin` without `config`, for a light host. Like `config`, it
 doesn't exist in 1.x.
 
-Without `config`, these stay available: messages, traits, handlers, `Publisher::from`,
-`CheckpointStore` and `FileCheckpointStore`, the public helpers in `support` (except
+Without `config`, these stay available: messages, traits, handlers, `Route`, `Endpoint`,
+`Publisher::new` and `Publisher::from` with endpoints from factories or plugins (`custom`, `ref`,
+`null`), `CheckpointStore` and `FileCheckpointStore`, the public helpers in `support` (except
 `support::crypto`, which needs `encryption` and so `config`), and with `plugin-host`
 or `plugin-sdk` the plugin host (the SDK only with `plugin-sdk`). So a plugin crate that only needs these can keep its
-features. To run a route without a configuration, pass a function that creates a consumer and
-a publisher to `mq_bridge::route::RouteOptions::run`.
+features.
 
 `UriSchema::config_from_uri` needs the feature `url`, which `config` turns on. 1.x has this feature
 too, where it does nothing, so a plugin crate can use `features = ["url"]` with both versions.
@@ -112,12 +112,24 @@ Set `enable_nack: false` to get the 1.x behaviour of `memory://` back. In Rust, 
 `MemoryConfig::new(topic, capacity).with_enable_nack(false)`. This now turns it off for IPC too.
 `with_smart_defaults` still exists, but returns the config unchanged.
 
+## `dlq` takes what the handler rejects
+
+In 1.x a route whose output had a `dlq` nacked a message its handler rejected with a
+`NonRetryable` error, so a source that redelivers delivered it again and again. In 2.0 the `dlq`
+takes it, with the error in `mq_bridge.dlq.error`. Set `handler_errors: false` on the `dlq` to
+keep such messages out of it; the route then drops and counts them, as it does without a `dlq`.
+
+In Rust, `DeadLetterQueueMiddleware` has the field `handler_errors`, so a struct literal with only
+`endpoint` no longer compiles. Use `DeadLetterQueueMiddleware::new(endpoint)`, which sets it to
+`true`, or add `..Default::default()` to the literal.
+
 ## The MongoDB sink keeps your metadata key `type`
 
 With `format: json` or `format: text`, 1.x stored `type: json` or `type: text` in a wrapped
 document's `metadata` and replaced a `type` set by the message. 2.0 stores this tag in the
 document field `payload_format`, next to `payload`, and keeps your `type`. Queries that filtered
-on `metadata.type` must use `payload_format` instead.
+on `metadata.type` must use `payload_format` instead. A document whose payload is stored as
+binary has no `payload_format`.
 Documents written by 1.x keep their `type` and are read as before.
 
 ## App: environment references
@@ -150,6 +162,12 @@ otherwise expand `${…}` itself. Two kinds of text that were plain before are n
 templates: `%{payload:…}`, `%{metadata:…}`, `%{message:…}` or `%{gen:…}`, and `%%{`, which
 becomes `%{`.
 
+## App: `-` in `mqb copy` is the bare payload
+
+`mqb copy` reads `-` (stdin) and writes `-` (stdout) as one payload per line, like `cat`. 1.x
+wrote the message envelope, `{"message_id":"…","payload":"…"}`, to stdout. A script that parses
+that envelope uses `-?format=normal`.
+
 ## App: config routes run under their configured name
 
 1.x ran every route of the app's config mode as `ui_collector_route_<hex id>`. 2.0 runs it under
@@ -161,10 +179,57 @@ follow that name. Defaults named after the route change with it, and nothing is 
 |---|---|---|
 | Deduplication store | `mqb_dedup_ui_collector_route_<hex>` | `mqb_dedup_<route>` |
 | Aggregate store | `mqb_aggregate_ui_collector_route_<hex>` | `mqb_aggregate_<route>` |
-| Redis stream, IBM MQ queue, Meilisearch index without a name | the internal name | the route name |
+| Kafka topic, NATS subject, AMQP queue, MQTT topic, Redis stream, gRPC topic, MongoDB collection, IBM MQ queue, Meilisearch index without a name | the internal name | the route name |
 | Pulsar subscription | `mq-bridge-ui_collector_route_<hex>` | `mq-bridge-<route>` |
 | MQTT client id | derived from the internal name | derived from the route name |
+| `route` label of the Prometheus metrics | `ui_collector_route_<hex>` | the route name |
 
 To keep existing state, set these explicitly to the old name before upgrading; the 1.x startup log
 prints it (`Route 'x' runs as 'ui_collector_route_…'`). Otherwise a deduplication store starts
-empty, an aggregate starts over, and a broker subscription starts at its initial position.
+empty, an aggregate starts over, a broker subscription starts at its initial position, and an
+output without a topic or queue name writes to a new one while the old one keeps its messages.
+
+A `sqlite://` store URL can't name a table, so for a deduplication or aggregate store in SQLite,
+rename the table instead while the app is stopped. `<route>` is the route name with every
+character other than an ASCII letter, ASCII digit or `_` replaced by `_`:
+
+```sql
+ALTER TABLE mqb_dedup_ui_collector_route_<hex> RENAME TO mqb_dedup_<route>;
+ALTER TABLE mqb_aggregate_ui_collector_route_<hex> RENAME TO mqb_aggregate_<route>;
+```
+
+If 2.0 already ran the route, it created the new table and the rename fails. Back up the
+database file first, then handle each store on its own. If its new table is empty
+(`SELECT COUNT(*) FROM mqb_dedup_<route>;`, or `mqb_aggregate_<route>` for an aggregate,
+returns 0), drop it and rename. If it has entries, keep it and merge the old entries into it.
+
+For deduplication, a key in both tables keeps the later expiry. A negative `expire_at` marks an
+in-flight claim and its expiry is the absolute value. If the old table has a `response` column
+(`replay_response`), add it to the new one if it's missing
+(`ALTER TABLE mqb_dedup_<route> ADD COLUMN response BLOB;`) and merge with:
+
+```sql
+INSERT INTO mqb_dedup_<route> (dedup_key, expire_at, response)
+  SELECT dedup_key, expire_at, response FROM mqb_dedup_ui_collector_route_<hex> WHERE true
+  ON CONFLICT (dedup_key) DO UPDATE
+  SET expire_at = excluded.expire_at, response = excluded.response
+  WHERE abs(excluded.expire_at) > abs(mqb_dedup_<route>.expire_at);
+```
+
+Without a `response` column in the old table, leave `response` out of both column lists and
+the `SET`. Then drop the old table.
+
+For an aggregate, first list the keys 2.0 has already written, then copy the others:
+
+```sql
+SELECT agg_key FROM mqb_aggregate_ui_collector_route_<hex>
+  WHERE agg_key IN (SELECT agg_key FROM mqb_aggregate_<route>);
+INSERT OR IGNORE INTO mqb_aggregate_<route> (agg_key, state, version)
+  SELECT agg_key, state, version FROM mqb_aggregate_ui_collector_route_<hex>;
+```
+
+For each listed key, 2.0 started over and the 1.x state is only in the old table. Keep the old
+table until you have reconciled these keys or accepted losing their 1.x state, and only then
+drop it.
+
+A `sled` deduplication store doesn't depend on the route name and needs nothing.

@@ -194,7 +194,10 @@ class Route:
         ``KeyboardInterrupt`` stops the route gracefully and is re-raised."""
         ...
 
-    def stop(self) -> None: ...
+    def stop(self) -> None:
+        """Stop the route and return once it has ended and its name is free. Called
+        from a handler of any route, it returns at once."""
+        ...
 
     def __enter__(self) -> "Route": ...
 
@@ -322,6 +325,11 @@ class Caller:
     def from_file(cls, path: str, name: Optional[str] = ...) -> "Caller":
         """Without an ``input``, the route reads from the caller; without an
         ``output``, it answers with the message."""
+        ...
+
+    @classmethod
+    def from_str(cls, text: str, name: Optional[str] = ...) -> "Caller":
+        """Like ``from_file``, but parses a YAML or JSON string."""
         ...
 
     @classmethod

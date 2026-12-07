@@ -281,9 +281,10 @@ mq-bridge = { version = "2", default-features = false, features = ["plugin"] }
 mq_bridge::plugin::load_endpoint_plugins("/opt/app/libmq_bridge_full.so")?;
 ```
 
-If the application doesn't need routes from a configuration, `plugin-host` (2.0 and later) makes
-it lighter. It can still load a plugin, create consumers and publishers through its factory,
-and run them with `RouteOptions::run`.
+If the application needs no typed endpoint configurations, `plugin-host` (2.0 and later) makes
+it lighter. Its routes run on the plugin's endpoints by name: `Endpoint::from_json(json!({"kafka":
+{..}}))` and `Route::new(..).run(..)` work as with `plugin`, see the
+[minimal host](https://marcomq.github.io/mq-bridge/tutorials/plugin-host.html).
 
 For an even smaller tree, pin `idna_adapter = "=1.0.0"` in the application's own
 `[dependencies]`. `url` then skips the ICU Unicode tables: 81 crates instead of 99
@@ -751,6 +752,29 @@ annotation, which crosses the plugin boundary unchanged:
 A middleware linked into the program can override
 `CustomMiddlewareFactory::can_run_in_parallel` instead, which receives its `config`.
 
+On an output in front of an ordered sink, the route hands each batch its turn, and the
+marker waits for it where it sits. When the marker is inside a plugin, the turn crosses the
+ABI with the send (1.6): the plugin reports `publisher_takes_publish_turn`, the host sends
+through `publisher_send_batch_in_turn` with an `MqbPublishTurn`, and the plugin waits on it
+through its callbacks. The SDK fills in both entries. A plugin built before 1.6 has neither,
+and the host waits for the turn around the whole send, so the marker has no effect there.
+
+### Retrying and dead-lettering
+
+When a send fails, the route decides from the output's middlewares what happens next. When
+some messages of a batch fail transiently, behind a `retry` those are redelivered and the
+route goes on instead of reconnecting, unless the sink requires ordered publishing: then the
+route reconnects anyway, so that no later batch gets ahead of the redelivered messages. When the whole send fails, `retry` changes nothing: a
+retryable failure nacks the batch and the route reconnects, and a non-retryable one is
+acknowledged and dropped. Behind a `dlq`, a message whose dead-lettering failed is
+redelivered instead of dropped. (An input that serves requests, such as HTTP, answers them
+with the error instead.) A middleware that retries or dead-letters says so through
+`CustomMiddlewareFactory::retries` and `dead_letters`, which receive its `config`. A plugin
+answers both through `middleware_delivery` (ABI 1.6) with the bits `MQB_MIDDLEWARE_RETRIES`
+and `MQB_MIDDLEWARE_DEAD_LETTERS`; the SDK fills it in for a `wrap_middleware:` entry. The
+entry may be null, and a plugin built before 1.6 has none: its middleware then counts as
+neither.
+
 ### Asking for a batch size
 
 `mqb copy` sends 1,024 messages per batch unless `--batch-size` says otherwise. A
@@ -765,6 +789,20 @@ top-level schema annotation:
 endpoint and no batch size was given. Routes in a config file are not affected:
 they take `batch_size` from the file. Larger batches hold more messages in
 memory at once, so pick the value from a measurement.
+
+### Sending packed blocks
+
+A source that can read whole blocks of records, such as Arrow record batches, may send
+one message per block instead of one per record, if the route's sink takes that
+format. It overrides `MessageConsumer::offer_packed`, which the route calls once
+before the first receive, asks there for each format it could send, and marks each
+block with the metadata `mqb.pack.format` (its media type, such as
+`application/vnd.apache.arrow.stream`) and `mqb.pack.count` (its record count).
+Since **ABI 1.6** this works in a loaded plugin too: the host calls
+`consumer_offer_packed` with an `MqbPackOffer`, whose `accepts` answers
+`MQB_PACK_ACCEPT`, `MQB_PACK_DISABLED` or `MQB_PACK_UNSUPPORTED`; the SDK fills in the
+entry. The offer is valid only during that call and on its thread. A plugin built
+before 1.6 has no entry and is never asked, so it sends one message per record.
 
 ### Learning how the route ended
 
@@ -1166,6 +1204,7 @@ Minor versions so far:
 | 1.3 | `publisher_disconnect`, which hands a publisher the route's outcome (`MQB_DISCONNECT_COMPLETED`, `_STOPPED`, `_FAILED`) before it is closed, so `disconnect_outcome()` works inside a loaded plugin. |
 | 1.4 | `publisher_deferred_commit_interval_ms`, with which a publisher asks the route to commit the source only after its next successful flush; `factory_delivery` bits `MQB_DELIVERY_REQUIRES_FULL_REPLAY` and `MQB_DELIVERY_REPLAYS_FROM_START`, checked at route start. |
 | 1.5 | `middleware_wrap_consumer` / `middleware_wrap_publisher` with `MQB_CAP_MIDDLEWARE_WRAP`: the host lends a middleware the inner endpoint through its own function table, so a plugin middleware can do anything a built-in one does. |
+| 1.6 | `middleware_delivery`, nullable, with the bits `MQB_MIDDLEWARE_RETRIES` and `MQB_MIDDLEWARE_DEAD_LETTERS`: a middleware says that it retries or dead-letters failed sends, so the route handles a failure behind it as it does behind `retry` or `dlq`. `publisher_takes_publish_turn` and `publisher_send_batch_in_turn`, both nullable, with `MqbPublishTurn`: a send carries its batch's turn, so a `parallel` marker inside a plugin waits where it sits. `consumer_offer_packed`, nullable, with `MqbPackOffer`: a source learns which packed formats the sink takes. |
 
 Publish the supported ABI range in your package metadata, and test each packaged
 plugin against the oldest and newest mq-bridge you claim to support.

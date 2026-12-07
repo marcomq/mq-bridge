@@ -177,8 +177,8 @@ Route.from_config({
 | Job | mq-bridge | Baseline |
 | :--- | ---: | :--- |
 | Postgres → JSONL, 1M rows | **1,024,590 rows/s** | Meltano `tap-postgres` → `target-jsonl`: 14,792 rows/s (**~69x**) |
-| CSV → JSONL, 1M mixed-type rows | **4,484,304 rows/s**, ~31 MiB RAM | Meltano `tap-csv` → `target-jsonl`: 16,933 rows/s, ~1.1 GiB RAM (**~265x**) |
-| CSV → JSONL, 1M rows, typing `transform` | **2,717,391 rows/s** | Redpanda Connect, Bloblang `mapping`: 113,700 rows/s (**~24x**) |
+| CSV → JSONL, 1M mixed-type rows | **6,896,551 rows/s**, ~34 MiB RAM | Meltano `tap-csv` → `target-jsonl`: 16,933 rows/s, ~1.1 GiB RAM (**~407x**) |
+| CSV → JSONL, 1M rows, typing `transform` | **2,906,976 rows/s** | Redpanda Connect, Bloblang `mapping`: 113,700 rows/s (**~26x**) |
 | Kafka → file, 1M rows | **1,402,688 rows/s** | Sea Streamer: 724,480 rows/s (**~1.9x**) |
 
 Every baseline, command and caveat is in the [ETL benchmark harness](https://github.com/marcomq/mq-bridge/blob/main/apps/mq-bridge-app/benches/etl/README.md). mq-bridge's HTTP path is also listed on the third-party [http-arena.com](https://www.http-arena.com/#sort=rps:-1&q=python) leaderboard, which updates live, so rankings shift over time.
@@ -239,7 +239,7 @@ with Caller.from_file("routes.yaml", "users") as users:
     found = users.call_many([{"path": "/u/7"}, {"path": "/u/8"}])
 ```
 
-`call()` sends its keyword arguments (or one mapping) as a JSON object and returns the parsed answer; `call_many()` does that for several and returns one answer or `RuntimeError` per request. `call_message()` / `call_many_messages()` take and return `Message`s, e.g. to keep metadata. `Caller.from_file` / `from_config` take the same shapes as `Route`, but a route without `input` reads from the caller and one without `output` answers with the message. `Caller.from_route(route)` deploys a route built in code, with its handler.
+`call()` sends its keyword arguments (or one mapping) as a JSON object and returns the parsed answer; `call_many()` does that for several and returns one answer or `RuntimeError` per request. `call_message()` / `call_many_messages()` take and return `Message`s, e.g. to keep metadata. `Caller.from_file` / `from_str` / `from_config` take the same shapes as `Route`, but a route without `input` reads from the caller and one without `output` answers with the message. `Caller.from_route(route)` deploys a route built in code, with its handler.
 
 In asyncio code, `await users.acall(path="/u/7")` does what `call()` does without blocking the event loop or needing a thread per call; calls awaited at the same time from many tasks reach the route as one batch. On the lookup bench (Postgres, 1,024 concurrent tasks) that is about 3x the throughput of 1,024 threads calling `call()`. Cancelling the awaiting task does not withdraw the request.
 
