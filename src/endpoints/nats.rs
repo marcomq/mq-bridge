@@ -373,10 +373,11 @@ impl NatsConsumer {
         } else {
             let durable = durable_name(stream_name, subject);
             // A queue group only refuses whitespace, which no subject has: taken whole, two
-            // subjects such as `orders.*` and `orders.>` never share one.
+            // subjects such as `orders.*` and `orders.>` never share one. The `.` keeps it
+            // apart from every stream-derived name, which has none.
             let queue = match config.stream.as_deref() {
                 Some(stream) => format!("{}-{}", APP_NAME, stream.replace(['.', '*', '>'], "-")),
-                None => format!("{APP_NAME}-{subject}"),
+                None => format!("{APP_NAME}.{subject}"),
             };
             (Some(durable), Some(queue))
         };

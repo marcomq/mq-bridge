@@ -44,6 +44,9 @@ the [ordering rule](../engine/reference.md#ordering--read-this-before-combining-
 
 - ✅ `NonRetryable` failures (data/type errors the sink rejects, poison payloads).
 - ✅ `Retryable` failures whose retries are exhausted.
+- ✅ Messages the output's handler rejects with a `NonRetryable` error, with the error in
+  `mq_bridge.dlq.error`. With `handler_errors: false` the `dlq` skips them; the route then
+  drops and counts them, as without a `dlq`, and never redelivers them.
 - ❌ **Connection errors are not dead-lettered** — they propagate so the route can reconnect.
   (If the DLQ send itself fails with a connection error, that error propagates rather than
   silently dropping the message.)

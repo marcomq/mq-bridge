@@ -101,8 +101,8 @@ What follows from the rule:
 **A route handler sits outside every output middleware**, so it runs **once** per message
 and the middlewares act on what it returned. In particular `retry` re-attempts only the
 publish, never the handler — a handler with a side effect fires once however many times the
-sink is retried. The trade: a `dlq` captures only send failures, unless it sets
-`handler_errors: true`; otherwise a handler error goes to the route and is reported there.
+sink is retried. A `dlq` still captures what the handler rejects permanently, unless it sets
+`handler_errors: false`; then a handler error goes to the route and is reported there.
 
 > This is asserted by `route::tests::test_retryable_handler_error_is_not_retried_by_output_middleware`
 > (the handler runs once and `retry` does not re-run it),
@@ -197,7 +197,7 @@ On an input the route fails at start.
 | Field | Type | Default |
 |---|---|---|
 | `endpoint` | Endpoint | required |
-| `handler_errors` | bool | `false` |
+| `handler_errors` | bool | `true` |
 
 ```yaml middleware
 - dlq:
@@ -206,17 +206,17 @@ On an input the route fails at start.
 ```
 
 Captures `NonRetryable` failures and `Retryable` ones whose retries are exhausted. Connection
-errors are **not** dead-lettered — they propagate so the route can reconnect. Handler failures
-are not either by default: the handler runs outside the middlewares (see [Ordering](#ordering--read-this-before-combining-middleware)),
-so a `dlq` sees what failed on the way to the sink. With `handler_errors: true` a message the
-handler rejects with a `NonRetryable` error goes to the same endpoint, with the error in
-`mq_bridge.dlq.error`:
+errors are **not** dead-lettered — they propagate so the route can reconnect. A message the
+output's handler rejects with a `NonRetryable` error goes to the same endpoint, with the error
+in `mq_bridge.dlq.error`, although the handler runs outside the middlewares (see [Ordering](#ordering--read-this-before-combining-middleware)).
+With `handler_errors: false` the `dlq` only takes what failed on the way to the sink; the route
+drops and counts a handler's rejections, as it does without a `dlq`, and never redelivers them:
 
 ```yaml middleware
 - dlq:
     endpoint:
       file: { path: "dead-letters.jsonl" }
-    handler_errors: true
+    handler_errors: false
 ```
 
 The DLQ endpoint

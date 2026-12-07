@@ -89,7 +89,9 @@ pub const MQB_PLUGIN_ABI_MAJOR: u32 = 1;
 ///   that it retries or dead-letters failed sends ([`MQB_MIDDLEWARE_RETRIES`],
 ///   [`MQB_MIDDLEWARE_DEAD_LETTERS`]), and [`MqbPluginVTable::publisher_takes_publish_turn`]
 ///   and [`MqbPluginVTable::publisher_send_batch_in_turn`], with which a send carries its
-///   batch's place in an ordered sink's sequence ([`MqbPublishTurn`]) to a `parallel` marker.
+///   batch's place in an ordered sink's sequence ([`MqbPublishTurn`]) to a `parallel` marker,
+///   and [`MqbPluginVTable::consumer_offer_packed`], with which a source asks whether the
+///   sink takes packed messages ([`MqbPackOffer`]).
 pub const MQB_PLUGIN_ABI_MINOR: u32 = 6;
 
 /// The route pass drained its input to the end.
@@ -212,6 +214,13 @@ pub const MQB_MIDDLEWARE_RETRIES: u8 = 1 << 0;
 /// failed sends, so the route redelivers a message whose dead-lettering failed instead of
 /// dropping it.
 pub const MQB_MIDDLEWARE_DEAD_LETTERS: u8 = 1 << 1;
+
+/// [`MqbPackOffer::accepts`] answer (ABI 1.6): the sink takes packed messages of the format.
+pub const MQB_PACK_ACCEPT: u8 = 0;
+/// [`MqbPackOffer::accepts`] answer (ABI 1.6): the sink could, but its configuration turns it off.
+pub const MQB_PACK_DISABLED: u8 = 1;
+/// [`MqbPackOffer::accepts`] answer (ABI 1.6): the sink takes one message per record.
+pub const MQB_PACK_UNSUPPORTED: u8 = 2;
 
 /// A borrowed, non-owning view of bytes. Lifetime is defined by whichever side
 /// produced it; see the crate-level ownership rules.
@@ -768,7 +777,28 @@ pub struct MqbPluginVTable {
     /// `turn` lent for the call; the plugin waits on it where its marker sits. May be null;
     /// set, it never answers [`MQB_ERR_UNSUPPORTED`].
     pub publisher_send_batch_in_turn: MqbPublisherSendBatchInTurn,
+    /// Called once right after `consumer_create`, before the first receive, with the route's
+    /// sink. A source that can read whole blocks of records may then send packed messages
+    /// (metadata `mqb.pack.format`) in a format the sink accepts. May be null, which means the
+    /// source sends one message per record. Read through `consumer_offer_packed_hook`.
+    pub consumer_offer_packed: MqbConsumerOfferPacked,
 }
+
+/// The route's sink, lent for one [`MqbPluginVTable::consumer_offer_packed`] call (ABI 1.6).
+/// Call `accepts` only during that call and on its thread.
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct MqbPackOffer {
+    /// Passed back to `accepts`.
+    pub ctx: *mut c_void,
+    /// Whether the sink takes packed messages of media type `format`, such as
+    /// `application/vnd.apache.arrow.stream`: an `MQB_PACK_*` answer.
+    pub accepts: unsafe extern "C" fn(ctx: *mut c_void, format: MqbSlice) -> u8,
+}
+
+/// Signature of [`MqbPluginVTable::consumer_offer_packed`], a nullable pointer.
+pub type MqbConsumerOfferPacked =
+    Option<unsafe extern "C" fn(consumer: MqbConsumerHandle, offer: *const MqbPackOffer)>;
 
 /// A batch's place in the sequence of an ordered sink, lent for one
 /// [`MqbPluginVTable::publisher_send_batch_in_turn`] call (ABI 1.6). Both functions
@@ -1153,6 +1183,15 @@ impl MqbPluginVTable {
             send_batch_in_turn: self.publisher_send_batch_in_turn?,
         })
     }
+
+    /// The 1.6 packing entry, or `None` when the plugin predates it or left it null; its
+    /// source then sends one message per record.
+    pub fn consumer_offer_packed_hook(&self) -> MqbConsumerOfferPacked {
+        if self.struct_size < MQB_VTABLE_SIZE_V1_6 {
+            return None;
+        }
+        self.consumer_offer_packed
+    }
 }
 
 /// Size of the **1.0** field set: 7 header words (`struct_size`, the packed
@@ -1204,10 +1243,10 @@ pub const MQB_VTABLE_SIZE_V1_4: usize = MQB_VTABLE_SIZE_V1_3 + core::mem::size_o
 pub const MQB_VTABLE_SIZE_V1_5: usize = MQB_VTABLE_SIZE_V1_4 + 3 * core::mem::size_of::<usize>();
 
 /// Size of the **1.6** field set: 1.5 plus [`MqbPluginVTable::middleware_delivery`],
-/// [`MqbPluginVTable::publisher_takes_publish_turn`] and
-/// [`MqbPluginVTable::publisher_send_batch_in_turn`]. A feature gate like
-/// [`MQB_VTABLE_SIZE_V1_1`].
-pub const MQB_VTABLE_SIZE_V1_6: usize = MQB_VTABLE_SIZE_V1_5 + 3 * core::mem::size_of::<usize>();
+/// [`MqbPluginVTable::publisher_takes_publish_turn`],
+/// [`MqbPluginVTable::publisher_send_batch_in_turn`] and
+/// [`MqbPluginVTable::consumer_offer_packed`]. A feature gate like [`MQB_VTABLE_SIZE_V1_1`].
+pub const MQB_VTABLE_SIZE_V1_6: usize = MQB_VTABLE_SIZE_V1_5 + 4 * core::mem::size_of::<usize>();
 
 /// Why a plugin was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1350,7 +1389,7 @@ mod tests {
     fn the_1_6_table_size_matches_the_declared_table() {
         assert_eq!(
             MQB_VTABLE_SIZE_V1_6,
-            MQB_VTABLE_SIZE_V1_5 + 3 * size_of::<usize>()
+            MQB_VTABLE_SIZE_V1_5 + 4 * size_of::<usize>()
         );
         assert_eq!(size_of::<MqbPluginVTable>(), MQB_VTABLE_SIZE_V1_6);
     }
@@ -1406,6 +1445,18 @@ mod tests {
         assert!(table.middleware_delivery_hook().is_some());
         table.struct_size = MQB_VTABLE_SIZE_V1_5;
         assert!(table.middleware_delivery_hook().is_none());
+    }
+
+    #[test]
+    fn a_null_or_pre_1_6_offer_packed_is_no_hook() {
+        unsafe extern "C" fn offer(_: MqbConsumerHandle, _: *const MqbPackOffer) {}
+        let mut table = stub_table();
+        table.struct_size = MQB_VTABLE_SIZE_V1_6;
+        assert!(table.consumer_offer_packed_hook().is_none());
+        table.consumer_offer_packed = Some(offer);
+        assert!(table.consumer_offer_packed_hook().is_some());
+        table.struct_size = MQB_VTABLE_SIZE_V1_5;
+        assert!(table.consumer_offer_packed_hook().is_none());
     }
 
     #[test]
@@ -1828,6 +1879,7 @@ mod tests {
             middleware_delivery: None,
             publisher_takes_publish_turn: None,
             publisher_send_batch_in_turn: None,
+            consumer_offer_packed: None,
         }
     }
 }

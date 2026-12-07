@@ -66,6 +66,9 @@ const
   MQB_DELIVERY_REPLAYS_FROM_START* = 8'u8
   MQB_MIDDLEWARE_RETRIES* = 1'u8
   MQB_MIDDLEWARE_DEAD_LETTERS* = 2'u8
+  MQB_PACK_ACCEPT* = 0'u8
+  MQB_PACK_DISABLED* = 1'u8
+  MQB_PACK_UNSUPPORTED* = 2'u8
   MQB_LOG_ERROR* = 1'u8
   MQB_LOG_WARN* = 2'u8
   MQB_LOG_INFO* = 3'u8
@@ -74,7 +77,7 @@ const
 
   MQB_VTABLE_SIZE_V1_4* = 43 * sizeof(uint)
   MQB_VTABLE_SIZE_V1_5* = 46 * sizeof(uint)
-  MQB_VTABLE_SIZE_V1_6* = 49 * sizeof(uint)
+  MQB_VTABLE_SIZE_V1_6* = 50 * sizeof(uint)
   MQB_HOST_VTABLE_SIZE_V1_2* = 5 * sizeof(uint)
 
 type
@@ -107,6 +110,10 @@ type
     ctx*: pointer
     wait*: proc (ctx: pointer, completion: MqbCompletion): MqbStatus {.cdecl, gcsafe, raises: [].}
     failed*: proc (ctx: pointer): uint8 {.cdecl, gcsafe, raises: [].}
+
+  MqbPackOffer* {.bycopy.} = object
+    ctx*: pointer
+    accepts*: proc (ctx: pointer, format: MqbSlice): uint8 {.cdecl, gcsafe, raises: [].}
 
   MqbCrashInfo* {.bycopy.} = object
     structSize*: csize_t
@@ -222,6 +229,7 @@ type
                                      outResult: ptr Handle, outResponses: ptr MsgArray,
                                      outResponsesLen: ptr csize_t, err: ptr MqbBuffer,
                                      completion: MqbCompletion): MqbStatus {.cdecl, gcsafe, raises: [].}
+    consumerOfferPacked*: proc (consumer: Handle, offer: ptr MqbPackOffer) {.cdecl, gcsafe, raises: [].}
 
   mqb_batch_t* {.incompleteStruct.} = object
   mqb_caller_t* {.incompleteStruct.} = object

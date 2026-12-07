@@ -1422,9 +1422,7 @@ impl RunPosition {
         Some(Self {
             positions,
             key: format!("file\n{path}").into(),
-            identity: (std::fs::metadata(path).ok().as_ref())
-                .and_then(file_identity)
-                .map(|(dev, ino)| format!("{dev}:{ino}").into()),
+            identity: run_identity(path).map(Into::into),
             nacked: Default::default(),
             ends: Default::default(),
         })
@@ -1661,6 +1659,32 @@ fn file_identity(metadata: &std::fs::Metadata) -> Option<(u64, u64)> {
     {
         let _ = metadata;
         None
+    }
+}
+
+/// Which file a run's saved position belongs to, so a replaced file starts at byte 0. On
+/// Windows the volume serial number and file index, which std only offers unstably.
+fn run_identity(path: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let file = std::fs::File::open(path).ok()?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the handle is `file`'s, open for the whole call, and `info` is a valid,
+        // writable `BY_HANDLE_FILE_INFORMATION`, the struct the function fills.
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+        (ok != 0).then(|| {
+            let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+            format!("{}:{index}", info.dwVolumeSerialNumber)
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let metadata = std::fs::metadata(path).ok()?;
+        file_identity(&metadata).map(|(dev, ino)| format!("{dev}:{ino}"))
     }
 }
 

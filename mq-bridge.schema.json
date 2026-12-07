@@ -1225,9 +1225,9 @@
           "$ref": "#/$defs/Endpoint"
         },
         "handler_errors": {
-          "description": "Also dead-letter messages the output's handler rejects permanently. Defaults to false.",
+          "description": "Also dead-letter messages the output's handler rejects permanently. Defaults to true.",
           "type": "boolean",
-          "default": false
+          "default": true
         }
       },
       "additionalProperties": false,
@@ -3072,7 +3072,7 @@
           "default": false
         },
         "enable_nack": {
-          "description": "(Consumer only) Redelivers a nacked message unless a requester waits for its answer. Keeps a copy of each message. Defaults to true.",
+          "description": "(Consumer only) Redelivers a nacked message. A waiting requester gets the rejection instead; on a `request_reply` input, a request whose requester no longer waits (e.g. timed out) is dropped. Keeps a copy of each message. Defaults to true.",
           "type": "boolean",
           "default": true
         },

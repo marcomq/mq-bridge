@@ -242,10 +242,16 @@ pub(super) fn warn_reply_missing(id: u128) {
     );
 }
 
+/// Whether the route drops a failed message: a final refusal no `dlq` can take.
+pub(super) fn route_drops(error: &PublisherError, has_dlq: bool) -> bool {
+    matches!(error, PublisherError::NonRetryable(_))
+        && (!has_dlq || crate::command_handler::is_unclaimed(error))
+}
+
 /// A message the sink refused is acked (dropped) when the refusal is final and no `dlq` takes
 /// it, and nacked for redelivery otherwise.
 pub(super) fn failure_disposition(error: &PublisherError, has_dlq: bool) -> MessageDisposition {
-    if matches!(error, PublisherError::NonRetryable(_)) && !has_dlq {
+    if route_drops(error, has_dlq) {
         MessageDisposition::Ack
     } else {
         MessageDisposition::Nack

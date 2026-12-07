@@ -368,15 +368,24 @@ pub enum AggregateConsistency {
 /// It is recommended to pair this with the Retry middleware to avoid message loss.
 ///
 /// Failed messages are sent to the configured endpoint when they are exhausted after retry attempts.
-#[derive(Debug, Deserialize, Serialize, Clone, Default)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct DeadLetterQueueMiddleware {
     /// The endpoint to send failed messages to.
     pub endpoint: Endpoint,
-    /// Also dead-letter messages the output's handler rejects permanently. Defaults to false.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// Also dead-letter messages the output's handler rejects permanently. Defaults to true.
+    #[serde(default = "default_true")]
     pub handler_errors: bool,
+}
+
+impl Default for DeadLetterQueueMiddleware {
+    fn default() -> Self {
+        Self {
+            endpoint: Endpoint::default(),
+            handler_errors: true,
+        }
+    }
 }
 
 /// Retry middleware configuration.

@@ -10,9 +10,9 @@
  *  - Every function pointer in the table must be non-null, including ones the
  *    plugin does not support: point those at a stub returning
  *    MQB_ERR_UNSUPPORTED (or doing nothing, for the *_free entries).
- *    The exceptions are the last four, middleware_apply_async,
- *    middleware_delivery, publisher_takes_publish_turn and
- *    publisher_send_batch_in_turn, which may be NULL.
+ *    The exceptions are the last five, middleware_apply_async,
+ *    middleware_delivery, publisher_takes_publish_turn,
+ *    publisher_send_batch_in_turn and consumer_offer_packed, which may be NULL.
  *  - Host -> plugin data (arguments) is borrowed for the call only; copy what
  *    you keep. Plugin -> host data stays valid until its handle is freed.
  *    middleware_apply's output may point into its input.
@@ -64,7 +64,9 @@ struct MqbPluginVTable;
 //   that it retries or dead-letters failed sends (`MQB_MIDDLEWARE_RETRIES`,
 //   `MQB_MIDDLEWARE_DEAD_LETTERS`), and `MqbPluginVTable::publisher_takes_publish_turn`
 //   and `MqbPluginVTable::publisher_send_batch_in_turn`, with which a send carries its
-//   batch's place in an ordered sink's sequence (`MqbPublishTurn`) to a `parallel` marker.
+//   batch's place in an ordered sink's sequence (`MqbPublishTurn`) to a `parallel` marker,
+//   and `MqbPluginVTable::consumer_offer_packed`, with which a source asks whether the
+//   sink takes packed messages (`MqbPackOffer`).
 #define MQB_PLUGIN_ABI_MINOR 6
 
 // The route pass drained its input to the end.
@@ -159,6 +161,15 @@ struct MqbPluginVTable;
 // failed sends, so the route redelivers a message whose dead-lettering failed instead of
 // dropping it.
 #define MQB_MIDDLEWARE_DEAD_LETTERS (1 << 1)
+
+// `MqbPackOffer::accepts` answer (ABI 1.6): the sink takes packed messages of the format.
+#define MQB_PACK_ACCEPT 0
+
+// `MqbPackOffer::accepts` answer (ABI 1.6): the sink could, but its configuration turns it off.
+#define MQB_PACK_DISABLED 1
+
+// `MqbPackOffer::accepts` answer (ABI 1.6): the sink takes one message per record.
+#define MQB_PACK_UNSUPPORTED 2
 
 // `MQB_LOG_*`: severity of an event passed to `MqbHostVTable::log` (ABI 1.2).
 #define MQB_LOG_ERROR 1
@@ -278,6 +289,16 @@ typedef struct MqbPublishTurn {
   // Non-zero once an earlier batch stopped the route: this one must not be sent.
   uint8_t (*failed)(void *ctx);
 } MqbPublishTurn;
+
+// The route's sink, lent for one `MqbPluginVTable::consumer_offer_packed` call (ABI 1.6).
+// Call `accepts` only during that call and on its thread.
+typedef struct MqbPackOffer {
+  // Passed back to `accepts`.
+  void *ctx;
+  // Whether the sink takes packed messages of media type `format`, such as
+  // `application/vnd.apache.arrow.stream`: an `MQB_PACK_*` answer.
+  uint8_t (*accepts)(void *ctx, struct MqbSlice format);
+} MqbPackOffer;
 
 // What a crash handler learns about the fatal signal (ABI 1.2).
 typedef struct MqbCrashInfo {
@@ -451,6 +472,9 @@ typedef MqbStatus (*MqbPublisherSendBatchInTurn)(MqbPublisherHandle publisher,
                                                  size_t *out_responses_len,
                                                  struct MqbBuffer *err,
                                                  struct MqbCompletion completion);
+
+// Signature of `MqbPluginVTable::consumer_offer_packed`, a nullable pointer.
+typedef void (*MqbConsumerOfferPacked)(MqbConsumerHandle consumer, const struct MqbPackOffer *offer);
 
 // The function table a plugin exports through `MQB_PLUGIN_ENTRY_SYMBOL`.
 //
@@ -710,6 +734,11 @@ typedef struct MqbPluginVTable {
   // `turn` lent for the call; the plugin waits on it where its marker sits. May be null;
   // set, it never answers `MQB_ERR_UNSUPPORTED`.
   MqbPublisherSendBatchInTurn publisher_send_batch_in_turn;
+  // Called once right after `consumer_create`, before the first receive, with the route's
+  // sink. A source that can read whole blocks of records may then send packed messages
+  // (metadata `mqb.pack.format`) in a format the sink accepts. May be null, which means the
+  // source sends one message per record. Read through `consumer_offer_packed_hook`.
+  MqbConsumerOfferPacked consumer_offer_packed;
 } MqbPluginVTable;
 
 // Signature of the exported discovery symbol.
@@ -763,7 +792,7 @@ typedef const struct MqbPluginVTable *(*MqbPluginListEntry)(size_t index);
 #define MQB_VTABLE_SIZE_V1_3 (MQB_VTABLE_SIZE_V1_2 + sizeof(size_t))
 #define MQB_VTABLE_SIZE_V1_4 (MQB_VTABLE_SIZE_V1_3 + sizeof(size_t))
 #define MQB_VTABLE_SIZE_V1_5 (MQB_VTABLE_SIZE_V1_4 + 3 * sizeof(size_t))
-#define MQB_VTABLE_SIZE_V1_6 (MQB_VTABLE_SIZE_V1_5 + 3 * sizeof(size_t))
+#define MQB_VTABLE_SIZE_V1_6 (MQB_VTABLE_SIZE_V1_5 + 4 * sizeof(size_t))
 #define MQB_HOST_VTABLE_SIZE_V1_2 (5 * sizeof(size_t))
 
 #if defined(_WIN32)

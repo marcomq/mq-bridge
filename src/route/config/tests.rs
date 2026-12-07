@@ -4337,8 +4337,8 @@ async fn test_non_retryable_handler_error_does_not_crash_route() {
     Route::stop("test_invalid_input").await;
 }
 
-/// `handler_errors` sends a message the handler rejects to the `dlq`; without it the
-/// `dlq` only sees send failures, as before.
+/// `handler_errors` sends a message the handler rejects to the `dlq`; without it the route
+/// drops the message, instead of nacking it for redelivery forever.
 #[tokio::test]
 async fn a_dlq_with_handler_errors_takes_what_the_handler_rejects() {
     for handler_errors in [true, false] {
@@ -4352,11 +4352,17 @@ async fn a_dlq_with_handler_errors_takes_what_the_handler_rejects() {
                 handler_errors,
             },
         ))];
-        let handler = |msg: crate::CanonicalMessage| async move {
-            if msg.get_payload_str() == "poison" {
-                Err(HandlerError::NonRetryable(anyhow::anyhow!("Invalid input")))
-            } else {
-                Ok(crate::Handled::Publish(msg))
+        let poison_seen = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&poison_seen);
+        let handler = move |msg: crate::CanonicalMessage| {
+            let seen = Arc::clone(&seen);
+            async move {
+                if msg.get_payload_str() == "poison" {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    Err(HandlerError::NonRetryable(anyhow::anyhow!("Invalid input")))
+                } else {
+                    Ok(crate::Handled::Publish(msg))
+                }
             }
         };
         let route = Route::new(input.clone(), output).with_handler(handler);
@@ -4374,7 +4380,9 @@ async fn a_dlq_with_handler_errors_takes_what_the_handler_rejects() {
         })
         .await
         .expect("the valid message was not published");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         Route::stop(&name).await;
+        assert_eq!(poison_seen.load(Ordering::SeqCst), 1, "the poison message came back");
 
         let dead: Vec<_> = dlq.channel().unwrap().drain_messages();
         if handler_errors {

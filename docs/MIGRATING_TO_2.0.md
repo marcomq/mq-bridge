@@ -112,11 +112,16 @@ Set `enable_nack: false` to get the 1.x behaviour of `memory://` back. In Rust, 
 `MemoryConfig::new(topic, capacity).with_enable_nack(false)`. This now turns it off for IPC too.
 `with_smart_defaults` still exists, but returns the config unchanged.
 
-## Rust: `DeadLetterQueueMiddleware` has a second field
+## `dlq` takes what the handler rejects
 
-`DeadLetterQueueMiddleware` has the field `handler_errors`, so a struct literal with only
-`endpoint` no longer compiles. Use `DeadLetterQueueMiddleware::new(endpoint)`, or add
-`..Default::default()` to the literal. YAML and JSON configs are not affected.
+In 1.x a route whose output had a `dlq` nacked a message its handler rejected with a
+`NonRetryable` error, so a source that redelivers delivered it again and again. In 2.0 the `dlq`
+takes it, with the error in `mq_bridge.dlq.error`. Set `handler_errors: false` on the `dlq` to
+keep such messages out of it; the route then drops and counts them, as it does without a `dlq`.
+
+In Rust, `DeadLetterQueueMiddleware` has the field `handler_errors`, so a struct literal with only
+`endpoint` no longer compiles. Use `DeadLetterQueueMiddleware::new(endpoint)`, which sets it to
+`true`, or add `..Default::default()` to the literal.
 
 ## The MongoDB sink keeps your metadata key `type`
 

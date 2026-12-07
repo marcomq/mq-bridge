@@ -2216,14 +2216,13 @@ fn create_publisher_with_depth(
 /// The handler used to sit innermost, which meant `retry` wrapped it: a sink that retried
 /// four times ran the handler four times, so any handler with a side effect (a counter, a
 /// capture, an enrichment call) fired N times for one message. Retrying only the publish
-/// is what comparable pipelines do. The trade, accepted deliberately: a `dlq` on the
-/// output captures only send failures, unless it sets `handler_errors`. Otherwise a handler's
-/// `NonRetryable` error goes to the route: dropped and counted without a `dlq`, nacked for
-/// redelivery with one.
+/// is what comparable pipelines do. A `dlq` on the output still takes a handler's
+/// `NonRetryable` rejections, unless it sets `handler_errors: false`; then, as without a
+/// `dlq`, the route drops and counts them.
 fn wrap_handler(
     publisher: Arc<dyn MessagePublisher>,
     endpoint: &Endpoint,
-    rejects: Option<crate::command_handler::HandlerRejects>,
+    rejects: Option<crate::command_handler::Rejects>,
 ) -> Arc<dyn MessagePublisher> {
     match &endpoint.handler {
         Some(handler) => Arc::new(

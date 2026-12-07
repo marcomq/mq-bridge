@@ -290,13 +290,13 @@ pub(super) async fn send_batch_and_commit(
                     )
                     .await;
             }
-            let failed_ids = failed.iter().map(|(msg, e)| (msg.message_id, e));
-            if policy.has_dlq_middleware {
-                failed_ids.for_each(|(id, e)| log_drop(id, e));
-            } else {
-                let rows = crate::canonical_message::packed_rows(failed.iter().map(|(m, _)| m));
-                record_dropped(context.drops.as_ref(), failed_ids, rows);
-            }
+            let (dropped, logged): (Vec<_>, Vec<_>) = failed
+                .iter()
+                .partition(|(_, e)| route_drops(e, policy.has_dlq_middleware));
+            logged.iter().for_each(|(m, e)| log_drop(m.message_id, e));
+            let rows = crate::canonical_message::packed_rows(dropped.iter().map(|(m, _)| m));
+            let dropped = dropped.iter().map(|(m, e)| (m.message_id, e));
+            record_dropped(context.drops.as_ref(), dropped, rows);
             let dispositions = scratch.dispositions(responses, &failed, policy.has_dlq_middleware);
             spawn_commit(context, commit_tasks, commit, dispositions).await;
             Ok(())
@@ -470,18 +470,16 @@ impl SendContext {
         let policy = &self.policy;
         // Non-retryable entries in a mixed batch are Ack'ed (dropped) below,
         // so account for them here before the transient path returns.
-        if !policy.has_dlq_middleware {
-            let permanent = || {
-                failed
-                    .iter()
-                    .filter(|(_, e)| matches!(e, PublisherError::NonRetryable(_)))
-            };
-            record_dropped(
-                self.drops.as_ref(),
-                permanent().map(|(msg, e)| (msg.message_id, e)),
-                crate::canonical_message::packed_rows(permanent().map(|(msg, _)| msg)),
-            );
-        }
+        let permanent = || {
+            failed
+                .iter()
+                .filter(|(_, e)| route_drops(e, policy.has_dlq_middleware))
+        };
+        record_dropped(
+            self.drops.as_ref(),
+            permanent().map(|(msg, e)| (msg.message_id, e)),
+            crate::canonical_message::packed_rows(permanent().map(|(msg, _)| msg)),
+        );
         let mut dispositions = scratch.dispositions(responses, &failed, policy.has_dlq_middleware);
         apply_server_failure_policy(
             policy.transient_failure_policy,
@@ -530,7 +528,7 @@ impl SendContext {
         scratch: &BatchScratch,
     ) -> anyhow::Result<()> {
         let policy = &self.policy;
-        let non_retryable = matches!(e, PublisherError::NonRetryable(_));
+        let dropped = route_drops(&e, policy.has_dlq_middleware);
         let transient = matches!(
             e,
             PublisherError::Retryable(_) | PublisherError::Connection(_)
@@ -557,7 +555,7 @@ impl SendContext {
             );
             return Ok(());
         }
-        if non_retryable && !policy.has_dlq_middleware {
+        if dropped {
             commit_result?;
             // Acking a permanently-rejected batch keeps the route from
             // re-reading the same poison messages forever, but the data is

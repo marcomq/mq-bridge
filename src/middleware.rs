@@ -329,19 +329,39 @@ pub(crate) async fn wrap_publisher_chain(
     route_name: &str,
 ) -> Result<(
     Arc<dyn MessagePublisher>,
-    Option<crate::command_handler::HandlerRejects>,
+    Option<crate::command_handler::Rejects>,
 )> {
     let middlewares = &endpoint.middlewares;
     let mut rejects = None;
     let Some((above, config, below)) = split_at_parallel(middlewares) else {
         let publisher = wrap_publisher(publisher, middlewares, route_name, &mut rejects).await?;
-        return Ok((publisher.into(), rejects));
+        return Ok((publisher.into(), claim_rejects(rejects, middlewares)));
     };
     parallel::check_output(config, above, route_name)?;
     let sink_side = wrap_publisher(publisher, below, route_name, &mut rejects).await?;
     let marker = Box::new(parallel::TurnPublisher::new(sink_side));
     let publisher = wrap_publisher(marker, above, route_name, &mut rejects).await?;
-    Ok((publisher.into(), rejects))
+    Ok((publisher.into(), claim_rejects(rejects, middlewares)))
+}
+
+/// Handler rejections no `dlq` with `handler_errors` takes are dropped by the route, rather
+/// than nacked as if a dead-letter middleware had failed to take them.
+fn claim_rejects(
+    rejects: Option<crate::command_handler::HandlerRejects>,
+    middlewares: &[Middleware],
+) -> Option<crate::command_handler::Rejects> {
+    use crate::command_handler::Rejects;
+    if let Some(rejects) = rejects {
+        return Some(Rejects::DeadLetter(rejects));
+    }
+    let dead_letters = middlewares.iter().any(|m| match m {
+        Middleware::Dlq(_) => true,
+        Middleware::Custom { name, config } => {
+            custom_middleware_factory(name).is_ok_and(|factory| factory.dead_letters(config))
+        }
+        _ => false,
+    });
+    dead_letters.then_some(Rejects::Unclaimed)
 }
 
 async fn wrap_publisher(

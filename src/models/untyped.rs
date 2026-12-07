@@ -103,7 +103,9 @@ fn create_publisher_at(
             EndpointType::Null => Box::new(NullPublisher),
         };
         let mut publisher = base;
+        let mut dead_letters = false;
         for step in steps(&endpoint.middlewares)? {
+            dead_letters |= step.factory.dead_letters(&step.config);
             publisher = step
                 .factory
                 .apply_publisher(publisher, route_name, &step.config)
@@ -111,10 +113,12 @@ fn create_publisher_at(
         }
         let publisher: Arc<dyn MessagePublisher> = publisher.into();
         Ok(match &endpoint.handler {
-            Some(handler) => Arc::new(crate::command_handler::CommandPublisher::new(
-                publisher,
-                handler.clone(),
-            )),
+            Some(handler) => Arc::new(
+                crate::command_handler::CommandPublisher::new(publisher, handler.clone())
+                    .with_rejects(
+                        dead_letters.then_some(crate::command_handler::Rejects::Unclaimed),
+                    ),
+            ),
             None => publisher,
         })
     })

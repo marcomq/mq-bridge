@@ -176,36 +176,47 @@ thread_local! {
 /// Gives each `Compiled` the id its root layouts are filed under.
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// Renders each property's default once, for `write_default` to copy. One that fails
-/// `apply` stays unrendered: the fast path then falls back, and the normal path reports it.
-fn render_defaults(schema: &mut CompiledSchema, opts: Opts) {
-    for (name, sub) in &mut schema.properties {
-        render_defaults(sub, opts);
-        let rendered = sub.default.clone().and_then(|mut value| {
-            sub.apply(&mut value, &mut Vec::new(), opts).ok()?;
-            let mut out = serde_json::to_vec(name).ok()?;
-            out.push(b':');
-            serde_json::to_writer(&mut out, &value).ok()?;
-            Some(out.into_boxed_slice())
-        });
-        sub.rendered_default = rendered;
-    }
-    if let Some(items) = &mut schema.items {
-        render_defaults(items, opts);
-    }
+/// A rendered default larger than this is rendered again each time it is written, not kept.
+const CACHED_DEFAULT_LIMIT: usize = 64 * 1024;
+
+/// `"name":` and the property's default as `apply` leaves it; `None` when it fails `apply`.
+fn render_default(name: &str, sub: &CompiledSchema, opts: Opts) -> Option<Vec<u8>> {
+    let mut value = sub.default.clone()?;
+    sub.apply(&mut value, &mut Vec::new(), opts).ok()?;
+    let mut out = serde_json::to_vec(name).ok()?;
+    out.push(b':');
+    serde_json::to_writer(&mut out, &value).ok()?;
+    Some(out)
 }
 
-/// Writes `"name":` and the property's default as `apply` leaves it. The error only makes
-/// the fast path fall back; the normal path then reports the real one.
+/// Writes `"name":` and the property's default as `apply` leaves it, rendered on first use.
+/// The error only makes the fast path fall back; the normal path then reports the real one.
 fn write_default(
     name: &str,
     sub: &CompiledSchema,
+    opts: Opts,
     out: &mut Vec<u8>,
 ) -> Result<(), TransformError> {
-    let rendered = sub.rendered_default.as_deref().ok_or_else(|| {
+    let rendered = match sub.rendered_default.get() {
+        Some(cached) => cached.as_deref().map(std::borrow::Cow::Borrowed),
+        None => {
+            let rendered = render_default(name, sub, opts);
+            if rendered
+                .as_ref()
+                .is_none_or(|r| r.len() <= CACHED_DEFAULT_LIMIT)
+            {
+                let cached = (sub.rendered_default)
+                    .get_or_init(|| rendered.map(Vec::into_boxed_slice));
+                cached.as_deref().map(std::borrow::Cow::Borrowed)
+            } else {
+                rendered.map(std::borrow::Cow::Owned)
+            }
+        }
+    };
+    let rendered = rendered.ok_or_else(|| {
         TransformError::new(name.to_string(), ErrorKind::TypeMismatch, "invalid default")
     })?;
-    out.extend_from_slice(rendered);
+    out.extend_from_slice(&rendered);
     Ok(())
 }
 
@@ -344,11 +355,7 @@ impl Compiled {
             coerce_empty_as_null: config.coerce_empty_as_null,
         };
         let schema = match &schema_value {
-            Some(v) => {
-                let mut schema = CompiledSchema::compile(v)?;
-                render_defaults(&mut schema, opts);
-                Some(schema)
-            }
+            Some(v) => Some(CompiledSchema::compile(v)?),
             None => None,
         };
         #[cfg(feature = "zen")]
@@ -772,7 +779,7 @@ impl Compiled {
             while let Some((name, sub)) = defaults.next_if(|(name, _)| self.sort_keys && name < key)
             {
                 separate(out);
-                write_default(name, sub, out)?;
+                write_default(name, sub, self.opts, out)?;
             }
             separate(out);
             out.push(b'"');
@@ -789,7 +796,7 @@ impl Compiled {
         }
         for (name, sub) in defaults {
             separate(out);
-            write_default(name, sub, out)?;
+            write_default(name, sub, self.opts, out)?;
         }
         if first {
             out.push(b'{');

@@ -72,11 +72,11 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
 
 ### Added
 
-- **`dlq` takes `handler_errors: true`,** which also dead-letters a message the output's handler
-  rejects with a `NonRetryable` error, into the same endpoint as its send failures. Without it,
-  as before, such a message is dropped and counted when the output has no `dlq`; when it has
-  one, the message is nacked and the route goes on, so a source that redelivers delivers it
-  again and again.
+- **`dlq` also dead-letters what the output's handler rejects** with a `NonRetryable` error,
+  into the same endpoint as its send failures. `handler_errors: false` turns this off; the
+  route then drops and counts such a message, as it does without a `dlq`. Before, a route with
+  a `dlq` nacked it, so a source that redelivers delivered it again and again. The same holds
+  for a custom middleware that dead-letters.
 - **Message templates are written `%{payload:id}`.** `${payload:id}` still works, so no config
   has to change; the docs and examples use the new form, which Docker Compose, Spring and shell
   tools don't try to expand. `%%{…}` writes a literal `%{…}`, like `$${…}` does for `${…}`. A
@@ -145,6 +145,11 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
   batch's turn across the ABI (`publisher_takes_publish_turn`, `publisher_send_batch_in_turn`,
   `MqbPublishTurn`), so a marker that the plugin applies waits for the turn where it sits.
   Before, the host waited around the whole send, so a marker inside a plugin had no effect.
+- **A plugin source can send packed blocks (plugin ABI 1.6).** The new nullable entry
+  `consumer_offer_packed` passes `MessageConsumer::offer_packed` across the ABI with an
+  `MqbPackOffer`, so a source in a plugin learns which formats the sink takes, such as Arrow
+  IPC blocks, and sends one message per block. The SDK fills it in; a plugin without it sends
+  one message per record, as before.
 - **The `object_store` sink can collect several batches into one object** with `roll_interval_ms`
   and `roll_bytes` (default 64 MiB). It needs `name_by: write_time`; the source is committed only
   after the object is written. Off by default.

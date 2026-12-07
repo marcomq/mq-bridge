@@ -74,14 +74,15 @@ use crate::support::plugin_abi::{
     MQB_ERR_UNSUPPORTED, MQB_MESSAGE_DROPPED, MQB_MESSAGE_KEPT, MQB_MESSAGE_REPLACED,
     MQB_MIDDLEWARE_DEAD_LETTERS, MQB_MIDDLEWARE_RECEIVE, MQB_MIDDLEWARE_RETRIES,
     MQB_MIDDLEWARE_SEND, MQB_OK, MQB_OUTCOME_OK, MQB_OUTCOME_PERMANENT, MQB_OUTCOME_RETRYABLE,
-    MQB_PENDING, MQB_PLUGIN_ABI_MAJOR, MQB_PLUGIN_ABI_MINOR, MQB_SCHEMA_ENDPOINT,
-    MQB_SCHEMA_MIDDLEWARE, MqbBatchHandle, MqbBuffer, MqbCompletion, MqbConsumerHandle,
-    MqbFactoryHandle, MqbFilterHandle, MqbKeyValue, MqbMessage, MqbMiddlewareHandle,
-    MqbPluginVTable, MqbPublishTurn, MqbPublisherHandle, MqbResponsesHandle, MqbSlice, MqbStatus,
+    MQB_PACK_ACCEPT, MQB_PACK_DISABLED, MQB_PENDING, MQB_PLUGIN_ABI_MAJOR, MQB_PLUGIN_ABI_MINOR,
+    MQB_SCHEMA_ENDPOINT, MQB_SCHEMA_MIDDLEWARE, MqbBatchHandle, MqbBuffer, MqbCompletion,
+    MqbConsumerHandle, MqbFactoryHandle, MqbFilterHandle, MqbKeyValue, MqbMessage,
+    MqbMiddlewareHandle, MqbPackOffer, MqbPluginVTable, MqbPublishTurn, MqbPublisherHandle,
+    MqbResponsesHandle, MqbSlice, MqbStatus,
 };
 use crate::traits::{
     BatchCommitFunc, CustomEndpointFactory, CustomMiddlewareFactory, DisconnectOutcome,
-    EndpointStatus, MessageConsumer, MessageDisposition, MessagePublisher,
+    EndpointStatus, MessageConsumer, MessageDisposition, MessagePublisher, PackSupport,
 };
 use crate::{CanonicalMessage, SentBatch};
 
@@ -909,6 +910,35 @@ unsafe extern "C" fn consumer_set_exit_on_empty(consumer: MqbConsumerHandle, exi
         let shared = Arc::clone(&state.consumer);
         let _ = block_on(&state.runtime, async move {
             shared.lock().await.set_exit_on_empty(exit_on_empty != 0);
+        });
+    })
+}
+
+/// Runs on the calling thread, which `offer` may only be used on: a consumer busy receiving,
+/// which the route never asks, keeps sending one message per record.
+unsafe extern "C" fn consumer_offer_packed(
+    consumer: MqbConsumerHandle,
+    offer: *const MqbPackOffer,
+) {
+    guarded_unit(|| {
+        let Some(state) = (unsafe { borrow::<ConsumerState>(consumer.0) }) else {
+            return;
+        };
+        // SAFETY: the host passes a valid offer, borrowed for this call.
+        let Some(offer) = (unsafe { offer.as_ref() }) else {
+            return;
+        };
+        let Ok(mut consumer) = state.consumer.try_lock() else {
+            return;
+        };
+        let _runtime = state.runtime.enter();
+        consumer.offer_packed(&|format| {
+            // SAFETY: `offer` is used during the call it was lent for, on its thread.
+            match unsafe { (offer.accepts)(offer.ctx, MqbSlice::from_str(format)) } {
+                MQB_PACK_ACCEPT => PackSupport::Accept,
+                MQB_PACK_DISABLED => PackSupport::Disabled("the sink turned packing off".into()),
+                _ => PackSupport::Unsupported("the sink takes one message per record".into()),
+            }
         });
     })
 }
@@ -2609,6 +2639,7 @@ where
         middleware_delivery: None,
         publisher_takes_publish_turn: Some(publisher_takes_publish_turn),
         publisher_send_batch_in_turn: Some(publisher_send_batch_in_turn),
+        consumer_offer_packed: Some(consumer_offer_packed),
     })
 }
 

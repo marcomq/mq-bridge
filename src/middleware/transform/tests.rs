@@ -1381,9 +1381,15 @@ mod fast_path_equivalence {
         assert!(matches!(only_b.strategy, Strategy::Walk));
 
         let run = |compiled: &Compiled| {
-            let mut message = CanonicalMessage::new(br#"{"a":"1","b":"2"}"#.to_vec(), None);
+            let payload = br#"{"a":"1","b":"2"}"#;
+            let schema = compiled.schema.as_ref().unwrap();
+            let Some(Ok(walked)) = compiled.transform_fast(schema, payload) else {
+                panic!("the fast walk did not handle the payload");
+            };
+            let mut message = CanonicalMessage::new(payload.to_vec(), None);
             compiled.transform(&mut message).unwrap();
-            String::from_utf8(message.payload.to_vec()).unwrap()
+            assert_eq!(message.payload, walked);
+            String::from_utf8(walked).unwrap()
         };
         for _ in 0..3 {
             assert_eq!(run(&both), r#"{"a":1,"b":"2"}"#);

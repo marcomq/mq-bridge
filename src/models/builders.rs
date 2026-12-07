@@ -1209,15 +1209,17 @@ impl DeduplicationMiddleware {
 }
 
 impl DeadLetterQueueMiddleware {
-    /// Sends messages that failed on the way to the sink to `endpoint`.
+    /// Sends messages that failed on the way to the sink, or that the output's handler
+    /// rejected permanently, to `endpoint`.
     pub fn new(endpoint: impl Into<Endpoint>) -> Self {
         Self {
             endpoint: endpoint.into(),
-            handler_errors: false,
+            handler_errors: true,
         }
     }
 
-    /// Also dead-letters messages the output's handler rejects permanently.
+    /// Whether to dead-letter messages the output's handler rejects permanently; `false`
+    /// leaves them to the route, which drops and counts them.
     pub fn with_handler_errors(mut self, handler_errors: bool) -> Self {
         self.handler_errors = handler_errors;
         self

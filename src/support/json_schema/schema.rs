@@ -24,9 +24,10 @@ pub(crate) struct CompiledSchema {
     /// `Some(None)` parses without validating the result, `Some(Some(_))` also applies
     /// `contentSchema` to it.
     pub(crate) content: Option<Option<Box<CompiledSchema>>>,
-    /// `"name":` and `default` as `apply` leaves it, written by `transform` for its fast
-    /// path. `None` until then, and for a default that fails its own schema.
-    pub(crate) rendered_default: Option<Box<[u8]>>,
+    /// `"name":` and `default` as `apply` leaves it, rendered by `transform`'s fast path on
+    /// first use. Holds `None` for a default that fails its own schema; unset while unused
+    /// or too large to keep.
+    pub(crate) rendered_default: std::sync::OnceLock<Option<Box<[u8]>>>,
 }
 
 /// Whether `contentMediaType` names something we can parse as JSON. Covers the `+json`
@@ -143,7 +144,7 @@ impl CompiledSchema {
             items,
             enum_values,
             content,
-            rendered_default: None,
+            rendered_default: Default::default(),
         })
     }
 
