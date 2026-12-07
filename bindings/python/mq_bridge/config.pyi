@@ -123,6 +123,7 @@ class CsvConfig(TypedDict, total=False):
 class DeadLetterQueueMiddleware(TypedDict, total=False):
     """Dead-Letter Queue (DLQ) middleware configuration."""
     endpoint: Required[Endpoint]
+    handler_errors: bool
 
 
 class DeduplicationMiddleware(TypedDict, total=False):

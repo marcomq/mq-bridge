@@ -875,6 +875,7 @@ pub(crate) use forward_publisher_meta;
 /// Forwards the pass-through [`MessageConsumer`] methods of a wrapper to the consumer in
 /// `$field`: `set_exit_on_empty`, `set_redelivery_needed`, `commit_requires_order` and both
 /// lifecycle hooks. `flags;` forwards only the first three, for a wrapper with its own hooks.
+#[cfg(any(feature = "config", feature = "plugin-host"))]
 macro_rules! forward_consumer_meta {
     (flags; $($field:ident).+) => {
         fn set_exit_on_empty(&mut self, exit_on_empty: bool) {
@@ -901,6 +902,7 @@ macro_rules! forward_consumer_meta {
         }
     };
 }
+#[cfg(any(feature = "config", feature = "plugin-host"))]
 pub(crate) use forward_consumer_meta;
 
 /// Factory for creating custom endpoints (consumers and publishers).
