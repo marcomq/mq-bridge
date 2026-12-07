@@ -249,7 +249,12 @@ impl MessagePublisher for CommandPublisher {
                 .partition(|(_, e)| matches!(e, PublisherError::NonRetryable(_)));
             failed = kept;
             if !rejected.is_empty() {
-                failed.extend(self.settle_rejects(rejected).await?);
+                // A failed settlement fails only the rejected messages, not the handled ones.
+                let kept: Vec<_> = rejected.iter().map(|(m, _)| m.clone()).collect();
+                match self.settle_rejects(rejected).await {
+                    Ok(left) => failed.extend(left),
+                    Err(err) => failed.extend(kept.into_iter().map(|m| (m, same_kind(&err)))),
+                }
             }
         }
 
@@ -584,6 +589,35 @@ mod tests {
         let sent = with_dlq.send_batch(batch()).await.unwrap();
         assert_eq!(failures(sent), [(1, true)]);
         assert_eq!(*dead.lock().unwrap(), [2]);
+    }
+
+    /// A dead-letter target that is down fails only the rejected messages; the others are sent.
+    #[tokio::test]
+    async fn a_failed_settlement_keeps_the_handled_messages() {
+        let handler = |msg: CanonicalMessage| async move {
+            match msg.get_payload_str().as_ref() {
+                "b" => Err(HandlerError::NonRetryable(anyhow::anyhow!("rejected"))),
+                _ => Ok(Handled::Publish(msg)),
+            }
+        };
+        let rejects: HandlerRejects = Arc::new(|_| {
+            Box::pin(async { Err(PublisherError::Connection(anyhow::anyhow!("dlq down"))) })
+        });
+        let out = MemoryPublisher::new_local("test_command_settle_fails", 10);
+        let channel = out.channel();
+        let publisher =
+            CommandPublisher::new(out, handler).with_rejects(Some(Rejects::DeadLetter(rejects)));
+        let batch = vec![
+            CanonicalMessage::new(b"a".to_vec(), Some(1)),
+            CanonicalMessage::new(b"b".to_vec(), Some(2)),
+        ];
+        let SentBatch::Partial { failed, .. } = publisher.send_batch(batch).await.unwrap() else {
+            panic!("the rejection was not reported");
+        };
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].0.message_id, 2);
+        assert!(matches!(failed[0].1, PublisherError::Connection(_)));
+        assert_eq!(channel.drain_messages().len(), 1);
     }
 
     /// With a dead-letter middleware that cannot take them, a handler's rejections come back

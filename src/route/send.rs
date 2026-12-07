@@ -468,6 +468,9 @@ impl SendContext {
         accepted: bool,
     ) -> anyhow::Result<()> {
         let policy = &self.policy;
+        let lost_connection = failed
+            .iter()
+            .any(|(_, e)| matches!(e, PublisherError::Connection(_)));
         // Non-retryable entries in a mixed batch are Ack'ed (dropped) below,
         // so account for them here before the transient path returns.
         let permanent = || {
@@ -503,8 +506,9 @@ impl SendContext {
             );
             return Ok(());
         }
-        // An ordered sink must not take later batches ahead of the redelivered ones.
-        if !policy.has_retry_middleware || ordered {
+        // An ordered sink must not take later batches ahead of the redelivered ones, and a
+        // lost connection reconnects as it does when the whole send fails.
+        if !policy.has_retry_middleware || ordered || lost_connection {
             return Err(err);
         }
         warn!(

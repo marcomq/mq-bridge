@@ -4382,7 +4382,11 @@ async fn a_dlq_with_handler_errors_takes_what_the_handler_rejects() {
         .expect("the valid message was not published");
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         Route::stop(&name).await;
-        assert_eq!(poison_seen.load(Ordering::SeqCst), 1, "the poison message came back");
+        assert_eq!(
+            poison_seen.load(Ordering::SeqCst),
+            1,
+            "the poison message came back"
+        );
 
         let dead: Vec<_> = dlq.channel().unwrap().drain_messages();
         if handler_errors {
