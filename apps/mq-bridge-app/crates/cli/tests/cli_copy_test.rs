@@ -1736,7 +1736,7 @@ fn a_copy_whose_sink_dropped_every_row_fails_instead_of_reporting_success() {
     let dir = TestDir::new();
     let source = raw_uri(seed_rows(&dir, "dropped-source.jsonl", &numbered_rows(3)));
     // An empty file is a valid empty SQLite database, so the sink connects and
-    // only then finds the table missing — which is the case under test.
+    // then refuses to start because the table is missing.
     let database = dir.path().join("dropped.db");
     std::fs::write(&database, b"").expect("create an empty SQLite database");
 
@@ -1745,7 +1745,7 @@ fn a_copy_whose_sink_dropped_every_row_fails_instead_of_reporting_success() {
         &format!("sqlite://{}?table=does_not_exist", database.display()),
     );
 
-    assert_failure_contains(&result, "sink dropped every row", "no such table");
+    assert_failure_contains(&result, "sink dropped every row", "does not exist");
     assert!(
         !String::from_utf8_lossy(&result.stdout).contains("copied 3 rows"),
         "a copy that delivered nothing must not report rows copied: {}",

@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 
 /// Hash of the header that `MQB_API_VERSION` was last reviewed against.
-const REVIEWED_HEADER_HASH: u64 = 0x7d64_9b11_2f00_1539;
+const REVIEWED_HEADER_HASH: u64 = 0xaf96_a094_fbf8_f757;
 
 fn crate_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
