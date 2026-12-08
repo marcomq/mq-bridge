@@ -351,7 +351,7 @@ impl BridgeMcp {
         route.options.concurrency = args
             .concurrency
             .or(in_route_concurrency)
-            .unwrap_or(crate::DEFAULT_CONCURRENCY);
+            .unwrap_or(crate::default_concurrency());
         route.options.batch_size = args
             .batch_size
             .or(in_route_batch_size)
@@ -446,7 +446,7 @@ impl BridgeMcp {
         let concurrency = args
             .concurrency
             .or(in_route_concurrency)
-            .unwrap_or(crate::DEFAULT_CONCURRENCY);
+            .unwrap_or(crate::default_concurrency());
         let batch_size = args
             .batch_size
             .or(in_route_batch_size)

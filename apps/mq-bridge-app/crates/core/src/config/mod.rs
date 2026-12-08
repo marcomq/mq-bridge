@@ -163,8 +163,12 @@ pub struct AppConfig {
 }
 
 /// Route concurrency wherever the app runs a route that leaves it out: config
-/// files, the UI, `copy`, MCP. The library's `RouteOptions::default()` is 1.
-pub const DEFAULT_CONCURRENCY: usize = 4;
+/// files, the UI, `copy`, MCP. One per CPU the process may use, as DuckDB,
+/// Polars and DataFusion do; 4 if that is unknown. The library's
+/// `RouteOptions::default()` is 1.
+pub fn default_concurrency() -> usize {
+    std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get)
+}
 
 /// Batch size wherever the app runs a route that leaves it out, unless the sink
 /// asks for another. The library's `RouteOptions::default()` is 512.
@@ -177,7 +181,28 @@ pub fn default_batch_size(output: &Endpoint) -> usize {
         EndpointType::Custom { name, .. } => name,
         named => named.name(),
     };
-    mq_bridge::extensions::endpoint_default_batch_size(name).unwrap_or(DEFAULT_BATCH_SIZE)
+    mq_bridge::extensions::endpoint_default_batch_size(name)
+        .or_else(|| typed_endpoint_batch_sizes().get(name).copied())
+        .unwrap_or(DEFAULT_BATCH_SIZE)
+}
+
+/// `x-mqb-default-batch-size` of each typed endpoint variant, read once from the
+/// `Endpoint` schema; registered factories answer through `extensions` instead.
+fn typed_endpoint_batch_sizes() -> &'static HashMap<String, usize> {
+    static SIZES: OnceLock<HashMap<String, usize>> = OnceLock::new();
+    SIZES.get_or_init(|| {
+        let schema = serde_json::to_value(schemars::schema_for!(Endpoint)).unwrap_or_default();
+        let variants = schema["oneOf"].as_array().into_iter().flatten();
+        variants
+            .filter_map(|variant| {
+                let name = variant["required"][0].as_str()?;
+                let reference = variant["properties"][name]["$ref"].as_str()?;
+                let definition = &schema["$defs"][reference.rsplit('/').next()?];
+                let size = definition["x-mqb-default-batch-size"].as_u64()?;
+                Some((name.to_string(), usize::try_from(size).ok()?))
+            })
+            .collect()
+    })
 }
 
 #[derive(Debug, serde::Deserialize, serde::Serialize, JsonSchema, Clone, Default)]
@@ -314,7 +339,7 @@ impl AppConfig {
         for (name, route) in &mut self.routes {
             let entry = written.get("routes").and_then(|routes| routes.get(name));
             if !has(entry, "concurrency") {
-                route.route.options.concurrency = DEFAULT_CONCURRENCY;
+                route.route.options.concurrency = default_concurrency();
             }
             if !has(entry, "batch_size") {
                 route.route.options.batch_size = default_batch_size(&route.route.output);
@@ -325,7 +350,7 @@ impl AppConfig {
                 .get("consumers")
                 .and_then(|consumers| consumers.get(index));
             if !has(entry, "concurrency") {
-                consumer.options.concurrency = DEFAULT_CONCURRENCY;
+                consumer.options.concurrency = default_concurrency();
             }
             if !has(entry, "batch_size") {
                 let sink = match &consumer.output {

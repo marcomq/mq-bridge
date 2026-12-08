@@ -17,8 +17,9 @@ Two different starting points are worth knowing:
 - **Library routes** default to `batch_size: 512`, `concurrency: 1` — the engine primitive
   default. One batch is sent at a time, in source order, while the next is read.
 - **Routes the app runs** — `copy`, the MCP server, config files and the UI — default to
-  `batch_size: 1024`, `concurrency: 4` (`--batch-size` / `--concurrency` on `copy`), unless
-  the sink asks for another batch size. Write `concurrency: 1` for a route whose sink must
+  `batch_size: 1024` and one worker per CPU core the process may use (`--batch-size` /
+  `--concurrency` on `copy`), unless the sink asks for another batch size: `file` and
+  `object_store` ask for 8192. Write `concurrency: 1` for a route whose sink must
   see batches in source order. The benchmark numbers below use `copy`.
 
 When throughput matters, **`batch_size` is almost always the first knob to try.**
@@ -56,6 +57,7 @@ thousand single-row inserts.
 | Workload | Recommended `batch_size` |
 |---|---|
 | Bulk DB → file / file → DB ETL | `512`–`1024` |
+| File format conversion (CSV, JSONL, Parquet) | `8192`–`32768`, see [Converting files](#converting-files-csv-jsonl-parquet) |
 | Broker → DB sink (row inserts) | `128`–`512` |
 | Low-latency request/response or event bridge | `1`–`16` |
 | Large payloads (MB-scale) | keep small; watch peak RSS and the 100 MB IPC frame cap |
@@ -77,6 +79,11 @@ wait.
 cumulative-ack brokers (a later batch cannot ack over an earlier unresolved one), but the *order
 of side effects* at the sink can interleave. If you need ordering, keep `concurrency: 1` or
 partition upstream so each key lands on one route.
+
+**Library routes start at `concurrency: 1`.** A route built with the library is slower than
+the same route run by `copy` when its sink pays a fixed cost per batch: an object store,
+a remote database, HTTP. Set `concurrency` (and `batch_size`) explicitly; for file
+conversions, see the measurements in [Converting files](#converting-files-csv-jsonl-parquet).
 
 **When it does *not* help.** Concurrency does not speed up sources that fetch serially. A
 **MongoDB source** fetches batches serially — `concurrency` only widens the downstream side, not
@@ -148,6 +155,61 @@ A SQL sink writes in one of three ways, and on Postgres they differ in speed:
 
 The measurements are in
 [scenario 1 of the benchmark README](https://github.com/marcomq/mq-bridge/blob/main/apps/mq-bridge-app/benches/etl/README.md#larger-batches-and-the-write-path).
+
+## Converting files: CSV, JSONL, Parquet
+
+A file or object-store conversion spends its time per row, which the engine already spreads
+over all cores inside each batch, and per batch: every batch is one write call, and to an
+object store one object, with its own Parquet footer. Small batches make that fixed cost
+dominate, so both knobs matter. The routes the app runs raise them: `file` and
+`object_store` sinks ask for `batch_size: 8192`, and `concurrency` defaults to one worker per
+core. Raise them further for a bulk job:
+
+```bash
+mqb copy 'file:///data/in.csv?format=csv' 's3://bucket/out/?format=parquet' \
+  --batch-size 32768 --concurrency 8 --drain
+```
+
+- **`batch_size`.** 8,192–32,768 rows. Every batch is held in memory, so with wide rows keep
+  it lower.
+- **`concurrency`.** 8 lets several batches encode and upload at once. A `file` sink still
+  writes its batches in source order, whatever the value.
+- **Parquet objects.** Without `roll_interval_ms`, an `object_store` sink writes one object per
+  batch, uncompressed. Larger batches give fewer, larger objects. For files other tools read
+  often, set `compression` and `roll_bytes`. Both cost write time, and how much is your call.
+
+Measured on an Apple M5 (10 cores): 1M rows of seven columns, CSV 121 MB, JSONL 187 MB. Each
+figure is the median of three runs, in MB/s of the text side, including process start. The
+typed rows apply a JSON-Schema `transform`. DuckDB and Polars ran on the same files with their
+own defaults.
+
+The first two columns are the defaults a route starts with; the last three keep
+`batch_size: 32768` and vary only `concurrency`.
+
+| Conversion | library (`concurrency: 1`, `batch_size: 512`) | `copy` (`concurrency: 10`, one per core; `batch_size: 8192`) | 32768, `concurrency: 1` | 32768, `concurrency: 4` | 32768, `concurrency: 8` | DuckDB | Polars |
+|---|---|---|---|---|---|---|---|
+| CSV → JSONL | 787 | 940 | 899 | 935 | 928 | 690 | 728 |
+| CSV → JSONL, typed | 402 | 788 | 814 | 806 | 803 | 638 | 582 |
+| JSONL → CSV | 373 | 1037 | 1104 | 1156 | 1112 | 747 | 656 |
+| CSV → Parquet | 123 | 1279 | 526 | 1235 | 1375 | 649 | 686 |
+| CSV → Parquet, typed | 173 | 877 | 478 | 947 | 972 | 689 | 582 |
+| Parquet → JSONL (977 objects; 123 for `copy`) | 1051 | 1048 | 1132 | 1137 | 1158 | 1448 | 1175 |
+
+- **`batch_size` is the knob for a `file` sink.** It writes in source order whatever the
+  `concurrency`, so JSONL → CSV goes from 373 to 1104 MB/s with larger batches alone and
+  barely moves with more workers.
+- **`concurrency` is the knob for an object store.** It writes one Parquet object per batch,
+  and with `concurrency: 1` every object waits for the one before: CSV → Parquet runs at
+  526 MB/s with one worker, at 1235 with four, at 1375 with eight.
+- **The library defaults are the slowest column.** A library route that converts files
+  should set both knobs explicitly; the `copy` defaults reach most of the gain.
+
+Read the Parquet rows with the output size in mind: `mq-bridge` wrote ~110 MB uncompressed,
+DuckDB and Polars 17–33 MB with compression, which costs them time. Untyped CSV → JSONL gains
+little beyond the `copy` defaults, because reading the CSV already takes all the cores. To
+repeat the comparison, run
+[`benches/data_path/tools.py`](https://github.com/marcomq/mq-bridge/blob/main/benches/data_path/tools.py)
+with `--batch` and `--concurrency`.
 
 ## Connection pooling / reuse
 

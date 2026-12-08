@@ -43,9 +43,14 @@ def duck(sql):
     return ["duckdb", "-no-agent", "-c", sql]
 
 
-def mqb_cmd(binary, src, dst, typed=False):
+# Route options of the measured mqb runs, from the command line.
+ROUTE_OPTIONS = {}
+
+
+def mqb_cmd(binary, src, dst, typed=False, options=None):
     out = {"middlewares": [SCHEMA], **dst} if typed else dst
-    route = {"input": src, "output": out, "batch_size": 1024, "concurrency": 1, "exit_on_empty": True}
+    # Left out, the app's defaults apply (concurrency 4, batch size by sink): what an mqb user runs.
+    route = {"input": src, "output": out, "exit_on_empty": True, **(options or {})}
     config = json.dumps({"log_level": "warn", "routes": {"r": route}})
     return [str(binary), "--drain", "--no-metrics", "--color", "never", "--config-str", config]
 
@@ -76,7 +81,7 @@ def parquet_input(binary, jsonl, rows):
 
 def cases(binary, csv, jsonl, pq):
     o_jsonl, o_csv, o_pq = OUT / "out.jsonl", OUT / "out.csv", OUT / "out_pq"
-    mqb = lambda *a, **k: mqb_cmd(binary, *a, **k)
+    mqb = lambda *a, **k: mqb_cmd(binary, *a, options=ROUTE_OPTIONS, **k)
     typed_pl = f"pl.scan_csv('{csv}',schema_overrides=T).with_columns(pl.col('attributes').str.json_decode(A))"
     yield "CSV → JSONL", "untyped", csv, {
         "mqb": mqb(file(csv, "csv"), file(o_jsonl)),
@@ -150,7 +155,11 @@ def main():
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--bin", type=Path, default=TARGET / "release/mqb")
     parser.add_argument("--timeout", type=int, default=60, help="seconds per run")
+    parser.add_argument("--concurrency", type=int, help="mqb route concurrency (default: the app's)")
+    parser.add_argument("--batch", type=int, help="mqb route batch_size (default: the app's)")
     args = parser.parse_args()
+    ROUTE_OPTIONS.update({key: value for key, value in
+                          (("concurrency", args.concurrency), ("batch_size", args.batch)) if value})
 
     rows = 2_000 if args.small else 1_000_000
     csv = WORK / "narrow.csv" if rows == 1_000_000 else first_rows("narrow.csv", rows)

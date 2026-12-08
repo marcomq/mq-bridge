@@ -106,7 +106,7 @@ pub(super) async fn run_copy(args: CopyArgs, stop_when: StopWhen) -> anyhow::Res
     let stdin = dash_rest(from).is_some();
     let drain = (drains(&args) || atomic_load || stdin) && stop_when == StopWhen::SourceDrained;
     let options = RouteOptions {
-        concurrency: args.concurrency.unwrap_or(DEFAULT_CONCURRENCY),
+        concurrency: args.concurrency.unwrap_or(default_concurrency()),
         batch_size: args
             .batch_size
             .unwrap_or_else(|| default_batch_size(&output)),

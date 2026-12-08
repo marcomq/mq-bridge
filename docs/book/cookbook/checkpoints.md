@@ -145,7 +145,7 @@ correctly, and `mqb checkpoint show SOURCE TARGET` finds its position, but a con
 no way to name that id, so it starts a fresh checkpoint under whatever `cursor_id` you choose.
 
 **The defaults match.** `copy` and a config route run by the app both default to
-`concurrency: 4` and `batch_size: 1024`. Only a route built with the library directly starts at
+one worker per CPU core and `batch_size: 1024` (or what the sink asks for). Only a route built with the library directly starts at
 `1` and `512`.
 
 ### `--drain` and checkpoints

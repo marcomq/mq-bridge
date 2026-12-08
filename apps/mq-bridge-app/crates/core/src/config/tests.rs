@@ -336,7 +336,7 @@ fn app_schema_uses_the_app_route_defaults() {
         };
         assert_eq!(property("batch_size")["default"], DEFAULT_BATCH_SIZE);
         assert_eq!(property("batch_size")["minimum"], 1);
-        assert_eq!(property("concurrency")["default"], DEFAULT_CONCURRENCY);
+        assert_eq!(property("concurrency")["default"], default_concurrency());
     }
 }
 
@@ -362,7 +362,7 @@ fn a_config_file_gets_the_app_route_defaults_but_keeps_written_values() {
             .options
     };
     for name in ["bare", "plain"] {
-        assert_eq!(options(name).concurrency, DEFAULT_CONCURRENCY, "{name}");
+        assert_eq!(options(name).concurrency, default_concurrency(), "{name}");
         assert_eq!(options(name).batch_size, DEFAULT_BATCH_SIZE, "{name}");
     }
     assert_eq!(options("pinned").concurrency, 1);
@@ -1482,4 +1482,15 @@ fn env_secret_store_round_trips_awkward_values() {
     }
 
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn a_typed_sink_gets_the_batch_size_its_schema_asks_for() {
+    let endpoint = |value: serde_json::Value| serde_json::from_value::<Endpoint>(value).unwrap();
+    let file = endpoint(serde_json::json!({ "file": { "path": "out.jsonl" } }));
+    let objects = endpoint(serde_json::json!({ "object_store": { "url": "file:///tmp/out" } }));
+    let memory = endpoint(serde_json::json!({ "memory": { "topic": "a" } }));
+    assert_eq!(default_batch_size(&file), 8192);
+    assert_eq!(default_batch_size(&objects), 8192);
+    assert_eq!(default_batch_size(&memory), DEFAULT_BATCH_SIZE);
 }

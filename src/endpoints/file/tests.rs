@@ -1815,7 +1815,7 @@ fn encode_record(
     delimiter: &[u8],
 ) -> Result<Vec<u8>, serde_json::Error> {
     let mut out = Vec::new();
-    super::append_record(&mut out, msg, format, delimiter)?;
+    crate::codec::format::append_record(&mut out, msg, format, delimiter)?;
     out.truncate(out.len() - delimiter.len());
     Ok(out)
 }

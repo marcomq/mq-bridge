@@ -161,6 +161,11 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
 
 ### Changed
 
+- **App: routes default to one worker per CPU core, and `file`/`object_store` sinks to
+  `batch_size: 8192`,** where they were 4 and 1024. Converting files with `mqb copy` gets
+  1.5 to 2.3 times faster without flags (CSV → Parquet 559 → 1279 MB/s on 10 cores). An
+  endpoint asks for its batch size with `x-mqb-default-batch-size` in its schema, typed
+  variants too now. Written values and library routes (`1`/`512`) are unchanged.
 - **App: `mqb copy` reads and writes `-` as one bare payload per line,** like `cat`, where it
   wrote the message envelope (`{"message_id":…,"payload":…}`). `-?format=normal` keeps the
   envelope.

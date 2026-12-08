@@ -86,6 +86,121 @@ pub(crate) fn append_record(
     written
 }
 
+/// How a file sink writes its records: the format, the record delimiter and the CSV
+/// dialect, with the CSV columns once they are settled.
+#[derive(Clone)]
+pub(crate) struct RecordEncoding {
+    pub(crate) format: FileFormat,
+    pub(crate) delimiter: Vec<u8>,
+    pub(crate) csv: super::CsvDialect,
+    pub(crate) columns: Option<Vec<String>>,
+}
+
+/// A batch encoded by [`encode_records`]: its bytes in order, split in parts, and the
+/// messages that could not be encoded.
+pub(crate) struct EncodedRecords {
+    pub(crate) parts: Vec<Vec<u8>>,
+    pub(crate) failed: Vec<(CanonicalMessage, serde_json::Error)>,
+    pub(crate) wrote_header: bool,
+}
+
+/// Encodes `messages` as records, on the shared pool when the batch is large enough. CSV
+/// settles its columns on the first record that encodes, so records up to that one go
+/// serially; after it every record is independent. `header` asks for the CSV header line.
+pub(crate) fn encode_records(
+    mut encoding: RecordEncoding,
+    messages: Vec<CanonicalMessage>,
+    header: bool,
+) -> (EncodedRecords, Option<Vec<String>>) {
+    let mut messages = messages.into_iter();
+    let mut head = Vec::new();
+    let mut failed = Vec::new();
+    let mut wrote_header = false;
+    let mut row_buf = Vec::new();
+    while matches!(encoding.format, FileFormat::Csv) && encoding.columns.is_none() {
+        let Some(mut msg) = messages.next() else {
+            break;
+        };
+        msg.strip_source_metadata();
+        let (delimiter, csv) = (&encoding.delimiter, &encoding.csv);
+        let columns = &mut encoding.columns;
+        match super::csv::csv_append_record(
+            &mut head,
+            &msg,
+            columns,
+            &mut row_buf,
+            delimiter,
+            csv,
+            header,
+        ) {
+            Ok(wrote) => wrote_header |= wrote,
+            Err(e) => failed.push((msg, e)),
+        }
+    }
+    let mut rest: Vec<CanonicalMessage> = messages.collect();
+    // `raw` only copies the payload: a split costs more than it saves.
+    let chunks = match encoding.format {
+        FileFormat::Raw => 1,
+        _ => crate::support::parallel::decode_chunk_count(rest.len()),
+    };
+    let columns = encoding.columns.clone();
+    let encoded = if chunks <= 1 {
+        vec![encode_part(&encoding, rest)]
+    } else {
+        let per_part = rest.len().div_ceil(chunks);
+        let mut parts = Vec::with_capacity(chunks);
+        while rest.len() > per_part {
+            parts.push(rest.split_off((rest.len() - 1) / per_part * per_part));
+        }
+        parts.push(rest);
+        parts.reverse();
+        crate::support::parallel::map_on_pool(&Arc::new(encoding), parts, encode_part)
+    };
+    let mut out = EncodedRecords {
+        parts: vec![head],
+        failed,
+        wrote_header,
+    };
+    for (bytes, failed) in encoded {
+        out.parts.push(bytes);
+        out.failed.extend(failed);
+    }
+    (out, columns)
+}
+
+type EncodedPart = (Vec<u8>, Vec<(CanonicalMessage, serde_json::Error)>);
+
+fn encode_part(encoding: &RecordEncoding, part: Vec<CanonicalMessage>) -> EncodedPart {
+    let size = part
+        .iter()
+        .map(|m| m.payload.len() + encoding.delimiter.len());
+    let mut out = Vec::with_capacity(size.sum());
+    let mut failed = Vec::new();
+    let mut columns = encoding.columns.clone();
+    let mut row_buf = Vec::new();
+    for mut msg in part {
+        msg.strip_source_metadata();
+        let (delimiter, csv) = (&encoding.delimiter, &encoding.csv);
+        let encoded = match &encoding.format {
+            FileFormat::Csv => super::csv::csv_append_record(
+                &mut out,
+                &msg,
+                &mut columns,
+                &mut row_buf,
+                delimiter,
+                csv,
+                false,
+            )
+            .map(drop),
+            format => append_record(&mut out, &msg, format, delimiter),
+        };
+        if let Err(e) = encoded {
+            failed.push((msg, e));
+        }
+    }
+    (out, failed)
+}
+
 fn append_wrapper(
     out: &mut Vec<u8>,
     msg: &CanonicalMessage,
@@ -281,72 +396,76 @@ pub(crate) fn decode_records(
     // Workers need the buffer for as long as they run, so it is shared for the batch and
     // its allocation reclaimed below.
     let shared = Arc::new(std::mem::take(buf));
-    let per_chunk = spans.len().div_ceil(chunks);
-    let mut parts = spans.chunks(per_chunk);
-    // The first chunk stays here: one fewer hand-off, and this thread would otherwise
-    // just block waiting for the others.
-    let mine = parts.next().unwrap_or(&[]);
-
-    let (tx, rx) = std::sync::mpsc::channel();
-    let mut queued = 0;
-    for (index, part) in parts.enumerate() {
-        let buf = Arc::clone(&shared);
-        let header = csv_header.clone();
-        let format = format.clone();
-        let part = part.to_vec();
-        let tx = tx.clone();
-        crate::support::parallel::pool().submit(Box::new(move || {
-            // Caught here so one bad record cannot take a shared worker down with it;
-            // re-raised on the reader thread below.
-            let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let header = header.as_deref();
-                part.iter()
-                    .filter_map(|span| decode_one(&buf, span, &format, header, with_offset))
-                    .collect::<Vec<_>>()
-            }));
-            // Released before the result is sent: the reader reclaims the buffer as soon
-            // as it has every chunk, and only the last live clone lets it.
-            drop(buf);
-            let _ = tx.send((index, decoded));
-        }));
-        queued += 1;
-    }
-    drop(tx);
-
-    let header = csv_header.as_deref();
-    out.extend(
-        mine.iter()
-            .filter_map(|span| decode_one(&shared, span, format, header, with_offset)),
+    let parts = spans.chunks(spans.len().div_ceil(chunks));
+    let (header, format) = (csv_header.clone(), format.clone());
+    let decoded = crate::support::parallel::map_on_pool(
+        &shared,
+        parts.map(<[RecordSpan]>::to_vec).collect(),
+        move |buf, part| {
+            (part.iter())
+                .filter_map(|span| decode_one(buf, span, &format, header.as_deref(), with_offset))
+                .collect::<Vec<_>>()
+        },
     );
-
-    let mut decoded: Vec<Option<Vec<CanonicalMessage>>> = (0..queued).map(|_| None).collect();
-    for _ in 0..queued {
-        match rx.recv() {
-            Ok((index, Ok(part))) => decoded[index] = Some(part),
-            Ok((_, Err(panic))) => std::panic::resume_unwind(panic),
-            // Every job sends before dropping its sender, so this cannot happen.
-            Err(_) => unreachable!("decode worker dropped its sender without sending"),
-        }
-    }
-    for part in decoded.into_iter().flatten() {
+    for part in decoded {
         out.extend(part);
     }
-
     *buf = Arc::try_unwrap(shared).unwrap_or_default();
     out
 }
 
-/// Packs a batch into `text/csv` blocks, one per decode worker, instead of decoding it. `None`
-/// until the header is known, or when a block can't hold its records: the batch is then rows.
+/// Packs a batch into blocks of `media`, one per decode worker, instead of decoding it:
+/// `text/csv`, or with `arrow` an Arrow stream of text columns, converted on the decode pool.
+/// Each block comes with the position of the last record it covers; a part of blank records
+/// only makes no block, and the block before it covers them. `None` until the header is
+/// known, when a block can't hold its records, or when every record is blank: the batch is
+/// then rows.
 pub(crate) fn pack_records(
-    buf: &[u8],
+    buf: &mut Vec<u8>,
     spans: &[RecordSpan],
-    csv_header: Option<&CsvHeader>,
-) -> Option<Vec<CanonicalMessage>> {
+    csv_header: Option<&Arc<CsvHeader>>,
+    media: &str,
+) -> Option<Vec<(CanonicalMessage, u64)>> {
     let header = csv_header.filter(|header| pending_csv_dialect(Some(header)).is_none())?;
-    pack_parts(spans)
-        .map(|part| super::csv::csv_block(header, buf, part))
-        .collect()
+    let blank = |part: &[RecordSpan]| part.iter().all(|&(start, end, _)| start == end);
+    let parts: Vec<&[RecordSpan]> = pack_parts(spans).collect();
+    let full: Vec<&[RecordSpan]> = parts.iter().copied().filter(|part| !blank(part)).collect();
+    #[cfg(feature = "arrow")]
+    let blocks: Vec<Option<CanonicalMessage>> = if media == crate::support::pack::ARROW_STREAM {
+        let shared = Arc::new(std::mem::take(buf));
+        let header = Arc::clone(header);
+        let full = full.iter().map(|part| part.to_vec()).collect();
+        let blocks = crate::support::parallel::map_on_pool(&shared, full, move |buf, part| {
+            super::arrow::csv_arrow_block(&header, buf, &part)
+        });
+        *buf = Arc::try_unwrap(shared).unwrap_or_default();
+        blocks
+    } else {
+        full.iter()
+            .map(|part| super::csv::csv_block(header, buf, part))
+            .collect()
+    };
+    #[cfg(not(feature = "arrow"))]
+    let blocks: Vec<Option<CanonicalMessage>> = {
+        debug_assert_eq!(media, crate::support::pack::CSV);
+        full.iter()
+            .map(|part| super::csv::csv_block(header, buf, part))
+            .collect()
+    };
+    let mut blocks = blocks.into_iter();
+    let mut packed: Vec<(CanonicalMessage, u64)> = Vec::with_capacity(full.len());
+    for part in parts {
+        let end = part[part.len() - 1].2;
+        match blank(part) {
+            false => packed.push((blocks.next()??, end)),
+            true => {
+                if let Some((_, last)) = packed.last_mut() {
+                    *last = end;
+                }
+            }
+        }
+    }
+    (!packed.is_empty()).then_some(packed)
 }
 
 /// The records of each block [`pack_records`] makes.

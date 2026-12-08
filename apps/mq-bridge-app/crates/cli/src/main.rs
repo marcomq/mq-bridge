@@ -47,7 +47,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[cfg(test)]
 pub(crate) use mq_bridge_app::config::DEFAULT_BATCH_SIZE;
 
-pub(crate) use mq_bridge_app::config::{DEFAULT_CONCURRENCY, default_batch_size};
+pub(crate) use mq_bridge_app::config::{default_batch_size, default_concurrency};
 
 /// Address the web UI falls back to when the config names none. Only ever
 /// applied after an explicit `--ui` or a `y` from [`ui_prompt`].

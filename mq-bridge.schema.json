@@ -2467,7 +2467,8 @@
           ]
         },
         {}
-      ]
+      ],
+      "x-mqb-default-batch-size": 8192
     },
     "NameBy": {
       "description": "How a `file` or `object_store` sink names what it writes.\n\nThe name decides everything downstream: a name derived from the source position sorts by\nsource order and repeats exactly on a replay (so a re-write is a no-op), while a name\nderived from the write time sorts by write order and is unique per write.\n\n`auto` resolves against the input for `object_store` only. There the two schemes write the\nsame thing under a different name, so the choice is free; on `file` they are different sink\nstructures — one appended file versus a directory of part files — and deriving that from the\ninput would change what `path` means without the operator asking for it.",
@@ -2949,7 +2950,8 @@
       "additionalProperties": false,
       "required": [
         "url"
-      ]
+      ],
+      "x-mqb-default-batch-size": 8192
     },
     "DecodeErrorPolicy": {
       "description": "What an `object_store` source does with an object it cannot decode after five tries.",

@@ -82,7 +82,7 @@ mod tool_tests {
         assert_eq!(started["route"], "drain-lifecycle");
         assert_eq!(started["exit_on_empty"], true);
         // Neither knob was written, so the app defaults apply, not the library's.
-        assert_eq!(started["concurrency"], crate::DEFAULT_CONCURRENCY);
+        assert_eq!(started["concurrency"], crate::default_concurrency());
         assert_eq!(started["batch_size"], crate::DEFAULT_BATCH_SIZE);
 
         let waited = wait_for(&server, "drain-lifecycle").await;
