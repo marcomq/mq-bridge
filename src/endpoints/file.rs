@@ -1779,22 +1779,33 @@ fn run_decode_stage(
             Staged::Eof => (Vec::new(), Vec::new()),
             Staged::Records {
                 mut buf,
-                spans,
+                mut spans,
                 pack,
             } => {
+                // The header is settled first, so the batch that holds it packs as well.
+                let lead = match pack {
+                    true => take_csv_header(&buf, &mut spans, &format, &mut csv_header),
+                    false => 0,
+                };
+                let records = &spans[lead..];
                 let packed = pack
-                    .then(|| pack_records(&buf, &spans, csv_header.as_deref()))
+                    .then(|| pack_records(&buf, records, csv_header.as_deref()))
                     .flatten();
                 let (batch, ends) = match packed {
                     Some(blocks) => {
-                        let ends = pack_parts(&spans).map(|part| part[part.len() - 1].2);
+                        let ends = pack_parts(records).map(|part| part[part.len() - 1].2);
                         (blocks, ends.collect())
                     }
                     None => {
-                        let skipped = header_records(&buf, &spans, &format, csv_header.as_deref());
-                        let batch =
-                            decode_records(&mut buf, &spans, &format, &mut csv_header, with_offset);
-                        let ends = message_ends(&spans[skipped..], batch.len());
+                        let skipped = header_records(&buf, records, &format, csv_header.as_deref());
+                        let batch = decode_records(
+                            &mut buf,
+                            records,
+                            &format,
+                            &mut csv_header,
+                            with_offset,
+                        );
+                        let ends = message_ends(&records[skipped..], batch.len());
                         (batch, ends)
                     }
                 };
@@ -1837,6 +1848,38 @@ fn header_records(
         }
         None => blank,
     }
+}
+
+/// Settles a pending CSV header from the first records, as [`decode_records`] would, and
+/// returns how many it took: the blank ones and the header. The first record of a file
+/// without a header stays, past its BOM.
+fn take_csv_header(
+    buf: &[u8],
+    spans: &mut [RecordSpan],
+    format: &FileFormat,
+    csv_header: &mut Option<Arc<CsvHeader>>,
+) -> usize {
+    let FileFormat::Csv = format else {
+        return 0;
+    };
+    let Some(dialect) = crate::codec::csv::pending_csv_dialect(csv_header.as_deref()) else {
+        return 0;
+    };
+    let blank = spans
+        .iter()
+        .take_while(|&&(start, end, _)| start == end)
+        .count();
+    let Some(first) = spans.get_mut(blank) else {
+        return blank;
+    };
+    let record = &buf[first.0..first.1];
+    let (header, is_data) =
+        CsvHeader::establish(&dialect, String::from_utf8_lossy(record).as_bytes());
+    *csv_header = Some(Arc::new(header));
+    if is_data && record.starts_with(crate::codec::csv::UTF8_BOM) {
+        first.0 += crate::codec::csv::UTF8_BOM.len();
+    }
+    blank + usize::from(!is_data)
 }
 
 /// The file position after each message, where each record became one. Otherwise only the

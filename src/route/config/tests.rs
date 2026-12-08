@@ -5423,6 +5423,55 @@ async fn packed_csv_blocks_reach_parquet_as_typed_arrow_blocks() {
     );
 }
 
+/// The batch that holds the CSV header packs too, so a rolled Parquet object takes Arrow
+/// blocks only and keeps every row: one that started with rows refused the blocks after.
+#[cfg(feature = "parquet")]
+#[tokio::test]
+async fn packed_csv_rolls_every_row_into_parquet() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("in.csv");
+    let csv: String = std::iter::once("id,name\n".to_string())
+        .chain((0..3000).map(|i| format!("{i},n{i}\n")))
+        .collect();
+    tokio::fs::write(&source, csv).await.unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    let input: Endpoint =
+        serde_json::from_value(json!({"file": {"path": source, "format": "csv"}})).unwrap();
+    let schema = json!({"type": "object", "properties": {"id": {"type": "integer"}}});
+    let output: Endpoint = serde_json::from_value(json!({"object_store": {
+        "url": format!("file://{}", out.display()), "format": "parquet",
+        "roll_interval_ms": 60000},
+        "middlewares": [{"transform": {"schema": schema}}]}))
+    .unwrap();
+    let handle = Route::new(input, output)
+        .with_batch_size(1000)
+        .with_exit_on_empty(true)
+        .run(&format!("arrow_csv_roll_{}", fast_uuid_v7::gen_id()))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), handle.join())
+        .await
+        .expect("route did not drain")
+        .expect("route task panicked");
+    let (mut rows, mut dirs) = (0, vec![out]);
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                let body = std::fs::read(path).unwrap();
+                rows += crate::support::parquet::decode_rows(body, None)
+                    .unwrap()
+                    .len();
+            }
+        }
+    }
+    assert_eq!(rows, 3000);
+}
+
 /// A shutdown during the pause after an empty read stops the route at once.
 #[tokio::test]
 async fn shutdown_does_not_wait_for_the_empty_batch_pause() {
