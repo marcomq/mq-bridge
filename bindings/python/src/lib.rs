@@ -1582,7 +1582,57 @@ impl Route {
 struct Caller {
     runtime: Arc<Runtime>,
     caller: core::Caller,
+    /// `acall`s for [`dispatch_calls`], which starts them on the runtime's own threads.
+    calls: tokio::sync::mpsc::UnboundedSender<PendingCall>,
 }
+
+struct PendingCall {
+    request: CanonicalMessage,
+    event_loop: Py<PyAny>,
+    future: Py<PyAny>,
+    runtime: Arc<Runtime>,
+}
+
+/// Starts the queued `acall`s as tasks from inside the runtime: spawning from the event
+/// loop's thread would cost that thread a task allocation and often a worker wake-up per
+/// call. Calls that queued up while it worked go to the route as one batch.
+async fn dispatch_calls(
+    caller: core::Caller,
+    mut calls: tokio::sync::mpsc::UnboundedReceiver<PendingCall>,
+) {
+    let mut queued = Vec::new();
+    while calls.recv_many(&mut queued, MAX_DISPATCH_BATCH).await > 0 {
+        let caller = caller.clone();
+        let batch = std::mem::take(&mut queued);
+        tokio::spawn(async move {
+            let (requests, waiting): (Vec<_>, Vec<_>) = batch
+                .into_iter()
+                .map(|call| (call.request, (call.event_loop, call.future, call.runtime)))
+                .unzip();
+            let answers = if requests.len() == 1 {
+                let request = requests.into_iter().next().expect("one request");
+                vec![caller.call_message(request).await]
+            } else {
+                caller.call_many_messages(requests).await
+            };
+            for ((event_loop, future, runtime), answer) in waiting.into_iter().zip(answers) {
+                let reply = AsyncReply {
+                    event_loop,
+                    future,
+                    caller: caller.name().to_string(),
+                    answer,
+                    runtime: Some(runtime),
+                };
+                if let Err(mpsc::SendError(reply)) = async_replies().send(reply) {
+                    // The interpreter is shutting down; dropping the runtime here would panic.
+                    std::mem::forget(reply.runtime);
+                }
+            }
+        });
+    }
+}
+
+const MAX_DISPATCH_BATCH: usize = 1024;
 
 #[pymethods]
 impl Caller {
@@ -1672,24 +1722,15 @@ impl Caller {
             .import(py, "asyncio", "get_running_loop")?
             .call0()?;
         let future = event_loop.call_method0("create_future")?.unbind();
-        let reply_to = (event_loop.unbind(), future.clone_ref(py));
-        let caller = self.caller.clone();
-        let runtime = Arc::clone(&self.runtime);
-        self.runtime.spawn(async move {
-            let answer = caller.call_message(request).await;
-            let (event_loop, future) = reply_to;
-            let reply = AsyncReply {
-                event_loop,
-                future,
-                caller: caller.name().to_string(),
-                answer,
-                runtime: Some(runtime),
-            };
-            if let Err(mpsc::SendError(reply)) = async_replies().send(reply) {
-                // The interpreter is shutting down; dropping the runtime here would panic.
-                std::mem::forget(reply.runtime);
-            }
-        });
+        let call = PendingCall {
+            request,
+            event_loop: event_loop.unbind(),
+            future: future.clone_ref(py),
+            runtime: Arc::clone(&self.runtime),
+        };
+        self.calls.send(call).map_err(|_| {
+            PyRuntimeError::new_err(format!("Caller '{}' is shut down", self.caller.name()))
+        })?;
         Ok(future)
     }
 
@@ -1814,7 +1855,13 @@ impl Caller {
                 deploy_runtime.block_on(async move { core::Caller::deploy(&name, route).await })
             })
             .map_err(to_py_runtime_error)?;
-        Ok(Self { runtime, caller })
+        let (calls, pending) = tokio::sync::mpsc::unbounded_channel();
+        runtime.spawn(dispatch_calls(caller.clone(), pending));
+        Ok(Self {
+            runtime,
+            caller,
+            calls,
+        })
     }
 
     fn from_value(
@@ -3175,10 +3222,6 @@ impl Serialize for PyJsonEncodeValue<'_, '_> {
             return serializer.serialize_f64(value);
         }
 
-        if let Ok(value) = self.obj.extract::<bool>() {
-            return serializer.serialize_bool(value);
-        }
-
         if let Ok(dict) = self.obj.cast::<PyDict>() {
             let _guard = self.enter_container::<S::Error>(dict.as_ptr() as usize)?;
             let mut map = serializer.serialize_map(Some(dict.len()))?;
@@ -3220,6 +3263,10 @@ impl Serialize for PyJsonEncodeValue<'_, '_> {
                 })?;
             }
             return seq.end();
+        }
+
+        if let Ok(value) = self.obj.extract::<bool>() {
+            return serializer.serialize_bool(value);
         }
 
         if let Ok(value) = self.obj.extract::<i64>() {

@@ -230,14 +230,14 @@ mq-bridge 2.0.0.
 Two things the table shows:
 
 - **Typing has a real but modest cost.** Adding a `transform` that coerces `id` to an integer
-  and decodes an embedded JSON document costs ~0.20 µs/row — CSV→JSONL drops from 6.90M to 2.91M
-  rows/s, about 2.37x, but every output record is fully typed.
+  and decodes an embedded JSON document costs ~0.10 µs/row — CSV→JSONL drops from 6.90M to 4.15M
+  rows/s, about 1.66x, but every output record is fully typed.
 - **Peak RSS does not scale with dataset size**, because rows stream in batches rather than
   being buffered whole — at the fixed batch size and concurrency above, ~34 MiB for a
   passthrough copy however large the input. It is not a constant: batch size, connector-side
   buffering, allocator retention and transforms all move it. The
   typing `transform` is the exception: its per-row JSON decode and buffering push peak RSS to
-  ~78 MiB, still far leaner than tools that materialize the dataset.
+  ~69 MiB, still far leaner than tools that materialize the dataset.
 
 > **Keyset cursor needs an index.** The Postgres bulk-copy reader uses keyset pagination
 > (`WHERE id > $cursor ORDER BY id LIMIT batch`). Without an index on the cursor column it does
