@@ -420,6 +420,7 @@ pub(crate) fn decode_records(
 /// only makes no block, and the block before it covers them. `None` until the header is
 /// known, when a block can't hold its records, or when every record is blank: the batch is
 /// then rows.
+#[cfg_attr(not(feature = "arrow"), allow(clippy::ptr_arg))]
 pub(crate) fn pack_records(
     buf: &mut Vec<u8>,
     spans: &[RecordSpan],

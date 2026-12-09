@@ -264,11 +264,22 @@ pub(super) async fn start_headless(
     })
 }
 
-pub(super) async fn stop_all_routes() {
+pub(super) async fn stop_all_routes(
+    app: Option<&UiApp>,
+    web_ui: Option<&mut tokio::task::JoinHandle<anyhow::Result<()>>>,
+) {
     let shutdown_task = async {
-        let stopped = mq_bridge::shutdown::stop_all_routes().await;
-        if !stopped.is_empty() {
-            info!("Stopped {} routes.", stopped.len());
+        let consumers = match app {
+            Some(app) => app.stop_all_consumers().await,
+            None => 0,
+        };
+        // The web UI stops its own consumers on the shutdown signal, then ends.
+        if let Some(web_ui) = web_ui {
+            let _ = web_ui.await;
+        }
+        let stopped = consumers + mq_bridge::shutdown::stop_all_routes().await.len();
+        if stopped > 0 {
+            info!("Stopped {stopped} routes.");
         }
     };
 

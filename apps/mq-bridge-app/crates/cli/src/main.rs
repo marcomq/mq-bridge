@@ -203,12 +203,12 @@ async fn main() -> anyhow::Result<()> {
 
     info!("Shutdown signal received. Broadcasting to all tasks...");
 
-    // Dropping the app releases its route handles without stopping the underlying
-    // routes; the `stop_route` loop below performs shutdown. The lease holds a
-    // clone of the app, so it goes first.
+    // The lease holds a clone of the app, so it goes first. The app's routes are not in
+    // the library's registry: it stops them and waits for each, hooks included.
     drop(cli_status);
+    let mut web_ui_handle = web_ui_handle;
+    stop_all_routes(headless_app.as_ref(), web_ui_handle.as_mut()).await;
     drop(headless_app);
-    stop_all_routes().await;
 
     // Abort the metrics task if it's running. It doesn't support graceful shutdown.
     if let Some(task) = metrics.task {

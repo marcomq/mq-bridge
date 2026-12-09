@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::route::{LentTurn, TURN, Turn};
@@ -29,6 +29,8 @@ pub(super) struct Lending {
     waiting: Mutex<Option<JoinHandle<()>>>,
     /// Set once a wait ended without the turn, which went with it.
     lost: AtomicBool,
+    /// `true` once the wait under way ended, with the turn back or `lost`.
+    ended: watch::Sender<bool>,
     runtime: tokio::runtime::Handle,
 }
 
@@ -40,6 +42,7 @@ impl Lending {
             turn: Mutex::new(Some(turn)),
             waiting: Mutex::new(None),
             lost: AtomicBool::new(false),
+            ended: watch::Sender::new(false),
             runtime: tokio::runtime::Handle::current(),
         }))
     }
@@ -101,13 +104,29 @@ unsafe extern "C" fn lent_wait(ctx: *mut c_void, completion: MqbCompletion) -> M
     // Held until the turn is back or the handle stored, so `give_back` cannot miss either.
     let mut waiting = lending.waiting.lock().unwrap_or_else(|e| e.into_inner());
     let mut slot = lending.turn.lock().unwrap_or_else(|e| e.into_inner());
-    // A wait that is done, or a turn given back, finds no turn here: the caller has it,
-    // unless a wait ended without it.
+    // A turn given back finds no turn here: the caller has it, unless a wait ended without
+    // it. A wait under way still holds it, so a repeated wait completes when that one ends.
     let Some(mut turn) = slot.take() else {
-        return match lending.lost.load(Ordering::Acquire) {
-            true => MQB_ERR_RETRYABLE,
-            false => MQB_OK,
+        if lending.lost.load(Ordering::Acquire) {
+            return MQB_ERR_RETRYABLE;
+        }
+        if waiting.is_none() {
+            return MQB_OK;
+        }
+        let mut ended = lending.ended.subscribe();
+        let completion = SendCompletion {
+            completion: Some(completion),
+            lending: Arc::clone(&lending),
         };
+        lending.runtime.spawn(async move {
+            let _ = ended.wait_for(|ended| *ended).await;
+            let status = match completion.lending.lost.load(Ordering::Acquire) {
+                true => MQB_ERR_RETRYABLE,
+                false => MQB_OK,
+            };
+            completion.complete(status);
+        });
+        return MQB_PENDING;
     };
     if turn.ready() {
         *slot = Some(turn);
@@ -119,6 +138,7 @@ unsafe extern "C" fn lent_wait(ctx: *mut c_void, completion: MqbCompletion) -> M
         completion: Some(completion),
         lending: Arc::clone(&lending),
     };
+    lending.ended.send_replace(false);
     let runtime = lending.runtime.clone();
     *waiting = Some(runtime.spawn(async move {
         turn.wait().await;
@@ -127,6 +147,7 @@ unsafe extern "C" fn lent_wait(ctx: *mut c_void, completion: MqbCompletion) -> M
             .turn
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(turn);
+        completion.lending.ended.send_replace(true);
         completion.complete(MQB_OK);
     }));
     MQB_PENDING
@@ -162,6 +183,7 @@ impl Drop for SendCompletion {
     fn drop(&mut self) {
         if let Some(completion) = self.completion.take() {
             self.lending.lost.store(true, Ordering::Release);
+            self.lending.ended.send_replace(true);
             // SAFETY: as in `complete`.
             unsafe { (completion.callback)(completion.ctx, MQB_ERR_RETRYABLE) };
         }
@@ -293,4 +315,67 @@ unsafe extern "C" fn reached_turn(ctx: *mut c_void, status: MqbStatus) {
     // SAFETY: `ctx` is the sender boxed in `Borrowed::wait`, and the completion runs once.
     let done = unsafe { Box::from_raw(ctx.cast::<oneshot::Sender<MqbStatus>>()) };
     let _ = done.send(status);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::route::{OrderTicket, PublishTurn};
+
+    unsafe extern "C" fn record(ctx: *mut c_void, status: MqbStatus) {
+        // SAFETY: `ctx` is the sender boxed in `completion`, and each completion runs once.
+        let done = unsafe { Box::from_raw(ctx.cast::<std::sync::mpsc::Sender<MqbStatus>>()) };
+        let _ = done.send(status);
+    }
+
+    fn completion(done: &std::sync::mpsc::Sender<MqbStatus>) -> MqbCompletion {
+        MqbCompletion {
+            callback: record,
+            ctx: Box::into_raw(Box::new(done.clone())).cast(),
+        }
+    }
+
+    /// A wait repeated while the first still holds the turn completes only when the turn is here.
+    #[tokio::test]
+    async fn a_repeated_wait_completes_once_the_turn_comes() {
+        let (release, prev) = oneshot::channel();
+        let (_release_next, _) = oneshot::channel();
+        let turn = Turn::Own(PublishTurn {
+            ticket: OrderTicket {
+                prev: Some(prev),
+                _release: _release_next,
+                failed: Arc::default(),
+            },
+            waiting: None,
+            reached: None,
+        });
+        let lending = TURN
+            .scope(Cell::new(Some(turn)), async { Lending::take() })
+            .await
+            .unwrap();
+        let abi = lending.abi();
+        let (done, statuses) = std::sync::mpsc::channel();
+        // SAFETY: `lending` outlives both calls and their completions.
+        let first = unsafe { (abi.wait)(abi.ctx, completion(&done)) };
+        let repeated = unsafe { (abi.wait)(abi.ctx, completion(&done)) };
+        assert_eq!((first, repeated), (MQB_PENDING, MQB_PENDING));
+        tokio::task::yield_now().await;
+        assert!(
+            statuses.try_recv().is_err(),
+            "completed before the turn came"
+        );
+
+        release.send(()).unwrap();
+        let reached = tokio::task::spawn_blocking(move || {
+            let timeout = Duration::from_secs(5);
+            [
+                statuses.recv_timeout(timeout),
+                statuses.recv_timeout(timeout),
+            ]
+        })
+        .await
+        .unwrap();
+        assert_eq!(reached, [Ok(MQB_OK), Ok(MQB_OK)]);
+        lending.give_back().await;
+    }
 }

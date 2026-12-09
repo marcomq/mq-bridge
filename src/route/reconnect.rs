@@ -285,6 +285,11 @@ impl Reconnects {
             select! {
                 _ = shutdown_rx.recv() => {
                     info!("Shutdown signal received for route '{}'.", self.shown);
+                    // Connecting doesn't read the stop signal, so a hanging connect would block
+                    // the stop. A ready attempt, its signal maybe still buffered, stops gracefully.
+                    if connecting.0.is_some() && ready_rx.is_empty() {
+                        run_task.abort();
+                    }
                     let _ = stop_tx.send(()).await;
                     // It may have completed or failed before it saw the signal.
                     let pass = self.pass(run_task.await);

@@ -47,11 +47,13 @@ impl Headless {
         let config = dir.path().join("config.yaml");
         std::fs::write(&config, format!("routes:\n{routes}")).expect("write config");
         let log = dir.path().join("mqb.log");
+        // The CLI logs to stdout, so both streams go to the log.
+        let file = std::fs::File::create(&log).expect("create log");
         let child = cli()
             .args(["--no-ui", "--no-metrics", "--config"])
             .arg(&config)
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(&log).expect("create log"))
+            .stdout(file.try_clone().expect("clone log"))
+            .stderr(file)
             .spawn()
             .expect("start headless CLI");
         Self { child, log }

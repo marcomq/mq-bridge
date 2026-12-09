@@ -348,12 +348,10 @@ impl CoveredRanges {
             for (offset, end, message) in parts {
                 // One source position maps to one part-file record, so a second message at
                 // the same position (a middleware that fans one record out) is dropped.
-                if grouped
-                    .entry(position.source.clone())
-                    .or_default()
-                    .insert(offset, (end, message))
-                    .is_some()
-                {
+                let offsets = grouped.entry(position.source.clone()).or_default();
+                if let std::collections::btree_map::Entry::Vacant(slot) = offsets.entry(offset) {
+                    slot.insert((end, message));
+                } else {
                     warn!(
                         source = ?position.source,
                         offset,

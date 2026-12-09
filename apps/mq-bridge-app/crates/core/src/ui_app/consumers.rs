@@ -549,6 +549,19 @@ impl UiApp {
         }
     }
 
+    /// Stops every consumer's route and waits until each has ended, disconnect hooks included.
+    pub async fn stop_all_consumers(&self) -> usize {
+        let handles: Vec<_> = self.ui_handles.write().await.drain().collect();
+        let stopped = handles.len();
+        futures::future::join_all(handles.into_iter().map(|(key, handle)| async move {
+            handle.stop().await;
+            release_collector_route(&key);
+            let _ = handle.join().await;
+        }))
+        .await;
+        stopped
+    }
+
     pub async fn get_messages(
         &self,
         target_consumer: Option<&str>,

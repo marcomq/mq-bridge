@@ -77,7 +77,7 @@ const
 
   MQB_VTABLE_SIZE_V1_4* = 43 * sizeof(uint)
   MQB_VTABLE_SIZE_V1_5* = 46 * sizeof(uint)
-  MQB_VTABLE_SIZE_V1_6* = 50 * sizeof(uint)
+  MQB_VTABLE_SIZE_V1_6* = 51 * sizeof(uint)
   MQB_HOST_VTABLE_SIZE_V1_2* = 5 * sizeof(uint)
 
 type
@@ -230,6 +230,7 @@ type
                                      outResponsesLen: ptr csize_t, err: ptr MqbBuffer,
                                      completion: MqbCompletion): MqbStatus {.cdecl, gcsafe, raises: [].}
     consumerOfferPacked*: proc (consumer: Handle, offer: ptr MqbPackOffer) {.cdecl, gcsafe, raises: [].}
+    publisherMaxConcurrentSends*: proc (publisher: Handle): csize_t {.cdecl, gcsafe, raises: [].}
 
   mqb_batch_t* {.incompleteStruct.} = object
   mqb_caller_t* {.incompleteStruct.} = object

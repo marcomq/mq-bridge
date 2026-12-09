@@ -952,6 +952,12 @@ async fn a_route_is_not_healthy_while_its_reconnect_hangs() {
     let status = handle.status();
     assert!(!status.healthy, "{status:?}");
     assert!(status.error.unwrap().contains("lost"));
+    let stopped = tokio::time::timeout(Duration::from_secs(5), async move {
+        handle.stop().await;
+        handle.join().await
+    })
+    .await;
+    assert!(stopped.is_ok(), "stop waits for the hanging reconnect");
 }
 
 #[tokio::test]

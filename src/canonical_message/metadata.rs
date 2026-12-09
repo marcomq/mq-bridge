@@ -249,12 +249,20 @@ impl<K: AsRef<str>, V: AsRef<str>> Extend<(K, V)> for Metadata {
             self.insert(key, value);
         }
         // `insert` searches all pairs, which takes too long for thousands of them.
-        let rest: HashMap<String, String> = iter
+        let rest: Vec<(String, String)> = iter
             .map(|(key, value)| (key.as_ref().to_owned(), value.as_ref().to_owned()))
             .collect();
         if !rest.is_empty() {
-            self.retain(|key, _| !rest.contains_key(key));
-            rest.iter().for_each(|(key, value)| self.push(key, value));
+            // Each key keeps its last value, written in the order the pairs came.
+            let last: HashMap<&str, usize> = (rest.iter().enumerate())
+                .map(|(index, (key, _))| (key.as_str(), index))
+                .collect();
+            self.retain(|key, _| !last.contains_key(key));
+            for (index, (key, value)) in rest.iter().enumerate() {
+                if last[key.as_str()] == index {
+                    self.push(key, value);
+                }
+            }
         }
     }
 }
