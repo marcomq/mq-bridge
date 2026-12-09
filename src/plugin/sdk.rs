@@ -177,7 +177,7 @@ impl std::fmt::Display for TaskFailure {
             TaskFailure::TimedOut(limit) => write!(
                 f,
                 "plugin task did not complete within {limit:?} \
-                 (MQB_PLUGIN_CALL_TIMEOUT_SECS); it is still running"
+                 (MQB_PLUGIN_CALL_TIMEOUT_SECS); it was cancelled"
             ),
         }
     }
@@ -206,22 +206,26 @@ fn call_timeout() -> Option<std::time::Duration> {
 /// so it cannot unwind past the ABI boundary either.
 ///
 /// The wait is unbounded unless `MQB_PLUGIN_CALL_TIMEOUT_SECS` is set. On a
-/// timeout the call returns [`MQB_ERR_CONNECTION`] but the spawned future keeps
-/// running: it is never cancelled, so anything it does must be cancel-safe or
-/// self-bounded (its own read/connect timeouts), or the operation is simply
-/// reported as failed while still in flight.
+/// timeout the future is cancelled at its next `.await`, and the call returns
+/// [`MQB_ERR_CONNECTION`] only once it is gone, so a host never counts a call as
+/// finished, or frees its send slot, while it still runs.
 fn block_on<T: Send + 'static>(
     runtime: &Runtime,
     future: impl Future<Output = T> + Send + 'static,
 ) -> Result<T, TaskFailure> {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    runtime.spawn(async move {
+    let task = runtime.spawn(async move {
         let result = AssertUnwindSafe(future).catch_unwind().await;
         let _ = tx.send(result.map_err(|payload| panic_text(payload.as_ref())));
     });
     let received = match call_timeout() {
         Some(limit) => rx.recv_timeout(limit).map_err(|err| match err {
-            std::sync::mpsc::RecvTimeoutError::Timeout => TaskFailure::TimedOut(limit),
+            std::sync::mpsc::RecvTimeoutError::Timeout => {
+                task.abort();
+                // Returns once the aborted task dropped `tx`.
+                let _ = rx.recv();
+                TaskFailure::TimedOut(limit)
+            }
             std::sync::mpsc::RecvTimeoutError::Disconnected => TaskFailure::Lost,
         }),
         None => rx.recv().map_err(|_| TaskFailure::Lost),
@@ -234,7 +238,8 @@ fn block_on<T: Send + 'static>(
 }
 
 /// The async counterpart of [`block_on`]'s containment: catches a panic and
-/// applies `MQB_PLUGIN_CALL_TIMEOUT_SECS`, leaving a timed-out future running.
+/// applies `MQB_PLUGIN_CALL_TIMEOUT_SECS`, cancelling a timed-out future and
+/// waiting until it is gone.
 /// Time spent waiting for a publish turn under `expiry` does not count.
 async fn run_contained<T: Send + 'static>(
     future: impl Future<Output = T> + Send + 'static,
@@ -255,6 +260,8 @@ async fn run_contained<T: Send + 'static>(
                         let waited = expiry.map_or(std::time::Duration::ZERO, |e| e.waited());
                         deadline = started + limit + waited;
                         if deadline <= tokio::time::Instant::now() {
+                            task.abort();
+                            let _ = task.await;
                             return Err(TaskFailure::TimedOut(limit));
                         }
                     }

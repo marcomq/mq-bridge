@@ -137,7 +137,7 @@ pub(super) async fn send_with_turn(
     publisher: &dyn MessagePublisher,
     messages: Vec<crate::CanonicalMessage>,
     ticket: &mut Option<OrderTicket>,
-    send_slot: Option<(&PendingSends, usize)>,
+    send_slot: Option<(&Arc<PendingSends>, usize)>,
 ) -> Result<SentBatch, PublisherError> {
     // The wait wraps the whole output chain, unless a `parallel` marker in it waits in its place.
     match ticket.take() {
@@ -149,7 +149,10 @@ pub(super) async fn send_with_turn(
                 waiting: Some(waiting),
                 reached: Some(reached),
             };
-            let send = with_publish_turn(turn, publisher.send_batch(messages));
+            let send = with_publish_turn(
+                turn,
+                crate::support::send_limit::track(send_slot, publisher.send_batch(messages)),
+            );
             tokio::pin!(send);
             // Pending while working, not while queued for the turn.
             let mut _pending = send_slot.and_then(|(sends, index)| sends.begin(index));
@@ -186,7 +189,11 @@ pub(super) async fn send_with_turn(
             let failed = turn
                 .as_ref()
                 .is_some_and(|turn| turn.failed.load(Ordering::Relaxed));
-            let sent = send_in_turn(failed, publisher, messages).await;
+            let sent = crate::support::send_limit::track(
+                send_slot,
+                send_in_turn(failed, publisher, messages),
+            )
+            .await;
             if send_failed(&sent) {
                 *ticket = turn;
             }

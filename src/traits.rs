@@ -657,6 +657,11 @@ pub trait MessagePublisher: Send + Sync + 'static {
     /// already pipelines on its own, or that would open one connection per caller,
     /// declares its limit here instead. The route enforces it right around the endpoint,
     /// below its middlewares and handler, so only the calls into this sink wait.
+    ///
+    /// The route reads it once while building the sink, before `on_connect_hook` runs, so a
+    /// limit that depends on the connection must be known at construction. A sink whose
+    /// [`takes_publish_turn`](Self::takes_publish_turn) is `true` already takes its sends one
+    /// turn at a time: the limit then covers only its lookups, not `send`/`send_batch`.
     fn max_concurrent_sends(&self) -> Option<std::num::NonZeroUsize> {
         None
     }

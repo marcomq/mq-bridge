@@ -155,7 +155,7 @@ impl DropReport {
 }
 
 impl PendingSends {
-    pub(super) fn new(workers: usize) -> Self {
+    pub(crate) fn new(workers: usize) -> Self {
         Self {
             epoch: std::time::Instant::now(),
             slots: (0..workers.max(1)).map(|_| AtomicU64::new(0)).collect(),
@@ -171,8 +171,25 @@ impl PendingSends {
         Some(PendingSendGuard(slot))
     }
 
+    /// Clears worker `index`'s start while its send waits in a queue; `true` if it was sending.
+    pub(crate) fn pause(&self, index: usize) -> bool {
+        self.slots
+            .get(index)
+            .is_some_and(|slot| slot.swap(0, Ordering::Relaxed) != 0)
+    }
+
+    /// Starts worker `index`'s clock again once its queued send goes on.
+    pub(crate) fn resume(&self, index: usize) {
+        if let Some(slot) = self.slots.get(index) {
+            slot.store(
+                self.epoch.elapsed().as_nanos() as u64 + 1,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
     /// Age of the oldest send still pending.
-    pub(super) fn oldest(&self) -> Option<std::time::Duration> {
+    pub(crate) fn oldest(&self) -> Option<std::time::Duration> {
         let started = self
             .slots
             .iter()

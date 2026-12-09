@@ -11,10 +11,29 @@
 //! wait for a free slot. Works the same for built-in, custom and plugin endpoints.
 
 use crate::CanonicalMessage;
+use crate::route::PendingSends;
 use crate::traits::{MessagePublisher, PackSupport, PublisherError, Sent, SentBatch};
 use async_trait::async_trait;
 use std::any::Any;
+use std::sync::Arc;
 use tokio::sync::Semaphore;
+
+tokio::task_local! {
+    /// The route's pending-send slot of the call running here, so a wait for a permit
+    /// reads as queued rather than as a stalled send.
+    static PENDING: (Arc<PendingSends>, usize);
+}
+
+/// Runs `send` with the route's pending-send slot visible to a [`SendLimit`] inside it.
+pub(crate) async fn track<F: Future>(
+    slot: Option<(&Arc<PendingSends>, usize)>,
+    send: F,
+) -> F::Output {
+    match slot {
+        Some((sends, index)) => PENDING.scope((sends.clone(), index), send).await,
+        None => send.await,
+    }
+}
 
 /// `publisher` as is when it declares no limit, otherwise behind a [`SendLimit`].
 ///
@@ -41,9 +60,25 @@ struct SendLimit {
 impl SendLimit {
     async fn send_slot(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
         match self.gate_sends {
-            true => Some(self.permits.acquire().await.expect("never closed")),
+            true => Some(self.acquire().await),
             false => None,
         }
+    }
+
+    /// A permit; while it waits for one, the route's stall check counts the call as queued.
+    async fn acquire(&self) -> tokio::sync::SemaphorePermit<'_> {
+        if let Ok(permit) = self.permits.try_acquire() {
+            return permit;
+        }
+        let queued = PENDING
+            .try_with(|(sends, index)| (sends.clone(), *index))
+            .ok()
+            .filter(|(sends, index)| sends.pause(*index));
+        let permit = self.permits.acquire().await.expect("never closed");
+        if let Some((sends, index)) = queued {
+            sends.resume(index);
+        }
+        permit
     }
 }
 
@@ -66,7 +101,7 @@ impl MessagePublisher for SendLimit {
         &self,
         requests: &[CanonicalMessage],
     ) -> Option<Result<Vec<Option<serde_json::Value>>, PublisherError>> {
-        let _permit = self.permits.acquire().await.expect("never closed");
+        let _permit = self.acquire().await;
         self.inner.lookup_batch(requests).await
     }
 
@@ -74,7 +109,7 @@ impl MessagePublisher for SendLimit {
         &self,
         requests: &[CanonicalMessage],
     ) -> Option<Vec<Result<Option<serde_json::Value>, PublisherError>>> {
-        let _permit = self.permits.acquire().await.expect("never closed");
+        let _permit = self.acquire().await;
         self.inner.lookup_each(requests).await
     }
 
@@ -168,12 +203,14 @@ mod tests {
             let publisher = publisher.clone();
             tokio::spawn(async move {
                 match lookups {
-                    true => drop(publisher.lookup_batch(&[]).await),
+                    true => assert!(matches!(publisher.lookup_batch(&[]).await, Some(Ok(_)))),
                     false => drop(publisher.send_batch(Vec::new()).await.unwrap()),
                 }
             })
         });
-        futures::future::join_all(calls).await;
+        for call in futures::future::join_all(calls).await {
+            call.unwrap();
+        }
         let probe = publisher.as_any().downcast_ref::<Probe>().unwrap();
         probe.peak.load(Ordering::SeqCst)
     }
@@ -195,6 +232,34 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_sink_that_waits_for_its_turn_keeps_no_slot() {
         assert!(peak_with(NonZeroUsize::new(1), true).await > 1);
+    }
+
+    #[tokio::test]
+    async fn a_send_queued_for_a_slot_is_not_pending() {
+        let limited = std::sync::Arc::new(SendLimit {
+            inner: Box::new(Probe {
+                limit: NonZeroUsize::new(1),
+                turn: false,
+                running: AtomicUsize::new(0),
+                peak: AtomicUsize::new(0),
+            }),
+            permits: Semaphore::new(0),
+            gate_sends: true,
+        });
+        let sends = Arc::new(PendingSends::new(1));
+        sends.resume(0);
+        let send = {
+            let (limited, sends) = (limited.clone(), sends.clone());
+            tokio::spawn(
+                async move { track(Some((&sends, 0)), limited.send_batch(Vec::new())).await },
+            )
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(sends.oldest().is_none(), "queued, not sending");
+        limited.permits.add_permits(1);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(sends.oldest().is_some(), "sending once it holds a slot");
+        send.await.unwrap().unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -534,8 +534,8 @@ impl MessagePublisher for HttpPublisher {
     }
 
     /// Each send keeps up to `batch_concurrency` requests, one connection each, in flight.
-    /// The sends together stay within half the process's open-file limit, leaving the rest
-    /// for sources and files. A guard against `EMFILE`, not a tuned value: the app raises
+    /// The sends of this publisher stay within half the process's open-file limit, leaving the
+    /// rest for sources and files. The budget is per publisher, not shared across them. A guard against `EMFILE`, not a tuned value: the app raises
     /// the soft limit to the hard one at startup, so it rarely binds there.
     fn max_concurrent_sends(&self) -> Option<std::num::NonZeroUsize> {
         let budget = open_file_limit()? / 2;

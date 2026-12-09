@@ -78,7 +78,8 @@ wait.
 sink that slows down when many workers call it holds the extra calls back in front of
 itself. `http` opens a connection per request in flight (`batch_concurrency`, 20 per send) and keeps
 them within half the open-file limit, `ulimit -n`: 500 connections at the Linux default of
-1024. The app raises that soft limit to the hard one at startup, so there the cap rarely binds;
+1024. That budget belongs to each `http` output, not to the process: several of them together
+may open more. The app raises that soft limit to the hard one at startup, so there the cap rarely binds;
 a program that embeds the library keeps whatever limit it sets.
 
 **Ordering implications.** With `concurrency > 1`, batches are processed in parallel, so

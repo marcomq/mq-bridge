@@ -41,6 +41,9 @@ const DELAYED_ACK_FLUSH_TIMEOUT: Duration = Duration::from_secs(30);
 /// Pending reports are pruned once this many pile up between flushes.
 const DELIVERY_PRUNE_FLOOR: usize = 4096;
 
+/// A send waiting for room scans the pending reports for a failure at most this often.
+const FAILURE_SCAN_INTERVAL: Duration = Duration::from_secs(1);
+
 type Confirmation = futures::future::Map<
     DeliveryFuture,
     fn(<DeliveryFuture as Future>::Output) -> Result<(), String>,
@@ -63,7 +66,6 @@ async fn enqueue<K: ToBytes + ?Sized, P: ToBytes + ?Sized>(
     mut failed: impl FnMut() -> Option<PublisherError>,
 ) -> Result<DeliveryFuture, PublisherError> {
     let deadline = tokio::time::Instant::now() + QUEUE_FULL_TIMEOUT;
-    let mut waits = 0u32;
     loop {
         match producer.send_result(record) {
             Ok(delivery) => return Ok(delivery),
@@ -72,12 +74,9 @@ async fn enqueue<K: ToBytes + ?Sized, P: ToBytes + ?Sized>(
             }
             Err((e, back)) if is_queue_full(&e) => {
                 record = back;
-                if waits.is_multiple_of(100)
-                    && let Some(e) = failed()
-                {
+                if let Some(e) = failed() {
                     return Err(e);
                 }
-                waits += 1;
                 tokio::time::sleep(QUEUE_FULL_BACKOFF).await;
             }
             Err((e, _)) => return Err(delivery_error("Kafka enqueue failed", e)),
@@ -118,6 +117,7 @@ struct PendingDeliveries<F> {
     futures: Vec<F>,
     failure: Option<String>,
     prune_at: usize,
+    scanned_at: Option<tokio::time::Instant>,
 }
 
 impl<F: Future<Output = Result<(), String>> + Unpin> PendingDeliveries<F> {
@@ -126,6 +126,7 @@ impl<F: Future<Output = Result<(), String>> + Unpin> PendingDeliveries<F> {
             futures: Vec::new(),
             failure: None,
             prune_at: DELIVERY_PRUNE_FLOOR,
+            scanned_at: None,
         }
     }
 
@@ -143,9 +144,17 @@ impl<F: Future<Output = Result<(), String>> + Unpin> PendingDeliveries<F> {
         self.failure.clone()
     }
 
-    /// The first failure among the reports settled so far.
+    /// The first failure among the reports settled so far, scanning them at most once per
+    /// [`FAILURE_SCAN_INTERVAL`] across all sends.
     fn failed(&mut self) -> Option<String> {
-        self.prune();
+        let now = tokio::time::Instant::now();
+        if self
+            .scanned_at
+            .is_none_or(|at| now.duration_since(at) >= FAILURE_SCAN_INTERVAL)
+        {
+            self.scanned_at = Some(now);
+            self.prune();
+        }
         self.failure.clone()
     }
 

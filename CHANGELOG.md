@@ -169,6 +169,9 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
 
 ### Changed
 
+- **A plugin call that runs past `MQB_PLUGIN_CALL_TIMEOUT_SECS` is cancelled.** It kept
+  running before while the host already counted it as failed and, for a send, freed its send
+  slot. The SDK now cancels it at its next `.await` and reports the timeout once it is gone.
 - **App: routes default to one worker per CPU core, and `file`/`object_store` sinks to
   `batch_size: 8192`,** where they were 4 and 1024. Converting files with `mqb copy` gets
   1.5 to 2.3 times faster without flags (CSV → Parquet 559 → 1279 MB/s on 10 cores). An
