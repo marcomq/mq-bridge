@@ -35,6 +35,16 @@ pub(crate) async fn track<F: Future>(
     }
 }
 
+/// Runs `send`, one of several concurrent sends on the same pending-send slot, with that slot
+/// hidden from a [`SendLimit`] inside it: one queued for a permit must not clear the start of
+/// another that is stuck sending. Queued, it then counts as pending.
+pub(crate) async fn shared<F: Future>(send: F) -> F::Output {
+    match PENDING.try_with(|(sends, _)| sends.clone()) {
+        Ok(sends) => PENDING.scope((sends, usize::MAX), send).await,
+        Err(_) => send.await,
+    }
+}
+
 /// `publisher` as is when it declares no limit, otherwise behind a [`SendLimit`].
 ///
 /// The sends of a publisher that waits for its batch's turn itself are not gated: they
@@ -70,15 +80,25 @@ impl SendLimit {
         if let Ok(permit) = self.permits.try_acquire() {
             return permit;
         }
-        let queued = PENDING
-            .try_with(|(sends, index)| (sends.clone(), *index))
-            .ok()
-            .filter(|(sends, index)| sends.pause(*index));
-        let permit = self.permits.acquire().await.expect("never closed");
-        if let Some((sends, index)) = queued {
+        let _queued = Queued(
+            PENDING
+                .try_with(|(sends, index)| (sends.clone(), *index))
+                .ok()
+                .filter(|(sends, index)| sends.pause(*index)),
+        );
+        self.permits.acquire().await.expect("never closed")
+    }
+}
+
+/// A paused pending-send slot, resumed on drop: also when the wait is cancelled, so a retry
+/// of the same send still counts as pending.
+struct Queued(Option<(Arc<PendingSends>, usize)>);
+
+impl Drop for Queued {
+    fn drop(&mut self) {
+        if let Some((sends, index)) = self.0.take() {
             sends.resume(index);
         }
-        permit
     }
 }
 
@@ -247,7 +267,7 @@ mod tests {
             gate_sends: true,
         });
         let sends = Arc::new(PendingSends::new(1));
-        sends.resume(0);
+        let _sending = sends.begin(0);
         let send = {
             let (limited, sends) = (limited.clone(), sends.clone());
             tokio::spawn(

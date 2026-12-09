@@ -394,13 +394,15 @@ impl KafkaPublisher {
         }
 
         // Enqueue only; `flush` awaits the delivery report. Once one failed, that flush
-        // fails and its batches come back anyway, so later sends stop here.
+        // fails and its batches come back anyway, so later sends stop here. As a connection
+        // error: a `retry` would only spend its budget on it and a `dlq` would take batches
+        // never sent, while the route reconnects with a fresh producer.
         if let Some(error) = self.delivery_failure() {
             return Err(error);
         }
         let delivery = enqueue(&self.producer, record, || {
             let failed = self.pending.as_ref()?.lock().ok()?.failed()?;
-            Some(PublisherError::Retryable(anyhow!(
+            Some(PublisherError::Connection(anyhow!(
                 "Kafka delivery failed: {failed}"
             )))
         })
@@ -417,7 +419,7 @@ impl KafkaPublisher {
     /// The first failed `delayed_ack` delivery among the reports checked so far.
     fn delivery_failure(&self) -> Option<PublisherError> {
         let failed = self.pending.as_ref()?.lock().ok()?.known_failure()?;
-        Some(PublisherError::Retryable(anyhow!(
+        Some(PublisherError::Connection(anyhow!(
             "Kafka delivery failed: {failed}"
         )))
     }

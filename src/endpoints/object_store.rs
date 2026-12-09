@@ -55,6 +55,7 @@ use object_store::{
     path::Path as ObjPath,
 };
 use std::any::Any;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -309,6 +310,17 @@ impl ObjectBody {
             return false;
         }
         self.bytes.is_empty()
+    }
+
+    /// Whether `msg` can join this body. A Parquet body holds rows or Arrow blocks of one schema.
+    #[cfg_attr(not(feature = "parquet"), allow(unused_variables))]
+    fn takes(&self, msg: &CanonicalMessage, format: &FileFormat) -> bool {
+        #[cfg(feature = "parquet")]
+        if *format == FileFormat::Parquet {
+            let block = crate::support::pack::is_block(msg, crate::support::pack::ARROW_STREAM);
+            return self.rows.takes(&msg.payload, block);
+        }
+        true
     }
 
     fn byte_len(&self) -> usize {
@@ -706,24 +718,38 @@ impl ObjectStorePublisher {
         Ok((Some(self.encode_object_body(body)?), failed))
     }
 
-    /// Adds a batch to the open object; `true` once that has reached `roll_bytes`.
-    fn collect(&self, roll: &Roll, messages: Vec<CanonicalMessage>) -> (FailedMessages, bool) {
+    /// Adds a batch to the open object; `true` once that has reached `roll_bytes`. A batch
+    /// that can't join the open object starts the next one; the earlier object comes back.
+    fn collect(
+        &self,
+        roll: &Roll,
+        messages: Vec<CanonicalMessage>,
+    ) -> (FailedMessages, bool, Option<ObjectBody>) {
         let mut open = roll.open.lock().expect("Object-store roll mutex poisoned");
+        let earlier = (messages.first())
+            .is_some_and(|msg| !open.takes(msg, &self.format))
+            .then(|| std::mem::take(&mut *open));
         let failed = open.push_all(messages, &self.format, &self.delimiter, &self.csv);
-        (failed, open.byte_len() >= roll.max_bytes)
+        (failed, open.byte_len() >= roll.max_bytes, earlier)
     }
 
     /// Writes the open object. Fails at once after an earlier failed upload, so a flush never
     /// releases commits for rows that didn't reach the store.
     async fn upload_open(&self, roll: &Roll) -> Result<(), PublisherError> {
+        self.upload(roll, None).await
+    }
+
+    /// Writes `body`, or the open object when `None`.
+    async fn upload(&self, roll: &Roll, body: Option<ObjectBody>) -> Result<(), PublisherError> {
         let mut failed = roll.upload.lock().await;
         if *failed {
             return Err(PublisherError::Retryable(anyhow!(
                 "an earlier object of collected batches could not be written"
             )));
         }
-        let body =
-            std::mem::take(&mut *roll.open.lock().expect("Object-store roll mutex poisoned"));
+        let body = body.unwrap_or_else(|| {
+            std::mem::take(&mut *roll.open.lock().expect("Object-store roll mutex poisoned"))
+        });
         if body.is_empty() {
             return Ok(());
         }
@@ -854,9 +880,12 @@ impl MessagePublisher for ObjectStorePublisher {
         }
         if let Some(roll) = self.roll.clone() {
             let collecting = Arc::clone(&roll);
-            let (failed, full) = self
+            let (failed, full, earlier) = self
                 .off_runtime(move |publisher| publisher.collect(&collecting, messages))
                 .await?;
+            if earlier.is_some() {
+                self.upload(&roll, earlier).await?;
+            }
             if full {
                 self.upload_open(&roll).await?;
             }
@@ -945,6 +974,22 @@ struct DecodedObject {
     total: usize,
     #[cfg(feature = "parquet")]
     rows: Option<crate::support::parquet::RowStream>,
+}
+
+impl DecodedObject {
+    /// About what the object holds once decoded from `stored` bytes: its records, and a
+    /// Parquet body still to decode.
+    fn held_bytes(&self, stored: u64) -> u64 {
+        let record = |msg: &CanonicalMessage| {
+            std::mem::size_of::<CanonicalMessage>() + msg.payload.len() + msg.metadata.byte_len()
+        };
+        let records = self.records.iter().map(record).sum::<usize>() as u64;
+        #[cfg(feature = "parquet")]
+        if self.rows.is_some() {
+            return stored + records;
+        }
+        stored.max(records)
+    }
 }
 
 /// How many objects, and how many stored bytes of them, a source fetches and decodes
@@ -1084,9 +1129,9 @@ pub struct ObjectStoreConsumer {
     draining: bool,
     /// Signalled when a batch is settled or given back.
     settled: Arc<tokio::sync::Notify>,
-    /// Objects fetched and decoded ahead with their stored size, in key order, listed after
-    /// `ahead_from`.
-    ahead: std::collections::VecDeque<(String, u64, ObjectFetch)>,
+    /// Objects fetched and decoded ahead with the bytes each holds, in key order, listed after
+    /// `ahead_from`: the stored size, and once decoded, what its records take.
+    ahead: std::collections::VecDeque<(String, Arc<AtomicU64>, ObjectFetch)>,
     ahead_from: Option<String>,
     /// Held by each decode until it finishes, also one whose object was dropped from `ahead`,
     /// so [`READ_AHEAD`] bounds the decodes running across queue resets.
@@ -1458,8 +1503,11 @@ impl ObjectStoreConsumer {
                 listed = Some(first);
             }
         }
-        loop {
-            let held: u64 = self.ahead.iter().map(|(_, size, _)| size).sum();
+        // Two listings at most, so the object in front isn't kept waiting for the rest of the queue.
+        for _ in 0..2 {
+            let held: u64 = (self.ahead.iter())
+                .map(|(_, size, _)| size.load(Ordering::Relaxed))
+                .sum();
             if self.ahead.len() >= READ_AHEAD || held >= READ_AHEAD_BYTES {
                 break;
             }
@@ -1479,15 +1527,20 @@ impl ObjectStoreConsumer {
             if !self.ahead.is_empty() && held + meta.size > READ_AHEAD_BYTES {
                 break;
             }
-            let (key, size) = (meta.location.to_string(), meta.size);
+            let (key, size) = (meta.location.to_string(), Arc::new(AtomicU64::new(meta.size)));
             let (store, decoder, name) = (self.store.clone(), self.decoder(), key.clone());
-            let decoding = self.decoding.clone();
+            let (decoding, held) = (self.decoding.clone(), Arc::clone(&size));
             let task = tokio::spawn(async move {
                 let data = store.get(&meta.location).await?.bytes().await?;
                 let permit = decoding.acquire_owned().await.expect("never closed");
                 let decoded = tokio::task::spawn_blocking(move || {
                     let _permit = permit;
-                    decoder.decode_records(&name, data)
+                    let decoded = decoder.decode_records(&name, data);
+                    if let Ok(decoded) = &decoded {
+                        let stored = held.load(Ordering::Relaxed);
+                        held.store(decoded.held_bytes(stored), Ordering::Relaxed);
+                    }
+                    decoded
                 });
                 anyhow::Ok(
                     decoded
@@ -1534,7 +1587,12 @@ impl ObjectStoreConsumer {
             }
             match rows.next_chunk() {
                 Some(Ok(chunk)) => buffer.extend(chunk),
-                Some(Err(e)) => break Some(e),
+                Some(Err(e)) if buffer.is_empty() => break Some(e),
+                // The rows before the error go out first.
+                Some(Err(e)) => {
+                    rows.defer_error(e);
+                    return Ok(());
+                }
                 None => break None,
             }
         };

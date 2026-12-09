@@ -131,13 +131,13 @@ def size(path):
     return sum(p.stat().st_size for p in path.rglob("*") if p.is_file()) if path.is_dir() else path.stat().st_size
 
 
-def output():
-    """Rows and bytes of whatever the last run wrote."""
-    for name in ("out.jsonl", "out.csv"):
+def output(tool):
+    """Rows and bytes of whatever the last run wrote; every CSV writer but jq writes a header line."""
+    for name, header in (("out.jsonl", 0), ("out.csv", int(tool != "jq"))):
         path = OUT / name
         if path.exists():
             with open(path, "rb") as fh:
-                return sum(1 for _ in fh), size(path)
+                return sum(1 for _ in fh) - header, size(path)
     files = [str(p) for p in (OUT / "out_pq").rglob("*.parquet")]
     if not files:
         return 0, 0
@@ -168,6 +168,7 @@ def main():
     parser.add_argument("--parquet-batch", type=int,
                         help="batch_size that writes the Parquet input, one object per batch (default: the app's)")
     args = parser.parse_args()
+    args.bin = args.bin.resolve()
     ROUTE_OPTIONS.update({key: value for key, value in
                           (("concurrency", args.concurrency), ("batch_size", args.batch)) if value})
 
@@ -190,7 +191,7 @@ def main():
                 if tool != "jq":
                     run(command, args.timeout)
                 median = statistics.median(run(command, args.timeout) for _ in range(runs))
-                rows_out, bytes_out = output()
+                rows_out, bytes_out = output(tool)
                 print(f"{conversion} | {typing} | {tool} | {counts[source] / median:,.0f} | {megabytes / median:,.0f}"
                       f" | {median:.3f} | {rows_out:,} | {bytes_out / 1e6:.1f}", flush=True)
             except Exception as error:  # one broken tool must not stop the table

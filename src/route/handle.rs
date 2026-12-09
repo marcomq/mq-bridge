@@ -74,14 +74,18 @@ pub(crate) struct DropReport {
 #[derive(Debug)]
 pub(crate) struct PendingSends {
     pub(super) epoch: std::time::Instant,
-    /// Nanoseconds since `epoch` plus one; zero while the worker is not sending.
+    /// Nanoseconds since `epoch` plus one; zero while the worker is not sending, [`PAUSED`]
+    /// while its send waits in a queue.
     pub(super) slots: Box<[AtomicU64]>,
     /// Set once the sink accepted a batch at least in part: the drain rule's sign of progress.
     pub(super) delivered: std::sync::atomic::AtomicBool,
 }
 
+/// A slot whose send waits in a queue: not counted as pending.
+const PAUSED: u64 = u64::MAX;
+
 /// Clears its slot on drop, so a cancelled send does not read as stuck.
-pub(super) struct PendingSendGuard<'a>(pub(super) &'a AtomicU64);
+pub(crate) struct PendingSendGuard<'a>(pub(super) &'a AtomicU64);
 
 /// What [`RouteHandle::dropped`] reports.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -164,27 +168,31 @@ impl PendingSends {
     }
 
     /// Marks worker `index` as sending until the returned guard drops.
-    pub(super) fn begin(&self, index: usize) -> Option<PendingSendGuard<'_>> {
+    pub(crate) fn begin(&self, index: usize) -> Option<PendingSendGuard<'_>> {
         let slot = self.slots.get(index)?;
         let started = self.epoch.elapsed().as_nanos() as u64 + 1;
         slot.store(started, Ordering::Relaxed);
         Some(PendingSendGuard(slot))
     }
 
-    /// Clears worker `index`'s start while its send waits in a queue; `true` if it was sending.
+    /// Marks worker `index`'s send as waiting in a queue; `true` if it was sending.
     pub(crate) fn pause(&self, index: usize) -> bool {
-        self.slots
-            .get(index)
-            .is_some_and(|slot| slot.swap(0, Ordering::Relaxed) != 0)
+        self.slots.get(index).is_some_and(|slot| {
+            // `try_update`, its replacement, is newer than the MSRV.
+            #[allow(deprecated)]
+            (slot.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |started| {
+                (started != 0 && started != PAUSED).then_some(PAUSED)
+            }))
+            .is_ok()
+        })
     }
 
-    /// Starts worker `index`'s clock again once its queued send goes on.
+    /// Starts worker `index`'s clock again once its queued send goes on or gives up waiting,
+    /// unless the send ended in the meantime.
     pub(crate) fn resume(&self, index: usize) {
         if let Some(slot) = self.slots.get(index) {
-            slot.store(
-                self.epoch.elapsed().as_nanos() as u64 + 1,
-                Ordering::Relaxed,
-            );
+            let now = self.epoch.elapsed().as_nanos() as u64 + 1;
+            let _ = slot.compare_exchange(PAUSED, now, Ordering::Relaxed, Ordering::Relaxed);
         }
     }
 
@@ -194,7 +202,7 @@ impl PendingSends {
             .slots
             .iter()
             .map(|slot| slot.load(Ordering::Relaxed))
-            .filter(|&started| started != 0)
+            .filter(|&started| started != 0 && started != PAUSED)
             .min()?;
         let now = self.epoch.elapsed().as_nanos() as u64 + 1;
         Some(std::time::Duration::from_nanos(now.saturating_sub(started)))

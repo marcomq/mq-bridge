@@ -979,13 +979,25 @@ impl MessagePublisher for FilePublisher {
         let mut wrote_csv_header = false;
         let mut failed_messages = Vec::new();
         let mut pending = messages.into_iter().peekable();
+        let with_metadata = matches!(
+            self.format,
+            FileFormat::Normal | FileFormat::Json | FileFormat::Text
+        );
+        let record_bytes = |msg: &CanonicalMessage| {
+            let metadata = if with_metadata {
+                msg.metadata.byte_len()
+            } else {
+                0
+            };
+            msg.payload.len() + metadata + self.delimiter.len()
+        };
         let written: anyhow::Result<()> = async {
             while pending.peek().is_some() {
                 let (mut window, mut bytes) = (Vec::new(), 0);
                 while let Some(msg) = pending
-                    .next_if(|msg| window.is_empty() || bytes + msg.payload.len() <= WINDOW_BYTES)
+                    .next_if(|msg| window.is_empty() || bytes + record_bytes(msg) <= WINDOW_BYTES)
                 {
-                    bytes += msg.payload.len() + self.delimiter.len();
+                    bytes += record_bytes(&msg);
                     window.push(msg);
                 }
                 let (encoding_now, header) = (encoding.clone(), file_is_empty && !wrote_csv_header);

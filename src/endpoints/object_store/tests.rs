@@ -1694,7 +1694,8 @@ async fn parquet_object_failing_part_way_follows_on_decode_error() {
         consumer.max_object_bytes = Some(max_object_bytes);
         consumer.on_decode_error = policy;
 
-        let first = consumer.receive_batch(64).await.unwrap();
+        // Asks for more than the rows before the error: those still come out first.
+        let first = consumer.receive_batch(128).await.unwrap();
         assert_eq!(first.messages.len(), 64);
         (first.commit)(vec![MessageDisposition::Ack; 64])
             .await

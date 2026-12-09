@@ -170,6 +170,18 @@ impl RowBuffer {
         Ok(())
     }
 
+    /// Whether `payload` can join this body: rows join rows, an Arrow block joins blocks of its schema.
+    pub(crate) fn takes(&self, payload: &[u8], arrow_block: bool) -> bool {
+        if !arrow_block {
+            return self.batches.is_empty();
+        }
+        self.rows == 0
+            && self.batches.first().is_none_or(|first| {
+                arrow_ipc::reader::StreamReader::try_new(payload, None)
+                    .is_ok_and(|reader| first.schema() == reader.schema())
+            })
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.rows == 0 && self.batches.is_empty()
     }
@@ -603,6 +615,11 @@ impl RowStream {
             }
         }
         Ok(out)
+    }
+
+    /// Hands `error` out again from the next [`Self::next_chunk`].
+    pub(crate) fn defer_error(&mut self, error: anyhow::Error) {
+        self.failed = Some(error);
     }
 
     /// The next chunk of rows; `None` once the body is exhausted.

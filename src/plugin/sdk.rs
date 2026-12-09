@@ -213,12 +213,21 @@ fn block_on<T: Send + 'static>(
     runtime: &Runtime,
     future: impl Future<Output = T> + Send + 'static,
 ) -> Result<T, TaskFailure> {
+    block_on_within(runtime, future, call_timeout())
+}
+
+/// [`block_on`], bounded by `limit` instead of `MQB_PLUGIN_CALL_TIMEOUT_SECS`.
+fn block_on_within<T: Send + 'static>(
+    runtime: &Runtime,
+    future: impl Future<Output = T> + Send + 'static,
+    limit: Option<std::time::Duration>,
+) -> Result<T, TaskFailure> {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let task = runtime.spawn(async move {
         let result = AssertUnwindSafe(future).catch_unwind().await;
         let _ = tx.send(result.map_err(|payload| panic_text(payload.as_ref())));
     });
-    let received = match call_timeout() {
+    let received = match limit {
         Some(limit) => rx.recv_timeout(limit).map_err(|err| match err {
             std::sync::mpsc::RecvTimeoutError::Timeout => {
                 task.abort();
@@ -270,6 +279,21 @@ async fn run_contained<T: Send + 'static>(
         }
     };
     outcome.map_err(|payload| TaskFailure::Panicked(panic_text(payload.as_ref())))
+}
+
+/// `stage` bounded by `MQB_PLUGIN_CALL_TIMEOUT_SECS`, a timeout being its error.
+async fn within_call_timeout(
+    what: &str,
+    stage: impl Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+    let Some(limit) = call_timeout() else {
+        return stage.await;
+    };
+    tokio::time::timeout(limit, stage).await.unwrap_or_else(|_| {
+        Err(anyhow::anyhow!(
+            "plugin {what} did not complete within {limit:?} (MQB_PLUGIN_CALL_TIMEOUT_SECS); it was cancelled"
+        ))
+    })
 }
 
 /// Calls the host's completion exactly once: with the task's status, or as a
@@ -1670,12 +1694,18 @@ unsafe extern "C" fn publisher_disconnect(
             MQB_DISCONNECT_FAILED => DisconnectOutcome::Failed,
             _ => DisconnectOutcome::Stopped,
         };
-        unsafe { disconnect(state, Some(outcome), err) }
+        let status = unsafe { disconnect(state, Some(outcome), err) };
+        // Unfinished, the cleanup is left to a later call: `publisher_close` or another disconnect.
+        if status != MQB_OK {
+            (state.disconnected).store(false, std::sync::atomic::Ordering::Release);
+        }
+        status
     })
 }
 
 /// Flushes and runs the disconnect hook, with `disconnect_outcome()` set when
-/// the host said how the route ended.
+/// the host said how the route ended. `MQB_PLUGIN_CALL_TIMEOUT_SECS` bounds each
+/// of the two on its own, so a flush that times out still lets the hook run.
 unsafe fn disconnect(
     state: &PublisherState,
     outcome: Option<DisconnectOutcome>,
@@ -1684,9 +1714,9 @@ unsafe fn disconnect(
     let shared = Arc::clone(&state.publisher);
     let teardown = async move {
         // The hook releases resources, so a failed flush must not skip it.
-        let flushed = shared.flush().await;
+        let flushed = within_call_timeout("flush", shared.flush()).await;
         let hooked = match shared.on_disconnect_hook() {
-            Some(hook) => hook.await,
+            Some(hook) => within_call_timeout("on_disconnect_hook", hook).await,
             None => Ok(()),
         };
         flushed?;
@@ -1694,11 +1724,12 @@ unsafe fn disconnect(
         Ok::<_, anyhow::Error>(())
     };
     let closed = match outcome {
-        Some(outcome) => block_on(
+        Some(outcome) => block_on_within(
             &state.runtime,
             crate::traits::with_disconnect_outcome(outcome, teardown),
+            None,
         ),
-        None => block_on(&state.runtime, teardown),
+        None => block_on_within(&state.runtime, teardown, None),
     };
     match closed {
         Ok(Ok(())) => MQB_OK,
