@@ -1039,6 +1039,70 @@ async fn gzip_source_skips_a_bad_object_after_a_good_one() {
     assert_eq!(seen, ["one", "three"]);
 }
 
+/// Reading ahead lists an over-large object early; the objects before it still come out.
+#[tokio::test]
+async fn an_over_large_object_read_ahead_stops_the_source_only_when_reached() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    for (key, body) in [
+        ("data/1", "one"),
+        ("data/2", "two"),
+        ("data/3", "far too large"),
+    ] {
+        store
+            .put(
+                &ObjPath::from(key),
+                PutPayload::from(body.as_bytes().to_vec()),
+            )
+            .await
+            .unwrap();
+    }
+    let mut consumer =
+        ObjectStoreConsumer::from_store(store, ObjPath::from("data"), FileFormat::Raw, None, None);
+    consumer.max_object_bytes = Some(3);
+    for expected in ["one", "two"] {
+        let batch = consumer.receive_batch(10).await.unwrap();
+        assert_eq!(batch.messages[0].get_payload_str(), expected);
+        let acks = vec![MessageDisposition::Ack; batch.messages.len()];
+        (batch.commit)(acks).await.unwrap();
+    }
+    let error = consumer.receive_batch(10).await.err().unwrap();
+    assert!(matches!(error, ConsumerError::Permanent(_)), "{error}");
+}
+
+/// An object that appears while later ones are read ahead, and sorts before them, comes out
+/// in key order instead of being passed by the cursor.
+#[tokio::test]
+async fn an_earlier_object_listed_after_read_ahead_is_not_skipped() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let put = |key: &'static str, body: &'static str| {
+        let store = store.clone();
+        async move {
+            let payload = PutPayload::from(body.as_bytes().to_vec());
+            store.put(&ObjPath::from(key), payload).await.unwrap();
+        }
+    };
+    put("data/1", "one").await;
+    put("data/3", "three").await;
+    let mut consumer = ObjectStoreConsumer::from_store(
+        store.clone(),
+        ObjPath::from("data"),
+        FileFormat::Raw,
+        None,
+        None,
+    );
+    let mut seen = Vec::new();
+    for round in 0..3 {
+        let batch = consumer.receive_batch(10).await.unwrap();
+        seen.extend(batch.messages.iter().map(|m| m.get_payload_str().to_string()));
+        if round == 0 {
+            put("data/2", "two").await;
+        }
+        let acks = vec![MessageDisposition::Ack; batch.messages.len()];
+        (batch.commit)(acks).await.unwrap();
+    }
+    assert_eq!(seen, ["one", "two", "three"]);
+}
+
 #[cfg(feature = "compression")]
 #[tokio::test]
 async fn gzip_source_with_fail_policy_stops_at_a_bad_object_after_a_good_one() {
@@ -1472,7 +1536,11 @@ async fn parquet_takes_an_arrow_block_and_writes_its_rows() {
     };
     let publisher = ObjectStorePublisher::new(&config).await.unwrap();
     assert!(publisher.accepts_packed(ARROW_STREAM).is_accept());
-    assert!(!test_publisher(Arc::new(InMemory::new())).accepts_packed(ARROW_STREAM).is_accept());
+    assert!(
+        !test_publisher(Arc::new(InMemory::new()))
+            .accepts_packed(ARROW_STREAM)
+            .is_accept()
+    );
 
     let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int16, true)]));
     let ids = Arc::new(arrow_array::Int16Array::from(vec![Some(1), None]));
@@ -1493,7 +1561,13 @@ async fn parquet_takes_an_arrow_block_and_writes_its_rows() {
         .iter()
         .map(|m| serde_json::from_slice(&m.payload).unwrap())
         .collect();
-    assert_eq!(read, [serde_json::json!({"id": 1}), serde_json::json!({"id": null})]);
+    assert_eq!(
+        read,
+        [
+            serde_json::json!({"id": 1}),
+            serde_json::json!({"id": null})
+        ]
+    );
 }
 
 #[cfg(feature = "parquet")]
@@ -1574,7 +1648,6 @@ async fn parquet_object_is_decoded_as_it_is_consumed() {
     while ids.len() < rows.len() {
         let batch = consumer.receive_batch(50).await.unwrap();
         assert!(!batch.messages.is_empty() && batch.messages.len() <= 50);
-        assert!(consumer.buffer.lock().await.len() < 64, "decoded ahead");
         assert_eq!(*consumer.last_key.lock().await, None, "cursor moved early");
         for message in &batch.messages {
             let row: serde_json::Value = serde_json::from_slice(&message.payload).unwrap();
@@ -1621,7 +1694,8 @@ async fn parquet_object_failing_part_way_follows_on_decode_error() {
         consumer.max_object_bytes = Some(max_object_bytes);
         consumer.on_decode_error = policy;
 
-        let first = consumer.receive_batch(64).await.unwrap();
+        // Asks for more than the rows before the error: those still come out first.
+        let first = consumer.receive_batch(128).await.unwrap();
         assert_eq!(first.messages.len(), 64);
         (first.commit)(vec![MessageDisposition::Ack; 64])
             .await
@@ -1706,13 +1780,20 @@ async fn parquet_names_an_arrow_block_by_its_range_and_a_replay_writes_only_new_
         publisher
     };
     let publisher = parquet_publisher();
-    assert!(publisher
-        .accepts_packed(crate::support::pack::ARROW_STREAM)
-        .is_accept());
-    assert!(!publisher
-        .accepts_packed(crate::support::pack::NDJSON)
-        .is_accept());
-    publisher.send_batch(vec![sqlx_arrow_block(&[1, 3, 4])]).await.unwrap();
+    assert!(
+        publisher
+            .accepts_packed(crate::support::pack::ARROW_STREAM)
+            .is_accept()
+    );
+    assert!(
+        !publisher
+            .accepts_packed(crate::support::pack::NDJSON)
+            .is_accept()
+    );
+    publisher
+        .send_batch(vec![sqlx_arrow_block(&[1, 3, 4])])
+        .await
+        .unwrap();
     parquet_publisher()
         .send_batch(vec![sqlx_arrow_block(&[3, 4, 7, 8])])
         .await
@@ -1723,12 +1804,20 @@ async fn parquet_names_an_arrow_block_by_its_range_and_a_replay_writes_only_new_
             topic: "sqlx-t".into(),
             partition: 0,
         };
-        format!("data/{}", finalized_name(&source, start, end, "parquet").unwrap())
+        format!(
+            "data/{}",
+            finalized_name(&source, start, end, "parquet").unwrap()
+        )
     };
     assert_eq!(keys(store.as_ref()).await, vec![name(1, 4), name(7, 8)]);
 
-    let mut consumer =
-        ObjectStoreConsumer::from_store(store, ObjPath::from("data"), FileFormat::Parquet, None, None);
+    let mut consumer = ObjectStoreConsumer::from_store(
+        store,
+        ObjPath::from("data"),
+        FileFormat::Parquet,
+        None,
+        None,
+    );
     let mut ids = Vec::new();
     for _ in 0..2 {
         let batch = consumer.receive_batch(10).await.unwrap();
@@ -1741,6 +1830,56 @@ async fn parquet_names_an_arrow_block_by_its_range_and_a_replay_writes_only_new_
             .unwrap();
     }
     assert_eq!(ids, [1, 3, 4, 7, 8]);
+}
+
+/// A file's block has no position column: its rows are the records from its own position on,
+/// so a replay that starts inside a written object is cut by row.
+#[cfg(feature = "parquet")]
+#[tokio::test]
+async fn parquet_cuts_a_replayed_file_block_by_its_record_positions() {
+    use crate::support::source_ranges::BLOCK_END_KEY;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let block = |records: std::ops::RangeInclusive<u64>| {
+        let values: Vec<String> = records.clone().map(|n| n.to_string()).collect();
+        let batch = arrow_array::RecordBatch::try_from_iter([(
+            "n",
+            Arc::new(arrow_array::StringArray::from(values)) as arrow_array::ArrayRef,
+        )])
+        .unwrap();
+        let mut block = crate::support::pack::arrow_block(&batch).unwrap();
+        block.set_metadata("mqb.src.file_path", "/in.csv");
+        block.set_metadata("mqb.src.file_record", records.start().to_string());
+        block.set_metadata(BLOCK_END_KEY, records.end().to_string());
+        block
+    };
+    for records in [0..=4, 2..=7] {
+        let mut publisher = test_publisher(store.clone());
+        publisher.format = FileFormat::Parquet;
+        publisher.extension = "parquet".to_string();
+        publisher.name_by = NameBy::SourcePosition;
+        publisher.send_batch(vec![block(records)]).await.unwrap();
+    }
+    assert_eq!(keys(store.as_ref()).await.len(), 2);
+
+    let mut consumer = ObjectStoreConsumer::from_store(
+        store,
+        ObjPath::from("data"),
+        FileFormat::Parquet,
+        None,
+        None,
+    );
+    let mut records = Vec::new();
+    for _ in 0..2 {
+        let batch = consumer.receive_batch(10).await.unwrap();
+        for message in &batch.messages {
+            let row: serde_json::Value = serde_json::from_slice(&message.payload).unwrap();
+            records.push(row["n"].as_str().unwrap().parse::<u64>().unwrap());
+        }
+        (batch.commit)(vec![MessageDisposition::Ack; batch.messages.len()])
+            .await
+            .unwrap();
+    }
+    assert_eq!(records, (0..=7).collect::<Vec<_>>());
 }
 
 #[cfg(feature = "parquet")]

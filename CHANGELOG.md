@@ -150,6 +150,14 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
   `MqbPackOffer`, so a source in a plugin learns which formats the sink takes, such as Arrow
   IPC blocks, and sends one message per block. The SDK fills it in; a plugin without it sends
   one message per record, as before.
+- **A sink can cap how many sends it takes at once (plugin ABI 1.6).** The new
+  `MessagePublisher::max_concurrent_sends` defaults to `None`, no limit. When a sink returns a
+  number, the route holds further sends right in front of it, so handlers and middlewares still
+  run on all `concurrency` workers. `http` keeps its
+  connections within half the open-file limit (`ulimit -n`): with 1024 and 64 workers it
+  ran out of file handles before. The app raises the soft open-file limit to the hard one at
+  startup, as Go programs do. A plugin answers through the new nullable
+  `publisher_max_concurrent_sends` entry; the SDK fills it in.
 - **The `object_store` sink can collect several batches into one object** with `roll_interval_ms`
   and `roll_bytes` (default 64 MiB). It needs `name_by: write_time`; the source is committed only
   after the object is written. Off by default.
@@ -161,6 +169,20 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
 
 ### Changed
 
+- **A plugin call that runs past `MQB_PLUGIN_CALL_TIMEOUT_SECS` is cancelled.** It kept
+  running before while the host already counted it as failed and, for a send, freed its send
+  slot. The SDK now cancels it at its next `.await` and reports the timeout once it is gone.
+- **App: routes default to one worker per CPU core, and `file`/`object_store` sinks to
+  `batch_size: 8192`,** where they were 4 and 1024. Converting files with `mqb copy` gets
+  1.5 to 2.3 times faster without flags (CSV → Parquet 559 → 1279 MB/s on 10 cores). An
+  endpoint asks for its batch size with `x-mqb-default-batch-size` in its schema, typed
+  variants too now. Written values and library routes (`1`/`512`) are unchanged.
+- **App: `kafka` sinks default to `batch_size: 16384`.** With 1024 every batch became small
+  produce requests and a copy into Kafka ran at about 200k rows/s; 16384 reaches about 550k.
+- **A `kafka` sink enqueues one batch at a time.** Workers that enqueued into the producer at
+  once only contended for its partition queues: four of them copied at about a quarter of the
+  speed of one. Waiting for delivery reports still overlaps, so small batches keep their
+  parallelism.
 - **App: `mqb copy` reads and writes `-` as one bare payload per line,** like `cat`, where it
   wrote the message envelope (`{"message_id":…,"payload":…}`). `-?format=normal` keeps the
   envelope.
@@ -210,6 +232,9 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
 
 ### Fixed
 
+- **A Kafka batch larger than the producer's local queue waits for room.** It failed with
+  `QueueFull` instead: the route reconnected, its source sent the batch again (duplicates in
+  the topic), and a fast source could stall the copy. `delayed_ack` sends already waited.
 - **A `file` source goes on where it was after a reconnect.** When a sink failed for a moment,
   the route reconnected and a `file` source read the file again from its first line (6,400
   duplicates for a 30,000-line file in a RabbitMQ restart). It now remembers, for the route's

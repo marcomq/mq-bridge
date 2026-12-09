@@ -254,7 +254,7 @@ pub(super) async fn send_batch_and_commit(
     let rows = crate::canonical_message::packed_rows(&messages);
     scratch.fill_from(&messages);
     scratch.rows = rows;
-    let send_slot = context.sends.as_deref().map(|sends| (sends, slot));
+    let send_slot = context.sends.as_ref().map(|sends| (sends, slot));
     let sent = send_with_turn(context.publisher.as_ref(), messages, ticket, send_slot).await;
     let accepted = accepted(&sent, rows);
     context.note_delivered(&sent, &scratch.message_ids);

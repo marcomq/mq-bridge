@@ -426,6 +426,8 @@ struct SendSlots {
     publisher: Arc<PublisherHandle>,
     /// The turn lent with the send, kept alive because the plugin may use it until it completes.
     _lent: Option<Arc<super::turn::Lending>>,
+    /// The publisher's send slot, likewise held until the plugin completes.
+    _slot: Option<tokio::sync::OwnedSemaphorePermit>,
     outcomes: Vec<u8>,
     result: MqbResponsesHandle,
     responses: *const MqbMessage,
@@ -593,13 +595,20 @@ pub(crate) fn plugin_publisher(
     plugin: Arc<LoadedPlugin>,
     handle: MqbPublisherHandle,
 ) -> Box<dyn MessagePublisher> {
-    Box::new(PluginPublisher {
+    let mut publisher = PluginPublisher {
         publisher: Arc::new(PublisherHandle {
             plugin,
             handle,
             blocking: AtomicBool::new(false),
         }),
-    })
+        slots: None,
+    };
+    publisher.slots = publisher.max_concurrent_sends().map(|max| {
+        Arc::new(tokio::sync::Semaphore::new(
+            max.get().min(tokio::sync::Semaphore::MAX_PERMITS),
+        ))
+    });
+    Box::new(publisher)
 }
 
 /// Drives a consumer the other side of the ABI lent through `table`.
@@ -846,6 +855,16 @@ impl Drop for PublisherHandle {
 
 struct PluginPublisher {
     publisher: Arc<PublisherHandle>,
+    /// Its declared send limit, held until the plugin finishes a call: the call runs on
+    /// after a caller that gave up, so the route's gate alone would let more in.
+    slots: Option<Arc<tokio::sync::Semaphore>>,
+}
+
+impl PluginPublisher {
+    async fn slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let slots = Arc::clone(self.slots.as_ref()?);
+        Some(slots.acquire_owned().await.expect("never closed"))
+    }
 }
 
 #[async_trait]
@@ -863,7 +882,7 @@ impl MessagePublisher for PluginPublisher {
         let messages = match lent {
             Some((hooks, lending)) => {
                 let entry = SendEntry::InTurn(hooks, Arc::clone(&lending));
-                let sent = send_async(Arc::clone(&publisher), messages, entry).await;
+                let sent = send_async(Arc::clone(&publisher), messages, entry, None).await;
                 lending.give_back().await;
                 match sent {
                     Ok(sent) => return sent,
@@ -882,7 +901,15 @@ impl MessagePublisher for PluginPublisher {
         };
         let messages = match publisher.async_hooks() {
             Some(hooks) => {
-                match send_async(Arc::clone(&publisher), messages, SendEntry::Async(hooks)).await {
+                let slot = self.slot().await;
+                match send_async(
+                    Arc::clone(&publisher),
+                    messages,
+                    SendEntry::Async(hooks),
+                    slot,
+                )
+                .await
+                {
                     Ok(sent) => return sent,
                     Err(messages) => {
                         publisher.blocking.store(true, Ordering::Relaxed);
@@ -892,7 +919,9 @@ impl MessagePublisher for PluginPublisher {
             }
             None => messages,
         };
+        let slot = self.slot().await;
         tokio::task::spawn_blocking(move || {
+            let _slot = slot;
             let plugin = &publisher.plugin;
             let messages = super::message::AbiMessages::new(messages);
             let mut err = MqbBuffer::EMPTY;
@@ -1108,6 +1137,16 @@ impl MessagePublisher for PluginPublisher {
         }
     }
 
+    /// Asks the plugin how many sends it takes at once. A plugin before ABI 1.6, or one
+    /// answering 0, keeps the trait default: no limit.
+    fn max_concurrent_sends(&self) -> Option<std::num::NonZeroUsize> {
+        let publisher = &self.publisher;
+        let hook = publisher.plugin.table().max_concurrent_sends_hook()?;
+        // SAFETY: the hook comes from the plugin's table, gated on its size, and the
+        // handle stays valid while `self` owns it.
+        std::num::NonZeroUsize::new(unsafe { hook(publisher.handle) })
+    }
+
     /// Asks the plugin whether its acks wait for a flush. A plugin before ABI 1.4,
     /// or one answering 0, keeps the trait default: commits run at once.
     fn deferred_commit_interval(&self) -> Option<std::time::Duration> {
@@ -1136,6 +1175,7 @@ async fn send_async(
     publisher: Arc<PublisherHandle>,
     messages: Vec<CanonicalMessage>,
     entry: SendEntry,
+    slot: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Result<Result<SentBatch, PublisherError>, Vec<CanonicalMessage>> {
     let len = messages.len();
     let handle = AssertSend(publisher.handle);
@@ -1148,6 +1188,7 @@ async fn send_async(
         let slots = SendSlots {
             publisher,
             _lent: lent,
+            _slot: slot,
             outcomes: vec![MQB_OUTCOME_OK; len],
             result: MqbResponsesHandle::NULL,
             responses: std::ptr::null(),

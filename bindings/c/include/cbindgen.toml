@@ -20,9 +20,10 @@ header = """
  *  - Every function pointer in the table must be non-null, including ones the
  *    plugin does not support: point those at a stub returning
  *    MQB_ERR_UNSUPPORTED (or doing nothing, for the *_free entries).
- *    The exceptions are the last five, middleware_apply_async,
+ *    The exceptions are the last six, middleware_apply_async,
  *    middleware_delivery, publisher_takes_publish_turn,
- *    publisher_send_batch_in_turn and consumer_offer_packed, which may be NULL.
+ *    publisher_send_batch_in_turn, consumer_offer_packed and
+ *    publisher_max_concurrent_sends, which may be NULL.
  *  - Host -> plugin data (arguments) is borrowed for the call only; copy what
  *    you keep. Plugin -> host data stays valid until its handle is freed.
  *    middleware_apply's output may point into its input.
@@ -54,7 +55,7 @@ trailer = """
 #define MQB_VTABLE_SIZE_V1_3 (MQB_VTABLE_SIZE_V1_2 + sizeof(size_t))
 #define MQB_VTABLE_SIZE_V1_4 (MQB_VTABLE_SIZE_V1_3 + sizeof(size_t))
 #define MQB_VTABLE_SIZE_V1_5 (MQB_VTABLE_SIZE_V1_4 + 3 * sizeof(size_t))
-#define MQB_VTABLE_SIZE_V1_6 (MQB_VTABLE_SIZE_V1_5 + 4 * sizeof(size_t))
+#define MQB_VTABLE_SIZE_V1_6 (MQB_VTABLE_SIZE_V1_5 + 5 * sizeof(size_t))
 #define MQB_HOST_VTABLE_SIZE_V1_2 (5 * sizeof(size_t))
 
 #if defined(_WIN32)

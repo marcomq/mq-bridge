@@ -5423,6 +5423,381 @@ async fn packed_csv_blocks_reach_parquet_as_typed_arrow_blocks() {
     );
 }
 
+/// Without a `transform`, a CSV file reaches Parquet as Arrow blocks of text columns, named by
+/// source position: in name order, the rows the row path writes, for quoted, short, long and
+/// blank records.
+#[cfg(feature = "parquet")]
+#[tokio::test]
+async fn csv_reaches_parquet_as_text_blocks_named_like_rows() {
+    use serde_json::{Value, json};
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("in.csv");
+    let mut csv = String::from("id,name,note\n");
+    for i in 0..1500 {
+        match i {
+            i if i % 7 == 0 => csv.push_str(&format!("{i},\"n, \"\"{i}\"\"\",\"two\nlines\"\n")),
+            i if i % 11 == 0 => csv.push_str(&format!("{i}\n\n")),
+            i if i % 13 == 0 => csv.push_str(&format!("{i},a,b,extra\n")),
+            _ => csv.push_str(&format!("{i},ü{i},\n")),
+        }
+    }
+    tokio::fs::write(&source, csv).await.unwrap();
+    let mut written = Vec::new();
+    for (name, middlewares) in [
+        ("packed", vec![]),
+        ("rows", vec![json!({"dlq": {"endpoint": {"null": null}}})]),
+    ] {
+        let out = dir.path().join(name);
+        std::fs::create_dir(&out).unwrap();
+        let input: Endpoint =
+            serde_json::from_value(json!({"file": {"path": source, "format": "csv"}})).unwrap();
+        let output: Endpoint = serde_json::from_value(json!({"object_store": {
+            "url": format!("file://{}", out.display()), "format": "parquet"},
+            "middlewares": middlewares}))
+        .unwrap();
+        let handle = Route::new(input, output)
+            .with_batch_size(600)
+            .with_exit_on_empty(true)
+            .run(&format!(
+                "csv_text_blocks_{name}_{}",
+                fast_uuid_v7::gen_id()
+            ))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(20), handle.join())
+            .await
+            .expect("route did not drain")
+            .expect("route task panicked");
+        let (mut objects, mut dirs) = (Vec::new(), vec![out.clone()]);
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                let rows: Vec<Value> =
+                    (crate::support::parquet::decode_rows(std::fs::read(&path).unwrap(), None))
+                        .unwrap()
+                        .iter()
+                        .map(|row| serde_json::from_slice(&row.payload).unwrap())
+                        .collect();
+                let key = path.strip_prefix(&out).unwrap().display().to_string();
+                objects.push((key, rows));
+            }
+        }
+        objects.sort_by(|a, b| a.0.cmp(&b.0));
+        written.push(
+            objects
+                .into_iter()
+                .flat_map(|(_, rows)| rows)
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert_eq!(written[0].len(), 1500);
+    assert_eq!(written[0], written[1]);
+}
+
+/// Objects named by source position keep their names when a rejecting transform sits in
+/// front: the transform's blocks carry no positions, so the source hands it rows.
+#[cfg(feature = "parquet")]
+#[tokio::test]
+async fn rejecting_transform_keeps_source_position_names() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("in.csv");
+    let mut csv = String::from("id,name\n");
+    for i in 0..1500 {
+        match i % 10 {
+            0 => csv.push_str(&format!("x{i},n{i}\n")),
+            _ => csv.push_str(&format!("{i},n{i}\n")),
+        }
+    }
+    tokio::fs::write(&source, csv).await.unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    let input: Endpoint =
+        serde_json::from_value(json!({"file": {"path": source, "format": "csv"}})).unwrap();
+    let output: Endpoint = serde_json::from_value(json!({"object_store": {
+        "url": format!("file://{}", out.display()), "format": "parquet",
+        "name_by": "source_position"},
+        "middlewares": [{"transform": {"on_error": "reject", "schema": {"type": "object",
+            "properties": {"id": {"type": "integer"}, "name": {"type": "string"}}}}}]}))
+    .unwrap();
+    let handle = Route::new(input, output)
+        .with_batch_size(600)
+        .with_exit_on_empty(true)
+        .run(&format!(
+            "csv_rejecting_positions_{}",
+            fast_uuid_v7::gen_id()
+        ))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), handle.join())
+        .await
+        .expect("route did not drain")
+        .expect("route task panicked");
+    let (mut ids, mut dirs) = (Vec::new(), vec![out.clone()]);
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            let rows = crate::support::parquet::decode_rows(std::fs::read(&path).unwrap(), None);
+            for row in rows.unwrap() {
+                let row: serde_json::Value = serde_json::from_slice(&row.payload).unwrap();
+                ids.push((name.clone(), row["id"].as_i64().expect("typed id")));
+            }
+        }
+    }
+    let mut written: Vec<i64> = ids.iter().map(|(_, id)| *id).collect();
+    written.sort_unstable();
+    assert_eq!(
+        written,
+        (0..1500).filter(|i| i % 10 != 0).collect::<Vec<_>>()
+    );
+    // Each object's name holds the record range of exactly the rows in it.
+    for (name, id) in &ids {
+        let record = *id as u64;
+        let mut range = name.trim_end_matches(".parquet").rsplit('-');
+        let end: u64 = range.next().unwrap().parse().unwrap();
+        let start: u64 = range.next().unwrap().parse().unwrap();
+        assert!(
+            (start..=end).contains(&record),
+            "{name} holds record {record}"
+        );
+    }
+}
+
+/// The batch that holds the CSV header packs too, so a rolled Parquet object takes Arrow
+/// blocks only and keeps every row: one that started with rows refused the blocks after.
+#[cfg(feature = "parquet")]
+#[tokio::test]
+async fn packed_csv_rolls_every_row_into_parquet() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("in.csv");
+    let csv: String = std::iter::once("id,name\n".to_string())
+        .chain((0..3000).map(|i| format!("{i},n{i}\n")))
+        .collect();
+    tokio::fs::write(&source, csv).await.unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    let input: Endpoint =
+        serde_json::from_value(json!({"file": {"path": source, "format": "csv"}})).unwrap();
+    let schema = json!({"type": "object", "properties": {"id": {"type": "integer"}}});
+    let output: Endpoint = serde_json::from_value(json!({"object_store": {
+        "url": format!("file://{}", out.display()), "format": "parquet",
+        "roll_interval_ms": 60000},
+        "middlewares": [{"transform": {"schema": schema}}]}))
+    .unwrap();
+    let handle = Route::new(input, output)
+        .with_batch_size(1000)
+        .with_exit_on_empty(true)
+        .run(&format!("arrow_csv_roll_{}", fast_uuid_v7::gen_id()))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), handle.join())
+        .await
+        .expect("route did not drain")
+        .expect("route task panicked");
+    let (mut rows, mut dirs) = (0, vec![out]);
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                let body = std::fs::read(path).unwrap();
+                rows += crate::support::parquet::decode_rows(body, None)
+                    .unwrap()
+                    .len();
+            }
+        }
+    }
+    assert_eq!(rows, 3000);
+}
+
+/// A CSV file's Arrow blocks carry record positions: named by source position, every row
+/// gets the record number the row path gives it, blank lines included, and a replay into
+/// the same prefix writes nothing again.
+#[cfg(feature = "parquet")]
+#[tokio::test]
+async fn csv_text_blocks_number_records_like_rows_and_replay_writes_nothing() {
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("in.csv");
+    let mut csv = String::from("id,name\n");
+    for i in 0..1500 {
+        match i {
+            i if i % 7 == 0 => csv.push_str(&format!("{i},\"two\nlines\"\n")),
+            i if i % 11 == 0 => csv.push_str(&format!("{i},n\n\n")),
+            _ => csv.push_str(&format!("{i},n{i}\n")),
+        }
+    }
+    tokio::fs::write(&source, csv).await.unwrap();
+    let run = |out: std::path::PathBuf, middlewares: serde_json::Value| {
+        let source = source.clone();
+        async move {
+            let input: Endpoint =
+                serde_json::from_value(json!({"file": {"path": source, "format": "csv"}})).unwrap();
+            let output: Endpoint = serde_json::from_value(json!({"object_store": {
+                "url": format!("file://{}", out.display()), "format": "parquet",
+                "name_by": "source_position"},
+                "middlewares": middlewares}))
+            .unwrap();
+            let handle = Route::new(input, output)
+                .with_batch_size(600)
+                .with_exit_on_empty(true)
+                .run(&format!("csv_block_positions_{}", fast_uuid_v7::gen_id()))
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(20), handle.join())
+                .await
+                .expect("route did not drain")
+                .expect("route task panicked");
+        }
+    };
+    // Record number of each id, read from the name of the object holding it.
+    let records = |out: &std::path::Path| {
+        let mut records = BTreeMap::new();
+        for path in object_paths(out) {
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            let mut range = name.trim_end_matches(".parquet").rsplit('-');
+            let end: u64 = range.next().unwrap().parse().unwrap();
+            let start: u64 = range.next().unwrap().parse().unwrap();
+            let rows =
+                crate::support::parquet::decode_rows(std::fs::read(&path).unwrap(), None).unwrap();
+            assert_eq!(rows.len() as u64, end - start + 1, "{name}");
+            for (offset, row) in rows.iter().enumerate() {
+                let row: serde_json::Value = serde_json::from_slice(&row.payload).unwrap();
+                let fresh = records.insert(row["id"].to_string(), start + offset as u64);
+                assert!(fresh.is_none(), "{name}");
+            }
+        }
+        records
+    };
+    // What the source hands the sink once both legs have negotiated, as `run` would.
+    let first_batch_is_arrow = |out: std::path::PathBuf, middlewares: serde_json::Value| {
+        let source = source.clone();
+        async move {
+            let input: Endpoint =
+                serde_json::from_value(json!({"file": {"path": source, "format": "csv"}})).unwrap();
+            let output: Endpoint = serde_json::from_value(json!({"object_store": {
+                "url": format!("file://{}", out.display()), "format": "parquet",
+                "name_by": "source_position"},
+                "middlewares": middlewares}))
+            .unwrap();
+            let name = format!("csv_block_probe_{}", fast_uuid_v7::gen_id());
+            let mut consumer = crate::endpoints::create_consumer_from_route_with_source_metadata(
+                &name, &input, true,
+            )
+            .await
+            .unwrap();
+            let publisher = crate::endpoints::create_publisher_from_route_with_source_position(
+                &name, &output, true,
+            )
+            .await
+            .unwrap();
+            consumer.offer_packed(&|format| publisher.accepts_packed(format));
+            let batch = consumer.receive_batch(600).await.unwrap();
+            let arrow = crate::support::pack::ARROW_STREAM;
+            !batch.messages.is_empty()
+                && (batch.messages.iter()).all(|m| crate::support::pack::is_block(m, arrow))
+        }
+    };
+    let (packed, rows) = (dir.path().join("packed"), dir.path().join("rows"));
+    std::fs::create_dir(&packed).unwrap();
+    std::fs::create_dir(&rows).unwrap();
+    let probe = dir.path().join("probe");
+    std::fs::create_dir(&probe).unwrap();
+    assert!(first_batch_is_arrow(probe.clone(), json!([])).await);
+    assert!(!first_batch_is_arrow(probe, json!([{"dlq": {"endpoint": {"null": null}}}])).await);
+    run(packed.clone(), json!([])).await;
+    run(rows.clone(), json!([{"dlq": {"endpoint": {"null": null}}}])).await;
+    let written = records(&packed);
+    assert_eq!(written.len(), 1500);
+    assert_eq!(written, records(&rows));
+
+    let before = object_paths(&packed);
+    run(packed.clone(), json!([])).await;
+    assert_eq!(object_paths(&packed), before);
+}
+
+#[cfg(feature = "parquet")]
+/// The files under `out`, sorted.
+fn object_paths(out: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let (mut names, mut dirs) = (Vec::new(), vec![out.to_path_buf()]);
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            match path.is_dir() {
+                true => dirs.push(path),
+                false => names.push(path),
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
+/// A run of blank lines long enough to fill a whole block makes no block, rather than
+/// turning its batch into rows that a rolled Parquet object of Arrow blocks refuses.
+#[cfg(feature = "parquet")]
+#[tokio::test]
+async fn blank_lines_between_csv_blocks_keep_every_row() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("in.csv");
+    let mut csv = String::from("id,name\n");
+    for i in 0..3000 {
+        if i == 1500 {
+            csv.push_str(&"\n".repeat(600));
+        }
+        csv.push_str(&format!("{i},n{i}\n"));
+    }
+    tokio::fs::write(&source, csv).await.unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    let input: Endpoint =
+        serde_json::from_value(json!({"file": {"path": source, "format": "csv"}})).unwrap();
+    let output: Endpoint = serde_json::from_value(json!({"object_store": {
+        "url": format!("file://{}", out.display()), "format": "parquet",
+        "roll_interval_ms": 60000, "name_by": "write_time"}}))
+    .unwrap();
+    let handle = Route::new(input, output)
+        .with_batch_size(1000)
+        .with_exit_on_empty(true)
+        .run(&format!("csv_blank_blocks_{}", fast_uuid_v7::gen_id()))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), handle.join())
+        .await
+        .expect("route did not drain")
+        .expect("route task panicked");
+    let (mut ids, mut dirs) = (Vec::new(), vec![out]);
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            let rows = crate::support::parquet::decode_rows(std::fs::read(path).unwrap(), None);
+            for row in rows.unwrap() {
+                let row: serde_json::Value = serde_json::from_slice(&row.payload).unwrap();
+                ids.push(row["id"].as_str().unwrap().parse::<u32>().unwrap());
+            }
+        }
+    }
+    ids.sort_unstable();
+    assert_eq!(ids, (0..3000).collect::<Vec<_>>());
+}
+
 /// A shutdown during the pause after an empty read stops the route at once.
 #[tokio::test]
 async fn shutdown_does_not_wait_for_the_empty_batch_pause() {

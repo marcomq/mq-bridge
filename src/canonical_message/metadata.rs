@@ -193,6 +193,11 @@ impl Metadata {
         self.0.is_empty()
     }
 
+    /// Bytes the pairs take, about what they take written out as JSON.
+    pub(crate) fn byte_len(&self) -> usize {
+        self.0.len()
+    }
+
     pub fn clear(&mut self) {
         self.0.clear();
     }

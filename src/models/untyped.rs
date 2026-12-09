@@ -102,7 +102,12 @@ fn create_publisher_at(
             },
             EndpointType::Null => Box::new(NullPublisher),
         };
-        let mut publisher = base;
+        // A registered publisher is gated where it was built, shared by every route.
+        let mut publisher = if matches!(endpoint.endpoint_type, EndpointType::Ref(_)) {
+            base
+        } else {
+            crate::support::send_limit::limit(base)
+        };
         let mut dead_letters = false;
         for step in steps(&endpoint.middlewares)? {
             dead_letters |= step.factory.dead_letters(&step.config);

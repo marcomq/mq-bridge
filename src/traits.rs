@@ -649,6 +649,23 @@ pub trait MessagePublisher: Send + Sync + 'static {
         false
     }
 
+    /// How many `send`/`send_batch` and lookup calls this sink takes at once. `None`, the
+    /// default, sets no limit.
+    ///
+    /// The route calls a sink from all its workers (`concurrency`, one per core in the
+    /// app), and handlers and middlewares need that parallelism. A sink whose client
+    /// already pipelines on its own, or that would open one connection per caller,
+    /// declares its limit here instead. The route enforces it right around the endpoint,
+    /// below its middlewares and handler, so only the calls into this sink wait.
+    ///
+    /// The route reads it once while building the sink, before `on_connect_hook` runs, so a
+    /// limit that depends on the connection must be known at construction. A sink whose
+    /// [`takes_publish_turn`](Self::takes_publish_turn) is `true` already takes its sends one
+    /// turn at a time: the limit then covers only its lookups, not `send`/`send_batch`.
+    fn max_concurrent_sends(&self) -> Option<std::num::NonZeroUsize> {
+        None
+    }
+
     /// `true` when a `parallel` marker inside this chain waits for the batch's turn at an
     /// ordered sink itself, so the route lets the middlewares above the marker overlap.
     /// A wrapper that does not forward it keeps the default: the route waits before
@@ -732,6 +749,10 @@ impl<T: MessagePublisher + ?Sized> MessagePublisher for Arc<T> {
         (**self).requires_ordered_publish()
     }
 
+    fn max_concurrent_sends(&self) -> Option<std::num::NonZeroUsize> {
+        (**self).max_concurrent_sends()
+    }
+
     fn accepts_packed(&self, format: &str) -> PackSupport {
         (**self).accepts_packed(format)
     }
@@ -794,6 +815,10 @@ impl<T: MessagePublisher + ?Sized> MessagePublisher for Box<T> {
 
     fn requires_ordered_publish(&self) -> bool {
         (**self).requires_ordered_publish()
+    }
+
+    fn max_concurrent_sends(&self) -> Option<std::num::NonZeroUsize> {
+        (**self).max_concurrent_sends()
     }
 
     fn accepts_packed(&self, format: &str) -> PackSupport {

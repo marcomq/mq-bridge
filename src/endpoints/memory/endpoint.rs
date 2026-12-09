@@ -443,13 +443,32 @@ impl MemoryPublisher {
     /// Needs [`Self::answers_requests`].
     pub(crate) async fn request_many(
         &self,
-        mut messages: Vec<CanonicalMessage>,
+        messages: Vec<CanonicalMessage>,
     ) -> Vec<Result<Sent, PublisherError>> {
+        let mut results: Vec<_> = messages.iter().map(|_| None).collect();
+        self.request_many_each(messages, |index, sent| results[index] = Some(sent))
+            .await;
+        (results.into_iter())
+            .map(|sent| sent.unwrap_or_else(|| Err(anyhow!("no reply was recorded").into())))
+            .collect()
+    }
+
+    /// Like [`Self::request_many`], but hands each result to `each` with its index as soon
+    /// as it is known, so one slow reply does not hold back the others of the batch.
+    pub(crate) async fn request_many_each(
+        &self,
+        mut messages: Vec<CanonicalMessage>,
+        mut each: impl FnMut(usize, Result<Sent, PublisherError>),
+    ) {
+        use futures::StreamExt as _;
         let PublisherBackend::Queue(sender) = &self.backend else {
-            return messages
-                .into_iter()
-                .map(|_| Err(anyhow!("this memory publisher does not answer requests").into()))
-                .collect();
+            for index in 0..messages.len() {
+                each(
+                    index,
+                    Err(anyhow!("this memory publisher does not answer requests").into()),
+                );
+            }
+            return;
         };
         let responses = self
             .responses
@@ -478,6 +497,18 @@ impl MemoryPublisher {
             .filter(|(_, (_, registered))| registered.is_ok())
             .map(|(message, _)| message)
             .collect();
+        // A request that could not register is answered now, not after the wait for room.
+        let mut registered_requests = Vec::with_capacity(requests.len());
+        for (index, (request_id, registered)) in requests.into_iter().enumerate() {
+            let rx = match registered {
+                Ok(rx) => Some(rx),
+                Err(e) => {
+                    each(index, Err(PublisherError::NonRetryable(e)));
+                    None
+                }
+            };
+            registered_requests.push((request_id, rx));
+        }
         let deadline = tokio::time::Instant::now() + self.request_timeout;
         let sent = if batch.is_empty() {
             Ok(())
@@ -490,28 +521,32 @@ impl MemoryPublisher {
                 )),
             }
         };
-        let mut results = Vec::with_capacity(requests.len());
-        for (((request_id, registered), waiter), cid) in
-            requests.into_iter().zip(waiters).zip(&cids)
+        let mut replies = futures::stream::FuturesUnordered::new();
+        for (index, (((request_id, registered), waiter), cid)) in
+            registered_requests.into_iter().zip(waiters).zip(&cids).enumerate()
         {
             let rx = match (registered, &sent) {
-                (Err(e), _) => {
-                    results.push(Err(PublisherError::NonRetryable(e)));
+                (None, _) => continue,
+                (Some(_), Err(e)) => {
+                    each(
+                        index,
+                        Err(anyhow!("Failed to send to memory channel: {e}").into()),
+                    );
                     continue;
                 }
-                (Ok(_), Err(e)) => {
-                    results.push(Err(anyhow!("Failed to send to memory channel: {e}").into()));
-                    continue;
-                }
-                (Ok(rx), Ok(())) => rx,
+                (Some(rx), Ok(())) => rx,
             };
-            let received = tokio::time::timeout_at(deadline, rx).await;
-            if let (Ok(Ok(_)), Some(mut waiter)) = (&received, waiter) {
-                waiter.disarm();
-            }
-            results.push(reply_result(cid, request_id, received));
+            replies.push(async move {
+                let received = tokio::time::timeout_at(deadline, rx).await;
+                if let (Ok(Ok(_)), Some(mut waiter)) = (&received, waiter) {
+                    waiter.disarm();
+                }
+                (index, reply_result(cid, request_id, received))
+            });
         }
-        results
+        while let Some((index, reply)) = replies.next().await {
+            each(index, reply);
+        }
     }
 
     /// Note: This helper is primarily for tests expecting a Queue.
@@ -1719,6 +1754,42 @@ mod tests {
             ..Default::default()
         })
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_request_that_cannot_register_is_answered_before_the_queue_has_room() {
+        let topic = format!("mem_rr_duplicate_{}", fast_uuid_v7::gen_id_str());
+        let publisher = MemoryPublisher::new(&MemoryConfig {
+            topic: topic.clone(),
+            capacity: Some(1),
+            request_reply: true,
+            request_timeout_ms: Some(10_000),
+            ..Default::default()
+        })
+        .unwrap();
+        MemoryPublisher::new_local(&topic, 1)
+            .send("fills the queue".into())
+            .await
+            .unwrap();
+        let requests: Vec<CanonicalMessage> = ["a", "b"]
+            .into_iter()
+            .map(|payload| {
+                let mut message = CanonicalMessage::from(payload);
+                message.set_correlation_id("same");
+                message
+            })
+            .collect();
+        let (answered, mut first) = tokio::sync::mpsc::unbounded_channel();
+        let requested = publisher.request_many_each(requests, move |index, sent| {
+            let _ = answered.send((index, sent.is_err()));
+        });
+        tokio::pin!(requested);
+        let early = tokio::select! {
+            answer = first.recv() => answer,
+            _ = &mut requested => None,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => None,
+        };
+        assert_eq!(early, Some((1, true)), "the duplicate is rejected before the wait");
     }
 
     #[tokio::test]

@@ -88,7 +88,7 @@ impl MessagePublisher for FanoutPublisher {
         // Send the batch to all publishers concurrently.
         let batch_sends = self.publishers.iter().map(|p| {
             // Each publisher gets a clone of the entire batch. This can be memory-intensive.
-            p.send_batch(messages.clone())
+            crate::support::send_limit::shared(p.send_batch(messages.clone()))
         });
 
         let results = join_all(batch_sends).await;

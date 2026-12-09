@@ -49,6 +49,7 @@ struct Overlap {
     calls: AtomicUsize,
     gate: bool,
     ordered: bool,
+    limit: Option<std::num::NonZeroUsize>,
     entered: tokio::sync::Notify,
 }
 
@@ -79,6 +80,10 @@ impl MessagePublisher for OverlapSink {
 
     fn requires_ordered_publish(&self) -> bool {
         self.0.ordered
+    }
+
+    fn max_concurrent_sends(&self) -> Option<std::num::NonZeroUsize> {
+        self.0.limit
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -228,6 +233,60 @@ async fn concurrency_overlaps_sends_and_one_keeps_them_serial() {
             assert_eq!(max, 1, "concurrency 1 overlapped sends");
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sink_limit_caps_its_sends_but_not_the_handlers_in_front() {
+    let _serial = SERIAL.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let name = "perf_send_limit";
+    let (sink, overlap) = sink_with(
+        name,
+        Overlap {
+            gate: true,
+            limit: std::num::NonZeroUsize::new(2),
+            ..Default::default()
+        },
+    );
+    let handlers = Arc::new((
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        tokio::sync::Notify::new(),
+    ));
+    let counted = Arc::clone(&handlers);
+    // Until three handlers have run at once, each waits (bounded) for the next to enter.
+    let handler = move |msg: CanonicalMessage| {
+        let counted = Arc::clone(&counted);
+        async move {
+            let now = counted.0.fetch_add(1, Ordering::SeqCst) + 1;
+            counted.1.fetch_max(now, Ordering::SeqCst);
+            counted.2.notify_waiters();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let entered = counted.2.notified();
+                tokio::pin!(entered);
+                entered.as_mut().enable();
+                if counted.1.load(Ordering::SeqCst) >= 3
+                    || tokio::time::timeout_at(deadline, entered).await.is_err()
+                {
+                    break;
+                }
+            }
+            counted.0.fetch_sub(1, Ordering::SeqCst);
+            Ok(mq_bridge::Handled::Publish(msg))
+        }
+    };
+
+    let route = Route::new(jsonl_source(&dir, 512), sink)
+        .with_batch_size(8)
+        .with_concurrency(8)
+        .with_handler(handler);
+    drain(route, name).await;
+
+    assert_eq!(overlap.messages.load(Ordering::SeqCst), 512);
+    assert_eq!(overlap.max_in_flight.load(Ordering::SeqCst), 2);
+    let handlers = handlers.1.load(Ordering::SeqCst);
+    assert!(handlers > 2, "handlers ran at most {handlers} at once");
 }
 
 /// Allocations a file route spends per message, fixed setup cost subtracted by running

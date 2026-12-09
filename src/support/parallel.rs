@@ -129,6 +129,53 @@ fn pool_workers() -> usize {
     parallelism().saturating_sub(1).max(1)
 }
 
+/// Applies `f` to each part with `shared`, the first part on this thread and the others on
+/// the decode pool, and returns the results in part order. A panic in `f` is resumed here.
+///
+/// Each job drops its clone of `shared` before it reports, so once this returns the caller
+/// holds the only one again and can take the value back out.
+#[cfg(feature = "file")]
+pub(crate) fn map_on_pool<S, P, T, F>(shared: &std::sync::Arc<S>, parts: Vec<P>, f: F) -> Vec<T>
+where
+    S: Send + Sync + 'static,
+    P: Send + 'static,
+    T: Send + 'static,
+    F: Fn(&S, P) -> T + Send + Sync + 'static,
+{
+    use std::sync::Arc;
+    let f = Arc::new(f);
+    let mut parts = parts.into_iter();
+    let Some(mine) = parts.next() else {
+        return Vec::new();
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut queued = 0;
+    for (index, part) in parts.enumerate() {
+        let (shared, f, tx) = (Arc::clone(shared), Arc::clone(&f), tx.clone());
+        pool().submit(Box::new(move || {
+            // Caught so one bad record cannot take a shared worker down with it.
+            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&shared, part)));
+            drop(shared);
+            let _ = tx.send((index, out));
+        }));
+        queued += 1;
+    }
+    drop(tx);
+    let first = f(shared, mine);
+    let mut rest: Vec<Option<T>> = (0..queued).map(|_| None).collect();
+    for _ in 0..queued {
+        match rx.recv() {
+            Ok((index, Ok(out))) => rest[index] = Some(out),
+            Ok((_, Err(panic))) => std::panic::resume_unwind(panic),
+            // Every job sends before dropping its sender, so this cannot happen.
+            Err(_) => unreachable!("pool worker dropped its sender without sending"),
+        }
+    }
+    std::iter::once(first)
+        .chain(rest.into_iter().flatten())
+        .collect()
+}
+
 /// How many pieces the decode pool is worth splitting a batch of `len` records into.
 ///
 /// One more than the pool has workers: the submitting thread keeps a chunk itself

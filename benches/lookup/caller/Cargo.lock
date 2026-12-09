@@ -1040,7 +1040,7 @@ dependencies = [
 
 [[package]]
 name = "mq-bridge"
-version = "1.5.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -1049,6 +1049,7 @@ dependencies = [
  "bytes",
  "fast-uuid-v7",
  "futures",
+ "log",
  "memchr",
  "once_cell",
  "percent-encoding",

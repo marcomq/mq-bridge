@@ -159,8 +159,9 @@ pub(super) struct StartRouteArgs {
     #[schemars(schema_with = "route_schema")]
     pub(super) route: RouteArg,
     /// Route concurrency. Overrides `concurrency` inside `route` if both are given;
-    /// if neither is given the app default (4) applies, not the library's 1. Higher
-    /// values parallelize sink writes; sources that read serially do not speed up.
+    /// if neither is given the app default applies (the parallelism available to the
+    /// process, 4 if unknown), not the library's 1. Higher values parallelize sink
+    /// writes; sources that read serially do not speed up.
     #[serde(default)]
     pub(super) concurrency: Option<usize>,
     /// Batch size. Overrides `batch_size` inside `route` if both are given; if

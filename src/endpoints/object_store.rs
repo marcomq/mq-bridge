@@ -30,7 +30,7 @@ use crate::CanonicalMessage;
 use crate::checkpoint::{self, CheckpointBackend, CheckpointStore, VersionedCheckpoint};
 use crate::codec::CsvDialect;
 use crate::codec::csv::{CsvHeader, csv_append_record, parse_delimiter};
-use crate::codec::format::{append_record, decode_records};
+use crate::codec::format::{RecordEncoding, append_record, decode_records, encode_records};
 use crate::codec::framing::split_records;
 use crate::models::{
     Compression, DatePartitionStyle, DecodeErrorPolicy, FileFormat, NameBy, ObjectStoreConfig,
@@ -55,6 +55,7 @@ use object_store::{
     path::Path as ObjPath,
 };
 use std::any::Any;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -270,12 +271,56 @@ impl ObjectBody {
         Ok(append_record(&mut self.bytes, msg, format, delimiter)?)
     }
 
+    /// Adds `messages`, delimited formats encoded on the shared pool; returns those that failed.
+    fn push_all(
+        &mut self,
+        messages: Vec<CanonicalMessage>,
+        format: &FileFormat,
+        delimiter: &[u8],
+        csv: &CsvDialect,
+    ) -> FailedMessages {
+        let failed = |e: anyhow::Error| PublisherError::NonRetryable(e);
+        if *format == FileFormat::Parquet {
+            let push = |mut msg: CanonicalMessage| {
+                msg.strip_source_metadata();
+                let pushed = self.push(&msg, format, delimiter, csv);
+                pushed.err().map(|e| (msg, failed(e)))
+            };
+            return messages.into_iter().filter_map(push).collect();
+        }
+        let encoding = RecordEncoding {
+            format: format.clone(),
+            delimiter: delimiter.to_vec(),
+            csv: csv.clone(),
+            columns: self.csv_columns.take(),
+        };
+        let (encoded, columns) = encode_records(encoding, messages, true);
+        self.csv_columns = columns;
+        for part in &encoded.parts {
+            self.bytes.extend_from_slice(part);
+        }
+        (encoded.failed.into_iter())
+            .map(|(msg, e)| (msg, failed(e.into())))
+            .collect()
+    }
+
     fn is_empty(&self) -> bool {
         #[cfg(feature = "parquet")]
         if !self.rows.is_empty() {
             return false;
         }
         self.bytes.is_empty()
+    }
+
+    /// Whether `msg` can join this body. A Parquet body holds rows or Arrow blocks of one schema.
+    #[cfg_attr(not(feature = "parquet"), allow(unused_variables))]
+    fn takes(&self, msg: &CanonicalMessage, format: &FileFormat) -> bool {
+        #[cfg(feature = "parquet")]
+        if *format == FileFormat::Parquet {
+            let block = crate::support::pack::is_block(msg, crate::support::pack::ARROW_STREAM);
+            return self.rows.takes(&msg.payload, block);
+        }
+        true
     }
 
     fn byte_len(&self) -> usize {
@@ -666,43 +711,45 @@ impl ObjectStorePublisher {
         messages: Vec<CanonicalMessage>,
     ) -> Result<(Option<Vec<u8>>, FailedMessages), PublisherError> {
         let mut body = ObjectBody::default();
-        let mut failed = Vec::new();
-        for mut msg in messages {
-            msg.strip_source_metadata();
-            if let Err(e) = body.push(&msg, &self.format, &self.delimiter, &self.csv) {
-                failed.push((msg, PublisherError::NonRetryable(e)));
-            }
-        }
+        let failed = body.push_all(messages, &self.format, &self.delimiter, &self.csv);
         if body.is_empty() {
             return Ok((None, failed));
         }
         Ok((Some(self.encode_object_body(body)?), failed))
     }
 
-    /// Adds a batch to the open object; `true` once that has reached `roll_bytes`.
-    fn collect(&self, roll: &Roll, messages: Vec<CanonicalMessage>) -> (FailedMessages, bool) {
+    /// Adds a batch to the open object; `true` once that has reached `roll_bytes`. A batch
+    /// that can't join the open object starts the next one; the earlier object comes back.
+    fn collect(
+        &self,
+        roll: &Roll,
+        messages: Vec<CanonicalMessage>,
+    ) -> (FailedMessages, bool, Option<ObjectBody>) {
         let mut open = roll.open.lock().expect("Object-store roll mutex poisoned");
-        let mut failed = Vec::new();
-        for mut msg in messages {
-            msg.strip_source_metadata();
-            if let Err(e) = open.push(&msg, &self.format, &self.delimiter, &self.csv) {
-                failed.push((msg, PublisherError::NonRetryable(e)));
-            }
-        }
-        (failed, open.byte_len() >= roll.max_bytes)
+        let earlier = (messages.first())
+            .is_some_and(|msg| !open.takes(msg, &self.format))
+            .then(|| std::mem::take(&mut *open));
+        let failed = open.push_all(messages, &self.format, &self.delimiter, &self.csv);
+        (failed, open.byte_len() >= roll.max_bytes, earlier)
     }
 
     /// Writes the open object. Fails at once after an earlier failed upload, so a flush never
     /// releases commits for rows that didn't reach the store.
     async fn upload_open(&self, roll: &Roll) -> Result<(), PublisherError> {
+        self.upload(roll, None).await
+    }
+
+    /// Writes `body`, or the open object when `None`.
+    async fn upload(&self, roll: &Roll, body: Option<ObjectBody>) -> Result<(), PublisherError> {
         let mut failed = roll.upload.lock().await;
         if *failed {
             return Err(PublisherError::Retryable(anyhow!(
                 "an earlier object of collected batches could not be written"
             )));
         }
-        let body =
-            std::mem::take(&mut *roll.open.lock().expect("Object-store roll mutex poisoned"));
+        let body = body.unwrap_or_else(|| {
+            std::mem::take(&mut *roll.open.lock().expect("Object-store roll mutex poisoned"))
+        });
         if body.is_empty() {
             return Ok(());
         }
@@ -732,15 +779,16 @@ impl ObjectStorePublisher {
             let mut body = ObjectBody::default();
             let mut segment = Vec::new();
             // A body that fails to encode (only empty objects, say) fails its own messages.
-            let mut finish = |start, end, body, segment: &mut Vec<_>, failed: &mut FailedMessages| {
-                match self.encode_object_body(body) {
-                    Ok(body) => objects.push((run.source.clone(), start, end, body)),
-                    Err(error) => failed.extend(segment.drain(..).map(|message| {
-                        (message, PublisherError::NonRetryable(anyhow!("{error:#}")))
-                    })),
-                }
-                segment.clear();
-            };
+            let mut finish =
+                |start, end, body, segment: &mut Vec<_>, failed: &mut FailedMessages| {
+                    match self.encode_object_body(body) {
+                        Ok(body) => objects.push((run.source.clone(), start, end, body)),
+                        Err(error) => failed.extend(segment.drain(..).map(|message| {
+                            (message, PublisherError::NonRetryable(anyhow!("{error:#}")))
+                        })),
+                    }
+                    segment.clear();
+                };
             // Positions in a run are consecutive; a block spans several.
             let mut next = run.start;
             for mut message in run.messages {
@@ -832,9 +880,12 @@ impl MessagePublisher for ObjectStorePublisher {
         }
         if let Some(roll) = self.roll.clone() {
             let collecting = Arc::clone(&roll);
-            let (failed, full) = self
+            let (failed, full, earlier) = self
                 .off_runtime(move |publisher| publisher.collect(&collecting, messages))
                 .await?;
+            if earlier.is_some() {
+                self.upload(&roll, earlier).await?;
+            }
             if full {
                 self.upload_open(&roll).await?;
             }
@@ -925,6 +976,115 @@ struct DecodedObject {
     rows: Option<crate::support::parquet::RowStream>,
 }
 
+impl DecodedObject {
+    /// About what the object holds once decoded from `stored` bytes: its records, and a
+    /// Parquet body still to decode.
+    fn held_bytes(&self, stored: u64) -> u64 {
+        let record = |msg: &CanonicalMessage| {
+            std::mem::size_of::<CanonicalMessage>() + msg.payload.len() + msg.metadata.byte_len()
+        };
+        let records = self.records.iter().map(record).sum::<usize>() as u64;
+        #[cfg(feature = "parquet")]
+        if self.rows.is_some() {
+            return stored + records;
+        }
+        stored.max(records)
+    }
+}
+
+/// How many objects, and how many stored bytes of them, a source fetches and decodes
+/// ahead of the one it hands out. One object is always fetched, however large.
+const READ_AHEAD: usize = 8;
+const READ_AHEAD_BYTES: u64 = 64 << 20;
+
+/// How much of a Parquet object is decoded ahead; the rest is decoded as it is consumed.
+#[cfg(feature = "parquet")]
+const DECODE_AHEAD_BYTES: usize = 8 << 20;
+
+/// The settings that turn a fetched object into records.
+struct ObjectDecoder {
+    delimiter: Vec<u8>,
+    format: FileFormat,
+    csv: CsvDialect,
+    #[cfg(feature = "compression")]
+    compression: Compression,
+    #[cfg(feature = "encryption")]
+    crypto: Option<Arc<Crypto>>,
+    max_object_bytes: Option<u64>,
+}
+
+impl ObjectDecoder {
+    /// Bound on decompressed output.
+    ///
+    /// `max_object_bytes` caps the *stored* size (see `next_object`), so reusing it here
+    /// would reject any object that compressed better than 1:1 — i.e. most of them. Scale
+    /// it instead; the result is still bounded, so a decompression bomb cannot run away.
+    #[cfg(any(feature = "compression", feature = "parquet"))]
+    fn decompressed_limit(&self) -> Option<u64> {
+        const MAX_DECOMPRESSED_EXPANSION: u64 = 20;
+        self.max_object_bytes
+            .map(|limit| limit.saturating_mul(MAX_DECOMPRESSED_EXPANSION))
+    }
+
+    /// Decodes a fetched object into its messages: decrypt, decompress, then split and parse.
+    /// A Parquet object yields its first chunk here; the rest is decoded as it is consumed.
+    fn decode_records(&self, key: &str, data: bytes::Bytes) -> anyhow::Result<DecodedObject> {
+        let data = self.decode_object(key, data)?;
+        #[cfg(feature = "parquet")]
+        if self.format == FileFormat::Parquet {
+            let decode = || -> anyhow::Result<DecodedObject> {
+                let mut rest =
+                    crate::support::parquet::RowStream::open(data, self.decompressed_limit())?;
+                let records = rest.take_ahead(DECODE_AHEAD_BYTES)?;
+                Ok(DecodedObject {
+                    records,
+                    total: rest.rows(),
+                    rows: Some(rest),
+                })
+            };
+            return decode().with_context(|| format!("decode parquet object '{key}'"));
+        }
+        let records = split_and_parse(data, &self.delimiter, &self.format, &self.csv);
+        Ok(DecodedObject {
+            total: records.len(),
+            records,
+            #[cfg(feature = "parquet")]
+            rows: None,
+        })
+    }
+
+    /// Decrypt-then-decompress a fetched object whole (the write path compressed first).
+    #[allow(unused_variables)]
+    fn decode_object(&self, key: &str, data: bytes::Bytes) -> anyhow::Result<bytes::Bytes> {
+        #[cfg(feature = "encryption")]
+        let data = if let Some(crypto) = &self.crypto {
+            bytes::Bytes::from(
+                crypto
+                    .open(&data, b"")
+                    .with_context(|| format!("decrypt object '{key}'"))?,
+            )
+        } else {
+            data
+        };
+        #[cfg(feature = "compression")]
+        let data = if self.compression != Compression::None && self.format != FileFormat::Parquet {
+            bytes::Bytes::from(
+                crate::support::compression::decompress_all(
+                    self.compression,
+                    &data,
+                    self.decompressed_limit(),
+                )
+                .with_context(|| format!("decompress object '{key}'"))?,
+            )
+        } else {
+            data
+        };
+        Ok(data)
+    }
+}
+
+type ObjectFetch = tokio::task::JoinHandle<anyhow::Result<anyhow::Result<DecodedObject>>>;
+
 /// Reads objects under a prefix in key order, resuming from a durable cursor.
 pub struct ObjectStoreConsumer {
     store: Arc<dyn ObjectStore>,
@@ -969,6 +1129,20 @@ pub struct ObjectStoreConsumer {
     draining: bool,
     /// Signalled when a batch is settled or given back.
     settled: Arc<tokio::sync::Notify>,
+    /// Objects fetched and decoded ahead with the bytes each holds, in key order, listed after
+    /// `ahead_from`: the stored size, and once decoded, what its records take.
+    ahead: std::collections::VecDeque<(String, Arc<AtomicU64>, ObjectFetch)>,
+    ahead_from: Option<String>,
+    /// Held by each decode until it finishes, also one whose object was dropped from `ahead`,
+    /// so [`READ_AHEAD`] bounds the decodes running across queue resets.
+    decoding: Arc<tokio::sync::Semaphore>,
+}
+
+impl Drop for ObjectStoreConsumer {
+    /// Objects read ahead are of no use once the source is gone.
+    fn drop(&mut self) {
+        self.drop_ahead();
+    }
 }
 
 /// A batch handed out and not settled yet. Dropped without a commit, it goes back to the
@@ -1160,6 +1334,9 @@ impl ObjectStoreConsumer {
                 .and_then(|url| url.to_file_path().ok()),
             draining: false,
             settled: Default::default(),
+            ahead: Default::default(),
+            decoding: Arc::new(tokio::sync::Semaphore::new(READ_AHEAD)),
+            ahead_from: None,
         })
     }
 
@@ -1200,6 +1377,9 @@ impl ObjectStoreConsumer {
             local_path: None,
             draining: false,
             settled: Default::default(),
+            ahead: Default::default(),
+            decoding: Arc::new(tokio::sync::Semaphore::new(READ_AHEAD)),
+            ahead_from: None,
         }
     }
 
@@ -1209,7 +1389,7 @@ impl ObjectStoreConsumer {
     async fn next_object(
         &mut self,
         last: Option<&str>,
-    ) -> anyhow::Result<Option<(String, bytes::Bytes)>> {
+    ) -> anyhow::Result<Option<object_store::ObjectMeta>> {
         // An exact key may be written after the consumer starts; decide on first sight.
         if self.single_object.is_none() {
             let listed = self.store.list(Some(&self.base)).next().await.transpose()?;
@@ -1278,80 +1458,119 @@ impl ObjectStoreConsumer {
                     ))));
                 }
             }
-            let data = self.store.get(&meta.location).await?.bytes().await?;
             // Decode (decrypt/decompress) is deferred to `receive_batch` so a poison
             // object is bounded-retried then quarantined rather than blocking forever.
-            return Ok(Some((key, data)));
+            return Ok(Some(meta));
         }
         Ok(None)
     }
 
-    /// Bound on decompressed output.
-    ///
-    /// `max_object_bytes` caps the *stored* size (see `next_object`), so reusing it here
-    /// would reject any object that compressed better than 1:1 — i.e. most of them. Scale
-    /// it instead; the result is still bounded, so a decompression bomb cannot run away.
-    #[cfg(any(feature = "compression", feature = "parquet"))]
-    fn decompressed_limit(&self) -> Option<u64> {
-        const MAX_DECOMPRESSED_EXPANSION: u64 = 20;
-        self.max_object_bytes
-            .map(|limit| limit.saturating_mul(MAX_DECOMPRESSED_EXPANSION))
-    }
-
-    /// Decodes a fetched object into its messages: decrypt, decompress, then split and parse.
-    /// A Parquet object yields its first chunk here; the rest is decoded as it is consumed.
-    fn decode_records(&self, key: &str, data: bytes::Bytes) -> anyhow::Result<DecodedObject> {
-        let data = self.decode_object(key, data)?;
-        #[cfg(feature = "parquet")]
-        if self.format == FileFormat::Parquet {
-            let decode = || -> anyhow::Result<DecodedObject> {
-                let mut rest =
-                    crate::support::parquet::RowStream::open(data, self.decompressed_limit())?;
-                let records = rest.next_chunk().transpose()?.unwrap_or_default();
-                Ok(DecodedObject {
-                    records,
-                    total: rest.rows(),
-                    rows: Some(rest),
-                })
-            };
-            return decode().with_context(|| format!("decode parquet object '{key}'"));
+    /// What decoding an object needs, detached from the consumer so it can run as a task.
+    fn decoder(&self) -> ObjectDecoder {
+        ObjectDecoder {
+            delimiter: self.delimiter.clone(),
+            format: self.format.clone(),
+            csv: self.csv.clone(),
+            #[cfg(feature = "compression")]
+            compression: self.compression,
+            #[cfg(feature = "encryption")]
+            crypto: self.crypto.clone(),
+            max_object_bytes: self.max_object_bytes,
         }
-        let records = split_and_parse(data, &self.delimiter, &self.format, &self.csv);
-        Ok(DecodedObject {
-            total: records.len(),
-            records,
-            #[cfg(feature = "parquet")]
-            rows: None,
-        })
     }
 
-    /// Decrypt-then-decompress a fetched object whole (the write path compressed first).
-    #[allow(unused_variables)]
-    fn decode_object(&self, key: &str, data: bytes::Bytes) -> anyhow::Result<bytes::Bytes> {
-        #[cfg(feature = "encryption")]
-        let data = if let Some(crypto) = &self.crypto {
-            bytes::Bytes::from(
-                crypto
-                    .open(&data, b"")
-                    .with_context(|| format!("decrypt object '{key}'"))?,
-            )
-        } else {
-            data
-        };
-        #[cfg(feature = "compression")]
-        let data = if self.compression != Compression::None && self.format != FileFormat::Parquet {
-            bytes::Bytes::from(
-                crate::support::compression::decompress_all(
-                    self.compression,
-                    &data,
-                    self.decompressed_limit(),
+    /// The next object after `last`, fetched and decoded. Up to [`READ_AHEAD`] objects are
+    /// fetched and decoded ahead as tasks; they stay valid only while the cursor is still
+    /// where they were listed from, so a cursor that did not advance (a retried or nacked
+    /// object, a failed fetch or checkpoint) lists and reads them again. Before a queued
+    /// object is handed out, a fresh listing from `last` must still start with it: an object
+    /// that became visible since and sorts earlier drops the queue, so no key is skipped. An
+    /// unordered (local) listing is a sorted snapshot already and is not listed again.
+    async fn next_decoded(
+        &mut self,
+        last: Option<&str>,
+    ) -> anyhow::Result<Option<(String, anyhow::Result<DecodedObject>)>> {
+        if self.ahead_from.as_deref() != last {
+            self.drop_ahead();
+            self.ahead_from = last.map(str::to_string);
+        }
+        let mut listed = None;
+        if !self.ahead.is_empty() && !self.unordered_listing {
+            let first = self.next_object(last).await?;
+            let queued = self.ahead.front().map(|(key, _, _)| key.as_str());
+            if first.as_ref().map(|meta| meta.location.as_ref()) != queued {
+                self.drop_ahead();
+                listed = Some(first);
+            }
+        }
+        // Two listings at most, so the object in front isn't kept waiting for the rest of the queue.
+        for _ in 0..2 {
+            let held: u64 = (self.ahead.iter())
+                .map(|(_, size, _)| size.load(Ordering::Relaxed))
+                .sum();
+            if self.ahead.len() >= READ_AHEAD || held >= READ_AHEAD_BYTES {
+                break;
+            }
+            let after = self.ahead.back().map(|(key, _, _)| key.clone());
+            let next = match listed.take() {
+                Some(first) => Ok(first),
+                None => self.next_object(after.as_deref().or(last)).await,
+            };
+            // A listing error past an object already read ahead waits until that one is out.
+            let meta = match next {
+                Ok(Some(meta)) => meta,
+                Ok(None) => break,
+                Err(e) if self.ahead.is_empty() => return Err(e),
+                Err(_) => break,
+            };
+            // Over the budget it is listed again by the next refill; alone it is fetched anyway.
+            if !self.ahead.is_empty() && held + meta.size > READ_AHEAD_BYTES {
+                break;
+            }
+            let (key, size) = (meta.location.to_string(), Arc::new(AtomicU64::new(meta.size)));
+            let (store, decoder, name) = (self.store.clone(), self.decoder(), key.clone());
+            let (decoding, held) = (self.decoding.clone(), Arc::clone(&size));
+            let task = tokio::spawn(async move {
+                let data = store.get(&meta.location).await?.bytes().await?;
+                let permit = decoding.acquire_owned().await.expect("never closed");
+                let decoded = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    let decoded = decoder.decode_records(&name, data);
+                    if let Ok(decoded) = &decoded {
+                        let stored = held.load(Ordering::Relaxed);
+                        held.store(decoded.held_bytes(stored), Ordering::Relaxed);
+                    }
+                    decoded
+                });
+                anyhow::Ok(
+                    decoded
+                        .await
+                        .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic())),
                 )
-                .with_context(|| format!("decompress object '{key}'"))?,
-            )
-        } else {
-            data
+            });
+            self.ahead.push_back((key, size, task));
+        }
+        // Awaited in place, so dropping this receive leaves the fetch where `Drop` aborts it.
+        let Some((key, _, task)) = self.ahead.front_mut() else {
+            return Ok(None);
         };
-        Ok(data)
+        let key = key.clone();
+        let fetched = match task.await {
+            Ok(fetched) => fetched,
+            Err(e) => std::panic::resume_unwind(e.into_panic()),
+        };
+        self.ahead.pop_front();
+        // The queue now lists after `key`. A failed fetch leaves the cursor before `key`, so
+        // the next call drops the queue and reads `key` again.
+        self.ahead_from = Some(key.clone());
+        fetched.map(|decoded| Some((key, decoded)))
+    }
+
+    /// Aborts the objects read ahead.
+    fn drop_ahead(&mut self) {
+        for (_, _, task) in self.ahead.drain(..) {
+            task.abort();
+        }
     }
 
     /// Tops the buffer up to `max_messages` from the open Parquet object. Once it is
@@ -1368,7 +1587,12 @@ impl ObjectStoreConsumer {
             }
             match rows.next_chunk() {
                 Some(Ok(chunk)) => buffer.extend(chunk),
-                Some(Err(e)) => break Some(e),
+                Some(Err(e)) if buffer.is_empty() => break Some(e),
+                // The rows before the error go out first.
+                Some(Err(e)) => {
+                    rows.defer_error(e);
+                    return Ok(());
+                }
                 None => break None,
             }
         };
@@ -1440,7 +1664,7 @@ impl MessageConsumer for ObjectStoreConsumer {
                 // `from` (not `Connection`) so a permanent listing failure — e.g. an object
                 // over `max_object_bytes` — is not retried as a transport blip.
                 match self
-                    .next_object(last.as_deref())
+                    .next_decoded(last.as_deref())
                     .await
                     .map_err(ConsumerError::from)?
                 {
@@ -1458,10 +1682,10 @@ impl MessageConsumer for ObjectStoreConsumer {
                         tokio::time::sleep(self.idle_delay).await;
                         return Ok(empty_batch());
                     }
-                    Some((key, raw)) => {
-                        // Decode here so a poison object is bounded-retried then
-                        // quarantined (cursor advanced past it) rather than looping forever.
-                        let decoded = match self.decode_records(&key, raw) {
+                    Some((key, decoded)) => {
+                        // A poison object is bounded-retried then quarantined (cursor
+                        // advanced past it) rather than looping forever.
+                        let decoded = match decoded {
                             Ok(decoded) => {
                                 self.decode_failing_key = None;
                                 self.decode_failures = 0;

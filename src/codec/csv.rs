@@ -816,6 +816,30 @@ impl CsvHeader {
         self.cells(record, scratch, false, cell)
     }
 
+    /// Appends each column's value as plain text to `values`, one buffer per column, read as
+    /// [`Self::encode_row`] reads them: an absent value is empty and extra values are dropped,
+    /// both with a warning.
+    #[cfg(feature = "arrow")]
+    pub(crate) fn append_text_values(&self, record: &[u8], values: &mut [Vec<u8>]) {
+        let mut pos = 0;
+        let mut has_more = true;
+        let mut missing = 0usize;
+        for out in values.iter_mut().take(self.prefixes.len()) {
+            if has_more {
+                has_more = scan_csv_field(out, record, &mut pos, self.syntax, |out, s| {
+                    out.extend_from_slice(s)
+                });
+            } else {
+                missing += 1;
+            }
+        }
+        if has_more {
+            self.warn_extra_fields(record, pos);
+        } else if missing > 0 {
+            self.warn_missing_fields(missing);
+        }
+    }
+
     fn cells(
         &self,
         record: &[u8],

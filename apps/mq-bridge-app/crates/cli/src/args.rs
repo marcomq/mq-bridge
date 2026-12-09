@@ -340,7 +340,7 @@ pub(super) struct CopyArgs {
     )]
     pub(crate) load_mode: Option<mq_bridge::models::SqlLoadMode>,
 
-    /// Route concurrency (defaults to 4).
+    /// Route concurrency (defaults to the number of CPU cores).
     #[arg(long)]
     pub(crate) concurrency: Option<usize>,
 

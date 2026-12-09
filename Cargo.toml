@@ -225,6 +225,7 @@ zstd = { version = "0.14", optional = true }
 parquet = { version = "60", optional = true, default-features = false, features = ["arrow", "flate2-rust_backend", "lz4", "zstd", "snap"] }
 arrow-json = { version = "60", optional = true }
 arrow-array = { version = "60", optional = true }
+arrow-buffer = { version = "60", optional = true }
 arrow-schema = { version = "60", optional = true }
 arrow-ipc = { version = "60", optional = true }
 # Non-optional: `CanonicalMessage`'s JSON form encodes binary payloads as base64.
@@ -429,7 +430,7 @@ amqp = ["config", "lapin", "rustls", "rustls-pemfile"]
 nats = ["config", "async-nats", "rustls", "rustls-pemfile", "webpki-roots", "rustls-native-certs"]
 mongodb = ["config", "dep:mongodb"]
 mqtt = ["config", "rumqttc", "rustls", "tokio-rustls", "rustls-pemfile", "webpki-roots", "rustls-native-certs"]
-http = ["config", "dep:arc-swap", "hyper", "hyper-util", "hyper-rustls", "dep:tower-service", "http-body-util", "dep:http-body", "rustls", "tokio-rustls", "rustls-pemfile", "webpki-roots", "rustls-native-certs", "h2", "dep:flate2", "dep:lz4_flex", "dep:zstd"]
+http = ["config", "dep:libc", "dep:arc-swap", "hyper", "hyper-util", "hyper-rustls", "dep:tower-service", "http-body-util", "dep:http-body", "rustls", "tokio-rustls", "rustls-pemfile", "webpki-roots", "rustls-native-certs", "h2", "dep:flate2", "dep:lz4_flex", "dep:zstd"]
 websocket = ["config", "dep:tokio-websockets", "dep:http-crate", "tokio-websockets/rustls-bring-your-own-connector", "rustls", "tokio-rustls", "rustls-pemfile", "webpki-roots", "rustls-native-certs"]
 aws = ["config", "aws-config", "aws-sdk-sqs", "aws-sdk-sns", "aws-sigv4"]
 # Runtime-loaded IBM MQ client via dlopen: builds with no SDK present; the IBM
@@ -465,7 +466,7 @@ object-store = ["dep:object_store", "file"]
 # `format: parquet` on object_store. Column codecs reuse the `compression` crates.
 parquet = ["object-store", "compression", "arrow", "dep:parquet", "dep:arrow-json"]
 # Arrow IPC blocks between a source and a sink that both handle them (SQL to Parquet).
-arrow = ["dep:arrow-array", "dep:arrow-schema", "dep:arrow-ipc"]
+arrow = ["dep:arrow-array", "dep:arrow-buffer", "dep:arrow-schema", "dep:arrow-ipc"]
 # Postgres logical-replication CDC (pgoutput). Reuses the sqlx dependency for the
 # slot-lifecycle control plane; the streaming wire protocol is pgwire-replication.
 # Needs Rust 1.88 (pgwire-replication MSRV), like the amqp feature gate.

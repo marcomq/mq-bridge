@@ -327,6 +327,8 @@ New objects are discovered by polling (`polling_interval_ms`, default 1000). Obj
 processed in lexicographic key order, and the checkpoint advances once every record of an
 object has been acknowledged. Objects are not deleted or changed.
 
+- Write each object once. The source reads a key once, possibly ahead of the one it hands
+  out, and does not notice when that object is replaced later.
 - Set `cursor_id` and `checkpoint_store` to resume after a restart. Without them every start
   reads all objects again.
 - Keep `checkpoint_store` outside the prefix that is read, otherwise the cursor object would

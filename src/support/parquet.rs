@@ -170,6 +170,18 @@ impl RowBuffer {
         Ok(())
     }
 
+    /// Whether `payload` can join this body: rows join rows, an Arrow block joins blocks of its schema.
+    pub(crate) fn takes(&self, payload: &[u8], arrow_block: bool) -> bool {
+        if !arrow_block {
+            return self.batches.is_empty();
+        }
+        self.rows == 0
+            && self.batches.first().is_none_or(|first| {
+                arrow_ipc::reader::StreamReader::try_new(payload, None)
+                    .is_ok_and(|reader| first.schema() == reader.schema())
+            })
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.rows == 0 && self.batches.is_empty()
     }
@@ -552,6 +564,8 @@ pub(crate) struct RowStream {
     rows: usize,
     emitted: usize,
     max_chunk_bytes: Option<u64>,
+    /// An error met while decoding ahead, handed out by the next `next_chunk`.
+    failed: Option<anyhow::Error>,
 }
 
 impl RowStream {
@@ -567,6 +581,7 @@ impl RowStream {
             rows,
             emitted: 0,
             max_chunk_bytes,
+            failed: None,
         })
     }
 
@@ -580,8 +595,38 @@ impl RowStream {
         self.rows.saturating_sub(self.emitted)
     }
 
+    /// Decodes chunks until about `bytes` of rows are out. An error after the first chunk
+    /// is kept for [`Self::next_chunk`], so the rows before it are still handed out.
+    pub(crate) fn take_ahead(&mut self, bytes: usize) -> anyhow::Result<Vec<CanonicalMessage>> {
+        let mut out = Vec::new();
+        let mut size = 0;
+        while size < bytes {
+            match self.next_chunk() {
+                None => break,
+                Some(Ok(chunk)) => {
+                    size += chunk.iter().map(|m| m.payload.len()).sum::<usize>();
+                    out.extend(chunk);
+                }
+                Some(Err(e)) if out.is_empty() => return Err(e),
+                Some(Err(e)) => {
+                    self.failed = Some(e);
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Hands `error` out again from the next [`Self::next_chunk`].
+    pub(crate) fn defer_error(&mut self, error: anyhow::Error) {
+        self.failed = Some(error);
+    }
+
     /// The next chunk of rows; `None` once the body is exhausted.
     pub(crate) fn next_chunk(&mut self) -> Option<anyhow::Result<Vec<CanonicalMessage>>> {
+        if let Some(e) = self.failed.take() {
+            return Some(Err(e));
+        }
         let reader = self
             .reader
             .get_mut()
@@ -684,6 +729,20 @@ mod tests {
         let second: serde_json::Value = serde_json::from_slice(&messages[1].payload).unwrap();
         assert_eq!(second["id"], 2);
         assert_eq!(second["v"], r#"{"nested":true}"#);
+    }
+
+    #[test]
+    fn decoding_ahead_stops_at_its_budget_and_the_rest_follows() {
+        let rows: Vec<_> = (0..200).map(|i| serde_json::json!({"id": i})).collect();
+        let body = encode_rows(&rows, Compression::None).unwrap();
+        let mut stream = RowStream::open(body.into(), None).unwrap();
+        assert_eq!(stream.take_ahead(1).unwrap().len(), ROWS_PER_CHUNK);
+        assert_eq!(stream.unread(), 200 - ROWS_PER_CHUNK);
+        let mut rest = 0;
+        while let Some(chunk) = stream.next_chunk() {
+            rest += chunk.unwrap().len();
+        }
+        assert_eq!(rest, 200 - ROWS_PER_CHUNK);
     }
 
     #[test]

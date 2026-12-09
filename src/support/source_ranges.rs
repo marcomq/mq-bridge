@@ -446,7 +446,8 @@ pub(crate) fn block_end(message: &CanonicalMessage) -> Result<Option<u64>> {
     parse_unsigned_position(message, BLOCK_END_KEY).map(Some)
 }
 
-/// Cuts an Arrow block into the runs of rows whose position isn't `covered`.
+/// Cuts an Arrow block into the runs of rows whose position isn't `covered`. A block names
+/// the column holding each row's position, or else its rows follow each other from its own.
 #[cfg(feature = "arrow")]
 fn split_block(
     message: CanonicalMessage,
@@ -455,55 +456,73 @@ fn split_block(
     use arrow_array::cast::AsArray;
     use arrow_array::types::{Int16Type, Int32Type, Int64Type};
     use arrow_schema::DataType;
-    if !message.has_metadata(SQLX_CURSOR_KEY) {
-        bail!("only blocks from a sqlx cursor can be cut where an object already covers them");
-    }
-    let column = message
-        .get_metadata(BLOCK_COLUMN_KEY)
-        .ok_or_else(|| anyhow!("a partly written block needs {BLOCK_COLUMN_KEY} to be cut"))?
-        .to_owned();
+    let start_key = [SQLX_CURSOR_KEY, FILE_RECORD_KEY]
+        .into_iter()
+        .find(|key| message.has_metadata(key))
+        .ok_or_else(|| {
+            anyhow!("only blocks from a sqlx cursor or a file can be cut where an object already covers them")
+        })?;
+    // `None` once the last row sat at `u64::MAX`: a further row has no position.
+    let mut next = Some(parse_unsigned_position(&message, start_key)?);
+    let column = message.get_metadata(BLOCK_COLUMN_KEY).map(str::to_owned);
     let reader = arrow_ipc::reader::StreamReader::try_new(&message.payload[..], None)?;
     let schema = reader.schema();
     let mut parts = Vec::new();
     for batch in reader {
         let batch = batch?;
-        let values = batch
-            .column_by_name(&column)
-            .ok_or_else(|| anyhow!("block has no position column '{column}'"))?;
-        let positions: Vec<Option<i64>> = match values.data_type() {
-            DataType::Int16 => (values.as_primitive::<Int16Type>().iter())
-                .map(|v| v.map(i64::from))
-                .collect(),
-            DataType::Int32 => (values.as_primitive::<Int32Type>().iter())
-                .map(|v| v.map(i64::from))
-                .collect(),
-            DataType::Int64 => values.as_primitive::<Int64Type>().iter().collect(),
-            other => bail!("block position column '{column}' is {other}, not an integer"),
+        let positions: Vec<u64> = match &column {
+            None => {
+                let mut positions = Vec::with_capacity(batch.num_rows());
+                for _ in 0..batch.num_rows() {
+                    let position =
+                        next.ok_or_else(|| anyhow!("block positions run past u64::MAX"))?;
+                    positions.push(position);
+                    next = position.checked_add(1);
+                }
+                positions
+            }
+            Some(column) => {
+                let values = batch
+                    .column_by_name(column)
+                    .ok_or_else(|| anyhow!("block has no position column '{column}'"))?;
+                let values: Vec<Option<i64>> = match values.data_type() {
+                    DataType::Int16 => (values.as_primitive::<Int16Type>().iter())
+                        .map(|v| v.map(i64::from))
+                        .collect(),
+                    DataType::Int32 => (values.as_primitive::<Int32Type>().iter())
+                        .map(|v| v.map(i64::from))
+                        .collect(),
+                    DataType::Int64 => values.as_primitive::<Int64Type>().iter().collect(),
+                    other => bail!("block position column '{column}' is {other}, not an integer"),
+                };
+                (values.into_iter())
+                    .map(|v| {
+                        v.and_then(|v| u64::try_from(v).ok()).ok_or_else(|| {
+                            anyhow!(
+                                "block position column '{column}' holds a negative or null value"
+                            )
+                        })
+                    })
+                    .collect::<Result<_>>()?
+            }
         };
         let mut row = 0;
         while row < positions.len() {
-            let position = |row: usize| {
-                positions[row]
-                    .and_then(|v| u64::try_from(v).ok())
-                    .ok_or_else(|| {
-                        anyhow!("block position column '{column}' holds a negative or null value")
-                    })
-            };
-            if covered(position(row)?) {
+            if covered(positions[row]) {
                 row += 1;
                 continue;
             }
             let first = row;
-            while row < positions.len() && !covered(position(row)?) {
+            while row < positions.len() && !covered(positions[row]) {
                 row += 1;
             }
             let mut writer = arrow_ipc::writer::StreamWriter::try_new(Vec::new(), &schema)?;
             writer.write(&batch.slice(first, row - first))?;
             writer.finish()?;
-            let (start, end) = (position(first)?, position(row - 1)?);
+            let (start, end) = (positions[first], positions[row - 1]);
             let mut part = message.clone();
             part.payload = writer.into_inner()?.into();
-            part.set_metadata(SQLX_CURSOR_KEY, start.to_string());
+            part.set_metadata(start_key, start.to_string());
             part.set_metadata(BLOCK_END_KEY, end.to_string());
             part.set_metadata(
                 crate::canonical_message::PACK_COUNT_KEY,
@@ -718,6 +737,27 @@ mod tests {
             runs[1].messages[0].get_metadata(crate::canonical_message::PACK_COUNT_KEY),
             Some("2")
         );
+    }
+
+    /// A block whose rows follow on from its start may end exactly at `u64::MAX`.
+    #[cfg(feature = "arrow")]
+    #[test]
+    fn a_block_ending_at_the_last_position_keeps_its_uncovered_final_row() {
+        let mut block = sqlx_block("t", &[1, 2]);
+        block.remove_metadata(BLOCK_COLUMN_KEY);
+        block.set_metadata(SQLX_CURSOR_KEY, (u64::MAX - 1).to_string());
+        block.set_metadata(BLOCK_END_KEY, u64::MAX.to_string());
+        let mut covered = CoveredRanges::default();
+        let source = SourcePartition {
+            topic: "sqlx-t".into(),
+            partition: 0,
+        };
+        covered.insert(source, u64::MAX - 1, u64::MAX - 1).unwrap();
+        let runs = covered.uncovered_runs(vec![block]).unwrap();
+        let parts: Vec<_> = (runs.iter())
+            .map(|run| (run.start, run.end, block_ids(&run.messages[0])))
+            .collect();
+        assert_eq!(parts, [(u64::MAX, u64::MAX, vec![2])]);
     }
 
     #[test]

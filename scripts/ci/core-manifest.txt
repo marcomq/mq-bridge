@@ -46,6 +46,7 @@ src/support/json_schema/schema.rs
 src/support/ndjson.rs
 src/support/poll_job.rs
 src/support/probe.rs
+src/support/send_limit.rs
 src/support/source_ranges.rs
 src/support/stream_batch.rs
 src/traits.rs

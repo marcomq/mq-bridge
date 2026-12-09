@@ -743,6 +743,11 @@ pub struct AwsConfig {
 /// General Kafka connection configuration.
 #[derive(Deserialize, Serialize, Clone, Default)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+// Small batches make small produce requests, and only 5 may be in flight per connection.
+#[cfg_attr(
+    feature = "schema",
+    schemars(extend("x-mqb-default-batch-size" = 16384))
+)]
 #[serde(deny_unknown_fields)]
 pub struct KafkaConfig {
     /// Comma-separated list of Kafka broker URLs. If it contains userinfo, it will be treated as a secret.
@@ -1116,6 +1121,11 @@ impl NameBy {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+// Format conversion runs several times faster with batches of thousands of rows.
+#[cfg_attr(
+    feature = "schema",
+    schemars(extend("x-mqb-default-batch-size" = 8192))
+)]
 pub struct FileConfig {
     /// Path to the file, or to the directory holding the part files under `source_position` naming.
     pub path: String,
@@ -1439,6 +1449,11 @@ pub enum DecodeErrorPolicy {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+// Format conversion runs several times faster with batches of thousands of rows.
+#[cfg_attr(
+    feature = "schema",
+    schemars(extend("x-mqb-default-batch-size" = 8192))
+)]
 pub struct ObjectStoreConfig {
     /// Object-store URL, e.g. `file:///var/lib/mqb/incoming`, `s3://bucket/prefix`,
     /// `gs://bucket/prefix`, or `az://container/prefix`. Credentials are resolved

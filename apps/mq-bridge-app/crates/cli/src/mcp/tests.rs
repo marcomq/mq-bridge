@@ -1,5 +1,5 @@
 use super::*;
-use crate::{DEFAULT_BATCH_SIZE, DEFAULT_CONCURRENCY};
+use crate::{DEFAULT_BATCH_SIZE, default_concurrency};
 
 fn parse(route: serde_json::Value) -> RouteArg {
     serde_json::from_value(route).expect("route parses")
@@ -252,12 +252,12 @@ fn tuning_precedence_is_argument_then_route_then_app_default() {
     let resolve = |arg: Option<usize>, in_route: Option<usize>, default: usize| {
         arg.or(in_route).unwrap_or(default)
     };
-    assert_eq!(resolve(Some(8), Some(2), DEFAULT_CONCURRENCY), 8);
-    assert_eq!(resolve(None, Some(2), DEFAULT_CONCURRENCY), 2);
-    assert_eq!(resolve(None, Some(1), DEFAULT_CONCURRENCY), 1);
+    assert_eq!(resolve(Some(8), Some(2), default_concurrency()), 8);
+    assert_eq!(resolve(None, Some(2), default_concurrency()), 2);
+    assert_eq!(resolve(None, Some(1), default_concurrency()), 1);
     assert_eq!(
-        resolve(None, None, DEFAULT_CONCURRENCY),
-        DEFAULT_CONCURRENCY
+        resolve(None, None, default_concurrency()),
+        default_concurrency()
     );
     assert_eq!(resolve(None, None, DEFAULT_BATCH_SIZE), DEFAULT_BATCH_SIZE);
 }

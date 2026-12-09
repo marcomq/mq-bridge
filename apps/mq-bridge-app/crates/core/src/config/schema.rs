@@ -13,7 +13,7 @@ pub fn app_config_schema() -> serde_json::Value {
         .expect("AppConfig schema should serialize");
     for definition in ["RouteConfig", "ConsumerConfig"] {
         for (field, default) in [
-            ("concurrency", DEFAULT_CONCURRENCY),
+            ("concurrency", default_concurrency()),
             ("batch_size", DEFAULT_BATCH_SIZE),
         ] {
             schema

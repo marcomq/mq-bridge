@@ -5,6 +5,8 @@
 
 //! Turning bytes into records and records into bytes, independent of where they are stored.
 
+#[cfg(feature = "arrow")]
+pub(crate) mod arrow;
 pub(crate) mod csv;
 mod csv_dialect;
 pub(crate) mod format;

@@ -62,8 +62,9 @@ rust-embed = "8.7"
 [dev-dependencies]
 mq-bridge = { workspace = true, features = ["test-utils"] }
 
-# Only for `getuid()`, so the status registry can verify it owns its runtime
-# directory. Already in the graph via tokio; std exposes no equivalent.
+# For `getuid()`, so the status registry can verify it owns its runtime directory,
+# and for raising the open-file limit at startup. Already in the graph via tokio;
+# std exposes no equivalent.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

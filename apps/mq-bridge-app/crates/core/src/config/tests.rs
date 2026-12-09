@@ -336,7 +336,7 @@ fn app_schema_uses_the_app_route_defaults() {
         };
         assert_eq!(property("batch_size")["default"], DEFAULT_BATCH_SIZE);
         assert_eq!(property("batch_size")["minimum"], 1);
-        assert_eq!(property("concurrency")["default"], DEFAULT_CONCURRENCY);
+        assert_eq!(property("concurrency")["default"], default_concurrency());
     }
 }
 
@@ -347,7 +347,10 @@ fn a_config_file_gets_the_app_route_defaults_but_keeps_written_values() {
             &path,
             "routes:\n  bare:\n    input: { memory: { topic: a } }\n    output: { memory: { topic: b } }\n  \
              pinned:\n    concurrency: 1\n    batch_size: 512\n    input: { memory: { topic: c } }\n    \
-             output: { memory: { topic: d } }\nconsumers:\n  - name: plain\n    endpoint: { memory: { topic: e } }\n",
+             output: { memory: { topic: d } }\nconsumers:\n  - name: plain\n    endpoint: { memory: { topic: e } }\n  \
+             - name: padded\n    endpoint: { memory: { topic: f } }\n    \
+             output: { mode: publisher, publisher: \" Sink \" }\npublishers:\n  - name: Sink\n    \
+             endpoint: { file: { path: out.jsonl } }\n",
         )
         .unwrap();
     let (config, _) = load_config_at_path(path.to_string_lossy()).unwrap();
@@ -362,11 +365,13 @@ fn a_config_file_gets_the_app_route_defaults_but_keeps_written_values() {
             .options
     };
     for name in ["bare", "plain"] {
-        assert_eq!(options(name).concurrency, DEFAULT_CONCURRENCY, "{name}");
+        assert_eq!(options(name).concurrency, default_concurrency(), "{name}");
         assert_eq!(options(name).batch_size, DEFAULT_BATCH_SIZE, "{name}");
     }
     assert_eq!(options("pinned").concurrency, 1);
     assert_eq!(options("pinned").batch_size, 512);
+    // Resolved like the runtime resolves it, so the padded reference gets the file sink's size.
+    assert_eq!(options("padded").batch_size, 8192);
 }
 
 /// A preset registered under a built-in name (`elasticsearch`) must not add a second variant.
@@ -1482,4 +1487,17 @@ fn env_secret_store_round_trips_awkward_values() {
     }
 
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn a_typed_sink_gets_the_batch_size_its_schema_asks_for() {
+    let endpoint = |value: serde_json::Value| serde_json::from_value::<Endpoint>(value).unwrap();
+    let file = endpoint(serde_json::json!({ "file": { "path": "out.jsonl" } }));
+    let objects = endpoint(serde_json::json!({ "object_store": { "url": "file:///tmp/out" } }));
+    let memory = endpoint(serde_json::json!({ "memory": { "topic": "a" } }));
+    let kafka = endpoint(serde_json::json!({ "kafka": { "url": "localhost:9092" } }));
+    assert_eq!(default_batch_size(&file), 8192);
+    assert_eq!(default_batch_size(&kafka), 16384);
+    assert_eq!(default_batch_size(&objects), 8192);
+    assert_eq!(default_batch_size(&memory), DEFAULT_BATCH_SIZE);
 }

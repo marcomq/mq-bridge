@@ -162,7 +162,8 @@ where
 {
     fn from(p: T) -> Self {
         Self {
-            publisher: std::sync::Arc::new(p),
+            // Gated here, once: every route that refs this publisher shares the gate.
+            publisher: crate::support::send_limit::limit(Box::new(p)).into(),
             runtime: tokio::runtime::Handle::try_current().ok(),
             label: "publisher".into(),
             middlewares: None,

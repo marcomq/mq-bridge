@@ -47,7 +47,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[cfg(test)]
 pub(crate) use mq_bridge_app::config::DEFAULT_BATCH_SIZE;
 
-pub(crate) use mq_bridge_app::config::{DEFAULT_CONCURRENCY, default_batch_size};
+pub(crate) use mq_bridge_app::config::{default_batch_size, default_concurrency};
 
 /// Address the web UI falls back to when the config names none. Only ever
 /// applied after an explicit `--ui` or a `y` from [`ui_prompt`].
@@ -99,6 +99,7 @@ async fn main() -> anyhow::Result<()> {
     #[cfg(feature = "rustls-aws-lc")]
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     mq_bridge::plugin::enable_plugin_discovery();
+    mq_bridge_app::open_files::raise_open_file_limit();
 
     let mut args = Args::parse();
     if let Some(command) = args.command.take() {
