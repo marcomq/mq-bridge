@@ -416,8 +416,9 @@ impl BridgeMcp {
             `compression`, `encryption`, `pack`/`unpack`, `buffer`, `delay`, `timeout`, `weak_join`, `cookie_jar`, `metrics` — \
             e.g. `{\"sqlx\": {...}, \"middlewares\": [{\"retry\": {\"max_attempts\": 3}}]}`. \
             `concurrency`/`batch_size` may be given inside `route` or as top-level arguments \
-            — the top-level argument wins, and an unset value becomes the app default \
-            (4 / 1024, or the batch size the output endpoint's schema declares). Returns the route name for use with wait_route / route_status / \
+            — the top-level argument wins, and an unset value becomes the app default: \
+            concurrency is the host's available parallelism (4 if unknown), batch_size the one \
+            the output endpoint's schema declares, else 1024. Returns the route name for use with wait_route / route_status / \
             stop_route, plus the tuning that took effect.",
         annotations(destructive_hint = true, read_only_hint = false)
     )]

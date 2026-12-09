@@ -4768,3 +4768,61 @@ async fn a_redelivered_record_keeps_its_index() {
     let again = consumer.receive_batch(10).await.unwrap();
     assert_eq!(records(&again), ["1", "2"]);
 }
+
+/// An envelope that only carries a `mqb.pack.count` is one source record; only a block in
+/// the negotiated format stands for its rows.
+#[test]
+fn only_a_negotiated_block_counts_its_rows() {
+    use crate::CanonicalMessage;
+    use crate::endpoints::file::RecordStamp;
+    let counted = || {
+        let mut message = CanonicalMessage::from("{}");
+        message.set_metadata(crate::canonical_message::PACK_COUNT_KEY, "5");
+        message
+    };
+    let mut messages = vec![counted(), counted()];
+    let mut next = 0;
+    RecordStamp::new("/in.jsonl", None, Some(crate::support::pack::CSV))
+        .apply(&mut messages, &mut next);
+    assert_eq!(next, 2);
+    assert!(!messages[0].has_metadata(crate::support::source_ranges::BLOCK_END_KEY));
+
+    let mut block = counted();
+    block.payload = b"a\nb\nc\nd\ne\n".to_vec().into();
+    block.set_metadata("mqb.pack.format", crate::support::pack::CSV);
+    let mut messages = vec![block, counted()];
+    let mut next = 0;
+    RecordStamp::new("/in.csv", None, Some(crate::support::pack::CSV))
+        .apply(&mut messages, &mut next);
+    assert_eq!(next, 6);
+    assert_eq!(
+        messages[0].get_metadata(crate::support::source_ranges::BLOCK_END_KEY),
+        Some("4")
+    );
+    assert_eq!(messages[1].get_metadata("mqb.src.file_record"), Some("5"));
+}
+
+/// A CSV batch larger than one write window gets its header once, then every row in order.
+#[tokio::test]
+async fn a_csv_batch_over_several_write_windows_keeps_one_header_and_its_order() {
+    let dir = tempdir().unwrap();
+    let file_path = dir.path().join("big.csv");
+    let config = FileConfig {
+        path: file_path.to_string_lossy().into_owned(),
+        format: FileFormat::Csv,
+        ..Default::default()
+    };
+    let sink = FilePublisher::new(&config).await.unwrap();
+    let wide = "x".repeat(5 << 20);
+    let messages = (0..3)
+        .map(|n| msg!(json!({"n": n.to_string(), "wide": wide})))
+        .collect();
+    sink.send_batch(messages).await.unwrap();
+    sink.flush().await.unwrap();
+
+    let written = std::fs::read_to_string(&file_path).unwrap();
+    let firsts: Vec<_> = (written.lines())
+        .map(|line| line.split(',').next().unwrap())
+        .collect();
+    assert_eq!(firsts, ["n", "0", "1", "2"]);
+}

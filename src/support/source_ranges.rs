@@ -462,7 +462,8 @@ fn split_block(
         .ok_or_else(|| {
             anyhow!("only blocks from a sqlx cursor or a file can be cut where an object already covers them")
         })?;
-    let mut next = parse_unsigned_position(&message, start_key)?;
+    // `None` once the last row sat at `u64::MAX`: a further row has no position.
+    let mut next = Some(parse_unsigned_position(&message, start_key)?);
     let column = message.get_metadata(BLOCK_COLUMN_KEY).map(str::to_owned);
     let reader = arrow_ipc::reader::StreamReader::try_new(&message.payload[..], None)?;
     let schema = reader.schema();
@@ -471,9 +472,14 @@ fn split_block(
         let batch = batch?;
         let positions: Vec<u64> = match &column {
             None => {
-                let first = next;
-                next += batch.num_rows() as u64;
-                (first..next).collect()
+                let mut positions = Vec::with_capacity(batch.num_rows());
+                for _ in 0..batch.num_rows() {
+                    let position =
+                        next.ok_or_else(|| anyhow!("block positions run past u64::MAX"))?;
+                    positions.push(position);
+                    next = position.checked_add(1);
+                }
+                positions
             }
             Some(column) => {
                 let values = batch
@@ -731,6 +737,27 @@ mod tests {
             runs[1].messages[0].get_metadata(crate::canonical_message::PACK_COUNT_KEY),
             Some("2")
         );
+    }
+
+    /// A block whose rows follow on from its start may end exactly at `u64::MAX`.
+    #[cfg(feature = "arrow")]
+    #[test]
+    fn a_block_ending_at_the_last_position_keeps_its_uncovered_final_row() {
+        let mut block = sqlx_block("t", &[1, 2]);
+        block.remove_metadata(BLOCK_COLUMN_KEY);
+        block.set_metadata(SQLX_CURSOR_KEY, (u64::MAX - 1).to_string());
+        block.set_metadata(BLOCK_END_KEY, u64::MAX.to_string());
+        let mut covered = CoveredRanges::default();
+        let source = SourcePartition {
+            topic: "sqlx-t".into(),
+            partition: 0,
+        };
+        covered.insert(source, u64::MAX - 1, u64::MAX - 1).unwrap();
+        let runs = covered.uncovered_runs(vec![block]).unwrap();
+        let parts: Vec<_> = (runs.iter())
+            .map(|run| (run.start, run.end, block_ids(&run.messages[0])))
+            .collect();
+        assert_eq!(parts, [(u64::MAX, u64::MAX, vec![2])]);
     }
 
     #[test]

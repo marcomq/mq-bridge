@@ -1605,17 +1605,20 @@ async fn dispatch_calls(
         let caller = caller.clone();
         let batch = std::mem::take(&mut queued);
         tokio::spawn(async move {
-            let (requests, waiting): (Vec<_>, Vec<_>) = batch
+            let (requests, mut waiting): (Vec<_>, Vec<_>) = batch
                 .into_iter()
-                .map(|call| (call.request, (call.event_loop, call.future, call.runtime)))
+                .map(|call| {
+                    (
+                        call.request,
+                        Some((call.event_loop, call.future, call.runtime)),
+                    )
+                })
                 .unzip();
-            let answers = if requests.len() == 1 {
-                let request = requests.into_iter().next().expect("one request");
-                vec![caller.call_message(request).await]
-            } else {
-                caller.call_many_messages(requests).await
-            };
-            for ((event_loop, future, runtime), answer) in waiting.into_iter().zip(answers) {
+            // Each answer resolves its own future as it arrives, not when the batch is done.
+            let mut deliver = |index: usize, answer| {
+                let Some((event_loop, future, runtime)) = waiting[index].take() else {
+                    return;
+                };
                 let reply = AsyncReply {
                     event_loop,
                     future,
@@ -1627,6 +1630,13 @@ async fn dispatch_calls(
                     // The interpreter is shutting down; dropping the runtime here would panic.
                     std::mem::forget(reply.runtime);
                 }
+            };
+            if requests.len() == 1 {
+                let request = requests.into_iter().next().expect("one request");
+                let answer = caller.call_message(request).await;
+                deliver(0, answer);
+            } else {
+                caller.call_many_messages_each(requests, &mut deliver).await;
             }
         });
     }

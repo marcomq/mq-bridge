@@ -443,13 +443,32 @@ impl MemoryPublisher {
     /// Needs [`Self::answers_requests`].
     pub(crate) async fn request_many(
         &self,
-        mut messages: Vec<CanonicalMessage>,
+        messages: Vec<CanonicalMessage>,
     ) -> Vec<Result<Sent, PublisherError>> {
+        let mut results: Vec<_> = messages.iter().map(|_| None).collect();
+        self.request_many_each(messages, |index, sent| results[index] = Some(sent))
+            .await;
+        (results.into_iter())
+            .map(|sent| sent.unwrap_or_else(|| Err(anyhow!("no reply was recorded").into())))
+            .collect()
+    }
+
+    /// Like [`Self::request_many`], but hands each result to `each` with its index as soon
+    /// as it is known, so one slow reply does not hold back the others of the batch.
+    pub(crate) async fn request_many_each(
+        &self,
+        mut messages: Vec<CanonicalMessage>,
+        mut each: impl FnMut(usize, Result<Sent, PublisherError>),
+    ) {
+        use futures::StreamExt as _;
         let PublisherBackend::Queue(sender) = &self.backend else {
-            return messages
-                .into_iter()
-                .map(|_| Err(anyhow!("this memory publisher does not answer requests").into()))
-                .collect();
+            for index in 0..messages.len() {
+                each(
+                    index,
+                    Err(anyhow!("this memory publisher does not answer requests").into()),
+                );
+            }
+            return;
         };
         let responses = self
             .responses
@@ -490,28 +509,35 @@ impl MemoryPublisher {
                 )),
             }
         };
-        let mut results = Vec::with_capacity(requests.len());
-        for (((request_id, registered), waiter), cid) in
-            requests.into_iter().zip(waiters).zip(&cids)
+        let mut replies = futures::stream::FuturesUnordered::new();
+        for (index, (((request_id, registered), waiter), cid)) in
+            requests.into_iter().zip(waiters).zip(&cids).enumerate()
         {
             let rx = match (registered, &sent) {
                 (Err(e), _) => {
-                    results.push(Err(PublisherError::NonRetryable(e)));
+                    each(index, Err(PublisherError::NonRetryable(e)));
                     continue;
                 }
                 (Ok(_), Err(e)) => {
-                    results.push(Err(anyhow!("Failed to send to memory channel: {e}").into()));
+                    each(
+                        index,
+                        Err(anyhow!("Failed to send to memory channel: {e}").into()),
+                    );
                     continue;
                 }
                 (Ok(rx), Ok(())) => rx,
             };
-            let received = tokio::time::timeout_at(deadline, rx).await;
-            if let (Ok(Ok(_)), Some(mut waiter)) = (&received, waiter) {
-                waiter.disarm();
-            }
-            results.push(reply_result(cid, request_id, received));
+            replies.push(async move {
+                let received = tokio::time::timeout_at(deadline, rx).await;
+                if let (Ok(Ok(_)), Some(mut waiter)) = (&received, waiter) {
+                    waiter.disarm();
+                }
+                (index, reply_result(cid, request_id, received))
+            });
         }
-        results
+        while let Some((index, reply)) = replies.next().await {
+            each(index, reply);
+        }
     }
 
     /// Note: This helper is primarily for tests expecting a Queue.

@@ -5681,9 +5681,42 @@ async fn csv_text_blocks_number_records_like_rows_and_replay_writes_nothing() {
         }
         records
     };
+    // What the source hands the sink once both legs have negotiated, as `run` would.
+    let first_batch_is_arrow = |out: std::path::PathBuf, middlewares: serde_json::Value| {
+        let source = source.clone();
+        async move {
+            let input: Endpoint =
+                serde_json::from_value(json!({"file": {"path": source, "format": "csv"}})).unwrap();
+            let output: Endpoint = serde_json::from_value(json!({"object_store": {
+                "url": format!("file://{}", out.display()), "format": "parquet",
+                "name_by": "source_position"},
+                "middlewares": middlewares}))
+            .unwrap();
+            let name = format!("csv_block_probe_{}", fast_uuid_v7::gen_id());
+            let mut consumer = crate::endpoints::create_consumer_from_route_with_source_metadata(
+                &name, &input, true,
+            )
+            .await
+            .unwrap();
+            let publisher = crate::endpoints::create_publisher_from_route_with_source_position(
+                &name, &output, true,
+            )
+            .await
+            .unwrap();
+            consumer.offer_packed(&|format| publisher.accepts_packed(format));
+            let batch = consumer.receive_batch(600).await.unwrap();
+            let arrow = crate::support::pack::ARROW_STREAM;
+            !batch.messages.is_empty()
+                && (batch.messages.iter()).all(|m| crate::support::pack::is_block(m, arrow))
+        }
+    };
     let (packed, rows) = (dir.path().join("packed"), dir.path().join("rows"));
     std::fs::create_dir(&packed).unwrap();
     std::fs::create_dir(&rows).unwrap();
+    let probe = dir.path().join("probe");
+    std::fs::create_dir(&probe).unwrap();
+    assert!(first_batch_is_arrow(probe.clone(), json!([])).await);
+    assert!(!first_batch_is_arrow(probe, json!([{"dlq": {"endpoint": {"null": null}}}])).await);
     run(packed.clone(), json!([])).await;
     run(rows.clone(), json!([{"dlq": {"endpoint": {"null": null}}}])).await;
     let written = records(&packed);

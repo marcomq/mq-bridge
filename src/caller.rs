@@ -323,6 +323,25 @@ impl Caller {
             .collect()
     }
 
+    /// Like [`Caller::call_many_messages`], but hands each answer to `each` with the index of
+    /// its message as soon as it arrives, instead of after the whole batch is answered.
+    pub async fn call_many_messages_each(
+        &self,
+        messages: Vec<CanonicalMessage>,
+        mut each: impl FnMut(usize, anyhow::Result<CanonicalMessage>),
+    ) {
+        (self.requests)
+            .request_many_each(messages, |index, sent| {
+                let answer = match sent.map_err(|e| self.named(e)) {
+                    Ok(Sent::Response(response)) => Ok(response),
+                    Ok(Sent::Ack) => Err(self.no_answer()),
+                    Err(error) => Err(error),
+                };
+                each(index, answer)
+            })
+            .await
+    }
+
     /// Like [`Caller::send`] for several messages, sent as one batch; results keep their order.
     pub async fn send_many(&self, messages: Vec<CanonicalMessage>) -> Vec<anyhow::Result<Sent>> {
         self.requests
@@ -677,6 +696,35 @@ mod tests {
             .unwrap();
         let answer = caller.call_message("x".into()).await.unwrap();
         assert_eq!(answer.get_payload_str(), "handled");
+        caller.stop().await;
+    }
+
+    /// A fast answer is handed out while a slow one of the same batch is still running.
+    #[tokio::test]
+    async fn each_answer_of_a_batch_is_handed_out_as_it_arrives() {
+        let caller = Caller::builder(&unique("caller_each"))
+            .with_batch_size(1)
+            .with_concurrency(2)
+            .with_handler(|msg: CanonicalMessage| async move {
+                if msg.get_payload_str() == "slow" {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                }
+                Ok(Handled::Publish(msg))
+            })
+            .deploy()
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        let mut arrived = Vec::new();
+        caller
+            .call_many_messages_each(vec!["slow".into(), "fast".into()], |index, answer| {
+                arrived.push((index, answer.unwrap().get_payload_str().to_string()));
+                if index == 1 {
+                    assert!(started.elapsed() < std::time::Duration::from_millis(250));
+                }
+            })
+            .await;
+        assert_eq!(arrived, [(1, "fast".into()), (0, "slow".into())]);
         caller.stop().await;
     }
 

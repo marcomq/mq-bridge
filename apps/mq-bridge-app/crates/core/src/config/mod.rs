@@ -357,10 +357,12 @@ impl AppConfig {
                     ConsumerOutputConfig::Publisher {
                         publisher,
                         publisher_id,
-                    } => self.publishers.iter().find(|candidate| {
-                        publisher_id.as_deref() == Some(candidate.id.as_str())
-                            || candidate.name == *publisher
-                    }),
+                    } => (publisher_id.as_deref().filter(|id| !id.is_empty()))
+                        .and_then(|id| self.publishers.iter().find(|c| c.id == id))
+                        .or_else(|| {
+                            let name = publisher.trim();
+                            self.publishers.iter().find(|c| c.name == name)
+                        }),
                     _ => None,
                 };
                 consumer.options.batch_size = sink.map_or(DEFAULT_BATCH_SIZE, |sink| {

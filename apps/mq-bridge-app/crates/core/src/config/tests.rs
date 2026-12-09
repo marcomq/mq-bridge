@@ -347,7 +347,10 @@ fn a_config_file_gets_the_app_route_defaults_but_keeps_written_values() {
             &path,
             "routes:\n  bare:\n    input: { memory: { topic: a } }\n    output: { memory: { topic: b } }\n  \
              pinned:\n    concurrency: 1\n    batch_size: 512\n    input: { memory: { topic: c } }\n    \
-             output: { memory: { topic: d } }\nconsumers:\n  - name: plain\n    endpoint: { memory: { topic: e } }\n",
+             output: { memory: { topic: d } }\nconsumers:\n  - name: plain\n    endpoint: { memory: { topic: e } }\n  \
+             - name: padded\n    endpoint: { memory: { topic: f } }\n    \
+             output: { mode: publisher, publisher: \" Sink \" }\npublishers:\n  - name: Sink\n    \
+             endpoint: { file: { path: out.jsonl } }\n",
         )
         .unwrap();
     let (config, _) = load_config_at_path(path.to_string_lossy()).unwrap();
@@ -367,6 +370,8 @@ fn a_config_file_gets_the_app_route_defaults_but_keeps_written_values() {
     }
     assert_eq!(options("pinned").concurrency, 1);
     assert_eq!(options("pinned").batch_size, 512);
+    // Resolved like the runtime resolves it, so the padded reference gets the file sink's size.
+    assert_eq!(options("padded").batch_size, 8192);
 }
 
 /// A preset registered under a built-in name (`elasticsearch`) must not add a second variant.

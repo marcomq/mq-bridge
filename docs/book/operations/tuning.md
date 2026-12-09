@@ -19,7 +19,7 @@ Two different starting points are worth knowing:
 - **Routes the app runs** — `copy`, the MCP server, config files and the UI — default to
   `batch_size: 1024` and one worker per CPU core the process may use (`--batch-size` /
   `--concurrency` on `copy`), unless the sink asks for another batch size: `file` and
-  `object_store` ask for 8192, `kafka` for 16384. Write `concurrency: 1` for a route whose sink must
+  `object_store` ask for 8192, `kafka` for 16384, `meilisearch` for 50000. Write `concurrency: 1` for a route whose sink must
   see batches in source order. The benchmark numbers below use `copy`.
 
 When throughput matters, **`batch_size` is almost always the first knob to try.**
@@ -32,7 +32,7 @@ statement prep, file syscalls) across many rows.
 
 | Field | Default (library) | Default (`copy`) |
 |---|---|---|
-| `batch_size` | `512` | `1024` |
+| `batch_size` | `512` | what the sink asks for, else `1024` |
 
 **When bigger helps:** row-oriented and high-latency sinks — SQL `INSERT`, HTTP POST, object
 storage, ClickHouse. These pay a fixed cost per call, so moving from 1 to 128–1024 rows per
@@ -68,7 +68,7 @@ thousand single-row inserts.
 
 | Field | Default (library) | Default (`copy`) |
 |---|---|---|
-| `concurrency` | `1` | `4` |
+| `concurrency` | `1` | one per CPU core the process may use (`4` if unknown) |
 
 **When it helps:** high-latency **handlers** or **sinks** where a worker spends most of its time
 awaiting I/O — HTTP calls, remote databases. More workers keep the pipeline full while others
@@ -176,7 +176,10 @@ mqb copy 'file:///data/in.csv?format=csv' 's3://bucket/out/?format=parquet' \
   writes its batches in source order, whatever the value.
 - **Parquet objects.** Without `roll_interval_ms`, an `object_store` sink writes one object per
   batch, uncompressed. Larger batches give fewer, larger objects. For files other tools read
-  often, set `compression` and `roll_bytes`. Both cost write time, and how much is your call.
+  often, set `compression`, which works on its own, and collect several batches into one object
+  with `roll_interval_ms` (needs `name_by: write_time`), capped by `roll_bytes`; see
+  [Writing](../connectors/object-store.md#writing-sink). Both cost write time, and how much is
+  your call.
 
 Measured on an Apple M5 (10 cores): 1M rows of seven columns, CSV 121 MB, JSONL 187 MB. Each
 figure is the median of three runs, in MB/s of the text side, including process start. The
@@ -210,7 +213,9 @@ DuckDB and Polars 17–33 MB with compression, which costs them time. With `comp
 little beyond the `copy` defaults, because reading the CSV already takes all the cores. To
 repeat the comparison, run
 [`benches/data_path/tools.py`](https://github.com/marcomq/mq-bridge/blob/main/benches/data_path/tools.py)
-with `--batch` and `--concurrency`.
+with `--batch` and `--concurrency`. Those two set the measured route only. The Parquet input is
+written once by `mqb` itself and cached per batch size under `benches/data_path/.work/`:
+`--parquet-batch 1024` writes the 977 objects, the default (8192, the sink's batch size) the 123.
 
 ## Connection pooling / reuse
 

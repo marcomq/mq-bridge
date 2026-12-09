@@ -482,11 +482,6 @@ pub(crate) fn is_block(message: &CanonicalMessage, format: &str) -> bool {
         .is_some_and(|media| media.split(';').next() == Some(format))
 }
 
-/// Whether a message is a block of any format.
-pub(crate) fn is_packed(message: &CanonicalMessage) -> bool {
-    message.has_metadata(PACK_FORMAT_KEY)
-}
-
 pub(crate) use crate::canonical_message::packed_rows as rows;
 
 #[cfg(test)]

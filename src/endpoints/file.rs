@@ -33,8 +33,8 @@ pub(crate) use crate::codec::CsvDialect;
 use crate::codec::CsvSyntax;
 use crate::codec::csv::{CsvHeader, parse_delimiter};
 use crate::codec::format::{
-    RecordEncoding, RecordSpan, decode_records, encode_records, pack_records,
-    parse_message, strip_leading_bom,
+    RecordEncoding, RecordSpan, decode_records, encode_records, pack_records, parse_message,
+    strip_leading_bom,
 };
 use crate::codec::framing::{complete_lines, record_quotes};
 
@@ -968,38 +968,52 @@ impl MessagePublisher for FilePublisher {
                 **hdr = self.existing_csv_header().await?;
             }
         }
-        let encoding = RecordEncoding {
+        let mut encoding = RecordEncoding {
             format: self.format.clone(),
             delimiter: self.delimiter.clone(),
             csv: self.csv.clone(),
             columns: csv_header_guard.as_ref().and_then(|hdr| (**hdr).clone()),
         };
-        let (encoded, columns) = if messages.len() < crate::support::parallel::MIN_PARALLEL_BATCH {
-            encode_records(encoding, messages, file_is_empty)
-        } else {
-            let encode = move || encode_records(encoding, messages, file_is_empty);
-            match tokio::task::spawn_blocking(encode).await {
-                Ok(encoded) => encoded,
-                Err(error) => std::panic::resume_unwind(error.into_panic()),
-            }
-        };
-        // Set before the write: a rollback has to clear the header even when the write fails.
-        if let Some(hdr) = csv_header_guard.as_mut() {
-            **hdr = columns;
-        }
-        let wrote_csv_header = encoded.wrote_header;
-        let failed_messages: Vec<_> = (encoded.failed.into_iter())
-            .map(|(msg, e)| {
-                tracing::error!("Failed to serialize message for file sink: {}", e);
-                (msg, PublisherError::NonRetryable(anyhow::anyhow!(e)))
-            })
-            .collect();
-
+        // Encoded and written a window at a time, so a large batch is never held encoded whole.
+        const WINDOW_BYTES: usize = 8 << 20;
+        let mut wrote_csv_header = false;
+        let mut failed_messages = Vec::new();
+        let mut pending = messages.into_iter().peekable();
         let written: anyhow::Result<()> = async {
-            for part in &encoded.parts {
-                file.write_all(part)
-                    .await
-                    .context("Failed to write messages to file")?;
+            while pending.peek().is_some() {
+                let (mut window, mut bytes) = (Vec::new(), 0);
+                while let Some(msg) = pending
+                    .next_if(|msg| window.is_empty() || bytes + msg.payload.len() <= WINDOW_BYTES)
+                {
+                    bytes += msg.payload.len() + self.delimiter.len();
+                    window.push(msg);
+                }
+                let (encoding_now, header) = (encoding.clone(), file_is_empty && !wrote_csv_header);
+                let (encoded, columns) =
+                    if window.len() < crate::support::parallel::MIN_PARALLEL_BATCH {
+                        encode_records(encoding_now, window, header)
+                    } else {
+                        let encode = move || encode_records(encoding_now, window, header);
+                        match tokio::task::spawn_blocking(encode).await {
+                            Ok(encoded) => encoded,
+                            Err(error) => std::panic::resume_unwind(error.into_panic()),
+                        }
+                    };
+                // Set before the write: a rollback has to clear the header even when the write fails.
+                if let Some(hdr) = csv_header_guard.as_mut() {
+                    **hdr = columns.clone();
+                }
+                encoding.columns = columns;
+                wrote_csv_header |= encoded.wrote_header;
+                failed_messages.extend(encoded.failed.into_iter().map(|(msg, e)| {
+                    tracing::error!("Failed to serialize message for file sink: {}", e);
+                    (msg, PublisherError::NonRetryable(anyhow::anyhow!(e)))
+                }));
+                for part in &encoded.parts {
+                    file.write_all(part)
+                        .await
+                        .context("Failed to write messages to file")?;
+                }
             }
             file.flush().await.context("Failed to flush file")?;
             self.sync_written(&file, pre_len.is_none_or(|len| len == 0))
@@ -2782,12 +2796,25 @@ fn next_run_epoch() -> u64 {
 struct RecordStamp<'a> {
     path: &'a str,
     epoch: Option<String>,
+    /// The block format the reader negotiated with its sink; only such a block holds rows.
+    packs: Option<&'static str>,
+}
+
+/// How many source records `message` stands for: the rows of a block in the negotiated
+/// format, else one, whatever `mqb.pack.count` an ordinary envelope carries.
+fn source_records(message: &CanonicalMessage, packs: Option<&str>) -> u64 {
+    match packs {
+        Some(media) if crate::support::pack::is_block(message, media) => {
+            crate::support::pack::rows(std::slice::from_ref(message)) as u64
+        }
+        _ => 1,
+    }
 }
 
 impl<'a> RecordStamp<'a> {
-    fn new(path: &'a str, epoch: Option<u64>) -> Self {
+    fn new(path: &'a str, epoch: Option<u64>, packs: Option<&'static str>) -> Self {
         let epoch = epoch.map(|epoch| epoch.to_string());
-        Self { path, epoch }
+        Self { path, epoch, packs }
     }
 
     /// Numbers `messages` on from `next_record`. A block is numbered by its first record and
@@ -2799,8 +2826,11 @@ impl<'a> RecordStamp<'a> {
             if let Some(epoch) = &self.epoch {
                 message.set_metadata("mqb.src.file_epoch", epoch);
             }
-            let rows = crate::support::pack::rows(std::slice::from_ref(message)) as u64;
-            if crate::support::pack::is_packed(message) {
+            let rows = source_records(message, self.packs);
+            if self
+                .packs
+                .is_some_and(|media| crate::support::pack::is_block(message, media))
+            {
                 let end = *next_record + rows - 1;
                 message.set_metadata(
                     crate::support::source_ranges::BLOCK_END_KEY,
@@ -3233,7 +3263,7 @@ impl MessageConsumer for FileConsumer {
         let mut batch = self.receive_batch_inner(max_messages).await?;
         // The tail reader stamps its own, before it keeps a copy for redelivery.
         if self.source_metadata && !matches!(self.backend, ConsumerBackend::Tail(_)) {
-            let stamp = RecordStamp::new(&self.path, self.run_epoch);
+            let stamp = RecordStamp::new(&self.path, self.run_epoch, None);
             stamp.apply(&mut batch.messages, &mut self.next_record);
         }
         Ok(batch)
@@ -3288,6 +3318,13 @@ impl FileConsumer {
         match &mut self.backend {
             ConsumerBackend::EventStore(c) => c.receive_batch(max_messages).await,
             ConsumerBackend::Tail(c) => {
+                // Asked for nothing: keep the negotiation for the first call that asks for rows.
+                if max_messages == 0 {
+                    return Ok(ReceivedBatch {
+                        messages: Vec::new(),
+                        commit: Box::new(|_| Box::pin(async { Ok(()) })),
+                    });
+                }
                 if let Some(decide) = c.decide_packing.take() {
                     let _ = decide.send(c.packs.map(|media| (max_messages, media)));
                 }
@@ -3338,10 +3375,13 @@ impl FileConsumer {
                     }
                 }
 
-                // Blocks already hold a whole batch of records.
-                let blocks = (c.buffer.iter())
-                    .take_while(|m| crate::support::pack::is_packed(m))
-                    .count();
+                // Blocks already hold a whole batch of records. Only a block in the negotiated
+                // format is one; any other message counts as itself.
+                let packs = c.packs;
+                let is_block = |m: &CanonicalMessage| {
+                    packs.is_some_and(|f| crate::support::pack::is_block(m, f))
+                };
+                let blocks = c.buffer.iter().take_while(|m| is_block(m)).count();
                 // Greedily fill buffer from channel if more messages are available
                 while blocks == 0 && !c.pending_eof && c.buffer.len() < max_messages {
                     match c.msg_rx.try_recv() {
@@ -3366,7 +3406,7 @@ impl FileConsumer {
                     blocks
                 } else {
                     (c.buffer.iter().take(max_messages))
-                        .take_while(|m| !crate::support::pack::is_packed(m))
+                        .take_while(|m| !is_block(m))
                         .count()
                 };
                 let mut messages: Vec<_> = c.buffer.drain(0..count).collect();
@@ -3375,7 +3415,7 @@ impl FileConsumer {
                 let again = c.redelivered.min(messages.len());
                 c.redelivered -= again;
                 if self.source_metadata {
-                    let stamp = RecordStamp::new(&self.path, self.run_epoch);
+                    let stamp = RecordStamp::new(&self.path, self.run_epoch, c.packs);
                     stamp.apply(&mut messages[again..], &mut self.next_record);
                 }
                 let next_record = self.next_record;
@@ -3385,7 +3425,9 @@ impl FileConsumer {
                         let after = &messages[messages.len() - after as usize..];
                         (
                             end,
-                            next_record.saturating_sub(crate::support::pack::rows(after) as u64),
+                            next_record.saturating_sub(
+                                (after.iter()).map(|m| source_records(m, packs)).sum(),
+                            ),
                         )
                     });
                     (

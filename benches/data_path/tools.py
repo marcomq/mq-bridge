@@ -49,7 +49,7 @@ ROUTE_OPTIONS = {}
 
 def mqb_cmd(binary, src, dst, typed=False, options=None):
     out = {"middlewares": [SCHEMA], **dst} if typed else dst
-    # Left out, the app's defaults apply (concurrency 4, batch size by sink): what an mqb user runs.
+    # Left out, the app's defaults apply (one worker per core, batch size by sink): what an mqb user runs.
     route = {"input": src, "output": out, "exit_on_empty": True, **(options or {})}
     config = json.dumps({"log_level": "warn", "routes": {"r": route}})
     return [str(binary), "--drain", "--no-metrics", "--color", "never", "--config-str", config]
@@ -67,14 +67,16 @@ def first_rows(name, rows):
     return path
 
 
-def parquet_input(binary, jsonl, rows):
-    """Written by our own sink, as `run.py` does; every tool reads the same files."""
-    path = WORK / f"parquet_narrow_{rows}"
+def parquet_input(binary, jsonl, rows, batch=None):
+    """Written by our own sink, as `run.py` does; every tool reads the same files. One object per batch."""
+    path = WORK / (f"parquet_narrow_{rows}" + (f"_b{batch}" if batch else ""))
     if not path.exists():
         building = WORK / "building_parquet"
         shutil.rmtree(building, ignore_errors=True)
         building.mkdir()
-        subprocess.run(mqb_cmd(binary, file(jsonl), parquet(building)), check=True, capture_output=True)
+        options = {"batch_size": batch} if batch else None
+        subprocess.run(mqb_cmd(binary, file(jsonl), parquet(building), options=options),
+                       check=True, capture_output=True)
         building.rename(path)
     return path
 
@@ -157,6 +159,8 @@ def main():
     parser.add_argument("--timeout", type=int, default=60, help="seconds per run")
     parser.add_argument("--concurrency", type=int, help="mqb route concurrency (default: the app's)")
     parser.add_argument("--batch", type=int, help="mqb route batch_size (default: the app's)")
+    parser.add_argument("--parquet-batch", type=int,
+                        help="batch_size that writes the Parquet input, one object per batch (default: the app's)")
     args = parser.parse_args()
     ROUTE_OPTIONS.update({key: value for key, value in
                           (("concurrency", args.concurrency), ("batch_size", args.batch)) if value})
@@ -166,7 +170,7 @@ def main():
     jsonl = WORK / "narrow.jsonl" if rows == 1_000_000 else first_rows("narrow.jsonl", rows)
     pq_rows = 100_000 if args.small else 1_000_000
     pq_jsonl = WORK / "narrow.jsonl" if pq_rows == 1_000_000 else first_rows("narrow.jsonl", pq_rows)
-    pq = parquet_input(args.bin, pq_jsonl, pq_rows)
+    pq = parquet_input(args.bin, pq_jsonl, pq_rows, args.parquet_batch)
     counts = {csv: rows, jsonl: rows, pq: pq_rows}
     widths = {pq: size(pq_jsonl)}  # Parquet → JSONL: MB/s of the JSONL it becomes
 

@@ -1069,6 +1069,40 @@ async fn an_over_large_object_read_ahead_stops_the_source_only_when_reached() {
     assert!(matches!(error, ConsumerError::Permanent(_)), "{error}");
 }
 
+/// An object that appears while later ones are read ahead, and sorts before them, comes out
+/// in key order instead of being passed by the cursor.
+#[tokio::test]
+async fn an_earlier_object_listed_after_read_ahead_is_not_skipped() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let put = |key: &'static str, body: &'static str| {
+        let store = store.clone();
+        async move {
+            let payload = PutPayload::from(body.as_bytes().to_vec());
+            store.put(&ObjPath::from(key), payload).await.unwrap();
+        }
+    };
+    put("data/1", "one").await;
+    put("data/3", "three").await;
+    let mut consumer = ObjectStoreConsumer::from_store(
+        store.clone(),
+        ObjPath::from("data"),
+        FileFormat::Raw,
+        None,
+        None,
+    );
+    let mut seen = Vec::new();
+    for round in 0..3 {
+        let batch = consumer.receive_batch(10).await.unwrap();
+        seen.extend(batch.messages.iter().map(|m| m.get_payload_str().to_string()));
+        if round == 0 {
+            put("data/2", "two").await;
+        }
+        let acks = vec![MessageDisposition::Ack; batch.messages.len()];
+        (batch.commit)(acks).await.unwrap();
+    }
+    assert_eq!(seen, ["one", "two", "three"]);
+}
+
 #[cfg(feature = "compression")]
 #[tokio::test]
 async fn gzip_source_with_fail_policy_stops_at_a_bad_object_after_a_good_one() {

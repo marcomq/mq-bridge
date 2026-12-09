@@ -62,8 +62,8 @@ route code should still be able to receive a batch, process it, publish it, and 
 
 - **Fast by default.** Every endpoint is optimized around batch-shaped APIs, and the headless
   surfaces ship tuned for throughput: every route the app runs — `copy`, MCP, config files and
-  the UI — defaults to `batch_size: 1024` (8192 into files and object stores, 16384 into Kafka) and one worker
-  per CPU core. The library primitive defaults
+  the UI — takes the batch size its sink asks for (8192 into files and object stores, for
+  example) or else `batch_size: 1024`, and one worker per CPU core. The library primitive defaults
   to `batch_size: 512`, `concurrency: 1`: batches fill opportunistically — a route takes whatever
   is already queued rather than waiting — so throughput comes for free while parallelism stays
   a deliberate per-route choice.

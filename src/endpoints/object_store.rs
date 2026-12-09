@@ -1093,9 +1093,7 @@ pub struct ObjectStoreConsumer {
 impl Drop for ObjectStoreConsumer {
     /// Objects read ahead are of no use once the source is gone.
     fn drop(&mut self) {
-        for (_, _, task) in self.ahead.drain(..) {
-            task.abort();
-        }
+        self.drop_ahead();
     }
 }
 
@@ -1434,28 +1432,48 @@ impl ObjectStoreConsumer {
     /// The next object after `last`, fetched and decoded. Up to [`READ_AHEAD`] objects are
     /// fetched and decoded ahead as tasks; they stay valid only while the cursor is still
     /// where they were listed from, so a cursor that did not advance (a retried or nacked
-    /// object, a failed checkpoint) lists and reads them again.
+    /// object, a failed fetch or checkpoint) lists and reads them again. Before a queued
+    /// object is handed out, a fresh listing from `last` must still start with it: an object
+    /// that became visible since and sorts earlier drops the queue, so no key is skipped. An
+    /// unordered (local) listing is a sorted snapshot already and is not listed again.
     async fn next_decoded(
         &mut self,
         last: Option<&str>,
     ) -> anyhow::Result<Option<(String, anyhow::Result<DecodedObject>)>> {
         if self.ahead_from.as_deref() != last {
-            for (_, _, task) in self.ahead.drain(..) {
-                task.abort();
-            }
+            self.drop_ahead();
             self.ahead_from = last.map(str::to_string);
         }
-        while self.ahead.len() < READ_AHEAD
-            && (self.ahead.iter().map(|(_, size, _)| size).sum::<u64>()) < READ_AHEAD_BYTES
-        {
+        let mut listed = None;
+        if !self.ahead.is_empty() && !self.unordered_listing {
+            let first = self.next_object(last).await?;
+            let queued = self.ahead.front().map(|(key, _, _)| key.as_str());
+            if first.as_ref().map(|meta| meta.location.as_ref()) != queued {
+                self.drop_ahead();
+                listed = Some(first);
+            }
+        }
+        loop {
+            let held: u64 = self.ahead.iter().map(|(_, size, _)| size).sum();
+            if self.ahead.len() >= READ_AHEAD || held >= READ_AHEAD_BYTES {
+                break;
+            }
             let after = self.ahead.back().map(|(key, _, _)| key.clone());
+            let next = match listed.take() {
+                Some(first) => Ok(first),
+                None => self.next_object(after.as_deref().or(last)).await,
+            };
             // A listing error past an object already read ahead waits until that one is out.
-            let meta = match self.next_object(after.as_deref().or(last)).await {
+            let meta = match next {
                 Ok(Some(meta)) => meta,
                 Ok(None) => break,
                 Err(e) if self.ahead.is_empty() => return Err(e),
                 Err(_) => break,
             };
+            // Over the budget it is listed again by the next refill; alone it is fetched anyway.
+            if !self.ahead.is_empty() && held + meta.size > READ_AHEAD_BYTES {
+                break;
+            }
             let (key, size) = (meta.location.to_string(), meta.size);
             let (store, decoder, name) = (self.store.clone(), self.decoder(), key.clone());
             let task = tokio::spawn(async move {
@@ -1470,18 +1488,27 @@ impl ObjectStoreConsumer {
             });
             self.ahead.push_back((key, size, task));
         }
-        let Some((key, _, task)) = self.ahead.pop_front() else {
+        // Awaited in place, so dropping this receive leaves the fetch where `Drop` aborts it.
+        let Some((key, _, task)) = self.ahead.front_mut() else {
             return Ok(None);
         };
-        self.ahead_from = Some(key.clone());
-        let decoded = match task.await {
+        let key = key.clone();
+        let fetched = match task.await {
             Ok(fetched) => fetched,
             Err(e) => std::panic::resume_unwind(e.into_panic()),
         };
-        // A failed fetch is read again from the same cursor, like a failed listing.
-        decoded
-            .inspect_err(|_| self.ahead_from = None)
-            .map(|decoded| Some((key, decoded)))
+        self.ahead.pop_front();
+        // The queue now lists after `key`. A failed fetch leaves the cursor before `key`, so
+        // the next call drops the queue and reads `key` again.
+        self.ahead_from = Some(key.clone());
+        fetched.map(|decoded| Some((key, decoded)))
+    }
+
+    /// Aborts the objects read ahead.
+    fn drop_ahead(&mut self) {
+        for (_, _, task) in self.ahead.drain(..) {
+            task.abort();
+        }
     }
 
     /// Tops the buffer up to `max_messages` from the open Parquet object. Once it is
