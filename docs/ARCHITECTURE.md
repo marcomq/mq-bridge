@@ -204,6 +204,7 @@ Batch processing is a core concept in mq-bridge and is required for all endpoint
 ### Concurrency
 - Each route can be configured with a `concurrency` parameter, which determines how many worker tasks will process batches in parallel.
 - Batch size is also configurable per route.
+- A sink can cap how many `send`/`send_batch` calls it takes at once with `MessagePublisher::max_concurrent_sends()` (default `None`, no cap). The route wraps the endpoint publisher in a semaphore (`support/send_limit.rs`) before middlewares and the handler go around it, so handlers and middlewares still run on every worker and only the call into the sink waits. `fanout` and `switch` build each branch the same way, so each branch keeps its own cap. Plugins answer through ABI 1.6's `publisher_max_concurrent_sends`.
 
 #### Ordering
 Two independent guarantees, each decided once per route by the endpoint itself:

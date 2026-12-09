@@ -92,7 +92,8 @@ pub(crate) fn complete_lines(
         block[..chunk.len()].copy_from_slice(chunk);
         let valid = u64::MAX >> (64 - chunk.len());
         let [newlines, quotes, separators] =
-            masks(&block, [b'\n', quote.unwrap_or(b'\n'), separator]).map(|mask| mask & valid);
+            masks(&block, [b'\n', quote.unwrap_or(b'\n'), separator]);
+        let (newlines, quotes, separators) = (newlines & valid, quotes & valid, separators & valid);
         let mut lines = newlines;
         let mut stray = 0;
         if quote.is_some() {
@@ -124,6 +125,7 @@ pub(crate) fn complete_lines(
 }
 
 /// Bit `i` is set when an odd number of bits up to and including `i` are set.
+#[inline(always)]
 fn prefix_xor(mut bits: u64) -> u64 {
     for shift in [1, 2, 4, 8, 16, 32] {
         bits ^= bits << shift;
@@ -132,7 +134,11 @@ fn prefix_xor(mut bits: u64) -> u64 {
 }
 
 /// One bitmask per needle: bit `i` is set when `block[i]` equals it.
+///
+/// Runs once per 64 bytes on the reader thread. Spelled out without `[_; N].map`, whose
+/// `try_map` LTO sometimes leaves out of line, so the loop stays one block of code.
 #[cfg(target_arch = "aarch64")]
+#[inline(always)]
 fn masks(block: &[u8; 64], needles: [u8; 3]) -> [u64; 3] {
     use std::arch::aarch64::*;
     const BITS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
@@ -141,19 +147,27 @@ fn masks(block: &[u8; 64], needles: [u8; 3]) -> [u64; 3] {
     // target, which is all the other intrinsics need; they touch no memory.
     unsafe {
         let ptr = block.as_ptr();
-        let lanes = [0, 16, 32, 48].map(|offset| vld1q_u8(ptr.add(offset)));
+        let lanes = [
+            vld1q_u8(ptr),
+            vld1q_u8(ptr.add(16)),
+            vld1q_u8(ptr.add(32)),
+            vld1q_u8(ptr.add(48)),
+        ];
         let bits = vld1q_u8(BITS.as_ptr());
-        needles.map(|needle| {
+        let mask = |needle: u8| {
             let needle = vdupq_n_u8(needle);
-            let [a, b, c, d] = lanes.map(|lane| vandq_u8(vceqq_u8(lane, needle), bits));
+            let hit = |lane| vandq_u8(vceqq_u8(lane, needle), bits);
+            let (a, b, c, d) = (hit(lanes[0]), hit(lanes[1]), hit(lanes[2]), hit(lanes[3]));
             // Pairwise sums fold each run of 8 lanes into one byte of the mask, in order.
             let sum = vpaddq_u8(vpaddq_u8(a, b), vpaddq_u8(c, d));
             vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpaddq_u8(sum, sum)))
-        })
+        };
+        [mask(needles[0]), mask(needles[1]), mask(needles[2])]
     }
 }
 
 #[cfg(target_arch = "x86_64")]
+#[inline(always)]
 fn masks(block: &[u8; 64], needles: [u8; 3]) -> [u64; 3] {
     use std::arch::x86_64::*;
     // SAFETY: every load reads 16 bytes at offset 0, 16, 32 or 48 of the 64-byte `block`, so
@@ -161,14 +175,20 @@ fn masks(block: &[u8; 64], needles: [u8; 3]) -> [u64; 3] {
     // target, which is all the other intrinsics need; they touch no memory.
     unsafe {
         let ptr = block.as_ptr();
-        let lanes = [0, 16, 32, 48].map(|offset| _mm_loadu_si128(ptr.add(offset).cast()));
-        needles.map(|needle| {
+        let lanes = [
+            _mm_loadu_si128(ptr.cast()),
+            _mm_loadu_si128(ptr.add(16).cast()),
+            _mm_loadu_si128(ptr.add(32).cast()),
+            _mm_loadu_si128(ptr.add(48).cast()),
+        ];
+        let mask = |needle: u8| {
             let needle = _mm_set1_epi8(needle as i8);
             (0..4).fold(0u64, |mask, i| {
                 let bits = _mm_movemask_epi8(_mm_cmpeq_epi8(lanes[i], needle)) as u16;
                 mask | (u64::from(bits) << (16 * i))
             })
-        })
+        };
+        [mask(needles[0]), mask(needles[1]), mask(needles[2])]
     }
 }
 

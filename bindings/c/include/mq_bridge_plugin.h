@@ -10,9 +10,10 @@
  *  - Every function pointer in the table must be non-null, including ones the
  *    plugin does not support: point those at a stub returning
  *    MQB_ERR_UNSUPPORTED (or doing nothing, for the *_free entries).
- *    The exceptions are the last five, middleware_apply_async,
+ *    The exceptions are the last six, middleware_apply_async,
  *    middleware_delivery, publisher_takes_publish_turn,
- *    publisher_send_batch_in_turn and consumer_offer_packed, which may be NULL.
+ *    publisher_send_batch_in_turn, consumer_offer_packed and
+ *    publisher_max_concurrent_sends, which may be NULL.
  *  - Host -> plugin data (arguments) is borrowed for the call only; copy what
  *    you keep. Plugin -> host data stays valid until its handle is freed.
  *    middleware_apply's output may point into its input.
@@ -66,7 +67,9 @@ struct MqbPluginVTable;
 //   and `MqbPluginVTable::publisher_send_batch_in_turn`, with which a send carries its
 //   batch's place in an ordered sink's sequence (`MqbPublishTurn`) to a `parallel` marker,
 //   and `MqbPluginVTable::consumer_offer_packed`, with which a source asks whether the
-//   sink takes packed messages (`MqbPackOffer`).
+//   sink takes packed messages (`MqbPackOffer`), and
+//   `MqbPluginVTable::publisher_max_concurrent_sends`, with which a publisher says how
+//   many sends it takes at once.
 #define MQB_PLUGIN_ABI_MINOR 6
 
 // The route pass drained its input to the end.
@@ -476,6 +479,9 @@ typedef MqbStatus (*MqbPublisherSendBatchInTurn)(MqbPublisherHandle publisher,
 // Signature of `MqbPluginVTable::consumer_offer_packed`, a nullable pointer.
 typedef void (*MqbConsumerOfferPacked)(MqbConsumerHandle consumer, const struct MqbPackOffer *offer);
 
+// Signature of `MqbPluginVTable::publisher_max_concurrent_sends`, a nullable pointer.
+typedef size_t (*MqbPublisherMaxConcurrentSends)(MqbPublisherHandle publisher);
+
 // The function table a plugin exports through `MQB_PLUGIN_ENTRY_SYMBOL`.
 //
 // Every fallible function takes an `err` out-parameter. On a non-`MQB_OK`
@@ -739,6 +745,9 @@ typedef struct MqbPluginVTable {
   // (metadata `mqb.pack.format`) in a format the sink accepts. May be null, which means the
   // source sends one message per record. Read through `consumer_offer_packed_hook`.
   MqbConsumerOfferPacked consumer_offer_packed;
+  // How many sends the publisher takes at once; the host holds further sends back until
+  // one completes. May be null, and 0 means no limit.
+  MqbPublisherMaxConcurrentSends publisher_max_concurrent_sends;
 } MqbPluginVTable;
 
 // Signature of the exported discovery symbol.
@@ -792,7 +801,7 @@ typedef const struct MqbPluginVTable *(*MqbPluginListEntry)(size_t index);
 #define MQB_VTABLE_SIZE_V1_3 (MQB_VTABLE_SIZE_V1_2 + sizeof(size_t))
 #define MQB_VTABLE_SIZE_V1_4 (MQB_VTABLE_SIZE_V1_3 + sizeof(size_t))
 #define MQB_VTABLE_SIZE_V1_5 (MQB_VTABLE_SIZE_V1_4 + 3 * sizeof(size_t))
-#define MQB_VTABLE_SIZE_V1_6 (MQB_VTABLE_SIZE_V1_5 + 4 * sizeof(size_t))
+#define MQB_VTABLE_SIZE_V1_6 (MQB_VTABLE_SIZE_V1_5 + 5 * sizeof(size_t))
 #define MQB_HOST_VTABLE_SIZE_V1_2 (5 * sizeof(size_t))
 
 #if defined(_WIN32)

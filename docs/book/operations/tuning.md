@@ -74,6 +74,13 @@ thousand single-row inserts.
 awaiting I/O — HTTP calls, remote databases. More workers keep the pipeline full while others
 wait.
 
+**A sink may take fewer sends at once.** Handlers and middlewares run on every worker, but a
+sink that slows down when many workers call it holds the extra calls back in front of
+itself. `http` opens a connection per request in flight (`batch_concurrency`, 20 per send) and keeps
+them within half the open-file limit, `ulimit -n`: 500 connections at the Linux default of
+1024. The app raises that soft limit to the hard one at startup, so there the cap rarely binds;
+a program that embeds the library keeps whatever limit it sets.
+
 **Ordering implications.** With `concurrency > 1`, batches are processed in parallel, so
 **strict per-key ordering across the route is not guaranteed.** Commits are still sequenced for
 cumulative-ack brokers (a later batch cannot ack over an earlier unresolved one), but the *order
@@ -191,19 +198,19 @@ The first two columns are the defaults a route starts with; the last three keep
 
 | Conversion | library (`concurrency: 1`, `batch_size: 512`) | `copy` (`concurrency: 10`, one per core; `batch_size: 8192`) | 32768, `concurrency: 1` | 32768, `concurrency: 4` | 32768, `concurrency: 8` | DuckDB | Polars |
 |---|---|---|---|---|---|---|---|
-| CSV → JSONL | 801 | 923 | 914 | 912 | 891 | 632 | 691 |
-| CSV → JSONL, typed | 389 | 802 | 796 | 776 | 774 | 573 | 542 |
-| JSONL → CSV | 380 | 1049 | 1015 | 1103 | 1042 | 669 | 603 |
-| CSV → Parquet | 121 | 1258 | 517 | 1198 | 1238 | 631 | 646 |
-| CSV → Parquet, typed | 159 | 899 | 459 | 862 | 898 | 645 | 540 |
-| Parquet → JSONL (977 objects; 123 for `copy`) | 998 | 1077 | 1054 | 1068 | 1052 | 1353 | 1115 |
+| CSV → JSONL | 856 | 957 | 957 | 948 | 975 | 703 | 739 |
+| CSV → JSONL, typed | 399 | 822 | 841 | 833 | 825 | 653 | 586 |
+| JSONL → CSV | 373 | 1046 | 1105 | 1117 | 1091 | 751 | 653 |
+| CSV → Parquet | 126 | 1350 | 542 | 1340 | 1360 | 682 | 699 |
+| CSV → Parquet, typed | 171 | 955 | 490 | 968 | 1028 | 698 | 594 |
+| Parquet → JSONL (977 objects; 123 for `copy`) | 963 | 1343 | 1059 | 1079 | 1057 | 1362 | 1154 |
 
 - **`batch_size` is the knob for a `file` sink.** It writes in source order whatever the
-  `concurrency`, so JSONL → CSV goes from 380 to 1015 MB/s with larger batches alone and
+  `concurrency`, so JSONL → CSV goes from 373 to 1105 MB/s with larger batches alone and
   barely moves with more workers.
 - **`concurrency` is the knob for an object store.** It writes one Parquet object per batch,
   and with `concurrency: 1` every object waits for the one before: CSV → Parquet runs at
-  517 MB/s with one worker, at 1198 with four, at 1238 with eight.
+  542 MB/s with one worker, at 1340 with four, at 1360 with eight.
 - **The library defaults are the slowest column.** A library route that converts files
   should set both knobs explicitly; the `copy` defaults reach most of the gain.
 

@@ -843,6 +843,14 @@ A plugin built against ABI 1.0 has no such entry. The host cannot ask, so it
 assumes unordered — which is what those plugins already do today. Rebuild
 against 1.1 to have the flag honoured.
 
+### Concurrent sends
+
+A sink that slows down or opens ever more connections when many route workers call it at
+once overrides `MessagePublisher::max_concurrent_sends`. The route then holds further sends
+right in front of the sink, below its middlewares, so handlers still run on every worker.
+Since **ABI 1.6** the host reads it through `publisher_max_concurrent_sends`, which the SDK
+fills in; 0 or a null entry means no limit, as for a plugin built before 1.7.
+
 ### Partial publishes
 
 A publisher that returns `SentBatch::Partial` says some of the batch landed and
@@ -1205,6 +1213,7 @@ Minor versions so far:
 | 1.4 | `publisher_deferred_commit_interval_ms`, with which a publisher asks the route to commit the source only after its next successful flush; `factory_delivery` bits `MQB_DELIVERY_REQUIRES_FULL_REPLAY` and `MQB_DELIVERY_REPLAYS_FROM_START`, checked at route start. |
 | 1.5 | `middleware_wrap_consumer` / `middleware_wrap_publisher` with `MQB_CAP_MIDDLEWARE_WRAP`: the host lends a middleware the inner endpoint through its own function table, so a plugin middleware can do anything a built-in one does. |
 | 1.6 | `middleware_delivery`, nullable, with the bits `MQB_MIDDLEWARE_RETRIES` and `MQB_MIDDLEWARE_DEAD_LETTERS`: a middleware says that it retries or dead-letters failed sends, so the route handles a failure behind it as it does behind `retry` or `dlq`. `publisher_takes_publish_turn` and `publisher_send_batch_in_turn`, both nullable, with `MqbPublishTurn`: a send carries its batch's turn, so a `parallel` marker inside a plugin waits where it sits. `consumer_offer_packed`, nullable, with `MqbPackOffer`: a source learns which packed formats the sink takes. |
+| 1.7 | `publisher_max_concurrent_sends`, nullable: a publisher says how many sends it takes at once, and the host holds further sends back until one completes. |
 
 Publish the supported ABI range in your package metadata, and test each packaged
 plugin against the oldest and newest mq-bridge you claim to support.

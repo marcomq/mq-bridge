@@ -99,6 +99,7 @@ async fn main() -> anyhow::Result<()> {
     #[cfg(feature = "rustls-aws-lc")]
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     mq_bridge::plugin::enable_plugin_discovery();
+    mq_bridge_app::open_files::raise_open_file_limit();
 
     let mut args = Args::parse();
     if let Some(command) = args.command.take() {

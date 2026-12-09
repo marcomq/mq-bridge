@@ -2157,8 +2157,8 @@ fn create_publisher_with_depth(
 
             if referenced_opt.is_none() {
                 if let Some(pub_instance) = crate::publisher::get_publisher(name) {
-                    let inner = pub_instance.inner();
-                    let publisher: Box<dyn MessagePublisher> = Box::new(inner);
+                    // Already gated where it was built, shared by every route that refs it.
+                    let publisher: Box<dyn MessagePublisher> = Box::new(pub_instance.inner());
                     let (publisher, rejects) = crate::middleware::wrap_publisher_chain(
                         publisher,
                         &endpoint,
@@ -2204,6 +2204,7 @@ fn create_publisher_with_depth(
             source_has_position,
         )
         .await?;
+        let publisher = crate::support::send_limit::limit(publisher);
         let (publisher, rejects) =
             crate::middleware::wrap_publisher_chain(publisher, &endpoint, &route_name).await?;
         Ok(wrap_handler(publisher, &endpoint, rejects))

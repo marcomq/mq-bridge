@@ -67,14 +67,20 @@ def first_rows(name, rows):
     return path
 
 
+# The batch size the app gives an `object_store` sink, written out so the cache key says it.
+DEFAULT_PARQUET_BATCH = 8192
+
+
 def parquet_input(binary, jsonl, rows, batch=None):
     """Written by our own sink, as `run.py` does; every tool reads the same files. One object per batch."""
-    path = WORK / (f"parquet_narrow_{rows}" + (f"_b{batch}" if batch else ""))
+    batch = batch or DEFAULT_PARQUET_BATCH
+    # Not run.py's `parquet_narrow_{rows}`: that one is written with another batch size.
+    path = WORK / f"tools_parquet_narrow_{rows}_b{batch}"
     if not path.exists():
         building = WORK / "building_parquet"
         shutil.rmtree(building, ignore_errors=True)
         building.mkdir()
-        options = {"batch_size": batch} if batch else None
+        options = {"batch_size": batch}
         subprocess.run(mqb_cmd(binary, file(jsonl), parquet(building), options=options),
                        check=True, capture_output=True)
         building.rename(path)

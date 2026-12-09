@@ -1413,6 +1413,26 @@ unsafe extern "C" fn publisher_takes_publish_turn(publisher: MqbPublisherHandle)
     )
 }
 
+/// A panic answers 0, so the host sets no limit.
+unsafe extern "C" fn publisher_max_concurrent_sends(publisher: MqbPublisherHandle) -> usize {
+    // SAFETY: the host passes a handle from `publisher_create`, or null.
+    let Some(state) = (unsafe { borrow::<PublisherState>(publisher.0) }) else {
+        return 0;
+    };
+    let asked =
+        std::panic::catch_unwind(AssertUnwindSafe(|| state.publisher.max_concurrent_sends()));
+    asked.map_or_else(
+        |payload| {
+            tracing::warn!(
+                "max_concurrent_sends panicked: {}; the host sets no limit",
+                panic_text(payload.as_ref())
+            );
+            0
+        },
+        |limit| limit.map_or(0, std::num::NonZeroUsize::get),
+    )
+}
+
 /// Copies the borrowed messages into the publish future, returning their ids too.
 ///
 /// `SentBatch::Partial` reports failures as messages, not indices, so the ids
@@ -2640,6 +2660,7 @@ where
         publisher_takes_publish_turn: Some(publisher_takes_publish_turn),
         publisher_send_batch_in_turn: Some(publisher_send_batch_in_turn),
         consumer_offer_packed: Some(consumer_offer_packed),
+        publisher_max_concurrent_sends: Some(publisher_max_concurrent_sends),
     })
 }
 

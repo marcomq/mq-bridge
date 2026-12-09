@@ -90,7 +90,12 @@ impl HttpPublisher {
         config: &HttpConfig,
         stream_response_sink: Option<std::sync::Arc<dyn MessagePublisher>>,
     ) -> anyhow::Result<Self> {
-        let batch_concurrency = config.batch_concurrency.unwrap_or(20).max(1);
+        // One send_batch opens up to this many sockets, so it stays within the send budget too.
+        let batch_concurrency = config
+            .batch_concurrency
+            .unwrap_or(20)
+            .min(open_file_limit().map_or(usize::MAX, |limit| (limit / 2) as usize))
+            .max(1);
         let url = config.tls.normalize_url(&config.url);
 
         let base_uri = url.parse::<hyper::Uri>().map_err(|e| {
@@ -528,7 +533,38 @@ impl MessagePublisher for HttpPublisher {
         }
     }
 
+    /// Each send keeps up to `batch_concurrency` requests, one connection each, in flight.
+    /// The sends together stay within half the process's open-file limit, leaving the rest
+    /// for sources and files. A guard against `EMFILE`, not a tuned value: the app raises
+    /// the soft limit to the hard one at startup, so it rarely binds there.
+    fn max_concurrent_sends(&self) -> Option<std::num::NonZeroUsize> {
+        let budget = open_file_limit()? / 2;
+        std::num::NonZeroUsize::new((budget / self.batch_concurrency as u64).max(1) as usize)
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
+}
+
+/// The soft `RLIMIT_NOFILE`, or `None` where there is none to respect.
+#[cfg(unix)]
+fn open_file_limit() -> Option<u64> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid, writable `rlimit` for the duration of the call.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0
+        || limit.rlim_cur == libc::RLIM_INFINITY
+    {
+        return None;
+    }
+    #[allow(clippy::unnecessary_cast, reason = "rlim_t is 32 bits on some targets")]
+    Some(limit.rlim_cur as u64)
+}
+
+#[cfg(not(unix))]
+fn open_file_limit() -> Option<u64> {
+    None
 }

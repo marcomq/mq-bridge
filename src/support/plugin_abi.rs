@@ -91,7 +91,9 @@ pub const MQB_PLUGIN_ABI_MAJOR: u32 = 1;
 ///   and [`MqbPluginVTable::publisher_send_batch_in_turn`], with which a send carries its
 ///   batch's place in an ordered sink's sequence ([`MqbPublishTurn`]) to a `parallel` marker,
 ///   and [`MqbPluginVTable::consumer_offer_packed`], with which a source asks whether the
-///   sink takes packed messages ([`MqbPackOffer`]).
+///   sink takes packed messages ([`MqbPackOffer`]), and
+///   [`MqbPluginVTable::publisher_max_concurrent_sends`], with which a publisher says how
+///   many sends it takes at once.
 pub const MQB_PLUGIN_ABI_MINOR: u32 = 6;
 
 /// The route pass drained its input to the end.
@@ -782,7 +784,16 @@ pub struct MqbPluginVTable {
     /// (metadata `mqb.pack.format`) in a format the sink accepts. May be null, which means the
     /// source sends one message per record. Read through `consumer_offer_packed_hook`.
     pub consumer_offer_packed: MqbConsumerOfferPacked,
+
+    // --- Added in ABI 1.6. Read through `max_concurrent_sends_hook`.
+    /// How many sends the publisher takes at once; the host holds further sends back until
+    /// one completes. May be null, and 0 means no limit.
+    pub publisher_max_concurrent_sends: MqbPublisherMaxConcurrentSends,
 }
+
+/// Signature of [`MqbPluginVTable::publisher_max_concurrent_sends`], a nullable pointer.
+pub type MqbPublisherMaxConcurrentSends =
+    Option<unsafe extern "C" fn(publisher: MqbPublisherHandle) -> usize>;
 
 /// The route's sink, lent for one [`MqbPluginVTable::consumer_offer_packed`] call (ABI 1.6).
 /// Call `accepts` only during that call and on its thread.
@@ -1192,6 +1203,15 @@ impl MqbPluginVTable {
         }
         self.consumer_offer_packed
     }
+
+    /// The 1.6 send-limit entry, or `None` when the plugin predates it or left it null;
+    /// its sends then run without a limit.
+    pub fn max_concurrent_sends_hook(&self) -> MqbPublisherMaxConcurrentSends {
+        if self.struct_size < MQB_VTABLE_SIZE_V1_6 {
+            return None;
+        }
+        self.publisher_max_concurrent_sends
+    }
 }
 
 /// Size of the **1.0** field set: 7 header words (`struct_size`, the packed
@@ -1244,9 +1264,11 @@ pub const MQB_VTABLE_SIZE_V1_5: usize = MQB_VTABLE_SIZE_V1_4 + 3 * core::mem::si
 
 /// Size of the **1.6** field set: 1.5 plus [`MqbPluginVTable::middleware_delivery`],
 /// [`MqbPluginVTable::publisher_takes_publish_turn`],
-/// [`MqbPluginVTable::publisher_send_batch_in_turn`] and
-/// [`MqbPluginVTable::consumer_offer_packed`]. A feature gate like [`MQB_VTABLE_SIZE_V1_1`].
-pub const MQB_VTABLE_SIZE_V1_6: usize = MQB_VTABLE_SIZE_V1_5 + 4 * core::mem::size_of::<usize>();
+/// [`MqbPluginVTable::publisher_send_batch_in_turn`],
+/// [`MqbPluginVTable::consumer_offer_packed`] and
+/// [`MqbPluginVTable::publisher_max_concurrent_sends`]. A feature gate like
+/// [`MQB_VTABLE_SIZE_V1_1`].
+pub const MQB_VTABLE_SIZE_V1_6: usize = MQB_VTABLE_SIZE_V1_5 + 5 * core::mem::size_of::<usize>();
 
 /// Why a plugin was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1389,9 +1411,23 @@ mod tests {
     fn the_1_6_table_size_matches_the_declared_table() {
         assert_eq!(
             MQB_VTABLE_SIZE_V1_6,
-            MQB_VTABLE_SIZE_V1_5 + 4 * size_of::<usize>()
+            MQB_VTABLE_SIZE_V1_5 + 5 * size_of::<usize>()
         );
         assert_eq!(size_of::<MqbPluginVTable>(), MQB_VTABLE_SIZE_V1_6);
+    }
+
+    #[test]
+    fn a_null_or_pre_1_6_send_limit_is_no_hook() {
+        unsafe extern "C" fn limit(_: MqbPublisherHandle) -> usize {
+            1
+        }
+        let mut table = stub_table();
+        table.struct_size = MQB_VTABLE_SIZE_V1_6;
+        assert!(table.max_concurrent_sends_hook().is_none());
+        table.publisher_max_concurrent_sends = Some(limit);
+        assert!(table.max_concurrent_sends_hook().is_some());
+        table.struct_size = MQB_VTABLE_SIZE_V1_5;
+        assert!(table.max_concurrent_sends_hook().is_none());
     }
 
     #[test]
@@ -1880,6 +1916,7 @@ mod tests {
             publisher_takes_publish_turn: None,
             publisher_send_batch_in_turn: None,
             consumer_offer_packed: None,
+            publisher_max_concurrent_sends: None,
         }
     }
 }

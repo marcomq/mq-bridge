@@ -1088,6 +1088,9 @@ pub struct ObjectStoreConsumer {
     /// `ahead_from`.
     ahead: std::collections::VecDeque<(String, u64, ObjectFetch)>,
     ahead_from: Option<String>,
+    /// Held by each decode until it finishes, also one whose object was dropped from `ahead`,
+    /// so [`READ_AHEAD`] bounds the decodes running across queue resets.
+    decoding: Arc<tokio::sync::Semaphore>,
 }
 
 impl Drop for ObjectStoreConsumer {
@@ -1287,6 +1290,7 @@ impl ObjectStoreConsumer {
             draining: false,
             settled: Default::default(),
             ahead: Default::default(),
+            decoding: Arc::new(tokio::sync::Semaphore::new(READ_AHEAD)),
             ahead_from: None,
         })
     }
@@ -1329,6 +1333,7 @@ impl ObjectStoreConsumer {
             draining: false,
             settled: Default::default(),
             ahead: Default::default(),
+            decoding: Arc::new(tokio::sync::Semaphore::new(READ_AHEAD)),
             ahead_from: None,
         }
     }
@@ -1476,10 +1481,14 @@ impl ObjectStoreConsumer {
             }
             let (key, size) = (meta.location.to_string(), meta.size);
             let (store, decoder, name) = (self.store.clone(), self.decoder(), key.clone());
+            let decoding = self.decoding.clone();
             let task = tokio::spawn(async move {
                 let data = store.get(&meta.location).await?.bytes().await?;
-                let decoded =
-                    tokio::task::spawn_blocking(move || decoder.decode_records(&name, data));
+                let permit = decoding.acquire_owned().await.expect("never closed");
+                let decoded = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    decoder.decode_records(&name, data)
+                });
                 anyhow::Ok(
                     decoded
                         .await

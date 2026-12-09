@@ -430,7 +430,7 @@ amqp = ["config", "lapin", "rustls", "rustls-pemfile"]
 nats = ["config", "async-nats", "rustls", "rustls-pemfile", "webpki-roots", "rustls-native-certs"]
 mongodb = ["config", "dep:mongodb"]
 mqtt = ["config", "rumqttc", "rustls", "tokio-rustls", "rustls-pemfile", "webpki-roots", "rustls-native-certs"]
-http = ["config", "dep:arc-swap", "hyper", "hyper-util", "hyper-rustls", "dep:tower-service", "http-body-util", "dep:http-body", "rustls", "tokio-rustls", "rustls-pemfile", "webpki-roots", "rustls-native-certs", "h2", "dep:flate2", "dep:lz4_flex", "dep:zstd"]
+http = ["config", "dep:libc", "dep:arc-swap", "hyper", "hyper-util", "hyper-rustls", "dep:tower-service", "http-body-util", "dep:http-body", "rustls", "tokio-rustls", "rustls-pemfile", "webpki-roots", "rustls-native-certs", "h2", "dep:flate2", "dep:lz4_flex", "dep:zstd"]
 websocket = ["config", "dep:tokio-websockets", "dep:http-crate", "tokio-websockets/rustls-bring-your-own-connector", "rustls", "tokio-rustls", "rustls-pemfile", "webpki-roots", "rustls-native-certs"]
 aws = ["config", "aws-config", "aws-sdk-sqs", "aws-sdk-sns", "aws-sigv4"]
 # Runtime-loaded IBM MQ client via dlopen: builds with no SDK present; the IBM

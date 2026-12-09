@@ -167,7 +167,7 @@ shoot() {
   local opt2="--drain --resume --batch-size 32768 --filter 'amount > 50'"
   local src3="'clickhouse://127.0.0.1:8123?username=demo&table=orders&cursor_column=id&checkpoint_store=file://$CHECKPOINT'"
   local dst3="'kafka://127.0.0.1:9092?topic=orders'"
-  local opt3="--drain --resume --batch-size 32768 --concurrency 1"
+  local opt3="--drain --resume --batch-size 32768"
 
   echo "-- capture: each copy alone, warmed up, fastest of $RUNS"
   {

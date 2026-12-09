@@ -55,6 +55,7 @@ pub mod poll_job;
 pub mod probe;
 #[cfg(feature = "url")]
 pub(crate) mod redact;
+pub(crate) mod send_limit;
 pub mod source_ranges;
 #[cfg(any(feature = "http", feature = "http-bulk"))]
 pub(crate) mod sse;
