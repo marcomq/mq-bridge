@@ -154,7 +154,7 @@ webpki-roots = { version = "1", optional = true }
 rustls-native-certs = { version = "0.8", optional = true }
 
 # Metrics
-metrics = { version = "0.24", optional = true }
+metrics = { version = "0.25", optional = true }
 # Tracing: API only; the host installs the SDK and exporter.
 opentelemetry = { version = "0.33", optional = true, default-features = false, features = ["trace"] }
 # Avro payloads with a Confluent Schema Registry.

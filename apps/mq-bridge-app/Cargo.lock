@@ -64,7 +64,6 @@ checksum = "54dae3d1d7b8956f3506c4e999a74e77f932a59153ccf38ab8cf96db74bb9dc0"
 dependencies = [
  "cfg-if",
  "const-random",
- "getrandom 0.3.4",
  "getrandom 0.4.3",
  "once_cell",
  "serde",
@@ -4563,6 +4562,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "metrics"
+version = "0.25.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb1b882a87a42420c952fbb7173ff4fa5d380b51eb26c95bf77435811201db7a"
+dependencies = [
+ "portable-atomic",
+ "rapidhash",
+]
+
+[[package]]
 name = "metrics-exporter-prometheus"
 version = "0.18.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4575,7 +4584,7 @@ dependencies = [
  "hyper-util",
  "indexmap 2.14.2",
  "ipnet",
- "metrics",
+ "metrics 0.24.6",
  "metrics-util",
  "quanta",
  "thiserror 2.0.21",
@@ -4592,7 +4601,7 @@ dependencies = [
  "crossbeam-epoch",
  "crossbeam-utils",
  "hashbrown 0.16.1",
- "metrics",
+ "metrics 0.24.6",
  "quanta",
  "rand 0.9.5",
  "rand_xoshiro",
@@ -4796,7 +4805,7 @@ dependencies = [
  "log",
  "lz4_flex",
  "memchr",
- "metrics",
+ "metrics 0.24.6",
  "mongodb",
  "mqi",
  "object 0.41.0",
@@ -4863,7 +4872,7 @@ dependencies = [
  "clap",
  "hyper",
  "hyper-util",
- "metrics",
+ "metrics 0.25.1",
  "metrics-exporter-prometheus",
  "mimalloc",
  "mq-bridge-app-core",
@@ -4899,7 +4908,7 @@ dependencies = [
  "futures",
  "hex",
  "libc",
- "metrics",
+ "metrics 0.25.1",
  "metrics-exporter-prometheus",
  "mq-bridge",
  "mq-bridge-pulsar",
@@ -4930,7 +4939,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hex",
  "keyring",
- "metrics",
+ "metrics 0.25.1",
  "metrics-exporter-prometheus",
  "mimalloc",
  "mq-bridge-app-core",
@@ -9130,7 +9139,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
