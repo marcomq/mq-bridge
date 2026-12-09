@@ -52,6 +52,13 @@ async fn test_kafka_nack_replay() {
     integration::kafka::test_kafka_nack_replays_from_committed_offset().await;
 }
 
+#[cfg(feature = "kafka")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires docker compose"]
+async fn test_kafka_batch_larger_than_producer_queue() {
+    integration::kafka::test_kafka_batch_larger_than_producer_queue().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires docker compose"]
 async fn test_all_request_reply() {

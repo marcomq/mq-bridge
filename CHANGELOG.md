@@ -166,6 +166,8 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
   1.5 to 2.3 times faster without flags (CSV → Parquet 559 → 1279 MB/s on 10 cores). An
   endpoint asks for its batch size with `x-mqb-default-batch-size` in its schema, typed
   variants too now. Written values and library routes (`1`/`512`) are unchanged.
+- **App: `kafka` sinks default to `batch_size: 16384`.** With 1024 every batch became small
+  produce requests and a copy into Kafka ran at about 200k rows/s; 16384 reaches about 550k.
 - **App: `mqb copy` reads and writes `-` as one bare payload per line,** like `cat`, where it
   wrote the message envelope (`{"message_id":…,"payload":…}`). `-?format=normal` keeps the
   envelope.
@@ -215,6 +217,9 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
 
 ### Fixed
 
+- **A Kafka batch larger than the producer's local queue waits for room.** It failed with
+  `QueueFull` instead: the route reconnected, its source sent the batch again (duplicates in
+  the topic), and a fast source could stall the copy. `delayed_ack` sends already waited.
 - **A `file` source goes on where it was after a reconnect.** When a sink failed for a moment,
   the route reconnected and a `file` source read the file again from its first line (6,400
   duplicates for a 30,000-line file in a RabbitMQ restart). It now remembers, for the route's

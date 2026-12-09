@@ -743,6 +743,11 @@ pub struct AwsConfig {
 /// General Kafka connection configuration.
 #[derive(Deserialize, Serialize, Clone, Default)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+// Small batches make small produce requests, and only 5 may be in flight per connection.
+#[cfg_attr(
+    feature = "schema",
+    schemars(extend("x-mqb-default-batch-size" = 16384))
+)]
 #[serde(deny_unknown_fields)]
 pub struct KafkaConfig {
     /// Comma-separated list of Kafka broker URLs. If it contains userinfo, it will be treated as a secret.

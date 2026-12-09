@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use futures::{FutureExt, StreamExt};
 use rdkafka::Offset;
 use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
-use rdkafka::message::OwnedHeaders;
+use rdkafka::message::{OwnedHeaders, ToBytes};
 use rdkafka::producer::{DeliveryFuture, FutureProducer, FutureRecord, Producer};
 use rdkafka::{
     ClientConfig, ClientContext, Message, TopicPartitionList,
@@ -24,7 +24,7 @@ use std::time::Duration;
 use tracing::{debug, error, info, trace};
 use uuid::Uuid;
 
-/// How long a `delayed_ack` send waits for room in a full local producer queue.
+/// How long a send waits for room in a full local producer queue before trying again.
 const QUEUE_FULL_BACKOFF: Duration = Duration::from_millis(10);
 
 /// After this, a message that still finds the queue full fails as retryable. Longer than the
@@ -44,6 +44,30 @@ type Confirmation = futures::future::Map<
     DeliveryFuture,
     fn(<DeliveryFuture as Future>::Output) -> Result<(), String>,
 >;
+
+/// Enqueues `record`; a full local queue is backpressure, so it waits for room until
+/// [`QUEUE_FULL_TIMEOUT`] instead of failing the send.
+async fn enqueue<K: ToBytes + ?Sized, P: ToBytes + ?Sized>(
+    producer: &FutureProducer,
+    mut record: FutureRecord<'_, K, P>,
+) -> Result<DeliveryFuture, PublisherError> {
+    let deadline = tokio::time::Instant::now() + QUEUE_FULL_TIMEOUT;
+    loop {
+        match producer.send_result(record) {
+            Ok(delivery) => return Ok(delivery),
+            Err((e @ KafkaError::MessageProduction(RDKafkaErrorCode::QueueFull), _))
+                if tokio::time::Instant::now() >= deadline =>
+            {
+                return Err(delivery_error("Kafka producer queue stayed full", e));
+            }
+            Err((KafkaError::MessageProduction(RDKafkaErrorCode::QueueFull), back)) => {
+                record = back;
+                tokio::time::sleep(QUEUE_FULL_BACKOFF).await;
+            }
+            Err((e, _)) => return Err(delivery_error("Kafka enqueue failed", e)),
+        }
+    }
+}
 
 fn delivery_outcome(result: <DeliveryFuture as Future>::Output) -> Result<(), String> {
     match result {
@@ -302,32 +326,13 @@ impl MessagePublisher for KafkaPublisher {
                 .await
                 .map_err(|(e, _)| delivery_error("Kafka message delivery failed", e))?;
         } else {
-            // Enqueue only; `flush` awaits the delivery report. A full queue is backpressure.
-            let deadline = tokio::time::Instant::now() + QUEUE_FULL_TIMEOUT;
-            loop {
-                match self.producer.send_result(record) {
-                    Ok(delivery) => {
-                        if let Some(pending) = &self.pending {
-                            pending
-                                .lock()
-                                .expect("Kafka pending deliveries lock poisoned")
-                                .push(delivery.map(delivery_outcome as fn(_) -> _));
-                        }
-                        break;
-                    }
-                    Err((e @ KafkaError::MessageProduction(RDKafkaErrorCode::QueueFull), _))
-                        if tokio::time::Instant::now() >= deadline =>
-                    {
-                        return Err(delivery_error("Kafka producer queue stayed full", e));
-                    }
-                    Err((KafkaError::MessageProduction(RDKafkaErrorCode::QueueFull), back)) => {
-                        record = back;
-                        tokio::time::sleep(QUEUE_FULL_BACKOFF).await;
-                    }
-                    Err((e, _)) => {
-                        return Err(delivery_error("Failed to enqueue Kafka message", e));
-                    }
-                }
+            // Enqueue only; `flush` awaits the delivery report.
+            let delivery = enqueue(&self.producer, record).await?;
+            if let Some(pending) = &self.pending {
+                pending
+                    .lock()
+                    .expect("Kafka pending deliveries lock poisoned")
+                    .push(delivery.map(delivery_outcome as fn(_) -> _));
             }
         }
         Ok(Sent::Ack)
@@ -368,11 +373,11 @@ impl MessagePublisher for KafkaPublisher {
                 record.payload = None;
             }
 
-            match self.producer.send_result(record) {
+            match enqueue(&self.producer, record).await {
                 Ok(fut) => delivery_futures.push((message, fut)),
-                Err((e, _)) => {
-                    let permanent = is_permanent_delivery_error(&e);
-                    failed_messages.push((message, delivery_error("Kafka enqueue failed", e)));
+                Err(e) => {
+                    let permanent = matches!(e, PublisherError::NonRetryable(_));
+                    failed_messages.push((message, e));
                     // Never retried, so skipping it cannot reorder anything.
                     if permanent {
                         continue;

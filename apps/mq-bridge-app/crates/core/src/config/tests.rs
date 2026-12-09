@@ -1490,7 +1490,9 @@ fn a_typed_sink_gets_the_batch_size_its_schema_asks_for() {
     let file = endpoint(serde_json::json!({ "file": { "path": "out.jsonl" } }));
     let objects = endpoint(serde_json::json!({ "object_store": { "url": "file:///tmp/out" } }));
     let memory = endpoint(serde_json::json!({ "memory": { "topic": "a" } }));
+    let kafka = endpoint(serde_json::json!({ "kafka": { "url": "localhost:9092" } }));
     assert_eq!(default_batch_size(&file), 8192);
+    assert_eq!(default_batch_size(&kafka), 16384);
     assert_eq!(default_batch_size(&objects), 8192);
     assert_eq!(default_batch_size(&memory), DEFAULT_BATCH_SIZE);
 }

@@ -19,7 +19,7 @@ Two different starting points are worth knowing:
 - **Routes the app runs** — `copy`, the MCP server, config files and the UI — default to
   `batch_size: 1024` and one worker per CPU core the process may use (`--batch-size` /
   `--concurrency` on `copy`), unless the sink asks for another batch size: `file` and
-  `object_store` ask for 8192. Write `concurrency: 1` for a route whose sink must
+  `object_store` ask for 8192, `kafka` for 16384. Write `concurrency: 1` for a route whose sink must
   see batches in source order. The benchmark numbers below use `copy`.
 
 When throughput matters, **`batch_size` is almost always the first knob to try.**
@@ -181,31 +181,32 @@ mqb copy 'file:///data/in.csv?format=csv' 's3://bucket/out/?format=parquet' \
 Measured on an Apple M5 (10 cores): 1M rows of seven columns, CSV 121 MB, JSONL 187 MB. Each
 figure is the median of three runs, in MB/s of the text side, including process start. The
 typed rows apply a JSON-Schema `transform`. DuckDB and Polars ran on the same files with their
-own defaults.
+own defaults; their figures are the median across the five runs of the table.
 
 The first two columns are the defaults a route starts with; the last three keep
 `batch_size: 32768` and vary only `concurrency`.
 
 | Conversion | library (`concurrency: 1`, `batch_size: 512`) | `copy` (`concurrency: 10`, one per core; `batch_size: 8192`) | 32768, `concurrency: 1` | 32768, `concurrency: 4` | 32768, `concurrency: 8` | DuckDB | Polars |
 |---|---|---|---|---|---|---|---|
-| CSV → JSONL | 787 | 940 | 899 | 935 | 928 | 690 | 728 |
-| CSV → JSONL, typed | 402 | 788 | 814 | 806 | 803 | 638 | 582 |
-| JSONL → CSV | 373 | 1037 | 1104 | 1156 | 1112 | 747 | 656 |
-| CSV → Parquet | 123 | 1279 | 526 | 1235 | 1375 | 649 | 686 |
-| CSV → Parquet, typed | 173 | 877 | 478 | 947 | 972 | 689 | 582 |
-| Parquet → JSONL (977 objects; 123 for `copy`) | 1051 | 1048 | 1132 | 1137 | 1158 | 1448 | 1175 |
+| CSV → JSONL | 801 | 923 | 914 | 912 | 891 | 632 | 691 |
+| CSV → JSONL, typed | 389 | 802 | 796 | 776 | 774 | 573 | 542 |
+| JSONL → CSV | 380 | 1049 | 1015 | 1103 | 1042 | 669 | 603 |
+| CSV → Parquet | 121 | 1258 | 517 | 1198 | 1238 | 631 | 646 |
+| CSV → Parquet, typed | 159 | 899 | 459 | 862 | 898 | 645 | 540 |
+| Parquet → JSONL (977 objects; 123 for `copy`) | 998 | 1077 | 1054 | 1068 | 1052 | 1353 | 1115 |
 
 - **`batch_size` is the knob for a `file` sink.** It writes in source order whatever the
-  `concurrency`, so JSONL → CSV goes from 373 to 1104 MB/s with larger batches alone and
+  `concurrency`, so JSONL → CSV goes from 380 to 1015 MB/s with larger batches alone and
   barely moves with more workers.
 - **`concurrency` is the knob for an object store.** It writes one Parquet object per batch,
   and with `concurrency: 1` every object waits for the one before: CSV → Parquet runs at
-  526 MB/s with one worker, at 1235 with four, at 1375 with eight.
+  517 MB/s with one worker, at 1198 with four, at 1238 with eight.
 - **The library defaults are the slowest column.** A library route that converts files
   should set both knobs explicitly; the `copy` defaults reach most of the gain.
 
 Read the Parquet rows with the output size in mind: `mq-bridge` wrote ~110 MB uncompressed,
-DuckDB and Polars 17–33 MB with compression, which costs them time. Untyped CSV → JSONL gains
+DuckDB and Polars 17–33 MB with compression, which costs them time. With `compression: zstd`,
+`mq-bridge` writes 25 MB at about 1060 MB/s with the `copy` defaults, still ahead of both. Untyped CSV → JSONL gains
 little beyond the `copy` defaults, because reading the CSV already takes all the cores. To
 repeat the comparison, run
 [`benches/data_path/tools.py`](https://github.com/marcomq/mq-bridge/blob/main/benches/data_path/tools.py)
