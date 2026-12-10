@@ -19,6 +19,24 @@ pub(crate) struct OrderTicket {
     pub(crate) _release: tokio::sync::oneshot::Sender<()>,
     /// Set once a batch stopped the route: the batches behind it are not sent any more.
     pub(crate) failed: Arc<std::sync::atomic::AtomicBool>,
+    /// Set while its send runs: dropped then, its worker went away mid-send (a panic).
+    pub(crate) sending: bool,
+}
+
+impl OrderTicket {
+    fn sending(mut self, sending: bool) -> Self {
+        self.sending = sending;
+        self
+    }
+}
+
+impl Drop for OrderTicket {
+    /// Runs before `_release` is dropped, so the batch behind sees the failure once let in.
+    fn drop(&mut self) {
+        if self.sending {
+            self.failed.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 /// An [`OrderTicket`] handed to the output marker. `waiting` and `reached` signal when the
@@ -145,7 +163,7 @@ pub(super) async fn send_with_turn(
             let (waiting, mut waiting_rx) = tokio::sync::oneshot::channel();
             let (reached, mut reached_rx) = tokio::sync::oneshot::channel();
             let turn = PublishTurn {
-                ticket: owned,
+                ticket: owned.sending(true),
                 waiting: Some(waiting),
                 reached: Some(reached),
             };
@@ -177,11 +195,12 @@ pub(super) async fn send_with_turn(
                     }
                 }
             };
-            let kept = kept.filter(|_| send_failed(&sent));
-            *ticket = kept.map(|turn| turn.ticket);
+            let kept = kept.map(|turn| turn.ticket.sending(false));
+            *ticket = kept.filter(|_| send_failed(&sent));
             sent
         }
-        mut turn => {
+        turn => {
+            let mut turn = turn.map(|turn| turn.sending(true));
             if let Some(prev) = turn.as_mut().and_then(|turn| turn.prev.take()) {
                 let _ = prev.await;
             }
@@ -194,10 +213,224 @@ pub(super) async fn send_with_turn(
                 send_in_turn(failed, publisher, messages),
             )
             .await;
+            let turn = turn.map(|turn| turn.sending(false));
             if send_failed(&sent) {
                 *ticket = turn;
             }
             sent
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::CanonicalMessage;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    /// Records the batches it sent by their first byte. Earlier batches take longer, so a
+    /// batch that did not wait for its turn finishes first. When `takes_turn`, it waits for
+    /// the turn inside the send, as a `parallel` output marker does.
+    #[derive(Default)]
+    struct Recorder {
+        sent: Mutex<Vec<u8>>,
+        fail: Option<u8>,
+        panic: Option<u8>,
+        takes_turn: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl MessagePublisher for Recorder {
+        async fn send_batch(
+            &self,
+            messages: Vec<CanonicalMessage>,
+        ) -> Result<SentBatch, PublisherError> {
+            if self.takes_turn {
+                let mut turn = TURN.with(Cell::take).expect("the send carries its turn");
+                turn.wait().await;
+                let failed = turn.failed();
+                TURN.with(|cell| cell.set(Some(turn)));
+                if failed {
+                    return send_in_turn(true, self, messages).await;
+                }
+            }
+            let id = messages[0].payload[0];
+            assert_ne!(self.panic, Some(id), "send {id} panicked");
+            tokio::time::sleep(Duration::from_millis(u64::from(10 - id.min(10)))).await;
+            self.sent.lock().unwrap().push(id);
+            match self.fail == Some(id) {
+                true => Err(PublisherError::Retryable(anyhow::anyhow!("refused {id}"))),
+                false => Ok(SentBatch::Ack),
+            }
+        }
+
+        fn takes_publish_turn(&self) -> bool {
+            self.takes_turn
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    fn batch(id: u8) -> Vec<CanonicalMessage> {
+        vec![CanonicalMessage::new(vec![id], None)]
+    }
+
+    /// One ticket per batch, each waiting for the one before.
+    fn tickets(count: usize) -> Vec<OrderTicket> {
+        let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut prev = None;
+        (0..count)
+            .map(|_| {
+                let (release, next) = tokio::sync::oneshot::channel();
+                OrderTicket {
+                    prev: prev.replace(next),
+                    _release: release,
+                    failed: failed.clone(),
+                    sending: false,
+                }
+            })
+            .collect()
+    }
+
+    async fn send_all_in_reverse(publisher: Arc<Recorder>) -> Vec<u8> {
+        let sends: Vec<_> = (tickets(5).into_iter().enumerate())
+            .rev()
+            .map(|(id, ticket)| {
+                let publisher = publisher.clone();
+                tokio::spawn(async move {
+                    let mut ticket = Some(ticket);
+                    send_with_turn(&*publisher, batch(id as u8), &mut ticket, None).await
+                })
+            })
+            .collect();
+        for send in sends {
+            send.await.unwrap().unwrap();
+        }
+        publisher.sent.lock().unwrap().clone()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn ordered_batches_are_sent_in_ticket_order_however_they_were_started() {
+        let sent = send_all_in_reverse(Arc::new(Recorder::default())).await;
+        assert_eq!(sent, [0, 1, 2, 3, 4]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_sink_that_waits_for_its_turn_itself_still_sends_in_ticket_order() {
+        let publisher = Recorder {
+            takes_turn: true,
+            ..Recorder::default()
+        };
+        let sent = send_all_in_reverse(Arc::new(publisher)).await;
+        assert_eq!(sent, [0, 1, 2, 3, 4]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_batch_behind_a_panicked_send_is_not_sent() {
+        for takes_turn in [false, true] {
+            let publisher = Arc::new(Recorder {
+                panic: Some(0),
+                takes_turn,
+                ..Recorder::default()
+            });
+            let sends: Vec<_> = (tickets(2).into_iter().enumerate())
+                .map(|(id, ticket)| {
+                    let publisher = publisher.clone();
+                    tokio::spawn(async move {
+                        let mut ticket = Some(ticket);
+                        send_with_turn(&*publisher, batch(id as u8), &mut ticket, None).await
+                    })
+                })
+                .collect();
+            let [first, second] = <[_; 2]>::try_from(sends).ok().unwrap();
+            assert!(first.await.unwrap_err().is_panic());
+            assert!(second.await.unwrap().is_err(), "takes_turn: {takes_turn}");
+            assert!(publisher.sent.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_batch_keeps_its_ticket_and_holds_the_next_one() {
+        let publisher = Arc::new(Recorder {
+            fail: Some(0),
+            ..Recorder::default()
+        });
+        let mut tickets = tickets(2).into_iter();
+        let mut first = tickets.next();
+        let failed = first.as_ref().unwrap().failed.clone();
+        assert!(
+            send_with_turn(&*publisher, batch(0), &mut first, None)
+                .await
+                .is_err()
+        );
+        assert!(first.is_some(), "a failed send gave up its ticket");
+
+        let next = {
+            let (publisher, ticket) = (publisher.clone(), tickets.next());
+            tokio::spawn(async move {
+                let mut ticket = ticket;
+                send_with_turn(&*publisher, batch(1), &mut ticket, None).await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!next.is_finished(), "the next batch went past a failed one");
+
+        failed.store(true, Ordering::Relaxed);
+        drop(first);
+        assert!(next.await.unwrap().is_err());
+        assert_eq!(
+            *publisher.sent.lock().unwrap(),
+            [0],
+            "sent past a failed batch"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_send_that_never_reaches_the_marker_still_waits_for_the_batch_before() {
+        let mut tickets = tickets(2).into_iter();
+        let first = tickets.next();
+        let turn = PublishTurn {
+            ticket: tickets.next().unwrap(),
+            waiting: None,
+            reached: None,
+        };
+        let mut send = std::pin::pin!(with_publish_turn(turn, async {}));
+        let early = tokio::time::timeout(Duration::from_millis(20), &mut send).await;
+        assert!(
+            early.is_err(),
+            "released its turn before the batch before it was sent"
+        );
+        drop(first);
+        let ((), kept) = send.await;
+        assert!(kept.is_some(), "the turn did not come back");
+    }
+
+    #[tokio::test]
+    async fn a_sink_queued_for_its_turn_is_not_a_pending_send() {
+        let publisher = Recorder {
+            takes_turn: true,
+            ..Recorder::default()
+        };
+        let mut tickets = tickets(2).into_iter();
+        let first = tickets.next();
+        let sends = Arc::new(PendingSends::new(1));
+        let send = {
+            let (sends, ticket) = (sends.clone(), tickets.next());
+            tokio::spawn(async move {
+                let mut ticket = ticket;
+                send_with_turn(&publisher, batch(1), &mut ticket, Some((&sends, 0))).await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(sends.oldest().is_none(), "queued for the turn, not sending");
+        drop(first);
+        send.await.unwrap().unwrap();
+        assert!(
+            sends.oldest().is_none(),
+            "the finished send is still pending"
+        );
     }
 }

@@ -183,6 +183,10 @@ jobs:
             tests: --test cli_copy_test --test cli_middleware_test --test cli_headless_test
           - target: web_ui_test
             tests: --test web_ui_test
+          # The files in apps/mq-bridge-app/tests/scenarios; some load the fixture plugin.
+          - target: scenarios
+            tests: --test scenarios
+            fixture: true
     steps:
       - uses: actions/checkout@v7
 
@@ -205,8 +209,15 @@ jobs:
         timeout-minutes: 5
         run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev libssl-dev pkg-config zlib1g-dev protobuf-compiler
 
+      - name: Build the fixture plugin
+        if: matrix.fixture
+        run: cargo build -p mq-bridge-plugin-fixture
+
       - name: Run integration suite
         working-directory: apps/mq-bridge-app
+        env:
+          # A scenario whose plugin is missing fails instead of being ignored.
+          MQB_SCENARIO_REQUIRE_ALL: "1"
         run: cargo test -p mq-bridge-app ${{ matrix.tests }}
 
   # Compile the docker suite ONCE. Nine runners each rebuilding the engine cost
@@ -351,10 +362,24 @@ jobs:
   # Route-level scenarios through the binary: broker restarts, SIGTERM and
   # `kill -9` resumes. A job of its own so these slower runs never hold up the
   # copy matrix above; same binaries, same one-backend-at-a-time loop.
+  #
+  # Three shards of about 3 minutes each: run as one loop (8.5 min) this job
+  # finished last in the workflow. Not one job per backend, for the runner slots
+  # the copy loop above saves.
   docker-scenario:
-    name: App docker — Scenarios
+    name: App docker — Scenarios (${{ matrix.shard }})
     runs-on: ubuntu-latest
     needs: docker-build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: 1
+            backends: kafka mqtt mariadb
+          - shard: 2
+            backends: mongodb amqp
+          - shard: 3
+            backends: nats postgres mysql
     steps:
       - uses: actions/checkout@v7
 
@@ -379,11 +404,11 @@ jobs:
       # Name filter plus MQB_TEST_BACKEND, and a zero-test run fails, for the
       # reasons given on the copy loop above.
       - name: Run the scenarios one backend after another
-        timeout-minutes: 30
+        timeout-minutes: 20
         shell: bash
         run: |
           failed=()
-          for backend in kafka postgres nats amqp mqtt mongodb mysql mariadb; do
+          for backend in ${{ matrix.backends }}; do
             stack="$backend"
             # CDC needs logical replication; the cursor scenarios run on it too.
             [ "$backend" = postgres ] && stack=postgres_cdc

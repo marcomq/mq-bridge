@@ -372,3 +372,91 @@ pub(super) fn test_map_responses_to_dispositions_logic() {
     let single = map_responses_to_dispositions(&[1], Some(vec![answer]), &[], &request_ids, false);
     assert!(matches!(&single[0], MessageDisposition::Reply(r) if r.message_id == 99));
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    /// A batch commit that records `seq` when it runs.
+    fn recording(seq: u64, ran: &Arc<Mutex<Vec<u64>>>) -> BatchCommitFunc {
+        let ran = Arc::clone(ran);
+        Box::new(move |_| {
+            Box::pin(async move {
+                ran.lock().unwrap().push(seq);
+                Ok(())
+            })
+        })
+    }
+
+    #[tokio::test]
+    async fn ordered_commits_run_in_sequence_whatever_order_they_arrive() {
+        let router = CommitRouter::new(true, 4, 4);
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let commits: Vec<_> = [3, 1, 0, 2]
+            .into_iter()
+            .map(|seq| tokio::spawn(router.wrap(recording(seq, &ran), seq, None)(Vec::new())))
+            .collect();
+        for commit in commits {
+            commit.await.unwrap().unwrap();
+        }
+        assert_eq!(*ran.lock().unwrap(), [0, 1, 2, 3]);
+        router.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn abandoning_the_sequence_fails_the_commits_behind_a_gap_instead_of_waiting() {
+        let router = CommitRouter::new(true, 4, 4);
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let behind_gap = tokio::spawn(router.wrap(recording(1, &ran), 1, None)(Vec::new()));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!behind_gap.is_finished(), "committed past a missing batch");
+        router.abandon();
+        let result = tokio::time::timeout(Duration::from_secs(5), behind_gap)
+            .await
+            .expect("a commit behind the gap waited forever")
+            .unwrap();
+        assert!(result.is_err());
+        assert!(
+            ran.lock().unwrap().is_empty(),
+            "committed past a missing batch"
+        );
+        router.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_commit_arriving_after_its_turn_has_passed_fails() {
+        let router = CommitRouter::new(true, 4, 4);
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        router.wrap(recording(0, &ran), 0, None)(Vec::new())
+            .await
+            .unwrap();
+        let late = router.wrap(recording(0, &ran), 0, None)(Vec::new()).await;
+        assert!(late.is_err());
+        assert_eq!(*ran.lock().unwrap(), [0]);
+        router.shutdown().await;
+    }
+
+    #[test]
+    fn only_a_final_refusal_without_a_dlq_is_acked_as_dropped() {
+        let refused = || PublisherError::NonRetryable(anyhow::anyhow!("refused"));
+        let retry = || PublisherError::Retryable(anyhow::anyhow!("busy"));
+        assert!(matches!(
+            failure_disposition(&refused(), false),
+            MessageDisposition::Ack
+        ));
+        assert!(matches!(
+            failure_disposition(&refused(), true),
+            MessageDisposition::Nack
+        ));
+        assert!(matches!(
+            failure_disposition(&retry(), false),
+            MessageDisposition::Nack
+        ));
+        assert!(matches!(
+            failure_disposition(&retry(), true),
+            MessageDisposition::Nack
+        ));
+    }
+}

@@ -227,7 +227,7 @@ impl TurnExpiry {
     }
 
     /// Counts the time until the guard drops as waiting for the turn.
-    fn waiting(&self) -> impl Drop + '_ {
+    pub(super) fn waiting(&self) -> impl Drop + '_ {
         self.0.waits.lock().unwrap_or_else(|e| e.into_inner()).since = Some(Instant::now());
         WaitGuard(self)
     }
@@ -335,6 +335,142 @@ mod tests {
         }
     }
 
+    /// A turn of its own behind `prev`, and what resolves once it is released or dropped.
+    fn own_turn(
+        prev: Option<oneshot::Receiver<()>>,
+        failed: bool,
+    ) -> (Turn, oneshot::Receiver<()>) {
+        let (release, next) = oneshot::channel();
+        let turn = Turn::Own(PublishTurn {
+            ticket: OrderTicket {
+                prev,
+                _release: release,
+                failed: Arc::new(AtomicBool::new(failed)),
+                sending: false,
+            },
+            waiting: None,
+            reached: None,
+        });
+        (turn, next)
+    }
+
+    /// Calls the lent turn's `wait`, freeing the completion when it won't be called.
+    fn wait(abi: &MqbPublishTurn, done: &std::sync::mpsc::Sender<MqbStatus>) -> MqbStatus {
+        let completion = completion(done);
+        let ctx = completion.ctx;
+        // SAFETY: the lending side outlives the call in every test.
+        let status = unsafe { (abi.wait)(abi.ctx, completion) };
+        if status != MQB_PENDING {
+            // SAFETY: any status but MQB_PENDING means the completion is never called.
+            drop(unsafe { Box::from_raw(ctx.cast::<std::sync::mpsc::Sender<MqbStatus>>()) });
+        }
+        status
+    }
+
+    #[tokio::test]
+    async fn a_ready_turn_is_lent_at_once_and_comes_back() {
+        let (turn, mut next) = own_turn(None, false);
+        TURN.scope(Cell::new(Some(turn)), async {
+            let lending = Lending::take().unwrap();
+            let (done, _statuses) = std::sync::mpsc::channel();
+            assert_eq!(wait(&lending.abi(), &done), MQB_OK);
+            lending.give_back().await;
+            let back = TURN.with(Cell::take);
+            assert!(back.is_some(), "the turn did not come back");
+            assert!(next.try_recv().is_err(), "lending let the next batch in");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn giving_back_a_turn_waits_for_the_wait_that_holds_it() {
+        let (release, prev) = oneshot::channel();
+        let (turn, mut next) = own_turn(Some(prev), false);
+        TURN.scope(Cell::new(Some(turn)), async {
+            let lending = Lending::take().unwrap();
+            let (done, statuses) = std::sync::mpsc::channel();
+            assert_eq!(wait(&lending.abi(), &done), MQB_PENDING);
+            {
+                let mut give_back = std::pin::pin!(lending.give_back());
+                let early = tokio::time::timeout(Duration::from_millis(20), &mut give_back).await;
+                assert!(early.is_err(), "gave back a turn a wait still holds");
+                release.send(()).unwrap();
+                give_back.await;
+            }
+            assert_eq!(statuses.try_recv(), Ok(MQB_OK));
+            let back = TURN.with(Cell::take);
+            assert!(back.is_some(), "the turn did not come back");
+            assert!(next.try_recv().is_err(), "lending let the next batch in");
+        })
+        .await;
+    }
+
+    #[test]
+    fn a_wait_its_runtime_dropped_completes_as_lost_and_stays_lost() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_release, prev) = oneshot::channel();
+        let (turn, _next) = own_turn(Some(prev), false);
+        let lending = runtime
+            .block_on(TURN.scope(Cell::new(Some(turn)), async { Lending::take() }))
+            .unwrap();
+        let abi = lending.abi();
+        let (done, statuses) = std::sync::mpsc::channel();
+        assert_eq!(wait(&abi, &done), MQB_PENDING);
+        drop(runtime);
+        assert_eq!(statuses.try_recv(), Ok(MQB_ERR_RETRYABLE));
+        assert_eq!(
+            wait(&abi, &done),
+            MQB_ERR_RETRYABLE,
+            "a later wait read the lost turn as given back"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_lent_turn_reports_an_earlier_failure() {
+        for failed in [false, true] {
+            let (turn, _next) = own_turn(None, failed);
+            let lending = TURN
+                .scope(Cell::new(Some(turn)), async { Lending::take() })
+                .await
+                .unwrap();
+            let abi = lending.abi();
+            // SAFETY: `lending` outlives the call.
+            assert_eq!(unsafe { (abi.failed)(abi.ctx) }, u8::from(failed));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_borrowed_turn_waits_for_the_lent_one_and_expires_with_the_send() {
+        let (release, prev) = oneshot::channel();
+        let (turn, _next) = own_turn(Some(prev), false);
+        let lending = TURN
+            .scope(Cell::new(Some(turn)), async { Lending::take() })
+            .await
+            .unwrap();
+        let abi = lending.abi();
+        let expiry = TurnExpiry::default();
+        // SAFETY: `abi` is valid for the call, and `lending` outlives the borrowed turn.
+        let mut borrowed = unsafe { Borrowed::from_abi(&abi, expiry.clone()) }.unwrap();
+        {
+            let mut waiting = std::pin::pin!(borrowed.wait());
+            let early = tokio::time::timeout(Duration::from_millis(20), &mut waiting).await;
+            assert!(early.is_err(), "the borrowed turn came before the lent one");
+            release.send(()).unwrap();
+            waiting.await;
+        }
+        assert!(!borrowed.failed());
+        assert!(expiry.waited() >= Duration::from_millis(20));
+        expiry.expire();
+        assert!(
+            borrowed.failed(),
+            "an expired turn must read as failed instead of calling into a finished send"
+        );
+        lending.give_back().await;
+    }
+
     /// A wait repeated while the first still holds the turn completes only when the turn is here.
     #[tokio::test]
     async fn a_repeated_wait_completes_once_the_turn_comes() {
@@ -345,6 +481,7 @@ mod tests {
                 prev: Some(prev),
                 _release: _release_next,
                 failed: Arc::default(),
+                sending: false,
             },
             waiting: None,
             reached: None,

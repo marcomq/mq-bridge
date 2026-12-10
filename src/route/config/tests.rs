@@ -995,6 +995,8 @@ fn random_panic_in_a_lookup_or_response_stream_needs_the_opt_in() {
             { "lookup": { "entries": [{ "from": faulty, "into": "x" }] } }
         ] }),
         serde_json::json!({ "http": { "url": "http://localhost", "stream_response_to": faulty } }),
+        serde_json::json!({ "llm_agent": { "model": "m",
+            "tools": [{ "name": "t", "endpoint": faulty }] } }),
     ] {
         let endpoint: Endpoint = serde_json::from_value(output.clone()).unwrap();
         let mut visited = HashSet::new();

@@ -514,3 +514,79 @@ pub(super) async fn forward_buffered_ready(
         *startup_notified = true;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pass(res: anyhow::Result<bool>) -> Pass {
+        Pass::from(Ok(res), &|_| false)
+    }
+
+    fn is_failed(pass: &Pass, permanent: bool) -> bool {
+        matches!(pass, Pass::Failed { permanent: p, .. } if *p == permanent)
+    }
+
+    #[test]
+    fn a_pass_is_classified_by_how_it_ended() {
+        assert!(matches!(
+            pass(Ok(false)),
+            Pass::Completed {
+                end_of_stream: false
+            }
+        ));
+        assert!(matches!(pass(Ok(true)), Pass::Lost));
+        let end = anyhow::Error::new(ConsumerError::EndOfStream);
+        assert!(matches!(
+            pass(Err(end)),
+            Pass::Completed {
+                end_of_stream: true
+            }
+        ));
+        let retryable = anyhow::Error::new(ConsumerError::Connection(anyhow::anyhow!("gone")));
+        assert!(is_failed(&pass(Err(retryable)), false));
+    }
+
+    #[test]
+    fn only_final_failures_end_the_route() {
+        let final_errors = [
+            anyhow::Error::new(ConsumerError::Permanent(anyhow::anyhow!("bad"))),
+            anyhow::Error::new(ProcessingError::NonRetryable(anyhow::anyhow!("bad"))),
+            anyhow::Error::new(crate::errors::InvalidConfig(anyhow::anyhow!("bad"))),
+        ];
+        for error in final_errors {
+            assert!(is_failed(&pass(Err(error)), true));
+        }
+        let marked = Pass::from(Ok(Err(anyhow::anyhow!("auth"))), &|_| true);
+        assert!(
+            is_failed(&marked, true),
+            "a drain's stop marker was ignored"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_panicked_run_is_told_apart_from_a_cancelled_one() {
+        let panicked = tokio::spawn(async { panic!("boom") }).await;
+        assert!(matches!(
+            Pass::from(panicked.map(|()| Ok(false)), &|_| false),
+            Pass::Died { panicked: true, .. }
+        ));
+        let task = tokio::spawn(std::future::pending::<anyhow::Result<bool>>());
+        task.abort();
+        assert!(matches!(
+            Pass::from(task.await, &|_| false),
+            Pass::Died {
+                panicked: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_drain_gives_up_at_once_before_it_delivered_and_after_repeated_failures() {
+        assert!(drain_gives_up(false, 1));
+        assert!(!drain_gives_up(true, 1));
+        assert!(!drain_gives_up(true, DRAIN_MAX_RECONNECT_ATTEMPTS - 1));
+        assert!(drain_gives_up(true, DRAIN_MAX_RECONNECT_ATTEMPTS));
+    }
+}

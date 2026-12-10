@@ -29,6 +29,8 @@ async-channel = "2.5"
 cbindgen = { version = "0.29.4", default-features = false }
 libloading = "0.9"
 mq-bridge = { path = "../../..", default-features = false, features = ["plugin-sdk", "test-utils", "metrics"] }
+# The chaos runs generate their scenarios and shrink a failing one; mq-bridge uses the same.
+proptest = "1"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 
 [lints]

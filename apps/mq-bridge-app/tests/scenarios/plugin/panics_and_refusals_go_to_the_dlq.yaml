@@ -1,0 +1,32 @@
+description: |
+  The fixture plugin panics on some sends and refuses some rows for good. With a `dlq`
+  each row ends up either in the sink or in the DLQ file, once, and the run goes on.
+files:
+  in.jsonl: {rows: 2000}
+  config.yaml: |
+    routes:
+      load:
+        exit_on_empty: true
+        concurrency: 4
+        batch_size: 32
+        input: {file: {path: '{{dir}}/in.jsonl', format: raw}}
+        output:
+          custom:
+            name: fixture
+            config:
+              queue: q
+              chaos: {seed: 7, fault_percent: 30, faults: [panic, retryable, partial, permanent], max_delay_ms: 2}
+          middlewares:
+            - dlq: {endpoint: {file: {path: '{{dir}}/dlq.jsonl', format: raw}}}
+            - retry: {max_attempts: 5, initial_interval_ms: 1, max_interval_ms: 5}
+      unload:
+        input: {custom: {name: fixture, config: {queue: q}}}
+        output: {file: {path: '{{dir}}/out.jsonl', format: raw}}
+steps:
+  - spawn: [--no-ui, --no-metrics, --plugin, "{{fixture_plugin}}", --config, config.yaml]
+  - wait_rows: {files: [out.jsonl, dlq.jsonl], at_least: 2000}
+  - signal: TERM
+  - exit: {within: 10, output_contains: [plugin panicked]}
+expect:
+  - files: [out.jsonl, dlq.jsonl]
+    ids: 2000

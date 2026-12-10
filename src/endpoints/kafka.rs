@@ -3472,6 +3472,27 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn sends_waiting_for_room_scan_the_reports_at_most_once_a_second() {
+        let mut pending = PendingDeliveries::new();
+        assert_eq!(pending.failed(), None);
+        pending.push(futures::future::ready(Err("broker rejected".to_string())));
+        assert_eq!(pending.failed(), None);
+        tokio::time::advance(FAILURE_SCAN_INTERVAL).await;
+        assert_eq!(pending.failed().as_deref(), Some("broker rejected"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_delivery_stops_later_sends_as_a_connection_error() {
+        let mut publisher = offline_publisher();
+        publisher.delayed_ack = true;
+        let mut pending = PendingDeliveries::new();
+        pending.failure = Some("broker rejected".to_string());
+        publisher.pending = Some(Mutex::new(pending));
+        let err = publisher.send(CanonicalMessage::from("x")).await.unwrap_err();
+        assert!(matches!(err, PublisherError::Connection(_)), "{err:?}");
+    }
+
     #[tokio::test]
     async fn delayed_ack_defers_commits_until_deliveries_are_confirmed() {
         let mut publisher = offline_publisher();

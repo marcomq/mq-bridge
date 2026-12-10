@@ -3870,6 +3870,7 @@ dependencies = [
  "libloading",
  "metrics",
  "mq-bridge",
+ "proptest",
  "serde",
  "serde_json",
  "tokio",

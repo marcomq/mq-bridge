@@ -254,8 +254,17 @@ async fn run_contained<T: Send + 'static>(
     future: impl Future<Output = T> + Send + 'static,
     expiry: Option<&super::turn::TurnExpiry>,
 ) -> Result<T, TaskFailure> {
+    run_contained_within(future, expiry, call_timeout()).await
+}
+
+/// [`run_contained`], bounded by `limit` instead of `MQB_PLUGIN_CALL_TIMEOUT_SECS`.
+async fn run_contained_within<T: Send + 'static>(
+    future: impl Future<Output = T> + Send + 'static,
+    expiry: Option<&super::turn::TurnExpiry>,
+    limit: Option<std::time::Duration>,
+) -> Result<T, TaskFailure> {
     let caught = AssertUnwindSafe(future).catch_unwind();
-    let outcome = match call_timeout() {
+    let outcome = match limit {
         None => caught.await,
         Some(limit) => {
             let started = tokio::time::Instant::now();
@@ -2900,6 +2909,89 @@ macro_rules! export_middleware_plugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    /// Sets its flag when dropped: the future that holds it is gone.
+    struct Gone(Arc<AtomicBool>);
+
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn a_timed_out_blocking_call_returns_only_once_its_task_is_gone() {
+        let runtime = build_runtime().unwrap();
+        let gone = Arc::new(AtomicBool::new(false));
+        let held = Gone(gone.clone());
+        let result = block_on_within(
+            &runtime,
+            async move {
+                let _held = held;
+                std::future::pending::<()>().await
+            },
+            Some(Duration::from_millis(50)),
+        );
+        assert!(matches!(result, Err(TaskFailure::TimedOut(_))));
+        assert!(
+            gone.load(Ordering::SeqCst),
+            "returned while the call still ran"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_async_call_returns_only_once_its_task_is_gone() {
+        let gone = Arc::new(AtomicBool::new(false));
+        let held = Gone(gone.clone());
+        let result = run_contained_within(
+            async move {
+                let _held = held;
+                std::future::pending::<()>().await
+            },
+            None,
+            Some(Duration::from_millis(50)),
+        )
+        .await;
+        assert!(matches!(result, Err(TaskFailure::TimedOut(_))));
+        assert!(
+            gone.load(Ordering::SeqCst),
+            "returned while the call still ran"
+        );
+    }
+
+    #[tokio::test]
+    async fn waiting_for_the_publish_turn_does_not_count_against_the_call_timeout() {
+        let call = |wait_for_turn: bool| async move {
+            let expiry = super::super::turn::TurnExpiry::default();
+            let queued = expiry.clone();
+            run_contained_within(
+                async move {
+                    let _waiting = wait_for_turn.then(|| queued.waiting());
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                },
+                Some(&expiry),
+                Some(Duration::from_millis(50)),
+            )
+            .await
+        };
+        assert!(
+            call(true).await.is_ok(),
+            "the wait for the turn was counted"
+        );
+        assert!(matches!(call(false).await, Err(TaskFailure::TimedOut(_))));
+    }
+
+    #[tokio::test]
+    async fn a_panicking_async_call_becomes_a_status() {
+        let result = run_contained_within(async { panic!("boom") }, None, None).await;
+        assert!(matches!(result, Err(TaskFailure::Panicked(text)) if text.contains("boom")));
+        let result =
+            run_contained_within(async { panic!("boom") }, None, Some(Duration::from_secs(5)))
+                .await;
+        assert!(matches!(result, Err(TaskFailure::Panicked(text)) if text.contains("boom")));
+    }
 
     /// A timed-out filter keeps running after the host freed its input, so with a timeout
     /// the filter must read its own copy.

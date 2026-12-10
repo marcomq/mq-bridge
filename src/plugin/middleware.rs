@@ -1905,6 +1905,7 @@ mod tests {
                         prev: prev.replace(next),
                         _release: release,
                         failed: Default::default(),
+                        sending: false,
                     },
                     waiting: None,
                     reached: None,

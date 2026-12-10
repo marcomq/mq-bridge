@@ -1,0 +1,25 @@
+description: |
+  One route of a draining config cannot start: the other still copies everything, and the
+  run exits non-zero naming the broken route and why.
+files:
+  in.jsonl: {rows: 1000}
+  config.yaml: |
+    routes:
+      good:
+        exit_on_empty: true
+        input: {file: {path: '{{dir}}/in.jsonl', format: raw}}
+        output: {file: {path: '{{dir}}/good.jsonl', format: raw}}
+      broken:
+        exit_on_empty: true
+        input: {file: {path: '{{dir}}/in.jsonl', format: raw}}
+        output: {sqlite: {url: 'sqlite://{{dir}}/db.sqlite', table: missing}}
+steps:
+  - run: [--no-ui, --no-metrics, --config, config.yaml]
+    exit:
+      code: 1
+      within: 30
+      output_contains: ["Route 'broken' failed", "table `missing` does not exist", "1 route(s) did not start"]
+expect:
+  - files: [good.jsonl]
+    ids: 1000
+    ordered: true

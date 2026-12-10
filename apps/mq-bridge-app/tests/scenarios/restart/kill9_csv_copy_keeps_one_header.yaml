@@ -1,0 +1,20 @@
+description: |
+  A CSV copy killed with SIGKILL and resumed appends to the same file: the header stays
+  the first line and is not written again, and no row is lost. File to file is
+  at-least-once: the batches written but not yet committed come again.
+files:
+  in.csv: {rows: 3000, csv: true}
+steps:
+  - spawn: [copy, --from, "file://{{dir}}/in.csv?format=csv&mode=group_subscribe&group_id=g",
+            --to, "file://{{dir}}/out.csv?format=csv|delay?delay_ms=2", --drain,
+            --batch-size, "10", --concurrency, "1"]
+  - wait_rows: {files: [out.csv], at_least: 300}
+  - signal: KILL
+  - exit: {code: killed}
+  - run: [copy, --from, "file://{{dir}}/in.csv?format=csv&mode=group_subscribe&group_id=g",
+          --to, "file://{{dir}}/out.csv?format=csv", --drain, --batch-size, "10", --concurrency, "1"]
+expect:
+  - files: [out.csv]
+    header: id,name
+    ids: 3000
+    max_duplicates: 50

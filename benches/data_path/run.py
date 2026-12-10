@@ -522,7 +522,8 @@ def measure(args):
         if f.tell() == 0:
             out.writeheader()
         for round_no in range(0 if warmup else 1, rounds + 1):
-            wait_until_idle(check_load=round_no == (0 if warmup else 1))
+            if not args.no_idle_check:
+                wait_until_idle(check_load=round_no == (0 if warmup else 1))
             print(f"round {round_no}/{rounds} starts at {datetime.now():%H:%M:%S}", flush=True)
             jobs = [(c, label) for c in chosen for label in bins]
             rng.shuffle(jobs)
@@ -610,6 +611,7 @@ def main():
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--scale", type=float, default=1, help="share of the rows; anything but 1 is a trial")
     parser.add_argument("--no-warmup", action="store_true")
+    parser.add_argument("--no-idle-check", action="store_true", help="for a CI runner, where other load is not ours to wait out")
     parser.add_argument("--timeout", type=float, default=60, help="seconds per run")
     parser.add_argument("--budget", type=float, default=3600, help="seconds in total")
     parser.add_argument("--seed", type=int, default=42)

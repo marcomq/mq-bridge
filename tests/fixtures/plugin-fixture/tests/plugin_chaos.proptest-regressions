@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc e6cbdf5fee0eb5cfc4dc9d2743b1bc305bbfd9060b9d1a17809a18446a5ff743 # shrinks to Scenario { seed: 388390603761643605, messages: 28, concurrency: 8, batch_size: 1, ordered: false, max_concurrent_sends: None, retry: false, dlq: false, fault_percent: 37, panics: true, max_delay_ms: 0, stop_after_ms: None, hang_first_send_ms: 0 }
+cc e555d9a5c13f8f0e410ec5b16ec4b1e234b3fd4e0deb07b3425a80d7833eed33 # shrinks to Scenario { seed: 162762680246619375, messages: 15, concurrency: 2, batch_size: 7, ordered: true, max_concurrent_sends: None, retry: false, dlq: false, fault_percent: 35, panics: true, max_delay_ms: 2, stop_after_ms: None, hang_first_send_ms: 0 }

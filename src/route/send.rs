@@ -185,6 +185,26 @@ pub(super) fn record_dropped<'a>(
     }
 }
 
+/// `commit`, recording `dropped` once it went through: a batch whose commit failed or never
+/// ran comes back, and counting its drops now would count them again then.
+fn record_once_committed(
+    commit: BatchCommitFunc,
+    drops: Option<Arc<RwLock<DropReport>>>,
+    dropped: Vec<(u128, PublisherError)>,
+    rows: usize,
+) -> BatchCommitFunc {
+    if dropped.is_empty() {
+        return commit;
+    }
+    Box::new(move |dispositions| {
+        Box::pin(async move {
+            commit(dispositions).await?;
+            record_dropped(drops.as_ref(), dropped.iter().map(|(id, e)| (*id, e)), rows);
+            Ok(())
+        })
+    })
+}
+
 /// Drops a route logs one by one before it only counts them.
 const LOGGED_DROPS: u64 = 10;
 
@@ -290,14 +310,17 @@ pub(super) async fn send_batch_and_commit(
                     )
                     .await;
             }
-            let (dropped, logged): (Vec<_>, Vec<_>) = failed
-                .iter()
-                .partition(|(_, e)| route_drops(e, policy.has_dlq_middleware));
-            logged.iter().for_each(|(m, e)| log_drop(m.message_id, e));
-            let rows = crate::canonical_message::packed_rows(dropped.iter().map(|(m, _)| m));
-            let dropped = dropped.iter().map(|(m, e)| (m.message_id, e));
-            record_dropped(context.drops.as_ref(), dropped, rows);
+            let drops = |e: &PublisherError| route_drops(e, policy.has_dlq_middleware);
+            (failed.iter().filter(|(_, e)| !drops(e))).for_each(|(m, e)| log_drop(m.message_id, e));
+            let rows = crate::canonical_message::packed_rows(
+                failed.iter().filter(|(_, e)| drops(e)).map(|(m, _)| m),
+            );
             let dispositions = scratch.dispositions(responses, &failed, policy.has_dlq_middleware);
+            let dropped = (failed.into_iter())
+                .filter(|(_, e)| drops(e))
+                .map(|(m, e)| (m.message_id, e))
+                .collect();
+            let commit = record_once_committed(commit, context.drops.clone(), dropped, rows);
             spawn_commit(context, commit_tasks, commit, dispositions).await;
             Ok(())
         }
@@ -471,18 +494,13 @@ impl SendContext {
         let lost_connection = failed
             .iter()
             .any(|(_, e)| matches!(e, PublisherError::Connection(_)));
-        // Non-retryable entries in a mixed batch are Ack'ed (dropped) below,
-        // so account for them here before the transient path returns.
+        // Non-retryable entries in a mixed batch are Ack'ed (dropped) below; counted once that
+        // commit went through, before the transient path returns.
         let permanent = || {
             failed
                 .iter()
                 .filter(|(_, e)| route_drops(e, policy.has_dlq_middleware))
         };
-        record_dropped(
-            self.drops.as_ref(),
-            permanent().map(|(msg, e)| (msg.message_id, e)),
-            crate::canonical_message::packed_rows(permanent().map(|(msg, _)| msg)),
-        );
         let mut dispositions = scratch.dispositions(responses, &failed, policy.has_dlq_middleware);
         apply_server_failure_policy(
             policy.transient_failure_policy,
@@ -496,8 +514,13 @@ impl SendContext {
             .filter(|(_, d)| matches!(d, MessageDisposition::Nack))
             .map(|(id, _)| *id)
             .collect();
-        if let Err(commit_err) = commit(dispositions).await {
-            warn!("Commit after transient failure also failed: {}", commit_err);
+        match commit(dispositions).await {
+            Ok(()) => record_dropped(
+                self.drops.as_ref(),
+                permanent().map(|(msg, e)| (msg.message_id, e)),
+                crate::canonical_message::packed_rows(permanent().map(|(msg, _)| msg)),
+            ),
+            Err(commit_err) => warn!("Commit after transient failure also failed: {}", commit_err),
         }
         if policy.transient_failure_policy != TransientPublishFailurePolicy::StopRoute {
             warn!(

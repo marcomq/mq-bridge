@@ -2218,3 +2218,30 @@ fn a_run_of_empty_objects_fails_only_its_own_messages() {
     assert_eq!(objects[0].0.partition, 0);
     assert_eq!(failed.len(), 2);
 }
+
+#[cfg(feature = "parquet")]
+#[tokio::test]
+async fn an_arrow_block_of_another_schema_rolls_the_collected_object() {
+    use crate::support::pack::{ARROW_STREAM, PACK_COUNT_KEY, PACK_FORMAT_KEY};
+    use arrow_schema::{DataType, Field, Schema};
+    fn block(column: &str) -> CanonicalMessage {
+        let schema = Arc::new(Schema::new(vec![Field::new(column, DataType::Int16, true)]));
+        let ids = Arc::new(arrow_array::Int16Array::from(vec![Some(1)]));
+        let batch = arrow_array::RecordBatch::try_new(Arc::clone(&schema), vec![ids]).unwrap();
+        let mut writer = arrow_ipc::writer::StreamWriter::try_new(Vec::new(), &schema).unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+        let mut block = CanonicalMessage::new(writer.into_inner().unwrap(), None);
+        block.set_metadata(PACK_FORMAT_KEY, ARROW_STREAM);
+        block.set_metadata(PACK_COUNT_KEY, "1");
+        block
+    }
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut publisher = rolling(store.clone(), usize::MAX);
+    publisher.format = FileFormat::Parquet;
+    publisher.send_batch(vec![block("a")]).await.unwrap();
+    publisher.send_batch(vec![block("b")]).await.unwrap();
+    assert_eq!(keys(store.as_ref()).await.len(), 1, "the first schema's object");
+    publisher.flush().await.unwrap();
+    assert_eq!(keys(store.as_ref()).await.len(), 2);
+}

@@ -282,6 +282,61 @@ mod tests {
         send.await.unwrap().unwrap();
     }
 
+    /// A limit with no free slot, its sink allowing one send at a time.
+    fn full_limit() -> std::sync::Arc<SendLimit> {
+        std::sync::Arc::new(SendLimit {
+            inner: Box::new(Probe {
+                limit: NonZeroUsize::new(1),
+                turn: false,
+                running: AtomicUsize::new(0),
+                peak: AtomicUsize::new(0),
+            }),
+            permits: Semaphore::new(0),
+            gate_sends: true,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_send_that_gives_up_waiting_for_a_slot_counts_as_pending_again() {
+        let limited = full_limit();
+        let sends = Arc::new(PendingSends::new(1));
+        let _sending = sends.begin(0);
+        let send = {
+            let (limited, sends) = (limited.clone(), sends.clone());
+            tokio::spawn(
+                async move { track(Some((&sends, 0)), limited.send_batch(Vec::new())).await },
+            )
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(sends.oldest().is_none(), "queued, not sending");
+        send.abort();
+        let _ = send.await;
+        assert!(
+            sends.oldest().is_some(),
+            "a cancelled wait must leave the send pending, as a retry of it still is"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_shared_send_queued_for_a_slot_leaves_the_slot_pending() {
+        let limited = full_limit();
+        let sends = Arc::new(PendingSends::new(1));
+        let _sending = sends.begin(0);
+        let send = {
+            let (limited, sends) = (limited.clone(), sends.clone());
+            tokio::spawn(async move {
+                track(Some((&sends, 0)), shared(limited.send_batch(Vec::new()))).await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            sends.oldest().is_some(),
+            "one of several sends on a slot must not clear the start of another"
+        );
+        limited.permits.add_permits(1);
+        send.await.unwrap().unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_sink_that_waits_for_its_turn_still_caps_lookups() {
         assert_eq!(peak_of(NonZeroUsize::new(1), true, true).await, 1);

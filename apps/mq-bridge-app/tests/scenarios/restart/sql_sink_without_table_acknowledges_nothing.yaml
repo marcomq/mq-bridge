@@ -1,0 +1,18 @@
+description: |
+  A SQL sink whose table does not exist stops the copy before a row is acknowledged: the
+  next run, allowed to create the table, still copies every row.
+files:
+  in.jsonl: {rows: 500}
+steps:
+  - run: [copy, --from, "file://{{dir}}/in.jsonl?format=raw&mode=group_subscribe&group_id=g",
+          --to, "sqlite://{{dir}}/db.sqlite?table=t", --drain]
+    exit:
+      code: 1
+      output_contains: ["table `t` does not exist", auto_create_table]
+  - run: [copy, --from, "file://{{dir}}/in.jsonl?format=raw&mode=group_subscribe&group_id=g",
+          --to, "sqlite://{{dir}}/db.sqlite?table=t&auto_create_table=true", --drain]
+    exit: {output_contains: [copied 500 rows]}
+  - run: [copy, --from, "sqlite://{{dir}}/db.sqlite?table=t", --to, "file://{{dir}}/out.jsonl?format=raw", --drain]
+expect:
+  - files: [out.jsonl]
+    ids: 500

@@ -232,6 +232,11 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
 
 ### Fixed
 
+- **A panic in an ordered sink's send no longer lets the next batch overtake it.** The batch
+  behind it was sent while the panicked one came back after the reconnect, so the sink got the
+  two out of source order.
+- **`RouteHandle::dropped` counts a refused message once.** It was counted before its batch
+  was committed, so a batch that came back after a reconnect or a panic was counted again.
 - **A Kafka batch larger than the producer's local queue waits for room.** It failed with
   `QueueFull` instead: the route reconnected, its source sent the batch again (duplicates in
   the topic), and a fast source could stall the copy. `delayed_ack` sends already waited.

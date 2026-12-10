@@ -23,6 +23,13 @@
 //!     acknowledges: true       # report the consumer as acknowledging
 //!     full_replay: false       # report the publisher as replacing its target each run
 //!     replays_from_start: false # report the consumer as reading everything each run
+//!     max_concurrent_sends: 2  # reported as the publisher's limit
+//!     chaos:                   # seeded faults on the publisher, see `Chaos`
+//!       seed: 7
+//!       fault_percent: 20
+//!       faults: [retryable, permanent, partial, panic]
+//!       max_delay_ms: 2
+//!       hang_first_send_ms: 0
 //! ```
 //!
 //! The same plugin also exports a middleware under the name `fixture`:
@@ -43,6 +50,7 @@
 
 use std::any::Any;
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, anyhow};
@@ -122,16 +130,159 @@ pub struct FixtureConfig {
     pub full_replay: bool,
     #[serde(default)]
     pub replays_from_start: bool,
+    /// Seeded faults on the publisher; see [`Chaos`].
+    #[serde(default)]
+    pub chaos: Option<Chaos>,
+    /// Reported as the publisher's `max_concurrent_sends`.
+    #[serde(default)]
+    pub max_concurrent_sends: Option<usize>,
 }
 
 fn default_true() -> bool {
     true
 }
 
+/// Faults a publisher injects, the same for the same seed and batch.
+///
+/// Each batch is keyed by its first payload: a fault picked for it repeats on every
+/// send of it, except a retryable one, which lets the second retry through.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Chaos {
+    pub seed: u64,
+    /// Share of batches that get a fault, in percent.
+    #[serde(default)]
+    pub fault_percent: u8,
+    /// Faults to pick from: `retryable`, `permanent`, `partial`, `panic`.
+    #[serde(default)]
+    pub faults: Vec<ChaosFault>,
+    /// Each send sleeps up to this long first.
+    #[serde(default)]
+    pub max_delay_ms: u64,
+    /// The first send of the publisher hangs this long before it does anything.
+    #[serde(default)]
+    pub hang_first_send_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ChaosFault {
+    /// The whole batch fails retryably.
+    Retryable,
+    /// The whole batch is refused for good.
+    Permanent,
+    /// One message of the batch is refused for good, the rest lands.
+    Partial,
+    /// The send panics.
+    Panic,
+}
+
+/// `splitmix64`: a fixed, fast mix of one value.
+fn mix(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+fn key_of(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+impl Chaos {
+    /// The delay and fault for a batch starting with `first`, on its `attempt`th send.
+    fn pick(&self, first: &str, attempt: u32) -> (u64, Option<ChaosFault>) {
+        let base = mix(self.seed ^ key_of(first));
+        let delay = mix(base ^ u64::from(attempt)) % (self.max_delay_ms + 1);
+        let faulty = base % 100 < u64::from(self.fault_percent) && !self.faults.is_empty();
+        let fault = faulty
+            .then(|| self.faults[(mix(base) % self.faults.len() as u64) as usize])
+            .filter(|fault| *fault != ChaosFault::Retryable || attempt < 2);
+        (delay, fault)
+    }
+}
+
+/// The sends into one queue, across the publishers a route reconnects with.
+#[derive(Default)]
+struct Sends {
+    running: AtomicUsize,
+    peak: AtomicUsize,
+    /// Sends so far of each batch, by its first payload.
+    attempts: Mutex<HashMap<String, u32>>,
+    hung: AtomicBool,
+}
+
+fn sends(name: &str) -> Arc<Sends> {
+    static SENDS: OnceLock<Mutex<HashMap<String, Arc<Sends>>>> = OnceLock::new();
+    let sends = SENDS.get_or_init(Default::default);
+    let mut sends = sends.lock().expect("fixture send registry poisoned");
+    Arc::clone(sends.entry(name.to_string()).or_default())
+}
+
+/// The most sends that ran into a queue at once.
+pub fn send_peak(name: &str) -> usize {
+    sends(name).peak.load(Ordering::SeqCst)
+}
+
+/// Counts a send as running until dropped.
+struct Running(Arc<Sends>);
+
+impl Running {
+    fn start(name: &str) -> Self {
+        let sends = sends(name);
+        let now = sends.running.fetch_add(1, Ordering::SeqCst) + 1;
+        sends.peak.fetch_max(now, Ordering::SeqCst);
+        Self(sends)
+    }
+
+    /// This send's number among the sends of the batch starting with `first`.
+    fn attempt(&self, first: &str) -> u32 {
+        let mut attempts = self.0.attempts.lock().expect("fixture attempts poisoned");
+        let count = attempts.entry(first.to_string()).or_default();
+        *count += 1;
+        *count - 1
+    }
+
+    /// `true` for the first send into the queue.
+    fn first(&self) -> bool {
+        !self.0.hung.swap(true, Ordering::SeqCst)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.running.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// The queue backing one fixture endpoint name.
 #[derive(Default)]
 struct Queue {
     ready: VecDeque<CanonicalMessage>,
+    /// When each message was first handed out, to redeliver in that order.
+    read_at: HashMap<u128, u64>,
+}
+
+impl Queue {
+    fn pop(&mut self) -> Option<CanonicalMessage> {
+        let message = self.ready.pop_front()?;
+        let next = self.read_at.len() as u64;
+        self.read_at.entry(message.message_id).or_insert(next);
+        Some(message)
+    }
+
+    /// Puts `message` back ahead of newer ones and behind those read before it, the way a
+    /// broker redelivers unacked messages, however the batches' nacks interleave.
+    fn requeue(&mut self, message: CanonicalMessage) {
+        let read_at = |m: &CanonicalMessage| self.read_at.get(&m.message_id).copied();
+        let own = read_at(&message);
+        let at = (self.ready.iter())
+            .take_while(|m| matches!((read_at(m), own), (Some(a), Some(b)) if a < b))
+            .count();
+        self.ready.insert(at, message);
+    }
 }
 
 type SharedQueue = Arc<Mutex<Queue>>;
@@ -220,6 +371,8 @@ fn fixture_config_schema() -> serde_json::Value {
             "acknowledges": { "type": "boolean", "default": true },
             "full_replay": { "type": "boolean", "default": false },
             "replays_from_start": { "type": "boolean", "default": false },
+            "chaos": { "type": "object" },
+            "max_concurrent_sends": { "type": "integer", "minimum": 1 },
         },
     })
 }
@@ -297,8 +450,8 @@ impl Drop for InFlight {
             return;
         };
         let mut queue = self.queue.lock().expect("fixture queue poisoned");
-        for message in messages.into_iter().rev() {
-            queue.ready.push_front(message);
+        for message in messages {
+            queue.requeue(message);
         }
     }
 }
@@ -328,7 +481,7 @@ impl MessageConsumer for FixtureConsumer {
         {
             let mut queue = self.queue.lock().expect("fixture queue poisoned");
             while in_flight.len() < max_messages {
-                match queue.ready.pop_front() {
+                match queue.pop() {
                     Some(message) => in_flight.push(message),
                     None => break,
                 }
@@ -357,11 +510,9 @@ impl MessageConsumer for FixtureConsumer {
                     ));
                 }
                 let in_flight = in_flight.messages.take().unwrap_or_default();
-                // Requeue at the front so a nack is redelivered before newer
-                // messages, the way a broker's unacked redelivery behaves.
                 let mut queue = shared.lock().expect("fixture queue poisoned");
                 let mut log = commit_log.lock().expect("fixture queue poisoned");
-                for (message, disposition) in in_flight.into_iter().zip(dispositions).rev() {
+                for (message, disposition) in in_flight.into_iter().zip(dispositions) {
                     let nacked = matches!(disposition, MessageDisposition::Nack);
                     let mut record = message.clone();
                     let label = match &disposition {
@@ -375,7 +526,7 @@ impl MessageConsumer for FixtureConsumer {
                     record.set_metadata("disposition", label);
                     log.ready.push_back(record);
                     if nacked {
-                        queue.ready.push_front(message);
+                        queue.requeue(message);
                     }
                 }
                 Ok(())
@@ -463,6 +614,55 @@ impl FixturePublisher {
             .extend(delivered);
         SentBatch::Partial { responses, failed }
     }
+
+    /// Sends `messages` with the fault and delay `chaos` picks for them.
+    async fn send_with_chaos(
+        &self,
+        chaos: &Chaos,
+        running: &Running,
+        mut messages: Vec<CanonicalMessage>,
+    ) -> Result<SentBatch, PublisherError> {
+        if chaos.hang_first_send_ms > 0 && running.first() {
+            tokio::time::sleep(std::time::Duration::from_millis(chaos.hang_first_send_ms)).await;
+        }
+        let first = messages
+            .first()
+            .map(|message| message.get_payload_str().into_owned())
+            .unwrap_or_default();
+        let (delay, fault) = chaos.pick(&first, running.attempt(&first));
+        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        let mut failed = Vec::new();
+        match fault {
+            None => {}
+            Some(ChaosFault::Retryable) => {
+                return Err(PublisherError::Retryable(anyhow!("chaos: retryable")));
+            }
+            Some(ChaosFault::Permanent) => {
+                return Err(PublisherError::NonRetryable(anyhow!("chaos: refused")));
+            }
+            Some(ChaosFault::Panic) => panic!("chaos: panic in send_batch"),
+            Some(ChaosFault::Partial) => {
+                let index = (mix(chaos.seed ^ key_of(&first)) % messages.len() as u64) as usize;
+                let refused = messages.remove(index);
+                failed.push((
+                    refused,
+                    PublisherError::NonRetryable(anyhow!("chaos: refused one")),
+                ));
+            }
+        }
+        self.queue
+            .lock()
+            .expect("fixture queue poisoned")
+            .ready
+            .extend(messages);
+        Ok(match failed.is_empty() {
+            true => SentBatch::Ack,
+            false => SentBatch::Partial {
+                responses: None,
+                failed,
+            },
+        })
+    }
 }
 
 #[async_trait]
@@ -471,10 +671,20 @@ impl MessagePublisher for FixturePublisher {
         self.config.requires_ordered_publish
     }
 
+    fn max_concurrent_sends(&self) -> Option<std::num::NonZeroUsize> {
+        self.config
+            .max_concurrent_sends
+            .and_then(std::num::NonZeroUsize::new)
+    }
+
     async fn send_batch(
         &self,
         messages: Vec<CanonicalMessage>,
     ) -> Result<SentBatch, PublisherError> {
+        let running = Running::start(&self.name);
+        if let Some(chaos) = &self.config.chaos {
+            return self.send_with_chaos(chaos, &running, messages).await;
+        }
         if !self.config.fail_send_at.is_empty() {
             return Ok(self.publish_all_but_failed(messages));
         }

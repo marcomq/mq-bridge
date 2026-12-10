@@ -247,6 +247,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_ref_to_a_registered_publisher_carries_its_middlewares_and_a_bare_one_is_refused() {
+        use crate::models::{EndpointType, Middleware};
+        let mut endpoint = Endpoint::new_memory("ref_resolve_test", 10);
+        endpoint
+            .middlewares
+            .push(Middleware::Retry(Default::default()));
+        Publisher::new(endpoint)
+            .await
+            .unwrap()
+            .register("ref_resolve_built");
+        Publisher::from(null::NullPublisher).register("ref_resolve_bare");
+        let output = |name: &str| Endpoint::new(EndpointType::Ref(name.into()));
+        let resolved = crate::route::resolve_output(&output("ref_resolve_built"), "r").unwrap();
+        assert!(matches!(resolved.middlewares[..], [Middleware::Retry(_)]));
+        assert!(crate::route::resolve_output(&output("ref_resolve_bare"), "r").is_err());
+    }
+
+    #[tokio::test]
     async fn test_publisher_request_batch() {
         use crate::traits::{MessagePublisher, PublisherError, SentBatch};
         use async_trait::async_trait;

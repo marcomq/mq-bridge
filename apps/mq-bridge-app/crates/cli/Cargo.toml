@@ -127,3 +127,9 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "
 sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite"] }
 # Certificates for the TLS listener tests; the engine uses the same version in its own tests.
 rcgen = "0.14"
+# One test per scenario file in `tests/scenarios`, so `cargo test --test scenarios <name>` filters.
+libtest-mimic = "0.8.2"
+
+[[test]]
+name = "scenarios"
+harness = false

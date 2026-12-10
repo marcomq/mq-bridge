@@ -1,0 +1,15 @@
+description: |
+  A misspelt field fails the run at once, naming the field and where it is, before the
+  route tries to reach its (unreachable) broker.
+files:
+  config.yaml: |
+    routes:
+      r:
+        input: {file: {path: '{{dir}}/in.jsonl', format: raw, bogus_field: 1}}
+        output: {kafka: {url: '127.0.0.1:1', topic: t}}
+steps:
+  - run: [--no-ui, --no-metrics, --config, config.yaml]
+    exit:
+      code: 1
+      within: 5
+      output_contains: ["unknown field `bogus_field` in file endpoint", routes.r]

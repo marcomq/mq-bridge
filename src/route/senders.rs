@@ -295,6 +295,7 @@ impl<'a> Pool<'a> {
                 prev,
                 _release: release,
                 failed,
+                sending: false,
             }
         });
         let count = messages.len();

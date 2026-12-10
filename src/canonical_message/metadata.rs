@@ -358,6 +358,19 @@ mod tests {
     }
 
     #[test]
+    fn many_pairs_keep_the_order_they_came_in() {
+        let mut pairs: Vec<_> = (0..200).map(|n| (format!("k{n}"), n.to_string())).collect();
+        pairs.push(("k100".into(), "last".into()));
+        let metadata: Metadata = pairs.iter().cloned().collect();
+        let mut expected: Vec<_> = pairs
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        expected.remove(100);
+        assert_eq!(metadata.iter().collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
     fn the_last_duplicate_wins_and_values_must_be_strings() {
         let parse = serde_json::from_str::<Metadata>;
         let parsed = parse(r#"{"kind":"1","a":"\u00e9","kind":"2"}"#).unwrap();

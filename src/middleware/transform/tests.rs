@@ -2243,3 +2243,42 @@ mod fast_path_equivalence {
         assert_eq!(as_json(&out.slow), Ok(json!({"b":[1,2],"d":"x","e":9})));
     }
 }
+
+/// A row the sink failed comes back from a `retry` as the Arrow block the transform sent.
+#[cfg(all(feature = "file", feature = "arrow"))]
+#[tokio::test]
+async fn an_arrow_block_coming_back_from_a_retry_goes_through_unchanged() {
+    use crate::support::pack::{ARROW_STREAM, CSV, PACK_COUNT_KEY, PACK_FORMAT_KEY};
+    struct ArrowSink(Mutex<Vec<CanonicalMessage>>);
+    #[async_trait]
+    impl MessagePublisher for ArrowSink {
+        async fn send_batch(
+            &self,
+            messages: Vec<CanonicalMessage>,
+        ) -> Result<SentBatch, PublisherError> {
+            self.0.lock().unwrap().extend(messages);
+            Ok(SentBatch::Ack)
+        }
+        fn accepts_packed(&self, format: &str) -> crate::traits::PackSupport {
+            match format == ARROW_STREAM {
+                true => crate::traits::PackSupport::Accept,
+                false => crate::traits::PackSupport::Unsupported("rows only".into()),
+            }
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+    let schema = json!({"schema": {"type": "object", "properties": {"id": {"type": "integer"}}}});
+    let sink = Arc::new(ArrowSink(Mutex::default()));
+    let publisher =
+        TransformPublisher::new(Box::new(Arc::clone(&sink)), &config(schema)).unwrap();
+    assert!(publisher.accepts_packed(CSV).is_accept());
+
+    let mut block = CanonicalMessage::new(b"not a json row".to_vec(), None);
+    block.set_metadata(PACK_FORMAT_KEY, ARROW_STREAM);
+    block.set_metadata(PACK_COUNT_KEY, "1");
+    let sent = publisher.send_batch(vec![block.clone()]).await.unwrap();
+    assert!(matches!(sent, SentBatch::Ack), "{sent:?}");
+    assert_eq!(sink.0.lock().unwrap()[0].payload, block.payload);
+}
