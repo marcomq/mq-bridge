@@ -1,3 +1,4 @@
+# yaml-language-server: $schema=../scenario.schema.json
 description: |
   A copy killed with SIGKILL mid-run continues from its group offset on the next run:
   every row reaches the SQLite table, at most one batch twice.

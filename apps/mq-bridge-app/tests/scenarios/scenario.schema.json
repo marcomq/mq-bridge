@@ -1,0 +1,116 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "mq-bridge CLI scenario",
+  "description": "One test of the built binary, run by crates/cli/tests/scenarios.rs. The runner is authoritative; keep this in step with its structs.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["description", "steps"],
+  "properties": {
+    "description": {"type": "string", "description": "What the scenario proves; printed when it fails."},
+    "since": {
+      "type": "string",
+      "pattern": "^\\d+\\.\\d+\\.\\d+",
+      "description": "First release with what the scenario needs; older binaries skip it."
+    },
+    "env": {
+      "type": "object",
+      "additionalProperties": {"type": "string"},
+      "description": "Set for every command."
+    },
+    "files": {
+      "type": "object",
+      "description": "Written into the scenario's directory before the first step.",
+      "additionalProperties": {
+        "oneOf": [
+          {
+            "type": "string",
+            "description": "Literal content; may use {{dir}} and {{fixture_plugin}}."
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["rows"],
+            "properties": {
+              "rows": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "{\"id\":0,\"name\":\"row-0\"} and so on, one per line."
+              },
+              "csv": {"type": "boolean", "description": "id,name CSV with a header instead of JSON lines."}
+            }
+          }
+        ]
+      }
+    },
+    "steps": {"type": "array", "items": {"$ref": "#/definitions/step"}},
+    "expect": {"type": "array", "items": {"$ref": "#/definitions/expect"}}
+  },
+  "definitions": {
+    "args": {"type": "array", "items": {"type": "string"}},
+    "within": {"type": "integer", "minimum": 0, "description": "Seconds; default 60."},
+    "step": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "One of run, spawn, wait_rows, signal, sleep_ms or exit; run may carry its exit.",
+      "properties": {
+        "run": {"$ref": "#/definitions/args", "description": "Start the binary and wait for it to exit."},
+        "spawn": {"$ref": "#/definitions/args", "description": "Start the binary and go on."},
+        "wait_rows": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["files", "at_least"],
+          "properties": {
+            "files": {
+              "type": "array",
+              "items": {"type": "string"},
+              "description": "Lines counted across these files together."
+            },
+            "at_least": {"type": "integer", "minimum": 0},
+            "within": {"$ref": "#/definitions/within"}
+          }
+        },
+        "signal": {"enum": ["TERM", "INT", "KILL"], "description": "Sent to the spawned process."},
+        "sleep_ms": {"type": "integer", "minimum": 0},
+        "exit": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "code": {
+              "oneOf": [{"type": "integer"}, {"enum": ["nonzero", "killed"]}],
+              "description": "A number (default 0), nonzero, or killed (ended by a signal)."
+            },
+            "within": {"$ref": "#/definitions/within"},
+            "output_contains": {
+              "type": "array",
+              "items": {"type": "string"},
+              "description": "stdout and stderr together."
+            },
+            "output_not": {"type": "array", "items": {"type": "string"}}
+          }
+        }
+      },
+      "anyOf": [{"minProperties": 1, "maxProperties": 1}, {"required": ["run", "exit"], "maxProperties": 2}]
+    },
+    "expect": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["files"],
+      "description": "Lines are rows; a row's id is its JSON id or first CSV field.",
+      "properties": {
+        "files": {
+          "type": "array",
+          "items": {"type": "string"},
+          "description": "Read together, in this order."
+        },
+        "ids": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Every id below this lands at least once, and no other id."
+        },
+        "max_duplicates": {"type": "integer", "minimum": 0},
+        "ordered": {"type": "boolean", "description": "Ids never go down from one row to the next."},
+        "header": {"type": "string", "description": "Each file starts with this line and never repeats it."}
+      }
+    }
+  }
+}

@@ -173,6 +173,13 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
 
 ### Changed
 
+- **App: a `file` endpoint in a YAML/JSON config compresses by its extension,** as its URI
+  form already did: `out.jsonl.gz` is written as gzip, `.zst` as zstd and `.lz4` as lz4 unless
+  `compression` is set. Such a path used to get plain text. The engine logs a warning when a
+  file name names a codec but `compression` is none.
+- **A route naming an endpoint or middleware that no factory or plugin provides fails before
+  anything connects,** with the missing name. It used to fail on the first connection, and
+  when the other side was still connecting, only a startup timeout was reported.
 - **A plugin call that runs past `MQB_PLUGIN_CALL_TIMEOUT_SECS` is cancelled.** It kept
   running before while the host already counted it as failed and, for a send, freed its send
   slot. The SDK now cancels it at its next `.await` and reports the timeout once it is gone.

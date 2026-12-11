@@ -180,7 +180,7 @@ jobs:
         include:
           # The small CLI suites ride along with cli_copy_test: same build, a few seconds.
           - target: cli_copy_test
-            tests: --test cli_copy_test --test cli_middleware_test --test cli_headless_test
+            tests: --test cli_copy_test --test cli_middleware_test
           - target: web_ui_test
             tests: --test web_ui_test
           # The files in apps/mq-bridge-app/tests/scenarios; some load the fixture plugin.

@@ -4,6 +4,7 @@
 //!
 //! `MQB_TEST_BIN` and `MQB_TEST_PLUGIN` work as in the other CLI tests. `MQB_SCENARIO_KEEP=1`
 //! keeps every scenario's directory; a failing one is always kept, and its report names it.
+//! A scenario with `since` is ignored when the binary's `--version` is older.
 mod common;
 
 use common::{TestDir, cli, exit_within};
@@ -13,6 +14,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ExitStatus, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 const FIXTURE_PLUGIN: &str = "{{fixture_plugin}}";
@@ -23,6 +25,8 @@ const DIR: &str = "{{dir}}";
 struct Scenario {
     /// What the scenario proves; printed when it fails.
     description: String,
+    /// The first release with what the scenario needs; older binaries skip it.
+    since: Option<String>,
     /// Set for every command.
     #[serde(default)]
     env: BTreeMap<String, String>,
@@ -191,6 +195,16 @@ fn run_file(path: &Path) -> Result<Completion, Failed> {
     if !cfg!(unix) {
         return Ok(Completion::ignored_with("the scenarios run on Unix"));
     }
+    if let Some(since) = &scenario.since {
+        let needed = version(since).ok_or_else(|| format!("since: {since:?} is no version"))?;
+        let binary = binary_version()?;
+        if binary < needed {
+            return Ok(Completion::ignored_with(format!(
+                "needs {since}, the binary is {}.{}.{}",
+                binary.0, binary.1, binary.2
+            )));
+        }
+    }
     let plugin = fixture_plugin();
     if text.contains(FIXTURE_PLUGIN) && !plugin.is_file() {
         let missing = format!(
@@ -224,6 +238,32 @@ fn run_file(path: &Path) -> Result<Completion, Failed> {
         eprintln!("kept {}", dir.display());
     }
     report.map(|()| Completion::Completed).map_err(Failed::from)
+}
+
+/// `major.minor.patch` of a version, without a pre-release or build suffix.
+fn version(text: &str) -> Option<(u64, u64, u64)> {
+    let core = text.split(['-', '+']).next()?;
+    let mut parts = core.split('.').map(|part| part.parse().ok());
+    let triple = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some(triple)
+}
+
+/// The binary under test's version, from the last word of its `--version` line.
+fn binary_version() -> Result<(u64, u64, u64), String> {
+    static VERSION: OnceLock<Result<(u64, u64, u64), String>> = OnceLock::new();
+    VERSION
+        .get_or_init(|| {
+            let output = cli()
+                .arg("--version")
+                .output()
+                .map_err(|e| format!("run --version: {e}"))?;
+            let text = String::from_utf8_lossy(&output.stdout);
+            text.split_whitespace()
+                .last()
+                .and_then(version)
+                .ok_or_else(|| format!("no version in {:?}", text.trim()))
+        })
+        .clone()
 }
 
 /// The fixture plugin next to the binary under test's build, or `MQB_SCENARIO_FIXTURE`.
@@ -368,7 +408,13 @@ impl Runner {
     }
 
     fn signal(&mut self, signal: Signal) -> Result<(), String> {
-        let child = self.child.as_ref().ok_or("no process is running")?;
+        let child = self.child.as_mut().ok_or("no process is running")?;
+        // A finished but unreaped process still takes the signal, so ask first.
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!(
+                "the process exited with {status} before the signal"
+            ));
+        }
         let name = format!("{signal:?}").to_uppercase();
         let status = std::process::Command::new("kill")
             .args(["-s", &name, &child.id().to_string()])

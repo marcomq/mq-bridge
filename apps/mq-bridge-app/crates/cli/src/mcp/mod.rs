@@ -786,6 +786,7 @@ impl BridgeMcp {
         // to follow up with `route_status` to find out. The CLI already prints
         // the cause on a permanent error, so dropping it here made the two
         // interfaces disagree about the same failure.
+        let mut dropped_so_far;
         let (outcome, error, dropped) = loop {
             {
                 let routes = self.routes.lock().await;
@@ -799,9 +800,10 @@ impl BridgeMcp {
                         route.handle.dropped().rows,
                     );
                 }
+                dropped_so_far = route.handle.dropped().rows;
             }
             if tokio::time::Instant::now() >= deadline {
-                break (None, None, 0);
+                break (None, None, dropped_so_far);
             }
             tokio::time::sleep(WAIT_POLL_INTERVAL.min(deadline - tokio::time::Instant::now()))
                 .await;

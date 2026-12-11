@@ -1,0 +1,11 @@
+# yaml-language-server: $schema=../scenario.schema.json
+description: |
+  A source file whose last row has no trailing newline still gives up that row.
+files:
+  in.jsonl: "{\"id\":0}\n{\"id\":1}\n{\"id\":2}"
+steps:
+  - run: [copy, --from, "file://{{dir}}/in.jsonl?format=raw", --to, "file://{{dir}}/out.jsonl?format=raw", --drain]
+expect:
+  - files: [out.jsonl]
+    ids: 3
+    ordered: true

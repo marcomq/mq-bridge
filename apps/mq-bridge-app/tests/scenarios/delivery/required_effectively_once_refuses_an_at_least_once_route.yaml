@@ -1,0 +1,22 @@
+# yaml-language-server: $schema=../scenario.schema.json
+description: |
+  `required_delivery: effectively_once` on a route that can only be at-least-once (file to
+  file) fails the run at startup, says why, and copies nothing.
+files:
+  in.jsonl: {rows: 100}
+  config.yaml: |
+    routes:
+      r:
+        exit_on_empty: true
+        required_delivery: effectively_once
+        input: {file: {path: '{{dir}}/in.jsonl', format: raw}}
+        output: {file: {path: '{{dir}}/out.jsonl', format: raw}}
+steps:
+  - run: [--no-ui, --no-metrics, --config, config.yaml]
+    exit:
+      code: nonzero
+      within: 10
+      output_contains: [at-least-once]
+expect:
+  - files: [out.jsonl]
+    ids: 0

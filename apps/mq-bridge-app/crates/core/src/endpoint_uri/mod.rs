@@ -284,15 +284,20 @@ fn insert_path(
     }
     // `x.jsonl.gz` says how it is compressed; `compression=none` overrides.
     if tag == "file" && !config.contains_key("compression") {
-        let codec = [(".gz", "gzip"), (".zst", "zstd"), (".lz4", "lz4")]
-            .into_iter()
-            .find(|(extension, _)| path.ends_with(extension));
-        if let Some((_, codec)) = codec {
+        if let Some(codec) = compression_named_by_path(path) {
             config.insert("compression".into(), codec.into());
         }
     }
     config.insert("path".into(), serde_json::Value::String(path.to_string()));
     Ok(())
+}
+
+/// The `compression` a file path asks for by its extension: `x.jsonl.gz` is `gzip`.
+pub(crate) fn compression_named_by_path(path: &str) -> Option<&'static str> {
+    [(".gz", "gzip"), (".zst", "zstd"), (".lz4", "lz4")]
+        .into_iter()
+        .find(|(extension, _)| path.ends_with(extension))
+        .map(|(_, codec)| codec)
 }
 
 /// The connection URL: the URI without its config params, plus the driver params,

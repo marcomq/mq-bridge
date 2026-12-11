@@ -24,6 +24,13 @@ pub(in crate::route) fn prepare_start(
         let warning = show_route_name(warning, name_str, &shown);
         tracing::warn!(route = %shown, "Configuration warning: {}", warning);
     }
+    route.check_named_factories().map_err(|e| {
+        show_route_error(
+            anyhow::anyhow!("[route:{name_str}] {e:#}"),
+            name_str,
+            &shown,
+        )
+    })?;
     let relaxed_output = relax_object_naming(
         name_str,
         route.source_has_position(),

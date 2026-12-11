@@ -1,3 +1,4 @@
+# yaml-language-server: $schema=../scenario.schema.json
 description: |
   A file sink asks for ordered publishing: eight workers with small batches and a delay
   still write the rows in source order, each once.

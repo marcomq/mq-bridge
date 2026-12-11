@@ -1,0 +1,11 @@
+# yaml-language-server: $schema=../scenario.schema.json
+description: |
+  A drained copy to a broker nobody listens on fails with a non-zero code in bounded time:
+  a drain does not wait for an endpoint that never came up.
+files:
+  in.jsonl: {rows: 10}
+steps:
+  - run: [copy, --from, "file://{{dir}}/in.jsonl?format=raw", --to, "nats://127.0.0.1:1?subject=t", --drain]
+    exit:
+      code: nonzero
+      within: 60

@@ -453,6 +453,13 @@ crash window does:
 The second row is why the middleware stays **at-least-once**: its marker is not committed in the
 sink's transaction. Only an idempotent sink closes that window.
 
+That window is wider than one batch. A batch is marked when its commit runs, and the route keeps
+sending while earlier commits wait, so after a crash every batch written but not yet committed
+comes again: up to the route's `commit_concurrency_limit` (default `4096`) plus the batch being
+sent. A small value such as `2` bounds the repeats after a crash at some throughput cost when
+commits are slow; see the
+[tuning guide](https://marcomq.github.io/mq-bridge/operations/tuning.html#choosing-concurrency).
+
 **Replaying a reply.** On a request/reply route (HTTP, gRPC, NATS or memory requests) a duplicate
 is normally acked with nothing to say, so a caller retrying a request gets an empty answer.
 `replay_response: true` stores each reply next to its marker and answers a duplicate with it —

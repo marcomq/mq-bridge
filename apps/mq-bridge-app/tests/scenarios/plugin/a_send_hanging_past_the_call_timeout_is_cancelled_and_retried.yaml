@@ -1,3 +1,4 @@
+# yaml-language-server: $schema=../scenario.schema.json
 description: |
   A plugin send that hangs past MQB_PLUGIN_CALL_TIMEOUT_SECS is cancelled and reported as
   a connection error; the route reconnects and reads again from its last commit, so every

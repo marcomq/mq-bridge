@@ -1,0 +1,19 @@
+# yaml-language-server: $schema=../scenario.schema.json
+description: |
+  SIGTERM while every send sleeps for seconds still ends the run within a bound: a stop
+  does not wait for a sink that does not finish.
+files:
+  in.jsonl: {rows: 100}
+  config.yaml: |
+    routes:
+      stuck:
+        batch_size: 1
+        input: {file: {path: '{{dir}}/in.jsonl', format: raw}}
+        output:
+          file: {path: '{{dir}}/out.jsonl', format: raw}
+          middlewares: [{delay: {delay_ms: 30000}}]
+steps:
+  - spawn: [--no-ui, --no-metrics, --config, config.yaml]
+  - sleep_ms: 1500
+  - signal: TERM
+  - exit: {within: 20}

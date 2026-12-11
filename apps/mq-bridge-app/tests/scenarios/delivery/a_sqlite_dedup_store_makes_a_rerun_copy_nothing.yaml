@@ -1,0 +1,23 @@
+# yaml-language-server: $schema=../scenario.schema.json
+# 1.x wrote key templates as ${payload:id}.
+since: "2.0.0"
+description: |
+  A `deduplication` on a business key with a SQLite store remembers across processes: a
+  second run over the same file copies nothing, so each row lands once.
+files:
+  in.jsonl: {rows: 1000}
+  config.yaml: |
+    routes:
+      copy:
+        exit_on_empty: true
+        input:
+          file: {path: '{{dir}}/in.jsonl', format: raw}
+          middlewares:
+            - deduplication: {store: 'sqlite://{{dir}}/dedup.sqlite', ttl_seconds: 3600, key: '%{payload:id}'}
+        output: {file: {path: '{{dir}}/out.jsonl', format: raw}}
+steps:
+  - run: [--no-ui, --no-metrics, --config, config.yaml]
+  - run: [--no-ui, --no-metrics, --config, config.yaml]
+expect:
+  - files: [out.jsonl]
+    ids: 1000

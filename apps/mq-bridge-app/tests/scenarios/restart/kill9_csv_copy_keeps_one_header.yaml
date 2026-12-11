@@ -1,3 +1,4 @@
+# yaml-language-server: $schema=../scenario.schema.json
 description: |
   A CSV copy killed with SIGKILL and resumed appends to the same file: the header stays
   the first line and is not written again, and no row is lost. File to file is

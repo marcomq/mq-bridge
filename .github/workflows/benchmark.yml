@@ -71,13 +71,21 @@ jobs:
       - name: Build bench binary
         run: |
           set -o pipefail
-          cargo bench --bench performance_bench --features full --no-run --message-format=json | tee build-output.json
-          BIN_PATH=$(jq -r 'select(.reason == "compiler-artifact" and (.target.kind // [] | index("bench")) and .executable != null) | .executable' build-output.json | tail -n1)
+          # A branch older than the latency bench builds only the throughput one.
+          LATENCY=()
+          if [ -f benches/route_latency_bench.rs ]; then LATENCY=(--bench route_latency_bench); fi
+          cargo bench --bench performance_bench "${LATENCY[@]}" --features full --no-run --message-format=json | tee build-output.json
+          bench_bin() {
+            jq -r --arg name "$1" 'select(.reason == "compiler-artifact" and .target.name == $name and .executable != null) | .executable' build-output.json | tail -n1
+          }
+          BIN_PATH=$(bench_bin performance_bench)
           if [ -z "$BIN_PATH" ]; then
             echo "Could not locate performance_bench executable in cargo build output" >&2
             exit 1
           fi
           cp "$BIN_PATH" ./performance_bench_bin
+          LATENCY_BIN=$(bench_bin route_latency_bench)
+          if [ -n "$LATENCY_BIN" ]; then cp "$LATENCY_BIN" ./route_latency_bench_bin; fi
           git rev-parse HEAD > bench-sha.txt
 
       # With the commit it was built from: the shards check that out and the collect job
@@ -88,6 +96,7 @@ jobs:
           name: performance-bench-bin-${{ matrix.ref }}
           path: |
             performance_bench_bin
+            route_latency_bench_bin
             bench-sha.txt
           retention-days: 1
 
@@ -302,6 +311,59 @@ jobs:
           name: chaos-regressions-${{ matrix.ref }}
           path: tests/fixtures/plugin-fixture/tests/plugin_chaos.proptest-regressions
 
+  # End-to-end latency of a memory → memory route, open loop: a trend per branch, not a gate.
+  # Shared runners are noisy, so only p50 and p99 are kept, each the median of three rounds.
+  route-latency:
+    name: Route latency (${{ matrix.ref }})
+    needs: [refs, benchmark-build]
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: ${{ fromJSON(needs.refs.outputs.bench) }}
+    permissions:
+      contents: read
+    steps:
+      - name: Download bench binary
+        uses: actions/download-artifact@v8
+        with:
+          name: performance-bench-bin-${{ matrix.ref }}
+          path: ${{ runner.temp }}/bench
+
+      - name: Measure
+        env:
+          BIN: ${{ runner.temp }}/bench/route_latency_bench_bin
+        run: |
+          if [ ! -f "$BIN" ]; then
+            echo "::notice::${{ matrix.ref }} has no route_latency_bench yet"
+            exit 0
+          fi
+          chmod +x "$BIN"
+          for round in 1 2 3; do
+            LAT_JSON="latency-$round.json" "$BIN"
+          done
+          python3 - <<'PY'
+          import glob, json, statistics, collections
+          values = collections.defaultdict(list)
+          for path in glob.glob("latency-*.json"):
+              for entry in json.load(open(path)):
+                  values[entry["name"]].append(entry["value"])
+          with open("route-latency.json", "w") as f:
+              json.dump([{"name": n, "unit": "µs", "value": statistics.median(v)}
+                         for n, v in sorted(values.items())], f, indent=1)
+          PY
+
+      - name: Upload the latencies
+        if: hashFiles('route-latency.json') != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: route-latency-${{ matrix.ref }}
+          path: route-latency.json
+          retention-days: 1
+
   # The data-path cases (files, Parquet, SQLite; no Docker) against the app as `perf_bisect.py`
   # builds it, at a tenth of the rows: a trend per branch, not a gate. The binary stays 90
   # days as `perf-bin-<sha>`, so `perf_bisect.py --from-ci` can time old commits without
@@ -383,6 +445,7 @@ jobs:
               json.dump([{"name": n, "unit": "s", "value": statistics.median(v)}
                          for n, v in sorted(runs.items())], f, indent=1)
           PY
+          echo "$SHA" > data-path-sha.txt
 
       # Two branches at one commit upload the same name: the second one fails, harmlessly.
       - name: Keep the binary
@@ -398,15 +461,17 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: data-path-${{ matrix.ref }}
-          path: data-path.json
+          path: |
+            data-path.json
+            data-path-sha.txt
           retention-days: 1
 
   # Merge the three shard outputs back into the single combined report the
   # gh-pages benchmark history / dashboard has always tracked.
   benchmark-collect:
     name: Collect Benchmark Results (${{ matrix.ref }})
-    needs: [refs, benchmark-streams, benchmark-database, benchmark-dockerless, data-path]
-    # `data-path` is skipped on a push; a skipped need must not skip this job.
+    needs: [refs, benchmark-streams, benchmark-database, benchmark-dockerless, data-path, route-latency]
+    # `data-path` and `route-latency` are skipped on a push; a skipped need must not skip this job.
     if: ${{ !cancelled() && !failure() }}
     runs-on: ubuntu-latest
     strategy:
@@ -451,6 +516,19 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: data-path-${{ matrix.ref }}
+
+      - name: Download the route latencies
+        if: github.event_name != 'push'
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: route-latency-${{ matrix.ref }}
+
+      # The data-path job checks the branch out on its own, so its commit may differ.
+      - name: Commit of the data-path timings
+        id: data_path
+        if: hashFiles('data-path-sha.txt') != ''
+        run: echo "sha=$(cat data-path-sha.txt)" >> "$GITHUB_OUTPUT"
 
       - name: Merge shard outputs
         run: |
@@ -518,16 +596,30 @@ jobs:
           fail-on-alert: false
 
       - name: Store the data-path trend
-        if: hashFiles('data-path.json') != ''
+        if: hashFiles('data-path.json') != '' && steps.data_path.outputs.sha != ''
         uses: benchmark-action/github-action-benchmark@v1
         with:
           name: Data path (${{ matrix.ref }})
           tool: customSmallerIsBetter
           output-file-path: data-path.json
-          ref: ${{ steps.head.outputs.sha }}
+          ref: ${{ steps.data_path.outputs.sha }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
           auto-push: true
           alert-threshold: '150%'
+          comment-on-alert: false
+          fail-on-alert: false
+
+      - name: Store the route latency trend
+        if: hashFiles('route-latency.json') != ''
+        uses: benchmark-action/github-action-benchmark@v1
+        with:
+          name: Route latency (${{ matrix.ref }})
+          tool: customSmallerIsBetter
+          output-file-path: route-latency.json
+          ref: ${{ steps.head.outputs.sha }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          auto-push: true
+          alert-threshold: '300%'
           comment-on-alert: false
           fail-on-alert: false
 

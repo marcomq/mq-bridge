@@ -1,0 +1,10 @@
+# yaml-language-server: $schema=../scenario.schema.json
+description: |
+  A drained copy whose source file does not exist fails and names the path; it does not
+  report an empty, successful copy.
+steps:
+  - run: [copy, --from, "file://{{dir}}/nope.jsonl?format=raw", --to, "file://{{dir}}/out.jsonl?format=raw", --drain]
+    exit:
+      code: nonzero
+      within: 30
+      output_contains: [nope.jsonl]

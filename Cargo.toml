@@ -535,6 +535,11 @@ required-features = ["test-utils", "filter", "aggregate"]
 name = "router_bench"
 harness = false
 
+# End-to-end p50/p99/p99.9 of a memory → memory route under open-loop load.
+[[bench]]
+name = "route_latency_bench"
+harness = false
+
 # A/B throughput: omq.rs (`zeromq-omq`) vs zmq.rs (`zeromq`) PUSH/PULL. Needs
 # both backends enabled; run with `cargo run --release --bench zeromq_backends
 # --no-default-features --features zeromq,zeromq-omq`.

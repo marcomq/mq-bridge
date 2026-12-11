@@ -1,3 +1,4 @@
+# yaml-language-server: $schema=../scenario.schema.json
 description: |
   A misspelt field fails the run at once, naming the field and where it is, before the
   route tries to reach its (unreachable) broker.

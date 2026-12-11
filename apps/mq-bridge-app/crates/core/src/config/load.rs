@@ -214,6 +214,34 @@ pub(super) fn unknown_top_level_keys(raw: &serde_json::Value) -> Vec<String> {
     keys
 }
 
+/// Gives each `file` endpoint whose path ends in `.gz`, `.zst` or `.lz4` and that sets no
+/// `compression` that codec, as the endpoint's URI form does. True when it changed one.
+pub(super) fn compress_by_file_extension(value: &mut serde_json::Value) -> bool {
+    use serde_json::Value;
+    match value {
+        Value::Array(items) => items.iter_mut().fold(false, |changed, item| {
+            compress_by_file_extension(item) | changed
+        }),
+        Value::Object(map) => {
+            let mut changed = false;
+            if let Some(Value::Object(file)) = map.get_mut("file")
+                && !file.contains_key("compression")
+                && let Some(codec) = file
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .and_then(crate::endpoint_uri::compression_named_by_path)
+            {
+                file.insert("compression".into(), codec.into());
+                changed = true;
+            }
+            map.values_mut().fold(changed, |changed, item| {
+                compress_by_file_extension(item) | changed
+            })
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn take_keys(
     map: &mut serde_json::Map<String, serde_json::Value>,
     keys: Vec<String>,
@@ -364,7 +392,11 @@ pub(super) fn load_config_internal(
 
     let raw = settings.clone().try_deserialize::<serde_json::Value>()?;
 
-    let lifted = lift_bare_routes(raw.clone());
+    let mut lifted = lift_bare_routes(raw.clone());
+    let mut with_codecs = lifted.clone().unwrap_or_else(|| raw.clone());
+    if compress_by_file_extension(&mut with_codecs) {
+        lifted = Some(with_codecs);
+    }
     let mut config: AppConfig = match &lifted {
         Some(lifted) => Config::builder()
             .add_source(config::File::from_str(

@@ -1501,3 +1501,23 @@ fn a_typed_sink_gets_the_batch_size_its_schema_asks_for() {
     assert_eq!(default_batch_size(&objects), 8192);
     assert_eq!(default_batch_size(&memory), DEFAULT_BATCH_SIZE);
 }
+
+#[test]
+fn a_file_path_ending_in_a_codec_sets_compression_unless_it_is_written() {
+    let mut raw = serde_json::json!({"routes": {"r": {
+        "input": {"file": {"path": "in.jsonl.zst"}},
+        "output": {"fanout": [
+            {"file": {"path": "a.jsonl.gz"}},
+            {"file": {"path": "b.jsonl.gz", "compression": "none"}},
+            {"file": {"path": "c.jsonl"}}
+        ]}
+    }}});
+    assert!(compress_by_file_extension(&mut raw));
+    let route = &raw["routes"]["r"];
+    assert_eq!(route["input"]["file"]["compression"], "zstd");
+    let branches = &route["output"]["fanout"];
+    assert_eq!(branches[0]["file"]["compression"], "gzip");
+    assert_eq!(branches[1]["file"]["compression"], "none");
+    assert!(branches[2]["file"].get("compression").is_none());
+    assert!(!compress_by_file_extension(&mut raw));
+}

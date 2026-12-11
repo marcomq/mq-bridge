@@ -1,3 +1,4 @@
+# yaml-language-server: $schema=../scenario.schema.json
 description: |
   One route of a draining config cannot start: the other still copies everything, and the
   run exits non-zero naming the broken route and why.

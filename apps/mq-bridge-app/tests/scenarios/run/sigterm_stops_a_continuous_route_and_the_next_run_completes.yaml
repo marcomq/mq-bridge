@@ -1,3 +1,4 @@
+# yaml-language-server: $schema=../scenario.schema.json
 description: |
   SIGTERM ends a `--config` run whose route never drains, with exit code 0 and promptly.
   What it committed stays committed: a resumed copy adds exactly the rest.

@@ -145,9 +145,14 @@ fn ids(messages: &[CanonicalMessage]) -> Vec<u64> {
     messages.iter().map(id).collect()
 }
 
+/// The prefix of the queues and the route of one scenario.
+fn queue_base(leg: &Leg, case: usize, scenario: &Scenario) -> String {
+    format!("chaos-{}-{case}-{:x}", leg.name, scenario.seed)
+}
+
 /// Runs one scenario and checks what it left behind.
 async fn run(leg: &Leg, case: usize, scenario: &Scenario) -> Result<(), String> {
-    let base = format!("chaos-{}-{case}-{:x}", leg.name, scenario.seed);
+    let base = queue_base(leg, case, scenario);
     let (input, output, dlq) = (
         format!("{base}-in"),
         format!("{base}-out"),
@@ -380,7 +385,7 @@ fn chaos_runs_lose_nothing_and_always_end() {
     if let Err(failure) = runtime.block_on(run(&plugin, 0, &hang)) {
         panic!("hanging send through the plugin: {failure}");
     }
-    let output = format!("chaos-{}-0-{:x}-out", plugin.name, hang.seed);
+    let output = format!("{}-out", queue_base(&plugin, 0, &hang));
     let sends: Vec<String> = runtime
         .block_on(plugin.take_all(&send_log_queue(&output)))
         .iter()

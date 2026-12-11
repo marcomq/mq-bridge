@@ -210,7 +210,23 @@ fn validate_member_settings(config: &FileConfig) -> anyhow::Result<()> {
         ))
         .into());
     }
+    if config.compression == Compression::None
+        && let Some((extension, codec)) = codec_named_by_extension(&config.path)
+    {
+        warn!(
+            path = %config.path,
+            "The file name ends in {extension} but `compression` is none, so the data is \
+             not compressed. Set `compression: {codec}` to compress it"
+        );
+    }
     Ok(())
+}
+
+/// The extension at the end of `path` that names a codec, and that codec's `compression` value.
+fn codec_named_by_extension(path: &str) -> Option<(&'static str, &'static str)> {
+    [(".gz", "gzip"), (".zst", "zstd"), (".lz4", "lz4")]
+        .into_iter()
+        .find(|(extension, _)| path.ends_with(extension))
 }
 
 /// Staging files younger than this may belong to a concurrent writer — another worker or an

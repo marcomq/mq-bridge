@@ -1,3 +1,4 @@
+# yaml-language-server: $schema=../scenario.schema.json
 description: |
   Without a `dlq`, rows of a send that panicked in the plugin are dropped: the draining run
   must not report success, and must say how many it dropped and why.

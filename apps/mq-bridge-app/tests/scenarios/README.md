@@ -15,6 +15,15 @@ and the end of its output, and keeps the scenario's directory. `MQB_SCENARIO_KEE
 every directory. `MQB_TEST_BIN` runs the files against another binary, such as a release
 or an older version; `MQB_TEST_PLUGIN` loads plugins as in the other CLI tests.
 
+Comparing releases: run the files against the old binary and read the failures. A
+scenario that needs a config key, flag or syntax the old release lacks carries `since`, so
+it is reported as ignored there; a scenario without it that fails on the old release shows
+behaviour that changed since.
+
+```sh
+MQB_TEST_BIN=/path/to/mq-bridge-app-1.7.0 cargo test --manifest-path apps/mq-bridge-app/Cargo.toml -p mq-bridge-app --test scenarios
+```
+
 Scenarios using `{{fixture_plugin}}` need `cargo build -p mq-bridge-plugin-fixture` (from
 the repository root) first; without it they are ignored, or fail with
 `MQB_SCENARIO_REQUIRE_ALL=1`, as CI sets.
@@ -25,11 +34,15 @@ The scenarios run on Unix only: elsewhere they are reported as ignored.
 
 ## Format
 
-Unknown keys are an error. Add a key to the runner only when a scenario needs it.
+Unknown keys are an error. Add a key to the runner only when a scenario needs it, and to
+`scenario.schema.json` with it. Each file starts with
+`# yaml-language-server: $schema=../scenario.schema.json`, which gives editors that schema
+instead of one they would guess from the folder name.
 
 ```yaml
 description: |            # what the scenario proves; printed when it fails
   ...
+since: "2.0.0"            # first release with what it needs; older binaries skip it
 env:                      # set for every command
   MQB_PLUGIN_CALL_TIMEOUT_SECS: "1"
 files:                    # written into the scenario's directory before the first step

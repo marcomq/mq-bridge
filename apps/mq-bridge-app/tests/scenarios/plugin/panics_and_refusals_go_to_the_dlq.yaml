@@ -1,3 +1,4 @@
+# yaml-language-server: $schema=../scenario.schema.json
 description: |
   The fixture plugin panics on some sends and refuses some rows for good. With a `dlq`
   each row ends up either in the sink or in the DLQ file, once, and the run goes on.

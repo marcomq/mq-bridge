@@ -115,6 +115,43 @@ pub(super) fn load_named_plugins(
     Ok(())
 }
 
+/// Fails on the first `custom` endpoint or middleware in this tree that no registered
+/// factory or plugin provides, with the error building it would give. A missing plugin is a
+/// configuration error, so it is reported before the other side starts connecting.
+pub(super) fn check_named_factories(
+    endpoint: &Endpoint,
+    depth: usize,
+    visited_refs: &mut HashSet<String>,
+) -> anyhow::Result<()> {
+    const MAX_DEPTH: usize = 16;
+    if depth > MAX_DEPTH {
+        return Ok(());
+    }
+    for middleware in &endpoint.middlewares {
+        if let Middleware::Custom { name, .. } = middleware {
+            crate::extensions::custom_middleware_factory(name)?;
+        }
+    }
+    match &endpoint.endpoint_type {
+        EndpointType::Custom { name, .. } => {
+            crate::extensions::endpoint_factory_or_plugin(
+                name,
+                crate::endpoints::named_endpoint_factory(name),
+            )?;
+        }
+        EndpointType::Ref(name) if visited_refs.insert(name.clone()) => {
+            if let Some(referenced) = get_endpoint(name) {
+                check_named_factories(&referenced, depth + 1, visited_refs)?;
+            }
+        }
+        _ => {}
+    }
+    for endpoint in endpoint.nested() {
+        check_named_factories(endpoint, depth + 1, visited_refs)?;
+    }
+    Ok(())
+}
+
 /// The name of the first sink in this output that replaces its target with each run's data.
 pub(super) fn endpoint_tree_full_replay_sink(
     endpoint: &Endpoint,
@@ -218,6 +255,13 @@ impl Route {
             load_named_plugins(&self.output, 0, &mut visited_refs)?;
         }
         Ok(())
+    }
+
+    /// See [`check_named_factories`]; run after [`Self::load_named_plugins`].
+    pub(super) fn check_named_factories(&self) -> anyhow::Result<()> {
+        let mut visited_refs = HashSet::new();
+        check_named_factories(&self.input, 0, &mut visited_refs)?;
+        check_named_factories(&self.output, 0, &mut visited_refs)
     }
 
     pub(super) fn check_with_resume(

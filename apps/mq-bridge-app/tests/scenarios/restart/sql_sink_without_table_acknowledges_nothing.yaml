@@ -1,3 +1,4 @@
+# yaml-language-server: $schema=../scenario.schema.json
 description: |
   A SQL sink whose table does not exist stops the copy before a row is acknowledged: the
   next run, allowed to create the table, still copies every row.

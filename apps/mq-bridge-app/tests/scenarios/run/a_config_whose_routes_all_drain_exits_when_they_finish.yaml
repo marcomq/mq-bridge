@@ -1,0 +1,26 @@
+# yaml-language-server: $schema=../scenario.schema.json
+description: |
+  A headless `--config` run whose routes all drain (`exit_on_empty`) exits by itself,
+  with code 0, once both have copied everything.
+files:
+  first.jsonl: {rows: 300}
+  second.jsonl: {rows: 500}
+  config.yaml: |
+    routes:
+      first:
+        exit_on_empty: true
+        input: {file: {path: '{{dir}}/first.jsonl', format: raw}}
+        output: {file: {path: '{{dir}}/first.out.jsonl', format: raw}}
+      second:
+        exit_on_empty: true
+        input: {file: {path: '{{dir}}/second.jsonl', format: raw}}
+        output: {file: {path: '{{dir}}/second.out.jsonl', format: raw}}
+steps:
+  - run: [--no-ui, --no-metrics, --config, config.yaml]
+expect:
+  - files: [first.out.jsonl]
+    ids: 300
+    ordered: true
+  - files: [second.out.jsonl]
+    ids: 500
+    ordered: true
