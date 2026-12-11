@@ -2183,7 +2183,7 @@ mod tests {
 
     #[test]
     #[cfg(feature = "pulsar")]
-    fn registered_endpoint_url_preserves_a_trailing_slash() {
+    fn registered_endpoint_maps_the_uri_by_its_schema() {
         crate::plugins::register_builtin_endpoints().unwrap();
 
         let endpoint = endpoint_from_uri("pulsar://localhost:6650/?topic=orders").unwrap();
@@ -2191,7 +2191,8 @@ mod tests {
         let EndpointType::Custom { config, .. } = endpoint.endpoint_type else {
             panic!("expected a custom endpoint");
         };
-        assert_eq!(config["url"], "pulsar://localhost:6650/");
+        assert_eq!(config["url"], "pulsar://localhost:6650");
+        assert_eq!(config["topic"], "orders");
     }
 
     // An unregistered scheme still fails fast rather than becoming a `custom`

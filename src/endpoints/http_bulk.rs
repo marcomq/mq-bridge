@@ -286,6 +286,9 @@ mod tests {
     #[tokio::test]
     async fn bundled_roots_reject_a_private_ca_that_ca_file_trusts() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        #[cfg(feature = "rustls-aws-lc")]
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        #[cfg(not(feature = "rustls-aws-lc"))]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let generated = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
         let dir = tempfile::tempdir().unwrap();

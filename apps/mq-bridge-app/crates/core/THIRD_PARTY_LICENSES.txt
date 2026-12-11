@@ -1943,6 +1943,17 @@ License: MIT OR Apache-2.0 OR Zlib
 Source: https://github.com/Ralith/lru-slab
 Copyright/attribution: Copyright (c) 2024 The lru-slab Developers
 
+lz4-sys@1.11.1+lz4-1.10.0
+License: MIT
+Source: https://github.com/10xGenomics/lz4-rs
+Copyright/attribution: Copyright (c) 2015 Artem V. Navrotskiy
+Copyright/attribution: Copyright (c) 2011-2020, Yann Collet
+
+lz4@1.28.1
+License: MIT
+Source: https://github.com/10xGenomics/lz4-rs
+Copyright/attribution: Copyright (c) 2015 Artem V. Navrotskiy
+
 lz4_flex@0.14.0
 License: MIT
 Source: https://github.com/pseitz/lz4_flex
@@ -2291,6 +2302,11 @@ objc2-ui-kit@0.3.2
 License: Zlib OR Apache-2.0 OR MIT
 Source: https://github.com/madsmtm/objc2
 Copyright/attribution: Copyright holders/authors: objc2-ui-kit contributors
+
+objc2-uniform-type-identifiers@0.3.2
+License: Zlib OR Apache-2.0 OR MIT
+Source: https://github.com/madsmtm/objc2
+Copyright/attribution: Copyright holders/authors: objc2-uniform-type-identifiers contributors
 
 objc2-user-notifications@0.3.2
 License: Zlib OR Apache-2.0 OR MIT
@@ -4201,6 +4217,14 @@ window-vibrancy@0.8.1
 License: Apache-2.0 OR MIT
 Source: https://github.com/tauri-apps/tauri-plugin-vibrancy
 Copyright/attribution: Copyright (c) 2020-2022 Tauri Programme within The Commons Conservancy
+
+windows-reference@0.101.0
+License: MIT OR Apache-2.0
+Source: https://github.com/microsoft/windows-rs
+
+windows-time@0.101.0
+License: MIT OR Apache-2.0
+Source: https://github.com/microsoft/windows-rs
 
 windows_aarch64_gnullvm@0.42.2
 License: MIT OR Apache-2.0
@@ -7202,6 +7226,36 @@ AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR 
 WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT,
 NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
 THIS SOFTWARE.
+
+----- Additional text c6bba0db1a2a -----
+Applies to: lz4-sys@1.11.1+lz4-1.10.0
+
+The bundled liblz4 library (lib directory) is under the 2-clause BSD license:
+
+LZ4 Library
+Copyright (c) 2011-2020, Yann Collet
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright notice, this
+  list of conditions and the following disclaimer.
+
+* Redistributions in binary form must reproduce the above copyright notice, this
+  list of conditions and the following disclaimer in the documentation and/or
+  other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ----- Additional text c76f740d1521 -----
 Applies to: cssparser-macros@0.7.1, cssparser@0.37.0, selectors@0.38.0
