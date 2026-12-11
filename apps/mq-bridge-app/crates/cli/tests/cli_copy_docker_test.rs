@@ -1099,7 +1099,7 @@ fn redis_tls_presents_a_client_certificate() {
 /// copied inside the container, as the server refuses one a bind mount leaves readable.
 #[cfg(all(unix, any(feature = "full", feature = "sqlx")))]
 fn postgres_tls(dir: &TestDir, name: &str) -> TlsContainer {
-    TlsContainer::start(
+    let server = TlsContainer::start(
         dir,
         name,
         5433,
@@ -1129,7 +1129,22 @@ fn postgres_tls(dir: &TestDir, name: &str) -> TlsContainer {
         ],
         // The server of the init phase listens on its socket only.
         "listening on IPv4 address",
-    )
+    );
+    // The final server listens before it has finished starting up.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !server
+        .logs()
+        .split_once("listening on IPv4 address")
+        .is_some_and(|(_, after)| after.contains("ready to accept connections"))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "{name} never became ready: {}",
+            server.logs()
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    server
 }
 
 #[cfg(all(unix, any(feature = "full", feature = "sqlx")))]
