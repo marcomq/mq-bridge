@@ -2526,9 +2526,9 @@ dependencies = [
 
 [[package]]
 name = "fanring"
-version = "0.3.12"
+version = "0.3.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c6e4e1667d04b51f74904b2bff5245040f3effdb70ef0fc8b0bb9c7d5e7598be"
+checksum = "d455c45490fe49beef846de4576fe12262f8faf069748258118df31e9d0029b7"
 dependencies = [
  "arc-swap",
  "atomic-waker",
@@ -4467,16 +4467,6 @@ dependencies = [
 
 [[package]]
 name = "metrics"
-version = "0.24.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "89550ee9f79e88fef3119de263694973a8adb26c21d75322164fb8c493039fe2"
-dependencies = [
- "portable-atomic",
- "rapidhash",
-]
-
-[[package]]
-name = "metrics"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eb1b882a87a42420c952fbb7173ff4fa5d380b51eb26c95bf77435811201db7a"
@@ -4487,18 +4477,18 @@ dependencies = [
 
 [[package]]
 name = "metrics-exporter-prometheus"
-version = "0.18.3"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1db0d8f1fc9e62caebd0319e11eaec5822b0186c171568f0480b46a0137f9108"
+checksum = "35b1bf7b78f45da08f1b25d6ca972ba8ea827ecb212ce84ea9356ccc0d34887f"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "evmap",
  "http-body-util",
  "hyper",
  "hyper-util",
  "indexmap 2.14.2",
  "ipnet",
- "metrics 0.24.6",
+ "metrics",
  "metrics-util",
  "quanta",
  "thiserror 2.0.21",
@@ -4508,16 +4498,16 @@ dependencies = [
 
 [[package]]
 name = "metrics-util"
-version = "0.20.4"
+version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "96f8722f8562635f92f8ed992f26df0532266eb03d5202607c20c0d7e9745e13"
+checksum = "d79fb220b4d9d7f17069360c58dfcefa37cc9d1eb455b340de00551d14139d89"
 dependencies = [
- "crossbeam-epoch",
  "crossbeam-utils",
- "hashbrown 0.16.1",
- "metrics 0.24.6",
+ "hashbrown 0.17.2",
+ "loom",
+ "metrics",
  "quanta",
- "rand 0.9.5",
+ "rand 0.10.4",
  "rand_xoshiro",
  "rapidhash",
  "sketches-ddsketch",
@@ -4719,7 +4709,7 @@ dependencies = [
  "log",
  "lz4_flex",
  "memchr",
- "metrics 0.24.6",
+ "metrics",
  "mongodb",
  "mqi",
  "object 0.41.0",
@@ -4786,7 +4776,7 @@ dependencies = [
  "clap",
  "hyper",
  "hyper-util",
- "metrics 0.25.1",
+ "metrics",
  "metrics-exporter-prometheus",
  "mimalloc",
  "mq-bridge-app-core",
@@ -4822,7 +4812,7 @@ dependencies = [
  "futures",
  "hex",
  "libc",
- "metrics 0.25.1",
+ "metrics",
  "metrics-exporter-prometheus",
  "mq-bridge",
  "mq-bridge-pulsar",
@@ -4853,7 +4843,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hex",
  "keyring",
- "metrics 0.25.1",
+ "metrics",
  "metrics-exporter-prometheus",
  "mimalloc",
  "mq-bridge-app-core",
@@ -5453,9 +5443,9 @@ dependencies = [
 
 [[package]]
 name = "omq-proto"
-version = "0.42.6"
+version = "0.44.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12f4a22990bfa27e83196d1fec35fbc0817df154f1700b2ba409a2c2130fb1d1"
+checksum = "60c22c1a1c29f6dd20b78a68a4529c346f6141a33cab4bc964ef99db9e3172e3"
 dependencies = [
  "bytes",
  "concurrent-queue",
@@ -5469,9 +5459,9 @@ dependencies = [
 
 [[package]]
 name = "omq-shm"
-version = "0.10.6"
+version = "0.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3fbe7cb983b4b47dd4cbfadb221c354d4b96bdba1137335e4d50256c2a3c5874"
+checksum = "b52cac77b91102a0ffb6e68d8a2a3e9c6209238fcfd6bfa57eb72f3b7322c433"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -5483,9 +5473,9 @@ dependencies = [
 
 [[package]]
 name = "omq-tokio"
-version = "0.40.3"
+version = "0.42.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f17084f89ffcf05d10c7a7e509e08aac554165f1da6812f5fa932bb79288f6f"
+checksum = "7b8e453ee1b439015c52c7088568f891d7d8479884481e9662bca26d27a3e82b"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -6775,11 +6765,11 @@ dependencies = [
 
 [[package]]
 name = "rand_xoshiro"
-version = "0.7.0"
+version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f703f4665700daf5512dcca5f43afa6af89f09db47fb56be587f80636bda2d41"
+checksum = "905ba3ffb2d41441ed3382287a8c9d7cde1bdf49c33db808956e9f01ebb13436"
 dependencies = [
- "rand_core 0.9.5",
+ "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -8003,9 +7993,9 @@ checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
 
 [[package]]
 name = "sketches-ddsketch"
-version = "0.3.2"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "45f82fa313d625dd72aaa65ec0c9f8c95407add0510c1bef3c18ea7257ec34ce"
+checksum = "e53e2f8d4e9c692f23a90208fad6a64862f413e286d533f1f649f160e2d5caee"
 
 [[package]]
 name = "slab"
