@@ -72,6 +72,10 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
 
 ### Added
 
+- **Kafka `producer_options` and `consumer_options` take a map,** such as
+  `consumer_options: {auto.offset.reset: earliest}`, as well as the list of `[key, value]`
+  pairs; a value such as `false` or `5` may be written without quotes. A map was rejected
+  with an error that named the route, not the field.
 - **`dlq` also dead-letters what the output's handler rejects** with a `NonRetryable` error,
   into the same endpoint as its send failures. `handler_errors: false` turns this off; the
   route then drops and counts such a message, as it does without a `dlq`. Before, a route with
@@ -232,6 +236,14 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
 
 ### Fixed
 
+- **One failing send logs its error once.** When several workers of a route failed together,
+  each one after the first also logged a warning `Could not send error to main task ... Full`
+  with the whole error again. The route stops for the first error either way; the others are
+  now logged at `debug`.
+- **The app's MCP tools `wait_route` and `route_status` report `dropped`.** A route whose sink
+  refused messages for good, with no `dlq`, ended as `completed` and counted the lost messages
+  in `messages`; the loss was only in the `error` text, so an agent could take the run for a
+  success. The CLI already exits with 1 in that case.
 - **A panic in an ordered sink's send no longer lets the next batch overtake it.** The batch
   behind it was sent while the panicked one came back after the reconnect, so the sink got the
   two out of source order.

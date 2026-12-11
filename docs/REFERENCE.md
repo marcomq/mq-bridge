@@ -2397,7 +2397,8 @@ drain:
   output: null          # a bare YAML null
 ```
 
-> Spelling trap: it is a bare YAML `null` (or `~`, or the explicit `null: null`).
+> Spelling trap: it is a bare YAML `null` (or `~`, or the explicit `"null": null`, quoted:
+> the app's config loader rejects an unquoted `null:` key).
 > **`null: {}` does not parse.** Omitting `output:` entirely gives the same result.
 
 Useful for consume-and-handle routes where a handler does the work and there is nothing to

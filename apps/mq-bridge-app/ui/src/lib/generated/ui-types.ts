@@ -190,6 +190,7 @@ export type AggregateOnError = "drop" | "fail" | "skip";
 
 export interface DeadLetterQueueMiddleware {
   endpoint: Endpoint;
+  handler_errors?: boolean;
 }
 
 export interface RetryMiddleware {
@@ -333,8 +334,8 @@ export interface KafkaConfig {
   group_id?: string | null;
   source_metadata?: boolean;
   delayed_ack?: boolean;
-  producer_options?: unknown[][] | null;
-  consumer_options?: unknown[][] | null;
+  producer_options?: Record<string, string | boolean | number> | unknown[][] | null;
+  consumer_options?: Record<string, string | boolean | number> | unknown[][] | null;
   shared?: boolean | null;
   partitions?: number | null;
   create_topic?: boolean | null;
@@ -1147,22 +1148,6 @@ export interface ConfigSecurity {
 }
 
 export type ConfigSecurityMode = "unencrypted" | "balanced" | "env_temporary_messages" | "temporary_messages" | "sensitive" | "durable";
-
-export interface PulsarConfig {
-  url: string;
-  topic?: string;
-  subscription?: string;
-  auth?: Record<string, never>;
-  tls?: Record<string, never>;
-  initial_position?: "latest" | "earliest";
-  subscription_type?: "exclusive" | "shared" | "failover" | "key_shared";
-  receiver_queue_size?: number;
-  dead_letter?: Record<string, never>;
-  compression?: "lz4" | "zlib" | "zstd" | "snappy";
-  batch_size?: number;
-  batch_byte_size?: number;
-  partition_key?: string;
-}
 
 export interface ConsumerStatusSnapshot {
   running: boolean;

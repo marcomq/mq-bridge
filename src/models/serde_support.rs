@@ -396,6 +396,63 @@ where
     })
 }
 
+/// librdkafka options as a map (`{"auto.offset.reset": "earliest"}`) or a list of pairs; a
+/// scalar value such as `false` or `500` is taken as its text.
+pub(crate) fn deserialize_string_pairs<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<(String, String)>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Scalar {
+        Text(String),
+        Flag(bool),
+        Int(i64),
+        Float(f64),
+    }
+    impl Scalar {
+        fn into_text(self) -> String {
+            match self {
+                Scalar::Text(text) => text,
+                Scalar::Flag(flag) => flag.to_string(),
+                Scalar::Int(int) => int.to_string(),
+                Scalar::Float(float) => float.to_string(),
+            }
+        }
+    }
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum PairsOrMap {
+        Pairs(Vec<(String, Scalar)>),
+        Map(std::collections::BTreeMap<String, Scalar>),
+    }
+    Ok(Option::<PairsOrMap>::deserialize(deserializer)?.map(|options| match options {
+        PairsOrMap::Pairs(pairs) => pairs.into_iter().map(|(k, v)| (k, v.into_text())).collect(),
+        PairsOrMap::Map(map) => map.into_iter().map(|(k, v)| (k, v.into_text())).collect(),
+    }))
+}
+
+#[cfg(feature = "schema")]
+pub(crate) fn string_pairs_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "anyOf": [
+            { "type": "object", "additionalProperties": { "type": ["string", "boolean", "number"] } },
+            {
+                "type": "array",
+                "items": {
+                    "type": "array",
+                    "prefixItems": [{ "type": "string" }, { "type": ["string", "boolean", "number"] }],
+                    "minItems": 2,
+                    "maxItems": 2
+                }
+            },
+            { "type": "null" }
+        ]
+    })
+}
+
 /// MongoDB accepts only `replace`; `atomic_append` is rejected when the publisher starts.
 #[cfg(feature = "schema")]
 pub(crate) fn replace_only_load_mode_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {

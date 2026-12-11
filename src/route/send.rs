@@ -119,6 +119,10 @@ pub(super) fn report_route_error(
 ) {
     match err_tx.try_send(err) {
         Ok(_) => trace!("Reported error to main task"),
+        // The route already stops for the first error; every caller logged this one.
+        Err(async_channel::TrySendError::Full(err)) => {
+            debug!("{context}: an earlier error is already reported: {err}")
+        }
         Err(err_send) => warn!(
             error = ?err_send,
             "{}; main task might be down or busy.",
@@ -494,19 +498,23 @@ impl SendContext {
         let lost_connection = failed
             .iter()
             .any(|(_, e)| matches!(e, PublisherError::Connection(_)));
-        // Non-retryable entries in a mixed batch are Ack'ed (dropped) below; counted once that
-        // commit went through, before the transient path returns.
-        let permanent = || {
-            failed
-                .iter()
-                .filter(|(_, e)| route_drops(e, policy.has_dlq_middleware))
-        };
         let mut dispositions = scratch.dispositions(responses, &failed, policy.has_dlq_middleware);
         apply_server_failure_policy(
             policy.transient_failure_policy,
             &scratch.message_ids,
             &mut dispositions,
         );
+        let acked: HashSet<u128> = (scratch.message_ids.iter().zip(&dispositions))
+            .filter(|(_, d)| matches!(d, MessageDisposition::Ack))
+            .map(|(id, _)| *id)
+            .collect();
+        // Non-retryable entries in a mixed batch are Ack'ed (dropped) below; counted once that
+        // commit went through, unless their message is nacked, as a block with a transient row is.
+        let permanent = || {
+            failed.iter().filter(|(m, e)| {
+                route_drops(e, policy.has_dlq_middleware) && acked.contains(&m.message_id)
+            })
+        };
         let nacked: Vec<u128> = scratch
             .message_ids
             .iter()

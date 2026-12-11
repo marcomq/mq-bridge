@@ -313,6 +313,10 @@ mod tool_tests {
             error.contains("dropped"),
             "the caller learns messages were discarded, not just that a send failed: {waited}"
         );
+        assert_eq!(
+            waited["dropped"], 1,
+            "the loss is a number, not only text: {waited}"
+        );
 
         server
             .stop_route(params(json!({ "name": "doomed" })))

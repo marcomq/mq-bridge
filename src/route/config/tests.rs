@@ -6024,6 +6024,94 @@ async fn a_message_nacked_after_a_file_drains_is_read_again() {
     assert_eq!(delivered, lines);
 }
 
+/// A message failed both for good and transiently, as a block with a refused and a busy row
+/// is, is nacked and comes again: it is not dropped, so it isn't counted as dropped either.
+#[tokio::test]
+async fn a_nacked_message_with_a_permanent_failure_is_not_counted_as_dropped() {
+    struct MixedFailureSink {
+        failed: Arc<AtomicBool>,
+        delivered: Arc<Mutex<Vec<String>>>,
+    }
+    #[async_trait::async_trait]
+    impl MessagePublisher for MixedFailureSink {
+        async fn send_batch(
+            &self,
+            messages: Vec<CanonicalMessage>,
+        ) -> Result<SentBatch, PublisherError> {
+            let mut failed = Vec::new();
+            let mut delivered = self.delivered.lock().unwrap();
+            for message in messages {
+                if message.get_payload_str() == "3" && !self.failed.swap(true, Ordering::SeqCst) {
+                    let refused = anyhow::anyhow!("row refused");
+                    failed.push((message.clone(), PublisherError::NonRetryable(refused)));
+                    failed.push((message, PublisherError::Retryable(anyhow::anyhow!("busy"))));
+                } else {
+                    delivered.push(message.get_payload_str().to_string());
+                }
+            }
+            Ok(match failed.is_empty() {
+                true => SentBatch::Ack,
+                false => SentBatch::Partial {
+                    responses: None,
+                    failed,
+                },
+            })
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    let id = fast_uuid_v7::gen_id().to_string();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rows.jsonl");
+    let lines: Vec<String> = (0..8).map(|i| i.to_string()).collect();
+    std::fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
+
+    let delivered = Arc::new(Mutex::new(Vec::new()));
+    let failed = Arc::new(AtomicBool::new(false));
+    let mut factory = MockEndpointFactory::new();
+    let (sink_delivered, sink_failed) = (Arc::clone(&delivered), Arc::clone(&failed));
+    factory.publisher_behavior = Arc::new(Mutex::new(move || {
+        Ok(Box::new(MixedFailureSink {
+            failed: Arc::clone(&sink_failed),
+            delivered: Arc::clone(&sink_delivered),
+        }) as Box<dyn MessagePublisher>)
+    }));
+    let factory_name = format!("mixed_failure_{id}");
+    register_endpoint_factory(&factory_name, Arc::new(factory)).unwrap();
+
+    let input: Endpoint = serde_json::from_value(serde_json::json!({
+        "file": { "path": path.to_str().unwrap(), "format": "payload" }
+    }))
+    .unwrap();
+    let mut output = Endpoint::new(EndpointType::Custom {
+        name: factory_name,
+        config: serde_json::Value::Null,
+    });
+    output.middlewares = vec![
+        serde_json::from_value(serde_json::json!({ "retry": { "max_attempts": 1 } })).unwrap(),
+    ];
+    let mut route = Route::new(input, output).with_batch_size(4);
+    route.options.exit_on_empty = true;
+
+    let handle = route.run(&format!("mixed_failure_{id}")).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while handle.outcome().is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the route did not finish");
+    assert!(failed.load(Ordering::SeqCst), "the sink never failed");
+    let mut delivered = delivered.lock().unwrap().clone();
+    delivered.sort_by_key(|p| p.parse::<usize>().unwrap());
+    delivered.dedup();
+    assert_eq!(delivered, lines);
+    assert_eq!(handle.dropped().total, 0, "{:?}", handle.status().error);
+}
+
 /// A file drain whose sink breaks after two batches: the route reconnects and the file goes on
 /// after what was committed, so every row arrives once and the CSV header stays a header,
 /// in rows and in packed `text/csv` blocks.

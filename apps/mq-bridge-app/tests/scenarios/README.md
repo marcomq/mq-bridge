@@ -50,7 +50,7 @@ steps:                    # each step is one of:
       output_contains: [...]   # stdout and stderr together
       output_not: [...]
 expect:                   # after the last step; lines are rows, a row's id is its JSON
-  - files: [out.jsonl, dlq.jsonl]   # `id` or first CSV field; files read together
+  - files: [out.csv, dlq.csv]   # `id` or first CSV field; files read together
     ids: 2000             # each id below 2000 at least once, and no other
     max_duplicates: 0     # the default
     ordered: false        # ids never go down from one row to the next

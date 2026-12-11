@@ -20,6 +20,7 @@ import argparse
 import csv
 import math
 import os
+import platform
 import shutil
 import statistics
 import subprocess
@@ -55,8 +56,9 @@ def binary_path(sha, features):
 
 
 def from_ci(sha):
-    """The nightly benchmark workflow uploads `perf-bin-<sha>`; None if there is none."""
-    if not shutil.which("gh"):
+    """The nightly benchmark workflow uploads `perf-bin-<sha>`, a Linux x86_64 binary; None if
+    there is none or this host can't run it."""
+    if not shutil.which("gh") or sys.platform != "linux" or platform.machine() != "x86_64":
         return None
     found = subprocess.run(
         ["gh", "api", f"repos/{{owner}}/{{repo}}/actions/artifacts?name=perf-bin-{sha}",
@@ -115,14 +117,18 @@ def build(sha, features, use_ci):
     binary.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(TARGET / "release" / "mq-bridge-app", binary)
     print(f"{sha[:10]}: built in {time.monotonic() - started:.0f} s", flush=True)
-    prune()
     return binary
 
 
-def prune():
+def prune(needed=()):
+    """Keeps the newest KEEP binaries, and every one in `needed`."""
+    if not BINS.exists():
+        return
+    needed = {Path(binary).parent for binary in needed}
     kept = sorted(BINS.iterdir(), key=lambda d: d.stat().st_mtime, reverse=True)
     for stale in kept[KEEP:]:
-        shutil.rmtree(stale, ignore_errors=True)
+        if stale not in needed:
+            shutil.rmtree(stale, ignore_errors=True)
 
 
 def measure(bins, args):
@@ -166,6 +172,7 @@ def built(revs, args):
         sha = resolve(rev)
         if binary := build(sha, args.features, args.from_ci):
             bins[sha[:10]] = binary
+    prune(bins.values())
     return bins
 
 
@@ -197,8 +204,9 @@ def bisect(args):
     commits = git("rev-list", "--first-parent", "--reverse", f"{good}..{bad}").split()
     if not commits:
         sys.exit("BAD must come after GOOD on the first-parent line")
-    limit = 1 - args.threshold / 100
+    limit = 1 / (1 + args.threshold / 100)
     good_bin = build(good, args.features, args.from_ci) or sys.exit("GOOD must build")
+    needed = [good_bin]
     low, high = 0, len(commits) - 1  # commits[high] is slow; everything before low is fast
     verdicts = {}
     while low < high:
@@ -209,6 +217,7 @@ def bisect(args):
             commits.pop(mid)
             high -= 1
             continue
+        needed.append(candidate)
         times, _ = measure({good[:10]: good_bin, sha[:10]: candidate}, args)
         ratio = speed(times, sha[:10], good[:10])
         if ratio is None:
@@ -220,6 +229,7 @@ def bisect(args):
             high = mid
         else:
             low = mid + 1
+    prune(needed)
     first = commits[high]
     seen = f" ({verdicts[first]:.2f}x of GOOD)" if first in verdicts else " (BAD itself, not timed)"
     print(f"\nfirst slow commit: {first[:10]}{seen}  {subject(first)}")

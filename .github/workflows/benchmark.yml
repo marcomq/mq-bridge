@@ -45,6 +45,8 @@ jobs:
   benchmark-build:
     name: Build Benchmark Binary (${{ matrix.ref }})
     needs: refs
+    # Another branch failing must not skip `main`'s collect job.
+    continue-on-error: ${{ matrix.ref != 'main' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -76,12 +78,17 @@ jobs:
             exit 1
           fi
           cp "$BIN_PATH" ./performance_bench_bin
+          git rev-parse HEAD > bench-sha.txt
 
+      # With the commit it was built from: the shards check that out and the collect job
+      # records it, however far the branch has moved since.
       - name: Upload bench binary
         uses: actions/upload-artifact@v7
         with:
           name: performance-bench-bin-${{ matrix.ref }}
-          path: performance_bench_bin
+          path: |
+            performance_bench_bin
+            bench-sha.txt
           retention-days: 1
 
   # Three independent shards of the same binary, filtered via the
@@ -90,6 +97,8 @@ jobs:
   benchmark-streams:
     name: Benchmark (streams, ${{ matrix.ref }})
     needs: [refs, benchmark-build]
+    # Another branch failing must not skip `main`'s collect job.
+    continue-on-error: ${{ matrix.ref != 'main' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -98,15 +107,20 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ matrix.ref }}
-          persist-credentials: false
-
       - name: Download bench binary
         uses: actions/download-artifact@v8
         with:
           name: performance-bench-bin-${{ matrix.ref }}
+          path: ${{ runner.temp }}/bench
+
+      - name: Commit benchmarked
+        id: built
+        run: echo "sha=$(cat "$RUNNER_TEMP/bench/bench-sha.txt")" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.built.outputs.sha }}
+          persist-credentials: false
 
       - name: Pre-pull docker images
         run: |
@@ -120,9 +134,9 @@ jobs:
           MQB_TEST_BACKEND: "aws,kafka,amqp,nats,mqtt,ibm-mq"
         run: |
           set -o pipefail
-          chmod +x ./performance_bench_bin
+          chmod +x "$RUNNER_TEMP/bench/performance_bench_bin"
           export CARGO_TERM_COLOR=never
-          ./performance_bench_bin --bench --output-format bencher | tee raw_output_streams.txt
+          "$RUNNER_TEMP/bench/performance_bench_bin" --bench --output-format bencher | tee raw_output_streams.txt
           ./scripts/ci/format_bench_output.sh raw_output_streams.txt output_streams.txt
 
       - name: Upload shard output
@@ -137,6 +151,8 @@ jobs:
   benchmark-database:
     name: Benchmark (database, ${{ matrix.ref }})
     needs: [refs, benchmark-build]
+    # Another branch failing must not skip `main`'s collect job.
+    continue-on-error: ${{ matrix.ref != 'main' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -145,15 +161,20 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ matrix.ref }}
-          persist-credentials: false
-
       - name: Download bench binary
         uses: actions/download-artifact@v8
         with:
           name: performance-bench-bin-${{ matrix.ref }}
+          path: ${{ runner.temp }}/bench
+
+      - name: Commit benchmarked
+        id: built
+        run: echo "sha=$(cat "$RUNNER_TEMP/bench/bench-sha.txt")" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.built.outputs.sha }}
+          persist-credentials: false
 
       - name: Pre-pull docker images
         run: |
@@ -167,9 +188,9 @@ jobs:
           MQB_TEST_BACKEND: "mongodb,postgres"
         run: |
           set -o pipefail
-          chmod +x ./performance_bench_bin
+          chmod +x "$RUNNER_TEMP/bench/performance_bench_bin"
           export CARGO_TERM_COLOR=never
-          ./performance_bench_bin --bench --output-format bencher | tee raw_output_database.txt
+          "$RUNNER_TEMP/bench/performance_bench_bin" --bench --output-format bencher | tee raw_output_database.txt
           ./scripts/ci/format_bench_output.sh raw_output_database.txt output_database.txt
 
       - name: Upload shard output
@@ -184,6 +205,8 @@ jobs:
   benchmark-dockerless:
     name: Benchmark (dockerless, ${{ matrix.ref }})
     needs: [refs, benchmark-build]
+    # Another branch failing must not skip `main`'s collect job.
+    continue-on-error: ${{ matrix.ref != 'main' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -192,15 +215,20 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ matrix.ref }}
-          persist-credentials: false
-
       - name: Download bench binary
         uses: actions/download-artifact@v8
         with:
           name: performance-bench-bin-${{ matrix.ref }}
+          path: ${{ runner.temp }}/bench
+
+      - name: Commit benchmarked
+        id: built
+        run: echo "sha=$(cat "$RUNNER_TEMP/bench/bench-sha.txt")" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.built.outputs.sha }}
+          persist-credentials: false
 
       - name: Run benchmarks
         shell: bash
@@ -208,9 +236,9 @@ jobs:
           MQB_TEST_BACKEND: "zeromq,memory,file,http,websocket,grpc"
         run: |
           set -o pipefail
-          chmod +x ./performance_bench_bin
+          chmod +x "$RUNNER_TEMP/bench/performance_bench_bin"
           export CARGO_TERM_COLOR=never
-          ./performance_bench_bin --bench --output-format bencher | tee raw_output_dockerless.txt
+          "$RUNNER_TEMP/bench/performance_bench_bin" --bench --output-format bencher | tee raw_output_dockerless.txt
           ./scripts/ci/format_bench_output.sh raw_output_dockerless.txt output_dockerless.txt
 
       - name: Upload shard output
@@ -335,13 +363,6 @@ jobs:
             benches/data_path
             apps/mq-bridge-app/benches/etl
 
-      - name: Keep the binary
-        uses: actions/upload-artifact@v7
-        with:
-          name: perf-bin-${{ steps.head.outputs.sha }}
-          path: perf-bin/mq-bridge-app
-          retention-days: 90
-
       - name: Time the cases
         env:
           RESULTS: nightly
@@ -362,6 +383,15 @@ jobs:
               json.dump([{"name": n, "unit": "s", "value": statistics.median(v)}
                          for n, v in sorted(runs.items())], f, indent=1)
           PY
+
+      # Two branches at one commit upload the same name: the second one fails, harmlessly.
+      - name: Keep the binary
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: perf-bin-${{ steps.head.outputs.sha }}
+          path: perf-bin/mq-bridge-app
+          retention-days: 90
 
       # Stored by the collect job, the one job that writes to gh-pages.
       - name: Upload the timings
@@ -398,9 +428,15 @@ jobs:
         with:
           ref: ${{ matrix.ref }}
 
+      - name: Download bench binary
+        uses: actions/download-artifact@v8
+        with:
+          name: performance-bench-bin-${{ matrix.ref }}
+          path: ${{ runner.temp }}/bench
+
       - name: Commit benchmarked
         id: head
-        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+        run: echo "sha=$(cat "$RUNNER_TEMP/bench/bench-sha.txt")" >> "$GITHUB_OUTPUT"
 
       - name: Download shard outputs
         uses: actions/download-artifact@v8

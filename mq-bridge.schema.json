@@ -2045,45 +2045,81 @@
           "default": false
         },
         "producer_options": {
-          "description": "(Publisher only) Additional librdkafka producer configuration options (key-value pairs).",
-          "type": [
-            "array",
-            "null"
-          ],
-          "items": {
-            "type": "array",
-            "prefixItems": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "string"
+          "description": "(Publisher only) Additional librdkafka producer options: a map such as `{\"linger.ms\": 5}`, or a list of `[key, value]` pairs.",
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": [
+                  "string",
+                  "boolean",
+                  "number"
+                ]
               }
-            ],
-            "minItems": 2,
-            "maxItems": 2
-          },
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "prefixItems": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": [
+                      "string",
+                      "boolean",
+                      "number"
+                    ]
+                  }
+                ],
+                "minItems": 2,
+                "maxItems": 2
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
           "default": null
         },
         "consumer_options": {
-          "description": "(Consumer only) Additional librdkafka consumer configuration options (key-value pairs).",
-          "type": [
-            "array",
-            "null"
-          ],
-          "items": {
-            "type": "array",
-            "prefixItems": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "string"
+          "description": "(Consumer only) Additional librdkafka consumer options: a map such as `{\"auto.offset.reset\": \"earliest\"}`, or a list of `[key, value]` pairs.",
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": [
+                  "string",
+                  "boolean",
+                  "number"
+                ]
               }
-            ],
-            "minItems": 2,
-            "maxItems": 2
-          },
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "prefixItems": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": [
+                      "string",
+                      "boolean",
+                      "number"
+                    ]
+                  }
+                ],
+                "minItems": 2,
+                "maxItems": 2
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
           "default": null
         },
         "shared": {

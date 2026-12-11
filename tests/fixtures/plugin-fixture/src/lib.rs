@@ -323,6 +323,24 @@ pub fn disconnect_log_queue(name: &str) -> String {
     format!("{name}#disconnected")
 }
 
+/// Queue a publisher with `chaos.hang_first_send_ms` logs its sends to: `cancelled` for
+/// the hung send dropped before it went on, `sent` for each that delivered.
+pub fn send_log_queue(name: &str) -> String {
+    format!("{name}#sends")
+}
+
+/// Logs `cancelled` when dropped while still holding the log.
+struct Hung(Option<SharedQueue>);
+
+impl Drop for Hung {
+    fn drop(&mut self) {
+        if let Some(log) = self.0.take() {
+            let mut log = log.lock().expect("fixture queue poisoned");
+            log.ready.push_back(CanonicalMessage::from("cancelled"));
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct FixtureFactory;
 
@@ -622,8 +640,11 @@ impl FixturePublisher {
         running: &Running,
         mut messages: Vec<CanonicalMessage>,
     ) -> Result<SentBatch, PublisherError> {
-        if chaos.hang_first_send_ms > 0 && running.first() {
+        let send_log = (chaos.hang_first_send_ms > 0).then(|| queue(&send_log_queue(&self.name)));
+        if send_log.is_some() && running.first() {
+            let mut hung = Hung(send_log.clone());
             tokio::time::sleep(std::time::Duration::from_millis(chaos.hang_first_send_ms)).await;
+            hung.0 = None;
         }
         let first = messages
             .first()
@@ -650,17 +671,19 @@ impl FixturePublisher {
                 ));
             }
         }
+        let responses = self.responses(&messages);
         self.queue
             .lock()
             .expect("fixture queue poisoned")
             .ready
             .extend(messages);
-        Ok(match failed.is_empty() {
-            true => SentBatch::Ack,
-            false => SentBatch::Partial {
-                responses: None,
-                failed,
-            },
+        if let Some(log) = send_log {
+            let mut log = log.lock().expect("fixture queue poisoned");
+            log.ready.push_back(CanonicalMessage::from("sent"));
+        }
+        Ok(match (failed.is_empty(), responses) {
+            (true, None) => SentBatch::Ack,
+            (_, responses) => SentBatch::Partial { responses, failed },
         })
     }
 }

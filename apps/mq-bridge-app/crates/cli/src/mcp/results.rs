@@ -80,6 +80,7 @@ pub(super) fn route_entry_json(
         "finished": route_finished(handle),
         "outcome": route_outcome(handle),
         "messages": messages,
+        "dropped": handle.dropped().rows,
         "messages_per_second": round2(messages_per_second),
         "elapsed_s": elapsed_s,
         // Averaged over the authoritative counter rather than `t.average_throughput`,

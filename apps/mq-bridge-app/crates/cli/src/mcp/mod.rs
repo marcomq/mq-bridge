@@ -720,7 +720,8 @@ impl BridgeMcp {
 
     #[tool(
         description = "Report the live status of one route (by `name`) or all routes: connection \
-            health, whether it has finished, the total number of messages it has moved, its current \
+            health, whether it has finished, the total number of messages it has moved and how many \
+            of them it `dropped` (see `wait_route`), its current \
             rate (`messages_per_second`), and the rate it achieved overall \
             (`average_messages_per_second` over `elapsed_s`). Quote the average for a finished job: \
             the current rate decays to ~0 once a route stops moving data. To wait for a job to \
@@ -757,7 +758,10 @@ impl BridgeMcp {
             polling `route_status` for a job started with `exit_on_empty`: it costs one tool call \
             regardless of how long the job runs. Returns `finished` (false if `timeout_ms` elapsed \
             first — the route is left running), the `outcome`, the total messages moved and the \
-            rate achieved. An `outcome` of `failed` carries the cause in `error`. Default timeout \
+            rate achieved. An `outcome` of `failed` carries the cause in `error`. `dropped` counts \
+            the messages that never arrived (a sink refused them for good and no `dlq` took them, \
+            or a `transform` schema rejected them): a `completed` route with `dropped` above 0 \
+            lost them, and `error` says why. Default timeout \
             60000 ms, maximum 18000000 ms.",
         annotations(read_only_hint = true)
     )]
@@ -782,18 +786,22 @@ impl BridgeMcp {
         // to follow up with `route_status` to find out. The CLI already prints
         // the cause on a permanent error, so dropping it here made the two
         // interfaces disagree about the same failure.
-        let (outcome, error) = loop {
+        let (outcome, error, dropped) = loop {
             {
                 let routes = self.routes.lock().await;
                 let Some(route) = routes.get(&args.name) else {
                     return Err(invalid(format!("no route named '{}'", args.name)));
                 };
                 if let Some(outcome) = route.handle.outcome() {
-                    break (Some(outcome), route.handle.status().error);
+                    break (
+                        Some(outcome),
+                        route.handle.status().error,
+                        route.handle.dropped().rows,
+                    );
                 }
             }
             if tokio::time::Instant::now() >= deadline {
-                break (None, None);
+                break (None, None, 0);
             }
             tokio::time::sleep(WAIT_POLL_INTERVAL.min(deadline - tokio::time::Instant::now()))
                 .await;
@@ -809,6 +817,7 @@ impl BridgeMcp {
             "error": error,
             "waited_ms": started.elapsed().as_millis() as u64,
             "messages": messages,
+            "dropped": dropped,
             "elapsed_s": elapsed_s,
             "average_messages_per_second": average_messages_per_second,
         })))

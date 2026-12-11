@@ -18,7 +18,7 @@ use mq_bridge::plugin::load_endpoint_plugin;
 use mq_bridge::plugin::test_support::build_plugin_cdylib;
 use mq_bridge::route::{Route, RouteOutcome};
 use mq_bridge::traits::{CustomEndpointFactory, MessageDisposition};
-use mq_bridge_plugin_fixture::{FixtureFactory, commit_log_queue, send_peak};
+use mq_bridge_plugin_fixture::{FixtureFactory, commit_log_queue, send_log_queue, send_peak};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestCaseError, TestRunner};
 use serde_json::{Value, json};
@@ -272,6 +272,23 @@ async fn run(leg: &Leg, case: usize, scenario: &Scenario) -> Result<(), String> 
             ));
         }
     }
+    if scenario.stop_after_ms.is_none() && scenario.fault_percent == 0 {
+        let undelivered: BTreeSet<u64> = all
+            .clone()
+            .filter(|id| !delivered_set.contains(id))
+            .collect();
+        if outcome != Some(RouteOutcome::Completed)
+            || dropped != 0
+            || !left.is_empty()
+            || !undelivered.is_empty()
+        {
+            return Err(format!(
+                "a fault-free drain ended {outcome:?} with {dropped} dropped, {} left in the \
+                 source and {undelivered:?} undelivered",
+                left.len()
+            ));
+        }
+    }
     if scenario.stop_after_ms.is_none()
         && outcome == Some(RouteOutcome::Completed)
         && !left.is_empty()
@@ -343,13 +360,14 @@ fn chaos_runs_lose_nothing_and_always_end() {
     explore(&runtime, &native, native_cases);
     explore(&runtime, &plugin, cases(PLUGIN_CASES).0);
 
-    // A send that hangs past the plugin's call timeout is cancelled, and its batch comes again.
+    // A send that hangs past the plugin's call timeout is cancelled; once the other worker has
+    // delivered, the route reconnects and sends its batch again.
     let hang = Scenario {
         seed: 1,
         messages: 20,
         concurrency: 2,
         batch_size: 5,
-        ordered: true,
+        ordered: false,
         max_concurrent_sends: None,
         retry: false,
         dlq: false,
@@ -362,6 +380,17 @@ fn chaos_runs_lose_nothing_and_always_end() {
     if let Err(failure) = runtime.block_on(run(&plugin, 0, &hang)) {
         panic!("hanging send through the plugin: {failure}");
     }
+    let output = format!("chaos-{}-0-{:x}-out", plugin.name, hang.seed);
+    let sends: Vec<String> = runtime
+        .block_on(plugin.take_all(&send_log_queue(&output)))
+        .iter()
+        .map(|m| m.get_payload_str().into_owned())
+        .collect();
+    let cancelled = sends.iter().position(|s| s == "cancelled");
+    assert!(
+        cancelled.is_some_and(|at| sends[at + 1..].iter().any(|s| s == "sent")),
+        "the hung send should be cancelled and its batch sent again: {sends:?}"
+    );
 
     let took = started.elapsed();
     if budgeted {

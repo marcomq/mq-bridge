@@ -510,14 +510,14 @@ class IbmTlsConfig(TypedDict, total=False):
 
 class KafkaConfig(TypedDict, total=False):
     """General Kafka connection configuration."""
-    consumer_options: Optional[List[List[Any]]]
+    consumer_options: Optional[Union[Dict[str, Union[str, bool, float]], List[List[Any]]]]
     create_topic: Optional[bool]
     delayed_ack: bool
     group_id: Optional[str]
     partition_key: Optional[str]
     partitions: Optional[int]
     password: Optional[str]
-    producer_options: Optional[List[List[Any]]]
+    producer_options: Optional[Union[Dict[str, Union[str, bool, float]], List[List[Any]]]]
     shared: Optional[bool]
     source_metadata: bool
     tls: TlsConfig

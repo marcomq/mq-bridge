@@ -995,6 +995,39 @@ path: "/tmp/test"
         assert_eq!(topic(serde_json::json!([])), None);
         assert_eq!(topic(serde_json::Value::Null), None);
     }
+
+    #[test]
+    fn librdkafka_options_take_a_map_or_a_list_of_pairs() {
+        let options = |value: serde_json::Value| {
+            serde_json::from_value::<KafkaConfig>(
+                serde_json::json!({ "url": "b:9092", "consumer_options": value }),
+            )
+            .unwrap()
+            .consumer_options
+        };
+        let pairs = |list: &[(&str, &str)]| {
+            Some(
+                list.iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            )
+        };
+        assert_eq!(
+            options(serde_json::json!({ "auto.offset.reset": "earliest", "fetch.min.bytes": 1 })),
+            pairs(&[("auto.offset.reset", "earliest"), ("fetch.min.bytes", "1")])
+        );
+        assert_eq!(
+            options(serde_json::json!([["enable.auto.commit", false]])),
+            pairs(&[("enable.auto.commit", "false")])
+        );
+        assert_eq!(options(serde_json::Value::Null), None);
+        let yaml = "url: b:9092\nconsumer_options:\n  auto.offset.reset: earliest\n";
+        let config: KafkaConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        assert_eq!(
+            config.consumer_options,
+            pairs(&[("auto.offset.reset", "earliest")])
+        );
+    }
 }
 
 #[cfg(feature = "schema")]

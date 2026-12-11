@@ -775,11 +775,13 @@ pub struct KafkaConfig {
     /// (Publisher only) If true, do not wait for an acknowledgement when sending to broker. Defaults to false.
     #[serde(default)]
     pub delayed_ack: bool,
-    /// (Publisher only) Additional librdkafka producer configuration options (key-value pairs).
-    #[serde(default)]
+    /// (Publisher only) Additional librdkafka producer options: a map such as `{"linger.ms": 5}`, or a list of `[key, value]` pairs.
+    #[serde(default, deserialize_with = "deserialize_string_pairs")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "string_pairs_schema"))]
     pub producer_options: Option<Vec<(String, String)>>,
-    /// (Consumer only) Additional librdkafka consumer configuration options (key-value pairs).
-    #[serde(default)]
+    /// (Consumer only) Additional librdkafka consumer options: a map such as `{"auto.offset.reset": "earliest"}`, or a list of `[key, value]` pairs.
+    #[serde(default, deserialize_with = "deserialize_string_pairs")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "string_pairs_schema"))]
     pub consumer_options: Option<Vec<(String, String)>>,
     /// (Publisher only) Share one producer per connection (default: true); false gives a dedicated producer.
     #[serde(default)]

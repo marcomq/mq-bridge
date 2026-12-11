@@ -289,7 +289,10 @@ For a job started with `exit_on_empty`, call `wait_route` rather than polling
 ```
 
 It returns once the route's task ends, reporting `finished`, `outcome`,
-`messages`, `elapsed_s` and `average_messages_per_second`. On timeout it returns
+`messages`, `dropped`, `elapsed_s` and `average_messages_per_second`. A sink that
+refuses a message for good, with no `dlq` to take it, drops it and the route
+still ends `completed`: `dropped` above 0 means messages were lost, and `error`
+says why. On timeout it returns
 `finished: false` and **leaves the route running**, so the agent can wait again
 or stop it. The default timeout is 60 s and the ceiling is 5 h; the server polls
 internally every 50 ms, which the client never pays for.
