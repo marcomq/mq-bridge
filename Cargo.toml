@@ -60,7 +60,7 @@ exit = "warn"
 collapsible_if = "allow"
 
 [workspace.package]
-version = "1.7.1"
+version = "1.8.0"
 
 [workspace.dependencies]
 anyhow = "1.0"
@@ -154,7 +154,7 @@ webpki-roots = { version = "1", optional = true }
 rustls-native-certs = { version = "0.8", optional = true }
 
 # Metrics
-metrics = { version = "0.25", optional = true }
+metrics = { version = "0.24", optional = true }
 # Tracing: API only; the host installs the SDK and exporter.
 opentelemetry = { version = "0.33", optional = true, default-features = false, features = ["trace"] }
 # Avro payloads with a Confluent Schema Registry.
@@ -482,7 +482,7 @@ serde_yaml_ng = "0.10"
 tempfile = "3.27"
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "testing"] }
 chrono = "0.4"
-metrics-util = "0.21"
+metrics-util = "0.20"
 # pgoutput decoder unit tests decode hex-encoded wire fixtures.
 hex = "0.4"
 # Round-trip properties for the pure codecs (compression, crypto, zeromq frames, templates).

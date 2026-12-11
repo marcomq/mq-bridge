@@ -23,8 +23,8 @@ path = "src/main.rs"
 mq_bridge_app = { workspace = true }
 anyhow = { workspace = true }
 hex = "0.4.3"
-metrics = "0.25.1"
-metrics-exporter-prometheus = { version = "0.19.0", default-features = false }
+metrics = "0.24.6"
+metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
 mimalloc = { version = "0.1", default-features = false, optional = true }
 # Only used to install the process-wide crypto provider; see `rustls-aws-lc`.
 rustls = { version = "0.23.43", optional = true }

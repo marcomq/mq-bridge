@@ -2,6 +2,27 @@
 
 All notable changes to `mq-bridge`. Newest first.
 
+## 1.8.0
+
+### Added
+
+- **The app's built-in Pulsar endpoint (`mq-bridge-pulsar` 0.3) has more settings:** `auth` (token),
+  `tls`, `subscription_type`, `receiver_queue_size` and `dead_letter` on inputs, and compression.
+  Compressed messages are read whatever the producer.
+
+### Changed
+
+- **A `pulsar://` URI now maps by the endpoint's schema:** `url` is `scheme://host:port`, without
+  the path, and a path is the `topic`. `pulsar://host:6650/?topic=orders` gives
+  `url: pulsar://host:6650`.
+
+### Fixed
+
+- **Security: `serde_json` 1.0.157** fixes RUSTSEC-2026-0649, RUSTSEC-2026-0650 and
+  RUSTSEC-2026-0659.
+- Dependency updates, among them `rustls` 0.23.48 and `omq-tokio` 0.42 (the ZeroMQ backend still
+  needs Rust 1.93).
+
 ## 1.7.1
 
 ### Changed
