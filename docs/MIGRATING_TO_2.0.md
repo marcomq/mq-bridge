@@ -114,7 +114,8 @@ application installs its recorder with 0.24, for example through `metrics-export
 warns; the metrics are just missing from your dashboard.
 
 Move everything that installs or reads the recorder to the `metrics` 0.25 line, for example
-`metrics-exporter-prometheus` 0.19 and `metrics-util` 0.21. To check, run
+`metrics-exporter-prometheus` 0.19 and `metrics-util` 0.21. A plugin's own `metrics` dependency
+must move too: the plugin SDK forwards to the host only what is recorded with 0.25. To check, run
 `cargo tree -i metrics`: if it reports several `metrics` packages, one of them is still 0.24.
 
 ## A memory input redelivers nacked messages by default
