@@ -2368,8 +2368,10 @@ fn basic_auth_header_value(basic_auth: Option<&(String, String)>) -> Option<Stri
 
 mod pool;
 mod publisher;
+mod static_files;
 mod stream;
 pub use publisher::HttpPublisher;
+pub use static_files::StaticFiles;
 
 #[cfg(test)]
 mod tests;

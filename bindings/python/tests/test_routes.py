@@ -14,7 +14,15 @@ from pathlib import Path
 
 import pytest
 
-from mq_bridge import Caller, Consumer, MemoryDrainer, NonRetryableError, Publisher, Route
+from mq_bridge import (
+    Caller,
+    Consumer,
+    MemoryDrainer,
+    NonRetryableError,
+    Publisher,
+    Route,
+    StaticFiles,
+)
 
 
 def _unique(prefix: str) -> str:
@@ -408,6 +416,86 @@ def test_from_yaml_str_alias_is_deprecated_but_works() -> None:
     reply = publisher.request(b"ping")
 
     assert reply.payload == b"ping"
+
+
+def _answering_route(prefix: str) -> Route:
+    return Route.from_config(
+        {
+            "input": {"memory": {"topic": _unique(f"pytest.{prefix}")}},
+            "output": {"response": {}},
+        },
+        _unique(prefix),
+    )
+
+
+@pytest.mark.parametrize("executor", ["worker", "direct"])
+def test_async_handler_calls_overlap(monkeypatch: pytest.MonkeyPatch, executor: str) -> None:
+    monkeypatch.setenv("MQ_BRIDGE_PY_HANDLER_EXECUTOR", executor)
+    loops = set()
+
+    async def handler(msg):
+        loops.add(asyncio.get_running_loop())
+        data = msg.json()
+        await asyncio.sleep(0.2)
+        if data["n"] < 0:
+            raise NonRetryableError("negative input")
+        return msg.with_json({"double": data["n"] * 2})
+
+    with Caller.from_route(_answering_route("async").with_handler(handler)) as caller:
+        started = time.monotonic()
+        answers = caller.call_many([{"n": n} for n in range(50)])
+        assert time.monotonic() - started < 2.0  # one after the other would take 10 s
+        assert answers == [{"double": n * 2} for n in range(50)]
+        with pytest.raises(RuntimeError, match="negative input"):
+            caller.call(n=-1)
+    assert len(loops) == 1
+
+
+def test_async_batch_handler_maps_results_and_fails_the_whole_batch() -> None:
+    async def handler(messages):
+        await asyncio.sleep(0.01)
+        numbers = [m.json()["n"] for m in messages]
+        if min(numbers) < 0:
+            raise NonRetryableError("negative input")
+        return [{"double": n * 2} for n in numbers]
+
+    with Caller.from_route(_answering_route("abatch").with_batch_handler(handler)) as caller:
+        assert caller.call_many([{"n": n} for n in range(5)]) == [
+            {"double": n * 2} for n in range(5)
+        ]
+        with pytest.raises(RuntimeError, match="negative input"):
+            caller.call(n=-1)
+
+
+def test_async_handlers_survive_system_exit_in_one_of_them() -> None:
+    async def handler(msg):
+        if msg.json()["n"] < 0:
+            raise SystemExit("bye")
+        return msg.with_json({"ok": True})
+
+    with Caller.from_route(_answering_route("aexit").with_handler(handler)) as caller:
+        with pytest.raises(RuntimeError, match="bye"):
+            caller.call(n=-1)
+        assert caller.call(n=1) == {"ok": True}
+
+
+def test_static_files_follow_the_disk(tmp_path: Path) -> None:
+    (tmp_path / "app.js").write_bytes(b"plain")
+    (tmp_path / "app.js.gz").write_bytes(b"zipped")
+    files = StaticFiles(tmp_path, revalidate_after=0)
+
+    plain = files.serve("app.js")
+    assert plain.payload == b"plain"
+    assert "javascript" in plain.metadata["content-type"]
+    gzip = files.serve("app.js", accepts_gzip=True)
+    assert gzip.payload == b"zipped"
+    assert gzip.metadata["content-encoding"] == "gzip"
+
+    (tmp_path / "app.js").write_bytes(b"replaced")
+    assert files.serve("app.js").payload == b"replaced"
+    assert files.serve("../app.js").metadata["http_status_code"] == "404"
+    with pytest.raises(ValueError, match="revalidate_after"):
+        StaticFiles(tmp_path, revalidate_after=-1)
 
 
 def test_caller_returns_the_answer_and_raises_a_handler_error() -> None:

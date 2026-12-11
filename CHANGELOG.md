@@ -12,6 +12,16 @@ All notable changes to `mq-bridge`. Newest first.
   plugin, as it does to a built-in one. Until now only a plugin source could pack; a plugin sink
   always took one message per record. The SDK fills the entry in; a plugin without it keeps
   taking one message per record.
+- **`endpoints::http::StaticFiles` serves a directory from a handler.** It keeps the files in
+  memory (up to 64 MiB), compares them with the disk at most once per second and sends an
+  existing `.gz` file to clients that accept gzip. Python has it as `mq_bridge.StaticFiles`.
+- **Python: handlers can be `async def`.** This works for `with_handler`, `with_batch_handler` and
+  `add_handler`. The calls run on one asyncio loop per process, so calls that wait overlap.
+
+### Changed
+
+- **Python: a `Message` no longer copies its metadata entry by entry.** Passing a message to a
+  handler and taking its reply each copy one buffer; `Message.metadata` builds the dict when read.
 
 ## 2.0.0 (2026-12-11)
 
