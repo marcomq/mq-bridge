@@ -68,9 +68,12 @@ jobs:
         working-directory: bindings/node
         run: npm run sync-version
 
+      # Only @napi-rs/cli is needed here. `npm install` rather than `npm ci`,
+      # so a tag whose lock lacks the not-yet-published platform packages
+      # (npm 11 rejects that in `ci`) can still be published.
       - name: Install Node dependencies
         working-directory: bindings/node
-        run: npm ci
+        run: npm install --no-save
 
       - name: Download loader into package root
         uses: actions/download-artifact@v8
