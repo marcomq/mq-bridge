@@ -1132,7 +1132,9 @@ jobs:
   build-node-packages:
     name: Build Node Packages
     needs: [metadata, preflight]
-    if: ${{ !inputs.skip_npm }}
+    # Explicit status check: the implicit success() is false when any ancestor,
+    # even one behind `preflight`, was skipped, as on `publish_only`.
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && !inputs.skip_npm }}
     permissions:
       contents: read
     uses: ./.github/workflows/build-node.yml
@@ -1142,6 +1144,7 @@ jobs:
   build-python-packages:
     name: Build Python Packages
     needs: [metadata, preflight]
+    if: ${{ !cancelled() && needs.preflight.result == 'success' }}
     permissions:
       contents: read
       # GitHub validates the maximum permissions of every job in a reusable
