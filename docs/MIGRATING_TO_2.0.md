@@ -95,6 +95,28 @@ features.
 `UriSchema::config_from_uri` needs the feature `url`, which `config` turns on. 1.x has this feature
 too, where it does nothing, so a plugin crate can use `features = ["url"]` with both versions.
 
+## Library: rdkafka 0.40
+
+mq-bridge 2.0 uses rdkafka 0.40, and the re-export `mq_bridge::rdkafka` moves with it. If your
+code uses its own `rdkafka = "0.39"` together with types from mq-bridge, for example a
+`ClientConfig` or a message it hands you, it no longer compiles: two versions of the same type
+don't match. Move your `rdkafka` to 0.40, or use `mq_bridge::rdkafka` instead of your own.
+
+The bundled librdkafka stays at 2.16.0, so a build with `link-dynamic` still needs librdkafka
+2.16.0 or newer on the system.
+
+## Library: metrics 0.25
+
+mq-bridge 2.0 records its metrics with `metrics` 0.25. The recorder that receives them is a global
+of the `metrics` crate, and 0.24 and 0.25 are separate crates with one global each. If your
+application installs its recorder with 0.24, for example through `metrics-exporter-prometheus`
+0.18, mq-bridge's metrics go to the empty 0.25 global and are dropped. Nothing fails and nothing
+warns; the metrics are just missing from your dashboard.
+
+Move everything that installs or reads the recorder to the `metrics` 0.25 line, for example
+`metrics-exporter-prometheus` 0.19 and `metrics-util` 0.21. To check, run
+`cargo tree -i metrics`: if it reports several `metrics` packages, one of them is still 0.24.
+
 ## A memory input redelivers nacked messages by default
 
 In 1.x, `enable_nack` was `false` for `memory://` and `true` for IPC (`ipc://`, `unix://` and

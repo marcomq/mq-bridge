@@ -17,7 +17,7 @@ doctest = false
 anyhow.workspace = true
 async-trait.workspace = true
 # `metrics` so the plugin's samples are forwarded to the host (ABI 1.2).
-metrics = "0.24"
+metrics = "0.25"
 mq-bridge = { path = "../../..", default-features = false, features = ["plugin-sdk", "metrics"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
