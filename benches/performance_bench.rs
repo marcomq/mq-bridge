@@ -24,8 +24,6 @@ fn ensure_rustls_installed() {
     // Install the process-level provider selected by feature flags (tests/benches do this).
     #[cfg(feature = "rustls-aws-lc")]
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    #[cfg(all(feature = "rustls-ring", not(feature = "rustls-aws-lc")))]
-    let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
 static BENCH_RESULTS: Lazy<Mutex<HashMap<String, PerformanceResult>>> =

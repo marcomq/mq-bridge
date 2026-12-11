@@ -21,6 +21,10 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
   recorder or exporter still uses `metrics` 0.24 (for example `metrics-exporter-prometheus` 0.18)
   no longer sees mq-bridge's metrics, without an error. Move it to 0.25
   (`metrics-exporter-prometheus` 0.19).
+- **The `rustls-ring` feature is removed.** rustls 0.23.48 deprecates its ring provider
+  because ring has no post-quantum key exchange, and rustls 0.24 drops it. Use `rustls-aws-lc`;
+  the `basic` sets of the Node.js and C bindings now bring it too. aws-lc builds C code, so a
+  build needs a C compiler.
 - **`enable_nack` now defaults to `true` for `memory://` too,** as it already did for IPC. A
   nacked message, or one that was received but never committed, is redelivered instead of dropped.
   If a requester is still waiting for the answer, it gets the error at once and the message isn't
@@ -332,8 +336,7 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
   values on every load: inside the cycle the other keys count as unset.
 - **App: the config schema lists each endpoint once.** The `http_bulk` presets (`elasticsearch`,
   `llm_agent`, ...) appeared a second time in `Endpoint`, so a strict validator rejected valid
-  configs. `--schema` now includes the built-in endpoints, such as Pulsar (0.3.0, with its own
-  schema).
+  configs.
 - **App: a consumer that listens, such as a `unix://` IPC socket, starts at boot again.** A status
   check opened a second consumer of the same source while the route started, so the route found
   the socket in use and started only after a 5-second retry. A start now waits for that check.
@@ -399,6 +402,7 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
 - **`load_mode` inside a `sequence`, a `reader` or an `llm_agent` tool is now refused at start,** as it
   already was inside `fanout`, `switch`, `request`, `ref` and `dlq`. Only the route output commits a
   load, so the rows an agent's tool wrote this way were never committed.
+- Dependency updates, among them `omq-tokio` 0.40 (the ZeroMQ backend still needs Rust 1.93).
 
 ## 1.7.0
 

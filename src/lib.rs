@@ -127,7 +127,7 @@
 //! | `config` | Configurations, with their endpoints and middlewares (on by default) |
 //! | `plugin-host` | `plugin` without `config` |
 //! | `schema` | JSON Schema for the config models |
-//! | `rustls-ring`, `rustls-aws-lc` | The TLS crypto provider; pick one when using TLS |
+//! | `rustls-aws-lc` | The TLS crypto provider; needed when using TLS |
 //!
 //! The in-memory endpoint ([`endpoints::memory`]) and the `retry`, `dlq` and
 //! `transform` middlewares need no feature; the file endpoint needs `file`,

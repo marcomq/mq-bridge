@@ -71,12 +71,12 @@ jobs:
 
       - name: Run no-default feature regression tests
         run: |
-          cargo test -p mq-bridge-py --no-default-features --features http,rustls-ring test_config_schema_is_always_available
-          cargo test -p mq-bridge-py --no-default-features --features http,rustls-ring test_module_init_installs_rustls_provider
+          cargo test -p mq-bridge-py --no-default-features --features http,rustls-aws-lc test_config_schema_is_always_available
+          cargo test -p mq-bridge-py --no-default-features --features http,rustls-aws-lc test_module_init_installs_rustls_provider
 
       - name: Rebuild extension with lean no-default feature set
         working-directory: bindings/python
-        run: uv run maturin develop --no-default-features -F http -F rustls-ring -F pyo3/extension-module
+        run: uv run maturin develop --no-default-features -F http -F rustls-aws-lc -F pyo3/extension-module
 
       - name: Run lean no-default public API tests
         working-directory: bindings/python

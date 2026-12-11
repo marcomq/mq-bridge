@@ -1261,8 +1261,6 @@ mod tests {
     fn localhost_certificate() -> (tempfile::TempDir, String, String) {
         #[cfg(feature = "rustls-aws-lc")]
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        #[cfg(not(feature = "rustls-aws-lc"))]
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let generated = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let cert = dir.path().join("cert.pem");

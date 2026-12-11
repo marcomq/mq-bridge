@@ -312,8 +312,8 @@ Which endpoint has a `tls` block, and how each one authenticates, is in the last
    broker supports it.
 2. **Never disable certificate validation.** `accept_invalid_certs` defaults to `false`;
    leaving it that way is required — setting it `true` on a sensitive path defeats TLS.
-3. **Choose the crypto provider feature.** Build with `rustls-aws-lc` (FIPS-capable, also
-   enables post-quantum key exchange) or `rustls-ring`. The rustls-based endpoints — NATS,
+3. **Enable the crypto provider feature.** Build with `rustls-aws-lc` (FIPS-capable, also
+   enables post-quantum key exchange). The rustls-based endpoints — NATS,
    MQTT, HTTP, gRPC, WebSocket, AMQP — only ever negotiate rustls's safe TLS 1.2/1.3 AEAD
    cipher suites; weak/legacy suites (RC4, 3DES, CBC-SHA1, export) cannot be offered, so
    "strong ciphers only" holds without any explicit cipher list.

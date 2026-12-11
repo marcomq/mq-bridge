@@ -6,11 +6,6 @@
 #![allow(non_camel_case_types)]
 #![allow(clippy::missing_safety_doc)]
 
-#[cfg(all(feature = "rustls-ring", feature = "rustls-aws-lc"))]
-compile_error!(
-    "pick one TLS provider: `rustls-ring` or `rustls-aws-lc` (`basic` brings ring, the default `full` aws-lc; build `basic` with --no-default-features)"
-);
-
 mod caller;
 mod consumer;
 mod message;
@@ -116,8 +111,6 @@ pub(crate) unsafe fn optional_name<'a>(ptr: *const c_char) -> anyhow::Result<Opt
 pub(crate) fn build_runtime() -> anyhow::Result<std::sync::Arc<tokio::runtime::Runtime>> {
     #[cfg(feature = "rustls-aws-lc")]
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    #[cfg(all(feature = "rustls-ring", not(feature = "rustls-aws-lc")))]
-    let _ = rustls::crypto::ring::default_provider().install_default();
     common::shared_runtime()
 }
 

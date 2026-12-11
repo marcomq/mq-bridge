@@ -679,8 +679,6 @@ async fn run_publisher_load(args: ProfileArgs) -> anyhow::Result<()> {
     // config even for plain http:// targets).
     #[cfg(feature = "rustls-aws-lc")]
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    #[cfg(all(feature = "rustls-ring", not(feature = "rustls-aws-lc")))]
-    let _ = rustls::crypto::ring::default_provider().install_default();
 
     let counter = Arc::new(AtomicU64::new(0));
     let addr = spawn_sink_server(counter.clone()).await?;

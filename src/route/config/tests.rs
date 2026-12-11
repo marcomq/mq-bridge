@@ -3833,8 +3833,6 @@ async fn test_fanout_leg_middleware_dead_letters_its_own_failures() {
 async fn test_fanout_http_leg_dead_letters_a_connection_refusal() {
     #[cfg(feature = "rustls-aws-lc")]
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    #[cfg(all(feature = "rustls-ring", not(feature = "rustls-aws-lc")))]
-    let _ = rustls::crypto::ring::default_provider().install_default();
 
     let dir = tempfile::tempdir().unwrap();
     let in_path = dir.path().join("http_fan_in.jsonl");
@@ -3990,8 +3988,6 @@ async fn test_connection_failures_bypass_the_dlq_identically_in_and_out_of_a_fan
 async fn test_fanout_leg_dlq_works_behind_an_http_webhook_input() {
     #[cfg(feature = "rustls-aws-lc")]
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    #[cfg(all(feature = "rustls-ring", not(feature = "rustls-aws-lc")))]
-    let _ = rustls::crypto::ring::default_provider().install_default();
 
     let dir = tempfile::tempdir().unwrap();
     let good_path = dir.path().join("wh_good.jsonl");
@@ -4075,8 +4071,6 @@ async fn test_fanout_leg_dlq_works_behind_an_http_webhook_input() {
 async fn referenced_http_input_survives_transient_sink_failure_sequentially_and_concurrently() {
     #[cfg(feature = "rustls-aws-lc")]
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    #[cfg(all(feature = "rustls-ring", not(feature = "rustls-aws-lc")))]
-    let _ = rustls::crypto::ring::default_provider().install_default();
 
     for concurrency in [1, 4] {
         let port = {

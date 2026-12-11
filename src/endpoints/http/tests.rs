@@ -35,8 +35,6 @@ fn raw_text_static_endpoint(body: &str) -> Endpoint {
 fn init_crypto() {
     #[cfg(feature = "rustls-aws-lc")]
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    #[cfg(all(feature = "rustls-ring", not(feature = "rustls-aws-lc")))]
-    let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
 #[test]

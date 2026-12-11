@@ -2451,7 +2451,7 @@ async fn create_base_publisher(
 /// As a library, mq-bridge never installs a provider itself; the choice belongs to the
 /// application binary.  To resolve the error, either:
 ///
-/// * Enable the **`rustls-ring`** or **`rustls-aws-lc`** feature of `mq-bridge`, or
+/// * Enable the **`rustls-aws-lc`** feature of `mq-bridge`, or
 /// * Call `rustls::crypto::CryptoProvider::install_default()` early in your `main()`.
 #[cfg(feature = "rustls")]
 #[allow(unused)]
@@ -2461,7 +2461,7 @@ pub(crate) fn get_crypto_provider() -> anyhow::Result<std::sync::Arc<rustls::cry
         .cloned()
         .ok_or_else(|| {
             anyhow!("No rustls CryptoProvider is installed.\n\
-Fix: enable the `rustls-ring` or `rustls-aws-lc` feature of mq-bridge, or call `rustls::crypto::CryptoProvider::install_default()` in your application binary before creating any TLS endpoint.")
+Fix: enable the `rustls-aws-lc` feature of mq-bridge, or call `rustls::crypto::CryptoProvider::install_default()` in your application binary before creating any TLS endpoint.")
         })
 }
 

@@ -143,10 +143,8 @@ fast-uuid-v7.workspace = true
 rmp-serde = { version = "1.3", optional = true }
 
 # Common TLS dependencies.
-# `default-features = false` strips rustls' default `aws_lc_rs` crypto provider;
-# the provider is selected explicitly via the `rustls-ring` / `rustls-aws-lc`
-# features below. This is what lets the `basic`/ring build contain NO aws-lc-sys
-# (BoringSSL C), so it cross-compiles cleanly for aarch64/armv7.
+# `default-features = false` strips rustls' default crypto provider; it is
+# enabled explicitly via the `rustls-aws-lc` feature below.
 rustls = { version = "0.23", optional = true, default-features = false, features = ["std", "tls12", "logging"] }
 tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["tls12", "logging"] }
 rustls-pemfile = { version = "2.2", optional = true }
@@ -177,7 +175,7 @@ rdkafka = { version = "0.40", default-features = false, features = ["tokio"], op
 
 # AMQP (RabbitMQ).
 # Drop lapin's defaults so the crypto provider remains wired through
-# `rustls-ring` / `rustls-aws-lc` below.
+# `rustls-aws-lc` below.
 lapin = { version = "4.10", default-features = false, features = ["tokio", "rustls"], optional = true }
 
 # MongoDB
@@ -344,13 +342,12 @@ link-dynamic = ["rdkafka?/dynamic-linking"]
 # librdkafka >= 2.16.0 and fails where none is installed. Everything else that
 # gates code is here, `ibm-mq-static` included -- clippy never links, so it needs
 # no IBM SDK.
-lint-all = ["full", "test-utils", "schema", "plugin-sdk", "perf-diagnostics", "float-roundtrip", "ibm-mq-static", "rustls-ring"]
+lint-all = ["full", "test-utils", "schema", "plugin-sdk", "perf-diagnostics", "float-roundtrip", "ibm-mq-static"]
 
-# The fast local test set: no OpenSSL, librdkafka, aws-lc-sys or protoc build, and
-# `ring` as the only TLS provider. Leaves out kafka, aws, mongodb, grpc, amqp, ibm-mq,
-# postgres-cdc and the reqwest-based endpoints (reqwest pulls aws-lc-sys); CI covers
-# those with `full`. sqlx stays for the SQLite-backed tests.
-test = ["test-utils", "file", "dir-spool", "middleware", "yaml", "plugin", "nats", "mqtt", "http", "websocket", "zeromq", "zeromq-omq", "redis-streams", "sled", "sqlx", "rustls-ring"]
+# The fast local test set: no OpenSSL, librdkafka or protoc build. Leaves out kafka,
+# aws, mongodb, grpc, amqp, ibm-mq, postgres-cdc and the reqwest-based endpoints; CI
+# covers those with `full`. sqlx stays for the SQLite-backed tests.
+test = ["test-utils", "file", "dir-spool", "middleware", "yaml", "plugin", "nats", "mqtt", "http", "websocket", "zeromq", "zeromq-omq", "redis-streams", "sled", "sqlx", "rustls-aws-lc"]
 
 # `grpc` carries this, so every set containing grpc has a protoc without one
 # installed. build.rs prefers $PROTOC when set, so a distro or conda-forge build
@@ -400,14 +397,11 @@ test-utils = ["config", "dep:tracing-appender", "dep:tracing-subscriber", "dep:s
 # Opt-in produce/consume-only isolation benchmarks (throwaway diagnostics, off by default)
 perf-diagnostics = ["test-utils"]
 
-# TLS crypto provider selection — pick exactly one when using any TLS endpoint
-# (http, grpc, mqtt, nats, amqp, …).  If neither is enabled the application binary
-# must call `rustls::crypto::CryptoProvider::install_default()` before building
-# any TLS endpoint.  This follows the same pattern as reqwest / hyper-rustls.
-rustls-ring    = ["rustls/ring",       "tokio-rustls?/ring",       "hyper-rustls?/ring",       "lapin?/rustls--ring",      "lapin?/rustls-native-certs"]
-# `prefer-post-quantum` (X25519MLKEM768) is aws-lc-rs only — `ring` cannot do PQ —
-# so it lives here, not on `rustls-ring`. It was part of rustls' default features
-# that `default-features = false` above strips, so we re-add it explicitly.
+# The TLS crypto provider for any TLS endpoint (http, grpc, mqtt, nats, amqp, …).
+# Without it the application binary must call
+# `rustls::crypto::CryptoProvider::install_default()` before building any TLS
+# endpoint. `prefer-post-quantum` (X25519MLKEM768) was part of rustls' default
+# features that `default-features = false` above strips, so it is re-added here.
 rustls-aws-lc  = ["rustls/aws_lc_rs",  "rustls/prefer-post-quantum", "tokio-rustls?/aws_lc_rs",  "hyper-rustls?/aws-lc-rs",  "lapin?/rustls--aws_lc_rs", "lapin?/rustls-native-certs", "mongodb?/rustls-tls-aws-lc"]
 
 # Generate Schema file
@@ -490,7 +484,7 @@ csv = "1"
 criterion = { version = "0.8", features = ["async", "async_tokio"] }
 # Used by the router_bench microbench to model the proposed lock-free route table.
 arc-swap = "1"
-mq-bridge = { path = ".", features = ["test-utils", "rustls-ring"] }
+mq-bridge = { path = ".", features = ["test-utils", "rustls-aws-lc"] }
 reqwest = { version = "0.13", default-features = false, features = ["stream"] }
 
 # TLS test helpers

@@ -3382,10 +3382,6 @@ fn install_default_crypto_provider() {
     {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     }
-    #[cfg(all(feature = "rustls-ring", not(feature = "rustls-aws-lc")))]
-    {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    }
 }
 
 fn run_sync_task<F, T>(runtime: &Runtime, future: F) -> anyhow::Result<T>
@@ -3996,7 +3992,7 @@ memory:
         });
     }
 
-    #[cfg(any(feature = "rustls-aws-lc", feature = "rustls-ring"))]
+    #[cfg(feature = "rustls-aws-lc")]
     #[test]
     fn test_module_init_installs_rustls_provider() {
         Python::attach(|py| {

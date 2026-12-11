@@ -105,8 +105,7 @@ jobs:
             # than cross-compiling from x86_64. The `full` feature pulls in
             # aws-lc-sys (BoringSSL C), which has no pre-built artifact and
             # fails to cross-compile in the manylinux container; building
-            # natively makes it a plain native C compile. (The basic wheel uses
-            # rustls-ring, which cross-compiles fine, so it stays on ubuntu-latest.)
+            # natively makes it a plain native C compile.
             pyproject: pyproject.toml
             runner: ubuntu-24.04-arm
             os: linux

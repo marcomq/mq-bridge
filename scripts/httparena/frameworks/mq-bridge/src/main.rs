@@ -741,8 +741,8 @@ fn tls_config() -> Option<TlsConfig> {
         return None;
     }
     // rustls needs a process-default crypto provider before any TLS endpoint.
-    if let Err(provider) = rustls::crypto::ring::default_provider().install_default() {
-        eprintln!("rustls ring provider not installed; a default is already set ({provider:?})");
+    if let Err(provider) = rustls::crypto::aws_lc_rs::default_provider().install_default() {
+        eprintln!("rustls aws-lc provider not installed; a default is already set ({provider:?})");
     }
     let mut tls = TlsConfig::new();
     tls.required = true;

@@ -948,8 +948,6 @@ pub fn setup_logging() {
         // This keeps library code provider-agnostic while keeping tests self-contained.
         #[cfg(feature = "rustls-aws-lc")]
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        #[cfg(all(feature = "rustls-ring", not(feature = "rustls-aws-lc")))]
-        let _ = rustls::crypto::ring::default_provider().install_default();
 
         let file_appender = tracing_appender::rolling::never("logs", "integration_test.log");
         let (non_blocking_writer, guard) = tracing_appender::non_blocking(file_appender);

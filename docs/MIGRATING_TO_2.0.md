@@ -118,6 +118,23 @@ Move everything that installs or reads the recorder to the `metrics` 0.25 line, 
 must move too: the plugin SDK forwards to the host only what is recorded with 0.25. To check, run
 `cargo tree -i metrics`: if it reports several `metrics` packages, one of them is still 0.24.
 
+## Library: the `rustls-ring` feature is removed
+
+rustls deprecates its ring provider because ring cannot do post-quantum key exchange, and the
+next rustls release drops it. mq-bridge 2.0 therefore offers only `rustls-aws-lc`:
+
+```toml
+# 1.x
+mq-bridge = { version = "1", features = ["http", "rustls-ring"] }
+# 2.0
+mq-bridge = { version = "2", features = ["http", "rustls-aws-lc"] }
+```
+
+If your application installs the provider itself, call
+`rustls::crypto::aws_lc_rs::default_provider().install_default()` instead of the `ring` one. The
+`basic` builds of the Node.js and C bindings use aws-lc now as well. aws-lc compiles C code, so
+the build machine needs a C compiler.
+
 ## A memory input redelivers nacked messages by default
 
 In 1.x, `enable_nack` was `false` for `memory://` and `true` for IPC (`ipc://`, `unix://` and
