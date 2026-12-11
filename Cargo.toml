@@ -310,7 +310,10 @@ protoc-bin-vendored = { version = "3.2", optional = true }
 
 [features]
 # `default-features = false` leaves only the core (lean embedding).
-default = ["config", "file", "dir-spool"]
+default = ["compat-2-0", "config", "file", "dir-spool"]
+# Required with `default-features = false` (`url`, `config` and `plugin-host` bring it). A later
+# 2.x that moves code now always compiled behind a new feature adds that feature here.
+compat-2-0 = []
 # Configurations, with their endpoints and middlewares. Every feature that adds to them turns it
 # on. Without it, a route runs on a consumer and a publisher made in code or by a plugin.
 config = ["url", "dep:memchr", "dep:once_cell", "dep:rmp-serde", "dep:tokio-util"]
@@ -388,7 +391,7 @@ otel = ["config", "dep:opentelemetry"]
 # The endpoint itself lives in its own crate and package; see docs/PLUGINS.md.
 plugin = ["config", "plugin-host"]
 # The same without `config`: a light host that creates endpoints through a plugin's factory.
-plugin-host = ["dep:libloading", "dep:object", "dep:libc"]
+plugin-host = ["compat-2-0", "dep:libloading", "dep:object", "dep:libc"]
 # Author an endpoint plugin: the export macro, the FFI adapters and the
 # conformance suite (`mq_bridge::plugin::sdk` / `::conformance`). Endpoint
 # crates enable this; hosts only need `plugin` or `plugin-host`.
@@ -409,7 +412,7 @@ schema = ["config", "dep:schemars"]
 
 # URI parsing: `UriSchema::config_from_uri`. `config` turns it on. 1.x has this feature too, but
 # it does nothing there because `url` is always compiled in.
-url = ["dep:url", "dep:percent-encoding"]
+url = ["compat-2-0", "dep:url", "dep:percent-encoding"]
 
 # Endpoint features
 # `file` endpoint (CSV/JSONL/raw files); `object-store` reuses its codecs.

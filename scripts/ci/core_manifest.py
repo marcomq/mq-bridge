@@ -40,10 +40,11 @@ def crates(features):
 
 def manifest():
     lines, known = [], set()
-    for features in ("", "plugin-host", "plugin-sdk"):
+    for extra in ("", "plugin-host", "plugin-sdk"):
+        features = extra or "compat-2-0"
         added = [e for e in source_files(features) + crates(features) if e not in known]
         known.update(added)
-        lines += [f"# {'also with ' + features if features else 'without features'}", *added, ""]
+        lines += [f"# {'also with ' + extra if extra else 'without features'}", *added, ""]
     return "\n".join(lines)
 
 

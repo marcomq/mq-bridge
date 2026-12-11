@@ -183,6 +183,11 @@
 // Some helpers in the core are only used by what `config` adds.
 #![cfg_attr(not(feature = "config"), allow(dead_code, unused_imports))]
 
+#[cfg(not(feature = "compat-2-0"))]
+compile_error!(
+    "mq-bridge with `default-features = false` needs the feature `compat-2-0` (or `url`, `config`, `plugin-host`)"
+);
+
 #[cfg(any(doc, doctest))]
 #[doc = include_str!("../docs/HANDLERS.md")]
 pub mod handlers_guide {}

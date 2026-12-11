@@ -92,6 +92,12 @@ Without `config`, these stay available: messages, traits, handlers, `Route`, `En
 or `plugin-sdk` the plugin host (the SDK only with `plugin-sdk`). So a plugin crate that only needs these can keep its
 features.
 
+**A build with `default-features = false` needs the feature `compat-2-0`.** `url`, `config` and
+`plugin-host` turn it on, and with them every endpoint, middleware and plugin feature, so you only
+add it if you use none of these. Without it the build stops with an error that names the feature.
+A later 2.x that moves code compiled today behind a new feature adds that feature to `compat-2-0`,
+so your build keeps it.
+
 `UriSchema::config_from_uri` needs the feature `url`, which `config` turns on. 1.x has this feature
 too, where it does nothing, so a plugin crate can use `features = ["url"]` with both versions.
 

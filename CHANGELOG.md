@@ -2,7 +2,7 @@
 
 All notable changes to `mq-bridge`. Newest first.
 
-## 2.0.0 (unreleased)
+## 2.0.0 (2026-12-11)
 
 See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
 
@@ -14,6 +14,10 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
   that use `plugin` don't have to change anything. Without `config`, the core has about
   11,200 lines instead of 38,500 and 65 crates instead of 99, because `url` and four other
   crates are only needed with `config`. `UriSchema::config_from_uri` needs the feature `url`.
+- **`default-features = false` needs the new feature `compat-2-0`,** as the MongoDB driver does
+  with `compat-3-0-0`. `url`, `config` and `plugin-host` (so every endpoint, middleware and
+  plugin feature) turn it on, so only a build with none of them has to add it. A later 2.x can
+  then move code that is always compiled today behind a feature of its own without breaking you.
 - **rdkafka moves to 0.40,** and the re-export `mq_bridge::rdkafka` with it. Code that uses
   its own `rdkafka = "0.39"` next to these types must move to 0.40 as well. The bundled
   librdkafka stays at 2.16.0, so `link-dynamic` still needs librdkafka 2.16.0 or newer.

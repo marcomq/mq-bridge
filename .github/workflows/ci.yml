@@ -52,7 +52,7 @@ jobs:
 
       - name: Check the core
         run: |
-          for f in "" plugin-host plugin-sdk; do
+          for f in compat-2-0 plugin-host plugin-sdk; do
             cargo clippy --lib --no-default-features --features "$f" -- -D warnings
           done
           python3 scripts/ci/core_manifest.py
