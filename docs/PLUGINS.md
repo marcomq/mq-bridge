@@ -804,6 +804,12 @@ Since **ABI 1.6** this works in a loaded plugin too: the host calls
 entry. The offer is valid only during that call and on its thread. A plugin built
 before 1.6 has no entry and is never asked, so it sends one message per record.
 
+A sink in a plugin takes such blocks by overriding `MessagePublisher::accepts_packed`, which
+the route asks at start; after `Accept` the sink may get blocks of that format.
+Since **ABI 1.7** the host asks through `publisher_accepts_packed`, which answers with the
+same `MQB_PACK_*` codes; the SDK fills it in. A plugin built before 1.7, or one leaving it
+null, takes one message per record.
+
 ### Learning how the route ended
 
 A publisher's `on_disconnect_hook` can read `mq_bridge::traits::disconnect_outcome()`
@@ -1213,6 +1219,7 @@ Minor versions so far:
 | 1.4 | `publisher_deferred_commit_interval_ms`, with which a publisher asks the route to commit the source only after its next successful flush; `factory_delivery` bits `MQB_DELIVERY_REQUIRES_FULL_REPLAY` and `MQB_DELIVERY_REPLAYS_FROM_START`, checked at route start. |
 | 1.5 | `middleware_wrap_consumer` / `middleware_wrap_publisher` with `MQB_CAP_MIDDLEWARE_WRAP`: the host lends a middleware the inner endpoint through its own function table, so a plugin middleware can do anything a built-in one does. |
 | 1.6 | `middleware_delivery`, nullable, with the bits `MQB_MIDDLEWARE_RETRIES` and `MQB_MIDDLEWARE_DEAD_LETTERS`: a middleware says that it retries or dead-letters failed sends, so the route handles a failure behind it as it does behind `retry` or `dlq`. `publisher_takes_publish_turn` and `publisher_send_batch_in_turn`, both nullable, with `MqbPublishTurn`: a send carries its batch's turn, so a `parallel` marker inside a plugin waits where it sits. `consumer_offer_packed`, nullable, with `MqbPackOffer`: a source learns which packed formats the sink takes. `publisher_max_concurrent_sends`, nullable: a publisher says how many sends it takes at once, and the host holds further sends back until one completes. |
+| 1.7 | `publisher_accepts_packed`, nullable: a sink says whether it takes packed messages of a format, the counterpart of `consumer_offer_packed`. |
 
 Publish the supported ABI range in your package metadata, and test each packaged
 plugin against the oldest and newest mq-bridge you claim to support.

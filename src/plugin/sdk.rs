@@ -74,9 +74,9 @@ use crate::support::plugin_abi::{
     MQB_ERR_UNSUPPORTED, MQB_MESSAGE_DROPPED, MQB_MESSAGE_KEPT, MQB_MESSAGE_REPLACED,
     MQB_MIDDLEWARE_DEAD_LETTERS, MQB_MIDDLEWARE_RECEIVE, MQB_MIDDLEWARE_RETRIES,
     MQB_MIDDLEWARE_SEND, MQB_OK, MQB_OUTCOME_OK, MQB_OUTCOME_PERMANENT, MQB_OUTCOME_RETRYABLE,
-    MQB_PACK_ACCEPT, MQB_PACK_DISABLED, MQB_PENDING, MQB_PLUGIN_ABI_MAJOR, MQB_PLUGIN_ABI_MINOR,
-    MQB_SCHEMA_ENDPOINT, MQB_SCHEMA_MIDDLEWARE, MqbBatchHandle, MqbBuffer, MqbCompletion,
-    MqbConsumerHandle, MqbFactoryHandle, MqbFilterHandle, MqbKeyValue, MqbMessage,
+    MQB_PACK_ACCEPT, MQB_PACK_DISABLED, MQB_PACK_UNSUPPORTED, MQB_PENDING, MQB_PLUGIN_ABI_MAJOR,
+    MQB_PLUGIN_ABI_MINOR, MQB_SCHEMA_ENDPOINT, MQB_SCHEMA_MIDDLEWARE, MqbBatchHandle, MqbBuffer,
+    MqbCompletion, MqbConsumerHandle, MqbFactoryHandle, MqbFilterHandle, MqbKeyValue, MqbMessage,
     MqbMiddlewareHandle, MqbPackOffer, MqbPluginVTable, MqbPublishTurn, MqbPublisherHandle,
     MqbResponsesHandle, MqbSlice, MqbStatus,
 };
@@ -1473,6 +1473,35 @@ unsafe extern "C" fn publisher_max_concurrent_sends(publisher: MqbPublisherHandl
     )
 }
 
+/// A panic, or a format that is not UTF-8, answers [`MQB_PACK_UNSUPPORTED`].
+unsafe extern "C" fn publisher_accepts_packed(
+    publisher: MqbPublisherHandle,
+    format: MqbSlice,
+) -> u8 {
+    // SAFETY: the host passes a handle from `publisher_create`, or null.
+    let Some(state) = (unsafe { borrow::<PublisherState>(publisher.0) }) else {
+        return MQB_PACK_UNSUPPORTED;
+    };
+    // SAFETY: the host passes a valid slice, borrowed for this call.
+    let Ok(format) = std::str::from_utf8(unsafe { format.as_bytes() }) else {
+        return MQB_PACK_UNSUPPORTED;
+    };
+    let asked =
+        std::panic::catch_unwind(AssertUnwindSafe(|| state.publisher.accepts_packed(format)));
+    match asked {
+        Ok(PackSupport::Accept) => MQB_PACK_ACCEPT,
+        Ok(PackSupport::Disabled(_)) => MQB_PACK_DISABLED,
+        Ok(PackSupport::Unsupported(_)) => MQB_PACK_UNSUPPORTED,
+        Err(payload) => {
+            tracing::warn!(
+                "accepts_packed panicked: {}; the sink takes one message per record",
+                panic_text(payload.as_ref())
+            );
+            MQB_PACK_UNSUPPORTED
+        }
+    }
+}
+
 /// Copies the borrowed messages into the publish future, returning their ids too.
 ///
 /// `SentBatch::Partial` reports failures as messages, not indices, so the ids
@@ -2708,6 +2737,7 @@ where
         publisher_send_batch_in_turn: Some(publisher_send_batch_in_turn),
         consumer_offer_packed: Some(consumer_offer_packed),
         publisher_max_concurrent_sends: Some(publisher_max_concurrent_sends),
+        publisher_accepts_packed: Some(publisher_accepts_packed),
     })
 }
 

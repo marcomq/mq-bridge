@@ -1137,6 +1137,26 @@ impl MessagePublisher for PluginPublisher {
         }
     }
 
+    /// Asks the plugin whether it takes packed messages of `format`. A plugin before ABI 1.7,
+    /// or one leaving the entry null, takes one message per record.
+    fn accepts_packed(&self, format: &str) -> PackSupport {
+        let publisher = &self.publisher;
+        let hook = publisher.plugin.table().publisher_accepts_packed_hook();
+        // SAFETY: the hook comes from the plugin's table, gated on its size; the handle stays
+        // valid while `self` owns it, and `format` outlives the call.
+        let answer = hook.map(|hook| unsafe { hook(publisher.handle, MqbSlice::from_str(format)) });
+        let name = publisher.plugin.name();
+        match answer {
+            Some(MQB_PACK_ACCEPT) => PackSupport::Accept,
+            Some(MQB_PACK_DISABLED) => {
+                PackSupport::Disabled(format!("plugin `{name}` turned packing off").into())
+            }
+            _ => PackSupport::Unsupported(
+                format!("plugin `{name}` takes one message per record").into(),
+            ),
+        }
+    }
+
     /// Asks the plugin how many sends it takes at once. A plugin before ABI 1.6, or one
     /// answering 0, keeps the trait default: no limit.
     fn max_concurrent_sends(&self) -> Option<std::num::NonZeroUsize> {
@@ -1673,6 +1693,101 @@ mod tests {
             };
             consumer.offer_packed(&|_| PackSupport::Accept);
             assert!(ANSWERS.lock().unwrap().is_empty());
+        }
+    }
+
+    #[cfg(feature = "plugin-sdk")]
+    mod accepts_packed {
+        use super::*;
+        use crate::plugin::sdk::{
+            CAPABILITIES_OUTPUT_ONLY, ExportedVTable, NoMiddleware, build_vtable,
+        };
+
+        struct Sink;
+
+        #[async_trait]
+        impl MessagePublisher for Sink {
+            async fn send_batch(
+                &self,
+                _: Vec<CanonicalMessage>,
+            ) -> Result<SentBatch, PublisherError> {
+                Ok(SentBatch::Ack)
+            }
+
+            fn accepts_packed(&self, format: &str) -> PackSupport {
+                match format {
+                    "text/csv" => PackSupport::Accept,
+                    "application/x-ndjson" => PackSupport::Disabled("off".into()),
+                    _ => PackSupport::Unsupported("no".into()),
+                }
+            }
+
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+
+        #[derive(Debug, Default)]
+        struct Factory;
+
+        #[async_trait]
+        impl CustomEndpointFactory for Factory {
+            async fn create_publisher(
+                &self,
+                _: &str,
+                _: &serde_json::Value,
+            ) -> anyhow::Result<Box<dyn MessagePublisher>> {
+                Ok(Box::new(Sink))
+            }
+        }
+
+        static TABLE: ExportedVTable = build_vtable::<Factory, NoMiddleware>(
+            "packing-sink",
+            "0.0.0",
+            CAPABILITIES_OUTPUT_ONLY,
+        );
+
+        /// The host learns the plugin sink's answer, and a pre-1.7 table is never asked.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn the_host_learns_which_formats_a_plugin_sink_accepts() {
+            unsafe { crate::plugin::register_plugin_table(TABLE.as_ptr()) }.unwrap();
+            let factory = crate::extensions::get_endpoint_factory("packing-sink").unwrap();
+            let publisher = factory
+                .create_publisher("r", &serde_json::json!({}))
+                .await
+                .unwrap();
+            assert!(publisher.accepts_packed("text/csv").is_accept());
+            assert!(matches!(
+                publisher.accepts_packed("application/x-ndjson"),
+                PackSupport::Disabled(_)
+            ));
+            assert!(matches!(
+                publisher.accepts_packed("application/vnd.apache.arrow.stream"),
+                PackSupport::Unsupported(_)
+            ));
+
+            let mut table = unsafe { std::ptr::read(TABLE.as_ptr()) };
+            table.struct_size = crate::support::plugin_abi::MQB_VTABLE_SIZE_V1_6;
+            let table: &'static _ = Box::leak(Box::new(table));
+            let mut factory = crate::support::plugin_abi::MqbFactoryHandle::NULL;
+            let mut handle = MqbPublisherHandle::NULL;
+            let mut err = MqbBuffer::EMPTY;
+            let publisher = unsafe {
+                assert_eq!((table.factory_create)(&mut factory, &mut err), MQB_OK);
+                let status = (table.publisher_create)(
+                    factory,
+                    MqbSlice::from_str("r"),
+                    MqbSlice::from_str("{}"),
+                    &mut handle,
+                    &mut err,
+                );
+                assert_eq!(status, MQB_OK);
+                lent_publisher(table, handle)
+            };
+            assert!(matches!(
+                publisher.accepts_packed("text/csv"),
+                PackSupport::Unsupported(_)
+            ));
         }
     }
 

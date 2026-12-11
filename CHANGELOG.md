@@ -2,6 +2,17 @@
 
 All notable changes to `mq-bridge`. Newest first.
 
+## Unreleased
+
+### Added
+
+- **A plugin sink can take packed messages (plugin ABI 1.7).** The new nullable
+  `publisher_accepts_packed` entry passes `MessagePublisher::accepts_packed` across the ABI, so a
+  source such as a CSV file or a Postgres cursor sends one message per block to a sink in a
+  plugin, as it does to a built-in one. Until now only a plugin source could pack; a plugin sink
+  always took one message per record. The SDK fills the entry in; a plugin without it keeps
+  taking one message per record.
+
 ## 2.0.0 (2026-12-11)
 
 See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
