@@ -194,7 +194,6 @@ jobs:
           command: build
           target: ${{ matrix.target }}
           args: ${{ matrix.args }}
-          sccache: "true"
           manylinux: ${{ matrix.manylinux || 'auto' }}
           # amqp/aws (and full's kafka) pull aws-lc-sys, which compiles its C with
           # cmake. manylinux containers already ship it; the musllinux (Alpine)

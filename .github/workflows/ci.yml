@@ -41,6 +41,8 @@ jobs:
       
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -78,6 +80,8 @@ jobs:
 
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
       # amqp/aws/zeromq are omitted: unchanged for a while and covered by `full`.
       - name: Check each feature subset
@@ -119,6 +123,8 @@ jobs:
 
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
       - name: Check with the minimum Rust version
         run: cargo check --lib --locked --features ${{ matrix.features }}
@@ -135,6 +141,8 @@ jobs:
 
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
       # setup-python provides a non-PEP-668 interpreter; the system python3 on
       # ubuntu-latest is externally managed and rejects a plain pip install.
@@ -190,6 +198,7 @@ jobs:
           # Own key: the `ci` profile builds different artifacts than the
           # benchmark job's `release` profile.
           shared-key: ci-integration
+          cache-on-failure: true
 
       - name: Build nextest archive
         run: |
@@ -333,6 +342,8 @@ jobs:
       
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       
       - name: Build documentation (deny warnings)
         run: RUSTDOCFLAGS="-D warnings" cargo doc --features lint-all --no-deps

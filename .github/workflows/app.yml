@@ -46,6 +46,8 @@ jobs:
           # One cache for every app job: rust, ui and both integration
           # shards compile the same crates at the same features.
           shared-key: app
+          # A failing run keeps its build, so the next push is not compiled cold.
+          cache-on-failure: true
           # rust-cache resolves its workspace at the repo root, so by default it
           # purges every crate whose manifest lives under it -- mq-bridge itself
           # included. Without this each app job recompiles the engine from
@@ -105,6 +107,8 @@ jobs:
           # One cache for every app job: rust, ui and both integration
           # shards compile the same crates at the same features.
           shared-key: app
+          # A failing run keeps its build, so the next push is not compiled cold.
+          cache-on-failure: true
           # rust-cache resolves its workspace at the repo root, so by default it
           # purges every crate whose manifest lives under it -- mq-bridge itself
           # included. Without this each app job recompiles the engine from
@@ -179,14 +183,12 @@ jobs:
       matrix:
         include:
           # The small CLI suites ride along with cli_copy_test: same build, a few seconds.
+          # `scenarios` (apps/mq-bridge-app/tests/scenarios) loads the fixture plugin.
           - target: cli_copy_test
-            tests: --test cli_copy_test --test cli_middleware_test
+            tests: --test cli_copy_test --test cli_middleware_test --test scenarios
+            fixture: true
           - target: web_ui_test
             tests: --test web_ui_test
-          # The files in apps/mq-bridge-app/tests/scenarios; some load the fixture plugin.
-          - target: scenarios
-            tests: --test scenarios
-            fixture: true
     steps:
       - uses: actions/checkout@v7
 
@@ -199,6 +201,8 @@ jobs:
           # One cache for every app job: rust, ui and both integration
           # shards compile the same crates at the same features.
           shared-key: app
+          # A failing run keeps its build, so the next push is not compiled cold.
+          cache-on-failure: true
           # rust-cache resolves its workspace at the repo root, so by default it
           # purges every crate whose manifest lives under it -- mq-bridge itself
           # included. Without this each app job recompiles the engine from
@@ -238,6 +242,8 @@ jobs:
           # One cache for every app job: rust, ui and both integration
           # shards compile the same crates at the same features.
           shared-key: app
+          # A failing run keeps its build, so the next push is not compiled cold.
+          cache-on-failure: true
           # rust-cache resolves its workspace at the repo root, so by default it
           # purges every crate whose manifest lives under it -- mq-bridge itself
           # included. Without this each app job recompiles the engine from
