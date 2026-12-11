@@ -3099,6 +3099,14 @@ License: MIT/Apache-2.0
 Source: https://github.com/retep998/winapi-rs
 Copyright/attribution: Copyright (c) 2015-2018 The winapi-rs Developers
 
+windows-reference@0.101.0
+License: MIT OR Apache-2.0
+Source: https://github.com/microsoft/windows-rs
+
+windows-time@0.101.0
+License: MIT OR Apache-2.0
+Source: https://github.com/microsoft/windows-rs
+
 windows_aarch64_gnullvm@0.52.6
 License: MIT OR Apache-2.0
 Source: https://github.com/microsoft/windows-rs

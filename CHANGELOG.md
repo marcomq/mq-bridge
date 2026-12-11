@@ -17,6 +17,10 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
 - **rdkafka moves to 0.40,** and the re-export `mq_bridge::rdkafka` with it. Code that uses
   its own `rdkafka = "0.39"` next to these types must move to 0.40 as well. The bundled
   librdkafka stays at 2.16.0, so `link-dynamic` still needs librdkafka 2.16.0 or newer.
+- **`metrics` moves to 0.25.** Its recorder is global per crate version, so an application whose
+  recorder or exporter still uses `metrics` 0.24 (for example `metrics-exporter-prometheus` 0.18)
+  no longer sees mq-bridge's metrics, without an error. Move it to 0.25
+  (`metrics-exporter-prometheus` 0.19).
 - **`enable_nack` now defaults to `true` for `memory://` too,** as it already did for IPC. A
   nacked message, or one that was received but never committed, is redelivered instead of dropped.
   If a requester is still waiting for the answer, it gets the error at once and the message isn't
@@ -341,6 +345,27 @@ See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).
 - **App: a `transform` on the `copy` destination that rejects a row counts it as not copied,**
   as one on the source does, instead of failing the copy: it exits 0, where it exited 1. A row
   the sink refuses still fails it.
+
+## 1.8.0
+
+### Added
+
+- **The app's built-in Pulsar endpoint (`mq-bridge-pulsar` 0.3) has more settings:** `auth` (token),
+  `tls`, `subscription_type`, `receiver_queue_size` and `dead_letter` on inputs, and compression.
+  Compressed messages are read whatever the producer.
+
+### Changed
+
+- **A `pulsar://` URI now maps by the endpoint's schema:** `url` is `scheme://host:port`, without
+  the path, and a path is the `topic`. `pulsar://host:6650/?topic=orders` gives
+  `url: pulsar://host:6650`.
+
+### Fixed
+
+- **Security: `serde_json` 1.0.157** fixes RUSTSEC-2026-0649, RUSTSEC-2026-0650 and
+  RUSTSEC-2026-0659.
+- Dependency updates, among them `rustls` 0.23.48 and `omq-tokio` 0.42 (the ZeroMQ backend still
+  needs Rust 1.93).
 
 ## 1.7.1
 

@@ -117,7 +117,7 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "ti
 # The crate MSRV is 1.91 (amq-protocol 10.8+ with `amqp`); these features need more:
 # - "aws" (aws-sdk-*) requires Rust 1.94.1, and so does "full".
 # - "sqlx" and "postgres-cdc" (sqlx 0.9) require Rust 1.94.
-# - "zeromq-omq" (omq-tokio 0.40) requires Rust 1.93.
+# - "zeromq-omq" (omq-tokio 0.42) requires Rust 1.93.
 async-trait.workspace = true
 serde_json.workspace = true
 thiserror = "2.0"
@@ -155,7 +155,7 @@ webpki-roots = { version = "1", optional = true }
 rustls-native-certs = { version = "0.8", optional = true }
 
 # Metrics
-metrics = { version = "0.24", optional = true }
+metrics = { version = "0.25", optional = true }
 # Tracing: API only; the host installs the SDK and exporter.
 opentelemetry = { version = "0.33", optional = true, default-features = false, features = ["trace"] }
 
@@ -274,7 +274,7 @@ zeromq = { version = "0.7", optional = true }
 # Default ZeroMQ backend (`backend: try_omq`). Faster than libzmq per its
 # benchmarks and adds CURVE/PLAIN security. Pure Rust without default
 # features; needs MSRV 1.93 / edition 2024.
-omq-tokio = { version = "0.40", optional = true }
+omq-tokio = { version = "0.42", optional = true }
 
 # Redis Streams. Pure-Rust client (no C bindings). TLS via rustls (ring), so
 # `rediss://` URLs work; webpki-roots ships the CA bundle so there's no system
@@ -480,7 +480,7 @@ serde_yaml_ng = "0.10"
 tempfile = "3.27"
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "testing"] }
 chrono = "0.4"
-metrics-util = "0.20"
+metrics-util = "0.21"
 # pgoutput decoder unit tests decode hex-encoded wire fixtures.
 hex = "0.4"
 # Round-trip properties for the pure codecs (compression, crypto, zeromq frames, templates).

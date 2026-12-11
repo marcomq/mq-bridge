@@ -16,6 +16,12 @@ module.exports = mergeConfig(
           find: /^svelte$/,
           replacement: resolve(__dirname, "node_modules/svelte/src/index-client.js"),
         },
+        // Compiled components import this for its side effect; the default
+        // (server) entry is a no-op, leaving DOM traversal uninitialised.
+        {
+          find: /^svelte\/internal\/init-operations$/,
+          replacement: resolve(__dirname, "node_modules/svelte/src/internal/init-operations.js"),
+        },
       ],
     },
     test: {
