@@ -1675,7 +1675,11 @@ async fn a_route_drains_a_spool_its_producer_has_already_finished_writing() {
     // Every chunk was acked and both ends have closed, so all that is left is the
     // sentinel and the two lock files, released by the producer and the route's consumer.
     assert_eq!(entries(&spool), ["CONSUMER", "DONE", "PRODUCER"]);
-    assert!(released(&spool, SpoolRole::Consumer, &DirSpoolConfig::new(spool.to_str().unwrap())));
+    assert!(released(
+        &spool,
+        SpoolRole::Consumer,
+        &DirSpoolConfig::new(spool.to_str().unwrap())
+    ));
 }
 
 /// The producing half of the same story, driven by a real route rather than a hand-closed
@@ -1973,33 +1977,45 @@ async fn end_of_queue_outlasts_the_settle_timeout() {
 }
 
 /// A commit cancelled part-way releases the chunks it had not settled yet.
-#[tokio::test]
-async fn a_cancelled_commit_requeues_the_unsettled_chunks() {
-    let dir = tempdir().unwrap();
-    let cfg = config(dir.path());
-    let publisher = DirSpoolPublisher::new(&cfg).await.unwrap();
-    publisher
-        .send_batch(vec![message("a", "x"), message("b", "x")])
-        .await
+#[test]
+fn a_cancelled_commit_requeues_the_unsettled_chunks() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
         .unwrap();
-    drop(publisher);
+    runtime.block_on(async {
+        let dir = tempdir().unwrap();
+        let cfg = config(dir.path());
+        let publisher = DirSpoolPublisher::new(&cfg).await.unwrap();
+        publisher
+            .send_batch(vec![message("a", "x"), message("b", "x")])
+            .await
+            .unwrap();
+        drop(publisher);
 
-    let mut consumer = DirSpoolConsumer::new(&cfg).await.unwrap();
-    let batch = consumer.receive_batch(10).await.unwrap();
-    assert_eq!(batch.messages.len(), 2);
-    let mut commit = (batch.commit)(vec![MessageDisposition::Ack; 2]);
-    // The first delete is a blocking call, so one poll leaves the commit in the middle.
-    assert!(futures::poll!(commit.as_mut()).is_pending());
-    drop(commit);
+        let mut consumer = DirSpoolConsumer::new(&cfg).await.unwrap();
+        let batch = consumer.receive_batch(10).await.unwrap();
+        assert_eq!(batch.messages.len(), 2);
+        // The only blocking thread is busy, so the first delete cannot finish and one
+        // poll leaves the commit in the middle.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || held.recv());
+        let mut commit = (batch.commit)(vec![MessageDisposition::Ack; 2]);
+        assert!(futures::poll!(commit.as_mut()).is_pending());
+        drop(commit);
+        release.send(()).unwrap();
+        blocker.await.unwrap().unwrap();
 
-    assert!(!consumer.claimed.lock().unwrap().contains("000000001"));
-    assert!(
-        consumer
-            .requeued
-            .lock()
-            .unwrap()
-            .contains(&"000000001".to_string())
-    );
+        assert!(!consumer.claimed.lock().unwrap().contains("000000001"));
+        assert!(
+            consumer
+                .requeued
+                .lock()
+                .unwrap()
+                .contains(&"000000001".to_string())
+        );
+    });
 }
 
 #[test]

@@ -63,6 +63,7 @@ use mq_bridge::traits::{
 use mq_bridge::{CanonicalMessage, ReceivedBatch, SentBatch};
 use serde::Deserialize;
 
+#[cfg(feature = "entry")]
 mq_bridge::export_endpoint_plugins! {
     { name: "fixture", factory: FixtureFactory, middleware: FixtureMiddlewareFactory },
     // A second plugin in the same library, sharing the fixture's queues.

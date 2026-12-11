@@ -13,6 +13,12 @@ license = "MIT OR Apache-2.0"
 crate-type = ["rlib", "cdylib"]
 doctest = false
 
+[features]
+# The plugin entry point. Off for a crate that links this one as an rlib into
+# its own plugin: two entry points in one library do not link.
+default = ["entry"]
+entry = []
+
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true

@@ -283,10 +283,11 @@ fn insert_path(
         anyhow::bail!("{tag} URI '{shown}' must include a path");
     }
     // `x.jsonl.gz` says how it is compressed; `compression=none` overrides.
-    if tag == "file" && !config.contains_key("compression") {
-        if let Some(codec) = compression_named_by_path(path) {
-            config.insert("compression".into(), codec.into());
-        }
+    if tag == "file"
+        && !config.contains_key("compression")
+        && let Some(codec) = compression_named_by_path(path)
+    {
+        config.insert("compression".into(), codec.into());
     }
     config.insert("path".into(), serde_json::Value::String(path.to_string()));
     Ok(())

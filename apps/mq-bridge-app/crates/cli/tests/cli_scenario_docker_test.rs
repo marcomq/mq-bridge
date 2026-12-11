@@ -206,10 +206,12 @@ fn killed_mid_run_resumes(case: &str, sink: &str, source: &str) {
 
     let first = dir.path().join("first.jsonl");
     // A slow sink keeps claimed batches in flight, so the kill always strands some.
+    // Small batches on one worker make the run take ~10 s on any core count.
     let slow_first = format!("{}|delay?delay_ms=20", raw_uri(&first));
     let mut child = Reap(
         cli()
             .args(["copy", "--from", source, "--to", &slow_first, "--drain"])
+            .args(["--batch-size", "100", "--concurrency", "1"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
