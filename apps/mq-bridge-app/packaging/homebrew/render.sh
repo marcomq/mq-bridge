@@ -103,6 +103,12 @@ cask "mq-bridge" do
 
   app "mq-bridge.app"
 
+  # The bundle is ad-hoc signed, not notarized; Homebrew 5 dropped --no-quarantine.
+  postflight do
+    system_command "/usr/bin/xattr",
+                   args: ["-dr", "com.apple.quarantine", "#{appdir}/mq-bridge.app"]
+  end
+
   zap trash: [
     "~/Library/Application Support/com.marcomq.mqbridgeapp",
     "~/Library/Caches/com.marcomq.mqbridgeapp",

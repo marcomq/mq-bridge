@@ -306,7 +306,7 @@
     color: var(--text-primary);
     border: 1px solid var(--border-color);
     padding: 2px 6px;
-    border-radius: 3px;
+    border-radius: var(--radius);
     cursor: pointer;
     font-size: 9px;
     text-transform: uppercase;

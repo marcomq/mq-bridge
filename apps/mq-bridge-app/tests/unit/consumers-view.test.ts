@@ -1,6 +1,16 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+vi.mock("../../ui/src/lib/dialogs", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../ui/src/lib/dialogs")>()),
+  alertDialog: vi.fn().mockResolvedValue(undefined),
+  confirmDialog: vi.fn().mockResolvedValue(true),
+  promptDialog: vi.fn().mockResolvedValue(null),
+  chooseDialog: vi.fn().mockResolvedValue(null),
+}));
+import { alertDialog, chooseDialog, confirmDialog, promptDialog } from "../../ui/src/lib/dialogs";
+import { formFor } from "../../ui/src/lib/forms/schema-form.svelte";
+import { getAppState } from "../../ui/src/lib/app-shell";
 import { get } from "svelte/store";
 import {
   addConsumerAction,
@@ -70,18 +80,18 @@ function installConsumerWindowStubs() {
   window.fetchConfigFromServer = vi.fn().mockResolvedValue({ consumers: [] });
 
   window.pollRuntimeStatus = vi.fn().mockImplementation(async () => {
-    const current = (window._mqb_runtime_status || {
+    const current = (getAppState().runtime_status || {
       active_consumers: [],
       active_routes: [],
       route_throughput: {},
       consumers: {},
     }) as any;
-    window._mqb_runtime_status = current;
+    getAppState().runtime_status = current;
     return current;
   });
   window._mqb_active_tab = "consumers";
   window.location.hash = "#consumers:0";
-  window._mqb_runtime_status = {
+  getAppState().runtime_status = {
     active_consumers: [],
     active_routes: [],
     route_throughput: {},
@@ -256,7 +266,10 @@ describe("initConsumers", () => {
           {
             name: "orders_http",
             endpoint: { middlewares: [{ metrics: {} }], http: {} },
-            response: { headers: { "content-type": "application/json" }, payload: "{\"ok\":true}" },
+            output: {
+              mode: "response",
+              response: { headers: { "content-type": "application/json" }, payload: "{\"ok\":true}" },
+            },
           },
         ],
         routes: {},
@@ -288,6 +301,27 @@ describe("initConsumers", () => {
     expect(get(consumersPanelState).responseHeaders).toEqual([
       { id: expect.any(Number), key: "content-type", value: "application/json", enabled: true },
     ]);
+    expect(get(consumersPanelState).responsePayload).toBe("{\"ok\":true}");
+  });
+
+  test("an old top-level response becomes the response output", async () => {
+    await initConsumers(
+      {
+        consumers: [
+          {
+            name: "orders_http",
+            endpoint: { http: {} },
+            response: { headers: {}, payload: "{\"ok\":true}" },
+          },
+        ],
+        routes: {},
+        publishers: [],
+      },
+      { properties: { consumers: { items: { properties: { response: {} } } } } },
+    );
+
+    selectConsumerSubtab("response");
+
     expect(get(consumersPanelState).responsePayload).toBe("{\"ok\":true}");
   });
 
@@ -355,11 +389,7 @@ describe("initConsumers", () => {
       routes: {},
       publishers: [],
     };
-    let formChange: ((updated: unknown) => void) | null = null;
-    window.VanillaSchemaForms.init = vi.fn().mockImplementation((_container, _schema, _data, onChange) => {
-      formChange = onChange;
-      return Promise.resolve({ setData: vi.fn() });
-    });
+    const formChange = (updated: unknown) => formFor(document.getElementById("cons-config-form"))?.onChange?.(updated);
     window.saveConfigSection = vi.fn().mockImplementation(async (_section: string, consumers: any[]) => ({ consumers }));
 
     await initConsumers(
@@ -385,7 +415,7 @@ describe("initConsumers", () => {
       },
     );
 
-    formChange?.({
+    formChange({
       name: "static",
       endpoint: { middlewares: [{ metrics: {} }], static: {} },
       response: null,
@@ -457,11 +487,7 @@ describe("initConsumers", () => {
       routes: {},
       publishers: [],
     };
-    let formChange: ((updated: unknown) => void) | null = null;
-    window.VanillaSchemaForms.init = vi.fn().mockImplementation((_container, _schema, _data, onChange) => {
-      formChange = onChange;
-      return Promise.resolve({ setData: vi.fn() });
-    });
+    const formChange = (updated: unknown) => formFor(document.getElementById("cons-config-form"))?.onChange?.(updated);
     window.saveConfigSection = vi.fn().mockImplementation(async (_section: string, consumers: any[]) => ({ consumers }));
 
     await initConsumers(
@@ -492,7 +518,7 @@ describe("initConsumers", () => {
     activeInput.focus();
     activeInput.blur = () => {
       queueMicrotask(() => {
-        formChange?.({
+        formChange({
           name: "static_renamed",
           endpoint: { middlewares: [{ metrics: {} }], static: "changed" },
           response: null,
@@ -709,7 +735,7 @@ describe("initConsumers", () => {
 
     setConsumerOutputModeAction("publisher");
 
-    expect(window.mqbAlert).toHaveBeenCalledWith("Create or select a publisher first.");
+    expect(alertDialog).toHaveBeenCalledWith("Create or select a publisher first.");
     expect(get(consumersPanelState).outputMode).toBe("none");
     expect(config.consumers[0].output).toEqual({ mode: "none" });
   });
@@ -766,7 +792,7 @@ describe("initConsumers", () => {
       publisher: "audit_pub",
       publisher_id: expect.any(String),
     });
-    expect(savedConsumers[0].response).toBeNull();
+    expect(savedConsumers[0].response).toBeUndefined();
   });
 
   test("keeps output mode none on save after form edits", async () => {
@@ -782,11 +808,7 @@ describe("initConsumers", () => {
       routes: {},
       publishers: [{ name: "audit_pub", endpoint: { memory: { topic: "audit" } } }],
     };
-    let formChange: ((updated: unknown) => void) | null = null;
-    window.VanillaSchemaForms.init = vi.fn().mockImplementation((_container, _schema, _data, onChange) => {
-      formChange = onChange;
-      return Promise.resolve({ setData: vi.fn() });
-    });
+    const formChange = (updated: unknown) => formFor(document.getElementById("cons-config-form"))?.onChange?.(updated);
     window.saveConfigSection = vi.fn().mockImplementation(async (_section: string, consumers: any[]) => ({ consumers }));
 
     await initConsumers(
@@ -813,7 +835,7 @@ describe("initConsumers", () => {
     );
 
     setConsumerOutputModeAction("none");
-    formChange?.({
+    formChange({
       name: "static",
       endpoint: { middlewares: [{ metrics: {} }], static: "changed" },
       response: null,
@@ -824,7 +846,7 @@ describe("initConsumers", () => {
 
     const savedConsumers = (window.saveConfigSection as any).mock.calls.at(-1)?.[1];
     expect(savedConsumers[0].output).toEqual({ mode: "none" });
-    expect(savedConsumers[0].response).toBeNull();
+    expect(savedConsumers[0].response).toBeUndefined();
     expect(savedConsumers[0].endpoint.static).toBe("changed");
   });
 
@@ -968,7 +990,7 @@ describe("initConsumers", () => {
     } as any);
 
     const runtimeKey = String((config.consumers[0] as any)?.id || "orders_http");
-    window._mqb_runtime_status = {
+    getAppState().runtime_status = {
       active_consumers: [],
       active_routes: [],
       route_throughput: {},
@@ -998,7 +1020,7 @@ describe("initConsumers", () => {
       json: async () => ({ orders_http: [{ payload: "ignored" }] }),
     });
     globalThis.fetch = fetchMock as any;
-    window._mqb_runtime_status = {
+    getAppState().runtime_status = {
       active_consumers: ["orders_http"],
       active_routes: [],
       route_throughput: {},
@@ -1113,7 +1135,7 @@ describe("initConsumers", () => {
         },
       );
       const runtimeKey = String(config.consumers[0]?.id || "orders_http");
-      window._mqb_runtime_status = {
+      getAppState().runtime_status = {
         active_consumers: [runtimeKey],
         active_routes: [],
         route_throughput: {},
@@ -1163,7 +1185,7 @@ describe("initConsumers", () => {
       routes: {},
       publishers: [],
     };
-    window.mqbPrompt = vi.fn().mockResolvedValue("orders_publisher");
+    vi.mocked(promptDialog).mockResolvedValue("orders_publisher");
 
     await initConsumers(
       config,
@@ -1220,7 +1242,7 @@ describe("initConsumers", () => {
       routes: {},
       publishers: [],
     };
-    window.mqbPrompt = vi.fn()
+    vi.mocked(promptDialog)
       .mockResolvedValueOnce("orders_http_publisher")
       .mockResolvedValueOnce("orders_ws_publisher")
       .mockResolvedValueOnce("orders_grpc_publisher");
@@ -1285,8 +1307,8 @@ describe("initConsumers", () => {
 
     expect(get(consumersPanelState).selectedIndex).toBe(1);
     expect(window.location.hash).toBe("#consumers:1");
-    expect((window as any)._mqb_last_consumer_idx).toBe(1);
-    expect((window as any)._mqb_last_consumer_tab).toBe("definition");
+    expect(getAppState().last_consumer_idx).toBe(1);
+    expect(getAppState().last_consumer_tab).toBe("definition");
   });
 
   test("init restores the selected consumer from the URL hash on reload", async () => {
@@ -1330,7 +1352,7 @@ describe("initConsumers", () => {
     );
 
     expect(get(consumersPanelState).selectedIndex).toBe(1);
-    expect((window as any)._mqb_last_consumer_idx).toBe(1);
+    expect(getAppState().last_consumer_idx).toBe(1);
   });
 
   test("save keeps the selected consumer and subtab", async () => {
@@ -1403,8 +1425,8 @@ describe("initConsumers", () => {
 
     expect(get(consumersPanelState).selectedIndex).toBe(1);
     expect(get(consumersPanelState).activeSubtab).toBe("definition");
-    expect((window as any)._mqb_last_consumer_idx).toBe(1);
-    expect((window as any)._mqb_last_consumer_tab).toBe("definition");
+    expect(getAppState().last_consumer_idx).toBe(1);
+    expect(getAppState().last_consumer_tab).toBe("definition");
   });
 
   test("throughput label is only shown while consumer is running", async () => {
@@ -1511,7 +1533,7 @@ describe("initConsumers", () => {
       },
     );
     runtimeKey = String(config.consumers[0]?.id || "orders_http");
-    window._mqb_runtime_status = {
+    getAppState().runtime_status = {
       active_consumers: [runtimeKey],
       active_routes: [],
       route_throughput: {},
@@ -1526,8 +1548,8 @@ describe("initConsumers", () => {
     window.renderConsumersRuntimeStatus?.();
 
     await Promise.resolve();
-    window._mqb_runtime_status.consumers[runtimeKey].message_sequence = 2;
-    window._mqb_runtime_status.consumers[runtimeKey].throughput = 30;
+    getAppState().runtime_status.consumers[runtimeKey].message_sequence = 2;
+    getAppState().runtime_status.consumers[runtimeKey].throughput = 30;
     vi.setSystemTime(new Date("2025-01-01T00:00:01Z"));
     await vi.advanceTimersByTimeAsync(2000);
     await Promise.resolve();
@@ -1583,7 +1605,7 @@ describe("initConsumers", () => {
       { id: expect.any(Number), key: "x-test", value: "ready", enabled: true },
     ]);
     expect(get(consumersPanelState).responsePayload).toBe("ready");
-    expect(config.consumers[0].response).toEqual({ payload: "ready", headers: { "x-test": "ready" } });
+    expect(config.consumers[0].response).toBeUndefined();
     expect(config.consumers[0].output).toEqual({
       mode: "response",
       response: { payload: "ready", headers: { "x-test": "ready" } },
@@ -1594,7 +1616,6 @@ describe("initConsumers", () => {
     expect(get(consumersPanelState).responseHeaders).toEqual([
       { id: expect.any(Number), key: "x-test", value: "ready", enabled: false },
     ]);
-    expect(config.consumers[0].response).toEqual({ payload: "ready", headers: {} });
     expect(config.consumers[0].output).toEqual({
       mode: "response",
       response: { payload: "ready", headers: {} },
@@ -1603,7 +1624,7 @@ describe("initConsumers", () => {
     removeConsumerResponseHeader(0);
 
     expect(get(consumersPanelState).responseHeaders).toEqual([]);
-    expect(config.consumers[0].response).toEqual({ payload: "ready", headers: {} });
+    expect(config.consumers[0].output).toEqual({ mode: "response", response: { payload: "ready", headers: {} } });
   });
 
   test("imports AsyncAPI requests as http consumers", async () => {
@@ -1728,7 +1749,7 @@ describe("initConsumers", () => {
     window.pollRuntimeStatus = vi.fn().mockImplementation(async () => {
       statusCallCount += 1;
       const runtimeKey = String(config.consumers[0]?.id || "orders_http");
-      window._mqb_runtime_status = {
+      getAppState().runtime_status = {
         active_consumers: [runtimeKey],
         active_routes: [],
         route_throughput: {},
@@ -1740,7 +1761,7 @@ describe("initConsumers", () => {
           },
         },
       };
-      return window._mqb_runtime_status;
+      return getAppState().runtime_status;
     });
 
     await initConsumers(
@@ -1807,7 +1828,7 @@ describe("initConsumers", () => {
         json: async () => ({ running: false, status: { healthy: false } }),
       });
     }) as any;
-    window._mqb_saved_sections = { consumers: [] } as any;
+    getAppState().saved_sections = { consumers: [] } as any;
     window._mqb_active_tab = "publishers";
 
     await initConsumers(
@@ -1855,6 +1876,52 @@ describe("initConsumers", () => {
     await Promise.resolve();
   });
 
+  test("does not start a consumer when its save failed, and starts the one clicked", async () => {
+    const consumers = [
+      { id: "c1", name: "orders_http", endpoint: { http: {} }, response: null },
+      { id: "c2", name: "billing_http", endpoint: { http: {} }, response: null },
+    ];
+    const schema = {
+      properties: { consumers: { items: { properties: { response: {} } } } },
+      $defs: { HttpConfig: { properties: { custom_headers: {} } } },
+    };
+    globalThis.fetch = vi.fn().mockImplementation(() =>
+      Promise.resolve({ ok: true, json: async () => ({ running: false, status: { healthy: false } }) }),
+    ) as any;
+    window._mqb_active_tab = "publishers";
+    const settle = async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    };
+    const starts = () =>
+      (globalThis.fetch as any).mock.calls
+        .map(([input]: [string]) => input)
+        .filter((input: string) => input.startsWith("/consumer-start"));
+
+    // The save fails: it showed its error, and nothing starts.
+    window.saveConfigSection = vi.fn().mockResolvedValue(null);
+    getAppState().saved_sections = { consumers: [] } as any;
+    await initConsumers({ consumers: structuredClone(consumers), routes: {}, publishers: [] }, schema);
+    await toggleActiveConsumer();
+    await settle();
+    expect(window.saveConfigSection).toHaveBeenCalled();
+    expect(starts()).toEqual([]);
+
+    // Another consumer is selected while the save runs: the clicked one starts.
+    const save = createDeferred<{ consumers: typeof consumers }>();
+    window.saveConfigSection = vi.fn().mockReturnValue(save.promise);
+    getAppState().saved_sections = { consumers: [] } as any;
+    await initConsumers({ consumers: structuredClone(consumers), routes: {}, publishers: [] }, schema);
+    consumersPanelState.update((state) => ({ ...state, selectedIndex: 0 }));
+    const toggled = toggleActiveConsumer();
+    await settle();
+    consumersPanelState.update((state) => ({ ...state, selectedIndex: 1 }));
+    save.resolve({ consumers });
+    await toggled;
+    expect(starts()).toEqual(["/consumer-start?consumer_id=c1"]);
+  });
+
   test("sanitizes unsafe consumer names before saving and starting", async () => {
     const startRequest = createDeferred<{ ok: boolean }>();
     const fetchMock = vi.fn().mockImplementation((input: string) => {
@@ -1877,7 +1944,7 @@ describe("initConsumers", () => {
 
     globalThis.fetch = fetchMock as any;
     window._mqb_active_tab = "publishers";
-    window._mqb_saved_sections = { consumers: [] } as any;
+    getAppState().saved_sections = { consumers: [] } as any;
     window.saveConfigSection = vi.fn().mockImplementation(async (_sectionName, sectionValue) => ({
       consumers: structuredClone(sectionValue),
     }));
@@ -1929,7 +1996,6 @@ describe("initConsumers", () => {
           endpoint: { middlewares: [{ metrics: {} }], memory: {} },
           message_capture: { enabled: true, keep_last: 100 },
           output: { mode: "none" },
-          response: null,
         }),
       ],
       false,
@@ -2054,7 +2120,7 @@ describe("initConsumers", () => {
     await Promise.resolve();
     await Promise.resolve();
 
-    expect(window.mqbAlert).toHaveBeenCalledWith(
+    expect(alertDialog).toHaveBeenCalledWith(
       "Internal Server Error: route 'ui_collector_route_http' failed: Invalid listen address: http://localhost:1234/api/orders/updated. Reconnecting in 5 seconds...",
     );
     expect(get(consumersPanelState).liveStatusVariant).toBe("danger");
@@ -2067,7 +2133,7 @@ describe("initConsumers", () => {
       json: async () => ({ running: false, status: { healthy: false } }),
     });
     globalThis.fetch = fetchMock as any;
-    window._mqb_saved_sections = {
+    getAppState().saved_sections = {
       consumers: [{
         name: "saved_http",
         endpoint: { middlewares: [{ metrics: {} }], http: {} },
@@ -2171,7 +2237,6 @@ describe("initConsumers", () => {
           endpoint: { middlewares: [{ metrics: {} }], http: {} },
           message_capture: { enabled: true, keep_last: 100 },
           output: { mode: "none" },
-          response: null,
         }),
       ]));
     } finally {

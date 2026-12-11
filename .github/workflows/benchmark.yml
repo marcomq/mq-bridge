@@ -12,17 +12,52 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+# Every job runs once per ref: `main` on a push to it, and nightly also every `dev*` branch,
+# so a regression there shows up as it lands rather than at the merge. A schedule only fires
+# on the default branch, so `main`'s copy of this file is the one that runs.
 jobs:
+  # The refs, read at run time. Names with a `/` are left out: artifact names can't hold one.
+  refs:
+    name: Branches
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      bench: ${{ steps.list.outputs.bench }}
+      dev: ${{ steps.list.outputs.dev }}
+    steps:
+      - id: list
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          dev='[]'
+          if [ "$EVENT" != push ]; then
+            dev=$(gh api "repos/${{ github.repository }}/branches" --paginate \
+              --jq '.[].name | select(startswith("dev") and (contains("/") | not))' \
+              | jq -Rsc 'split("\n") | map(select(. != ""))')
+          fi
+          echo "dev=$dev" >> "$GITHUB_OUTPUT"
+          echo "bench=$(jq -c '["main"] + .' <<< "$dev")" >> "$GITHUB_OUTPUT"
+
   # Compile the bench binary once (release, --features full) and hand the
   # executable to the shard jobs below so none of them need to recompile.
   benchmark-build:
-    name: Build Benchmark Binary
+    name: Build Benchmark Binary (${{ matrix.ref }})
+    needs: refs
+    # Another branch failing must not skip `main`'s collect job.
+    continue-on-error: ${{ matrix.ref != 'main' }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: ${{ fromJSON(needs.refs.outputs.bench) }}
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ matrix.ref }}
           persist-credentials: false
 
       - name: Install Rust toolchain
@@ -36,39 +71,65 @@ jobs:
       - name: Build bench binary
         run: |
           set -o pipefail
-          cargo bench --bench performance_bench --features full --no-run --message-format=json | tee build-output.json
-          BIN_PATH=$(jq -r 'select(.reason == "compiler-artifact" and (.target.kind // [] | index("bench")) and .executable != null) | .executable' build-output.json | tail -n1)
+          # A branch older than the latency bench builds only the throughput one.
+          LATENCY=()
+          if [ -f benches/route_latency_bench.rs ]; then LATENCY=(--bench route_latency_bench); fi
+          cargo bench --bench performance_bench "${LATENCY[@]}" --features full --no-run --message-format=json | tee build-output.json
+          bench_bin() {
+            jq -r --arg name "$1" 'select(.reason == "compiler-artifact" and .target.name == $name and .executable != null) | .executable' build-output.json | tail -n1
+          }
+          BIN_PATH=$(bench_bin performance_bench)
           if [ -z "$BIN_PATH" ]; then
             echo "Could not locate performance_bench executable in cargo build output" >&2
             exit 1
           fi
           cp "$BIN_PATH" ./performance_bench_bin
+          LATENCY_BIN=$(bench_bin route_latency_bench)
+          if [ -n "$LATENCY_BIN" ]; then cp "$LATENCY_BIN" ./route_latency_bench_bin; fi
+          git rev-parse HEAD > bench-sha.txt
 
+      # With the commit it was built from: the shards check that out and the collect job
+      # records it, however far the branch has moved since.
       - name: Upload bench binary
         uses: actions/upload-artifact@v7
         with:
-          name: performance-bench-bin
-          path: performance_bench_bin
+          name: performance-bench-bin-${{ matrix.ref }}
+          path: |
+            performance_bench_bin
+            route_latency_bench_bin
+            bench-sha.txt
           retention-days: 1
 
   # Three independent shards of the same binary, filtered via the
   # MQB_TEST_BACKEND env var that test_utils::should_run_benchmark() already
   # supports. Each only pre-pulls the Docker images it actually needs.
   benchmark-streams:
-    name: Benchmark (streams)
-    needs: benchmark-build
+    name: Benchmark (streams, ${{ matrix.ref }})
+    needs: [refs, benchmark-build]
+    # Another branch failing must not skip `main`'s collect job.
+    continue-on-error: ${{ matrix.ref != 'main' }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: ${{ fromJSON(needs.refs.outputs.bench) }}
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
       - name: Download bench binary
         uses: actions/download-artifact@v8
         with:
-          name: performance-bench-bin
+          name: performance-bench-bin-${{ matrix.ref }}
+          path: ${{ runner.temp }}/bench
+
+      - name: Commit benchmarked
+        id: built
+        run: echo "sha=$(cat "$RUNNER_TEMP/bench/bench-sha.txt")" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.built.outputs.sha }}
+          persist-credentials: false
 
       - name: Pre-pull docker images
         run: |
@@ -82,35 +143,47 @@ jobs:
           MQB_TEST_BACKEND: "aws,kafka,amqp,nats,mqtt,ibm-mq"
         run: |
           set -o pipefail
-          chmod +x ./performance_bench_bin
+          chmod +x "$RUNNER_TEMP/bench/performance_bench_bin"
           export CARGO_TERM_COLOR=never
-          ./performance_bench_bin --bench --output-format bencher | tee raw_output_streams.txt
+          "$RUNNER_TEMP/bench/performance_bench_bin" --bench --output-format bencher | tee raw_output_streams.txt
           ./scripts/ci/format_bench_output.sh raw_output_streams.txt output_streams.txt
 
       - name: Upload shard output
         uses: actions/upload-artifact@v7
         with:
-          name: bench-output-streams
+          name: bench-output-streams-${{ matrix.ref }}
           path: |
             raw_output_streams.txt
             output_streams.txt
           retention-days: 1
 
   benchmark-database:
-    name: Benchmark (database)
-    needs: benchmark-build
+    name: Benchmark (database, ${{ matrix.ref }})
+    needs: [refs, benchmark-build]
+    # Another branch failing must not skip `main`'s collect job.
+    continue-on-error: ${{ matrix.ref != 'main' }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: ${{ fromJSON(needs.refs.outputs.bench) }}
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
       - name: Download bench binary
         uses: actions/download-artifact@v8
         with:
-          name: performance-bench-bin
+          name: performance-bench-bin-${{ matrix.ref }}
+          path: ${{ runner.temp }}/bench
+
+      - name: Commit benchmarked
+        id: built
+        run: echo "sha=$(cat "$RUNNER_TEMP/bench/bench-sha.txt")" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.built.outputs.sha }}
+          persist-credentials: false
 
       - name: Pre-pull docker images
         run: |
@@ -124,35 +197,47 @@ jobs:
           MQB_TEST_BACKEND: "mongodb,postgres"
         run: |
           set -o pipefail
-          chmod +x ./performance_bench_bin
+          chmod +x "$RUNNER_TEMP/bench/performance_bench_bin"
           export CARGO_TERM_COLOR=never
-          ./performance_bench_bin --bench --output-format bencher | tee raw_output_database.txt
+          "$RUNNER_TEMP/bench/performance_bench_bin" --bench --output-format bencher | tee raw_output_database.txt
           ./scripts/ci/format_bench_output.sh raw_output_database.txt output_database.txt
 
       - name: Upload shard output
         uses: actions/upload-artifact@v7
         with:
-          name: bench-output-database
+          name: bench-output-database-${{ matrix.ref }}
           path: |
             raw_output_database.txt
             output_database.txt
           retention-days: 1
 
   benchmark-dockerless:
-    name: Benchmark (dockerless)
-    needs: benchmark-build
+    name: Benchmark (dockerless, ${{ matrix.ref }})
+    needs: [refs, benchmark-build]
+    # Another branch failing must not skip `main`'s collect job.
+    continue-on-error: ${{ matrix.ref != 'main' }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: ${{ fromJSON(needs.refs.outputs.bench) }}
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
       - name: Download bench binary
         uses: actions/download-artifact@v8
         with:
-          name: performance-bench-bin
+          name: performance-bench-bin-${{ matrix.ref }}
+          path: ${{ runner.temp }}/bench
+
+      - name: Commit benchmarked
+        id: built
+        run: echo "sha=$(cat "$RUNNER_TEMP/bench/bench-sha.txt")" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.built.outputs.sha }}
+          persist-credentials: false
 
       - name: Run benchmarks
         shell: bash
@@ -160,26 +245,241 @@ jobs:
           MQB_TEST_BACKEND: "zeromq,memory,file,http,websocket,grpc"
         run: |
           set -o pipefail
-          chmod +x ./performance_bench_bin
+          chmod +x "$RUNNER_TEMP/bench/performance_bench_bin"
           export CARGO_TERM_COLOR=never
-          ./performance_bench_bin --bench --output-format bencher | tee raw_output_dockerless.txt
+          "$RUNNER_TEMP/bench/performance_bench_bin" --bench --output-format bencher | tee raw_output_dockerless.txt
           ./scripts/ci/format_bench_output.sh raw_output_dockerless.txt output_dockerless.txt
 
       - name: Upload shard output
         uses: actions/upload-artifact@v7
         with:
-          name: bench-output-dockerless
+          name: bench-output-dockerless-${{ matrix.ref }}
           path: |
             raw_output_dockerless.txt
             output_dockerless.txt
           retention-days: 1
 
+  # The long chaos run: `cargo test` runs a few cases in seconds, this one 2000. A failure
+  # saves its case to the regressions file below; check that in and `cargo test` replays it.
+  chaos-soak:
+    name: Chaos soak (${{ matrix.ref }})
+    needs: refs
+    if: github.event_name != 'push' && needs.refs.outputs.dev != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: ${{ fromJSON(needs.refs.outputs.dev) }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+
+      - name: Check for the chaos test
+        id: has
+        run: |
+          if [ -f tests/fixtures/plugin-fixture/tests/plugin_chaos.rs ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::${{ matrix.ref }} has no plugin_chaos test yet"
+          fi
+
+      - name: Install Rust toolchain
+        if: steps.has.outputs.run
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+
+      - name: Cache cargo build
+        if: steps.has.outputs.run
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: chaos-soak
+
+      - name: Run chaos cases
+        if: steps.has.outputs.run
+        env:
+          MQB_CHAOS_CASES: "2000"
+        run: cargo test -p mq-bridge-plugin-fixture --test plugin_chaos
+
+      - name: Upload the failing cases
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: chaos-regressions-${{ matrix.ref }}
+          path: tests/fixtures/plugin-fixture/tests/plugin_chaos.proptest-regressions
+
+  # End-to-end latency of a memory → memory route, open loop: a trend per branch, not a gate.
+  # Shared runners are noisy, so only p50 and p99 are kept, each the median of three rounds.
+  route-latency:
+    name: Route latency (${{ matrix.ref }})
+    needs: [refs, benchmark-build]
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: ${{ fromJSON(needs.refs.outputs.bench) }}
+    permissions:
+      contents: read
+    steps:
+      - name: Download bench binary
+        uses: actions/download-artifact@v8
+        with:
+          name: performance-bench-bin-${{ matrix.ref }}
+          path: ${{ runner.temp }}/bench
+
+      - name: Measure
+        env:
+          BIN: ${{ runner.temp }}/bench/route_latency_bench_bin
+        run: |
+          if [ ! -f "$BIN" ]; then
+            echo "::notice::${{ matrix.ref }} has no route_latency_bench yet"
+            exit 0
+          fi
+          chmod +x "$BIN"
+          for round in 1 2 3; do
+            LAT_JSON="latency-$round.json" "$BIN"
+          done
+          python3 - <<'PY'
+          import glob, json, statistics, collections
+          values = collections.defaultdict(list)
+          for path in glob.glob("latency-*.json"):
+              for entry in json.load(open(path)):
+                  values[entry["name"]].append(entry["value"])
+          with open("route-latency.json", "w") as f:
+              json.dump([{"name": n, "unit": "µs", "value": statistics.median(v)}
+                         for n, v in sorted(values.items())], f, indent=1)
+          PY
+
+      - name: Upload the latencies
+        if: hashFiles('route-latency.json') != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: route-latency-${{ matrix.ref }}
+          path: route-latency.json
+          retention-days: 1
+
+  # The data-path cases (files, Parquet, SQLite; no Docker) against the app as `perf_bisect.py`
+  # builds it, at a tenth of the rows: a trend per branch, not a gate. The binary stays 90
+  # days as `perf-bin-<sha>`, so `perf_bisect.py --from-ci` can time old commits without
+  # building them.
+  data-path:
+    name: Data path (${{ matrix.ref }})
+    needs: refs
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # A trend only: one branch failing here must not hold up the collect job of the others.
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: ${{ fromJSON(needs.refs.outputs.bench) }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+
+      - name: Commit benchmarked
+        id: head
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: data-path
+          cache-workspace-crates: true
+
+      - name: Install system dependencies
+        timeout-minutes: 5
+        run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev libssl-dev pkg-config zlib1g-dev protobuf-compiler
+
+      # The same build as perf_bisect.py: release without LTO, the default `full` features.
+      - name: Build the app
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "false"
+        run: |
+          cargo build --release --manifest-path apps/mq-bridge-app/Cargo.toml -p mq-bridge-app \
+            --bin mq-bridge-app --no-default-features --features full
+          mkdir -p perf-bin && cp target/release/mq-bridge-app perf-bin/
+
+      # The timing scripts of this workflow's own revision, so a branch older than them is
+      # timed the same way.
+      - name: Check out the timing scripts
+        uses: actions/checkout@v7
+        with:
+          path: tools
+          persist-credentials: false
+          sparse-checkout: |
+            benches/data_path
+            apps/mq-bridge-app/benches/etl
+
+      - name: Time the cases
+        env:
+          RESULTS: nightly
+          SHA: ${{ steps.head.outputs.sha }}
+        run: |
+          python3 tools/benches/data_path/run.py data
+          python3 tools/benches/data_path/run.py time --part files parquet sqlite null --scale 0.1 \
+            --rounds 3 --no-idle-check --budget 2400 --bin "${SHA:0:10}=perf-bin/mq-bridge-app"
+          python3 - <<'PY'
+          import csv, json, statistics, collections
+          runs = collections.defaultdict(list)
+          with open("tools/benches/data_path/results/nightly/trial.csv") as f:
+              for row in csv.DictReader(f):
+                  if not row["error"]:
+                      name = f"{row['case']} b{row['batch']} c{row['concurrency']}"
+                      runs[name].append(float(row["seconds"]))
+          with open("data-path.json", "w") as f:
+              json.dump([{"name": n, "unit": "s", "value": statistics.median(v)}
+                         for n, v in sorted(runs.items())], f, indent=1)
+          PY
+          echo "$SHA" > data-path-sha.txt
+
+      # Two branches at one commit upload the same name: the second one fails, harmlessly.
+      - name: Keep the binary
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: perf-bin-${{ steps.head.outputs.sha }}
+          path: perf-bin/mq-bridge-app
+          retention-days: 90
+
+      # Stored by the collect job, the one job that writes to gh-pages.
+      - name: Upload the timings
+        uses: actions/upload-artifact@v7
+        with:
+          name: data-path-${{ matrix.ref }}
+          path: |
+            data-path.json
+            data-path-sha.txt
+          retention-days: 1
+
   # Merge the three shard outputs back into the single combined report the
   # gh-pages benchmark history / dashboard has always tracked.
   benchmark-collect:
-    name: Collect Benchmark Results
-    needs: [benchmark-streams, benchmark-database, benchmark-dockerless]
+    name: Collect Benchmark Results (${{ matrix.ref }})
+    needs: [refs, benchmark-streams, benchmark-database, benchmark-dockerless, data-path, route-latency]
+    # `data-path` and `route-latency` are skipped on a push; a skipped need must not skip this job.
+    if: ${{ !cancelled() && !failure() }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      # One ref after another: they push to the same gh-pages branch.
+      max-parallel: 1
+      matrix:
+        ref: ${{ fromJSON(needs.refs.outputs.bench) }}
     # Serialize gh-pages pushes so overlapping runs don't race the Pages build
     # (concurrent pushes make GitHub cancel the superseded deployment -> "failed").
     concurrency:
@@ -190,13 +490,45 @@ jobs:
       deployments: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ matrix.ref }}
+
+      - name: Download bench binary
+        uses: actions/download-artifact@v8
+        with:
+          name: performance-bench-bin-${{ matrix.ref }}
+          path: ${{ runner.temp }}/bench
+
+      - name: Commit benchmarked
+        id: head
+        run: echo "sha=$(cat "$RUNNER_TEMP/bench/bench-sha.txt")" >> "$GITHUB_OUTPUT"
 
       - name: Download shard outputs
         uses: actions/download-artifact@v8
         with:
-          pattern: bench-output-*
+          pattern: bench-output-*-${{ matrix.ref }}
           merge-multiple: true
           path: bench-outputs
+
+      - name: Download the data-path timings
+        if: github.event_name != 'push'
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: data-path-${{ matrix.ref }}
+
+      - name: Download the route latencies
+        if: github.event_name != 'push'
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: route-latency-${{ matrix.ref }}
+
+      # The data-path job checks the branch out on its own, so its commit may differ.
+      - name: Commit of the data-path timings
+        id: data_path
+        if: hashFiles('data-path-sha.txt') != ''
+        run: echo "sha=$(cat data-path-sha.txt)" >> "$GITHUB_OUTPUT"
 
       - name: Merge shard outputs
         run: |
@@ -250,15 +582,45 @@ jobs:
       - name: Store benchmark result
         uses: benchmark-action/github-action-benchmark@v1
         with:
-          name: Rust Benchmark
+          # `main` keeps the series it always had; each other branch gets one of its own.
+          name: ${{ matrix.ref == 'main' && 'Rust Benchmark' || format('Rust Benchmark ({0})', matrix.ref) }}
           tool: 'cargo'
           output-file-path: output.txt
+          ref: ${{ steps.head.outputs.sha }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
           # Push on both main and dev so dev commits appear in the benchmark graph.
           # This mints a gh-pages deployment per run; the next step prunes old ones.
           auto-push: true
           alert-threshold: '40000%'
           comment-on-alert: true
+          fail-on-alert: false
+
+      - name: Store the data-path trend
+        if: hashFiles('data-path.json') != '' && steps.data_path.outputs.sha != ''
+        uses: benchmark-action/github-action-benchmark@v1
+        with:
+          name: Data path (${{ matrix.ref }})
+          tool: customSmallerIsBetter
+          output-file-path: data-path.json
+          ref: ${{ steps.data_path.outputs.sha }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          auto-push: true
+          alert-threshold: '150%'
+          comment-on-alert: false
+          fail-on-alert: false
+
+      - name: Store the route latency trend
+        if: hashFiles('route-latency.json') != ''
+        uses: benchmark-action/github-action-benchmark@v1
+        with:
+          name: Route latency (${{ matrix.ref }})
+          tool: customSmallerIsBetter
+          output-file-path: route-latency.json
+          ref: ${{ steps.head.outputs.sha }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          auto-push: true
+          alert-threshold: '300%'
+          comment-on-alert: false
           fail-on-alert: false
 
       # Keep only the most recent gh-pages deployments so the environment's

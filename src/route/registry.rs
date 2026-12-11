@@ -3,7 +3,7 @@
 //  Licensed under MIT OR Apache-2.0, see LICENSE file for more details
 //  git clone https://github.com/marcomq/mq-bridge
 
-//! Process-wide state: deployed routes, named endpoints (`ref`) and display names.
+//! Process-wide state: deployed routes and named endpoints (`ref`).
 
 use super::*;
 
@@ -12,19 +12,10 @@ pub(super) static ROUTE_REGISTRY: OnceLock<RwLock<HashMap<String, ActiveRoute>>>
 pub(super) static ENDPOINT_REF_REGISTRY: OnceLock<RwLock<HashMap<String, Endpoint>>> =
     OnceLock::new();
 
-pub(super) fn recover_read_lock<'a, T>(lock: &'a RwLock<T>, name: &str) -> RwLockReadGuard<'a, T> {
-    lock.read().unwrap_or_else(|poisoned| {
-        warn!(lock = name, "Recovering from poisoned read lock");
-        poisoned.into_inner()
-    })
-}
-
 thread_local! {
     static ENDPOINT_REF_OVERLAY: std::cell::RefCell<Option<EndpointOverlay>> =
         const { std::cell::RefCell::new(None) };
 }
-
-pub(super) static ROUTE_DISPLAY_NAMES: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
 
 pub(super) type EndpointOverlay = HashMap<String, Option<Endpoint>>;
 
@@ -35,16 +26,6 @@ pub(super) struct ActiveRoute {
 }
 
 static NEXT_DEPLOYMENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-pub(super) fn recover_write_lock<'a, T>(
-    lock: &'a RwLock<T>,
-    name: &str,
-) -> RwLockWriteGuard<'a, T> {
-    lock.write().unwrap_or_else(|poisoned| {
-        warn!(lock = name, "Recovering from poisoned write lock");
-        poisoned.into_inner()
-    })
-}
 
 /// Registers a named endpoint that can be referenced by other endpoints using `ref: "name"`.
 /// This will overwrite any existing endpoint with the same name.
@@ -93,51 +74,6 @@ pub fn unregister_endpoint(name: &str) -> Option<Endpoint> {
     writer.remove(name)
 }
 
-/// Sets the name `route` is shown under in log lines, error text and DLQ metadata.
-/// `route` stays the key: the registry, metric labels and default store tables keep it.
-pub fn set_route_display_name(route: &str, display: &str) {
-    let registry = ROUTE_DISPLAY_NAMES.get_or_init(|| RwLock::new(HashMap::new()));
-    recover_write_lock(registry, "route_display_names")
-        .insert(route.to_string(), display.to_string());
-}
-
-pub(super) fn display_name_of(route: &str) -> Option<String> {
-    let reader = recover_read_lock(ROUTE_DISPLAY_NAMES.get()?, "route_display_names");
-    reader.get(route).cloned()
-}
-
-/// The name to print for `route`: its display name, or `route` itself.
-pub(crate) fn route_display_name(route: &str) -> String {
-    display_name_of(route).unwrap_or_else(|| route.to_string())
-}
-
-/// Swaps the route key for its display name where text embeds it: `[route:…]` or quoted.
-pub(super) fn show_route_name(text: String, name: &str, shown: &str) -> String {
-    /// Only looks at text between earlier matches, so it never changes an inserted `shown`.
-    fn swap(text: &str, name: &str, shown: &str, marks: &[(&str, &str)]) -> String {
-        let Some(((open, close), rest)) = marks.split_first() else {
-            return text.to_string();
-        };
-        let key = format!("{open}{name}{close}");
-        let parts = text.split(&key).map(|part| swap(part, name, shown, rest));
-        let parts: Vec<_> = parts.collect();
-        parts.join(&format!("{open}{shown}{close}"))
-    }
-    if name == shown {
-        return text;
-    }
-    let marks = [("[route:", "]"), ("'", "'"), ("`", "`")];
-    swap(&text, name, shown, &marks)
-}
-
-/// [`show_route_name`] for an error. Left as it is, type included, without a display name.
-pub(super) fn show_route_error(error: anyhow::Error, name: &str, shown: &str) -> anyhow::Error {
-    if name == shown {
-        return error;
-    }
-    anyhow::anyhow!(show_route_name(format!("{error:#}"), name, shown))
-}
-
 pub fn get_route(name: &str) -> Option<Route> {
     Route::get(name)
 }
@@ -170,6 +106,14 @@ pub fn route_status(name: &str) -> Option<EndpointStatus> {
 
 pub async fn stop_route(name: &str) -> bool {
     Route::stop(name).await
+}
+
+/// Stops every deployed route. Returns the names that were running.
+pub async fn stop_all_routes() -> Vec<String> {
+    let names = list_routes();
+    // Together, so stuck routes do not add up their stop timeouts.
+    futures::future::join_all(names.iter().map(|name| stop_route(name))).await;
+    names
 }
 
 impl Route {
@@ -245,7 +189,7 @@ impl Route {
 
     /// [`deploy`](Self::deploy), returning an id for [`stop_deployment`](Self::stop_deployment).
     pub(super) async fn deploy_tracked(&self, name: &str) -> anyhow::Result<u64> {
-        crate::caller::forget(name);
+        forget_caller(name);
         Self::stop(name).await;
 
         let handle = self.run(name).await?;
@@ -331,5 +275,78 @@ impl Route {
                 let _ = join_handle.await;
             }
         }
+    }
+}
+
+/// The endpoint a `ref` names, with the `ref`'s middlewares outside the referenced ones.
+pub(crate) fn resolve_endpoint(endpoint: &Endpoint, route_name: &str) -> anyhow::Result<Endpoint> {
+    let mut visited = std::collections::HashSet::new();
+    resolve_endpoint_recursive(endpoint, route_name, &mut visited)
+}
+
+/// Resolves an output like [`resolve_endpoint`], except that a `ref` to a registered
+/// publisher, with no endpoint of that name, stays a `ref`, its middlewares outside the ones
+/// the publisher was built with. A publisher not built from an endpoint is refused: the route
+/// could not tell whether it retries or dead-letters.
+pub(crate) fn resolve_output(endpoint: &Endpoint, route_name: &str) -> anyhow::Result<Endpoint> {
+    let EndpointType::Ref(name) = &endpoint.endpoint_type else {
+        return resolve_endpoint(endpoint, route_name);
+    };
+    let publisher = match get_endpoint(name) {
+        None => crate::publisher::get_publisher(name),
+        Some(_) => None,
+    };
+    let Some(publisher) = publisher else {
+        return resolve_endpoint(endpoint, route_name);
+    };
+    let inner = publisher.middlewares().ok_or_else(|| {
+        anyhow::anyhow!(
+            "[route:{route_name}] publisher '{name}' was not built from an endpoint, so the route cannot tell whether it retries or dead-letters; register its endpoint with `register_endpoint` instead"
+        )
+    })?;
+    let mut resolved = endpoint.clone();
+    resolved.middlewares.extend_from_slice(inner);
+    Ok(resolved)
+}
+
+fn resolve_endpoint_recursive(
+    endpoint: &Endpoint,
+    route_name: &str,
+    visited: &mut std::collections::HashSet<String>,
+) -> anyhow::Result<Endpoint> {
+    const MAX_DEPTH: usize = 16;
+    if visited.len() > MAX_DEPTH {
+        return Err(anyhow::anyhow!(
+            "Reference recursion depth exceeded limit of {}",
+            MAX_DEPTH
+        ));
+    }
+
+    if let EndpointType::Ref(name) = &endpoint.endpoint_type {
+        if !visited.insert(name.clone()) {
+            return Err(anyhow::anyhow!(
+                "[route:{}] Circular reference detected for endpoint '{}'",
+                route_name,
+                name
+            ));
+        }
+
+        let referenced_endpoint = get_endpoint(name).ok_or_else(|| {
+            anyhow::anyhow!(
+                "[route:{}] Referenced endpoint '{}' not found",
+                route_name,
+                name
+            )
+        })?;
+
+        let mut resolved = resolve_endpoint_recursive(&referenced_endpoint, route_name, visited)?;
+        // Merge middlewares: The ref's middlewares should be outer (applied last in the rev() loop).
+        // Since apply_middlewares_to_consumer iterates in reverse, we prepend the ref's middlewares.
+        let mut new_middlewares = endpoint.middlewares.clone();
+        new_middlewares.extend(resolved.middlewares);
+        resolved.middlewares = new_middlewares;
+        Ok(resolved)
+    } else {
+        Ok(endpoint.clone())
     }
 }

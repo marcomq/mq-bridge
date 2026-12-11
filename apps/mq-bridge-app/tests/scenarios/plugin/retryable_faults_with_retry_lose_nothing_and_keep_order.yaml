@@ -1,0 +1,34 @@
+# yaml-language-server: $schema=../scenario.schema.json
+description: |
+  Through the fixture plugin, a third of the batches fail retryably at first: `retry`
+  carries every row through, in order, once. A second route empties the plugin's queue.
+files:
+  in.jsonl: {rows: 2000}
+  config.yaml: |
+    routes:
+      load:
+        exit_on_empty: true
+        concurrency: 4
+        batch_size: 32
+        input: {file: {path: '{{dir}}/in.jsonl', format: raw}}
+        output:
+          custom:
+            name: fixture
+            config:
+              queue: q
+              requires_ordered_publish: true
+              chaos: {seed: 7, fault_percent: 30, faults: [retryable], max_delay_ms: 2}
+          middlewares:
+            - retry: {max_attempts: 10, initial_interval_ms: 1, max_interval_ms: 5}
+      unload:
+        input: {custom: {name: fixture, config: {queue: q}}}
+        output: {file: {path: '{{dir}}/out.jsonl', format: raw}}
+steps:
+  - spawn: [--no-ui, --no-metrics, --plugin, "{{fixture_plugin}}", --config, config.yaml]
+  - wait_rows: {files: [out.jsonl], at_least: 2000}
+  - signal: TERM
+  - exit: {within: 10, output_contains: [chaos, Retrying]}
+expect:
+  - files: [out.jsonl]
+    ids: 2000
+    ordered: true

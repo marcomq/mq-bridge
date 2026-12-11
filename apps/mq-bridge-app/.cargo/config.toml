@@ -4,7 +4,7 @@
 # CMAKE_ARGS and LIBSQLITE3_FLAGS are defined in both.
 [env]
 CMAKE_ARGS = "-DCMAKE_POLICY_VERSION_MINIMUM=3.5"
-LIBSQLITE3_FLAGS = "SQLITE_ENABLE_MATH_FUNCTIONS"
+LIBSQLITE3_FLAGS = "SQLITE_ENABLE_MATH_FUNCTIONS SQLITE_DEFAULT_MEMSTATUS=0"
 
 # Share the engine's target dir. Relative to this config's parent directory,
 # so app-cwd builds write to <repo>/target rather than a second tree.

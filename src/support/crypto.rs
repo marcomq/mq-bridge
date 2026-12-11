@@ -125,7 +125,7 @@ pub struct Crypto {
 }
 
 /// Decodes a configured key: optional `${env:VAR}` indirection, then base64 to
-/// exactly 32 bytes.
+/// exactly 32 bytes. The reference is written in the config, so the read is explicit.
 fn decode_key(configured: &str, key_id: &str) -> anyhow::Result<Zeroizing<[u8; 32]>> {
     let raw = Zeroizing::new(
         match configured
@@ -199,11 +199,20 @@ impl Crypto {
     /// between keys. Returns an empty `Vec` when nothing is configured, which keeps
     /// `seal` on its original no-AAD path.
     pub fn metadata_aad(&self, metadata: &HashMap<String, String>) -> Vec<u8> {
+        self.aad(|key| metadata.get(key).map(String::as_str))
+    }
+
+    /// [`Self::metadata_aad`] for the metadata of `message`.
+    pub(crate) fn message_aad(&self, message: &crate::CanonicalMessage) -> Vec<u8> {
+        self.aad(|key| message.get_metadata(key))
+    }
+
+    fn aad<'a>(&self, get: impl Fn(&str) -> Option<&'a str>) -> Vec<u8> {
         let mut aad = Vec::new();
         for key in &self.authenticate_metadata {
             aad.extend_from_slice(&(key.len() as u32).to_be_bytes());
             aad.extend_from_slice(key.as_bytes());
-            match metadata.get(key) {
+            match get(key) {
                 Some(value) => {
                     aad.push(1);
                     aad.extend_from_slice(&(value.len() as u32).to_be_bytes());

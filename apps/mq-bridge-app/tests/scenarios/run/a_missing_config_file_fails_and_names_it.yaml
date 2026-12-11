@@ -1,0 +1,10 @@
+# yaml-language-server: $schema=../scenario.schema.json
+description: |
+  `--config` naming a file that does not exist fails at once and names the path, instead
+  of starting with an empty config.
+steps:
+  - run: [--no-ui, --no-metrics, --config, missing.yaml]
+    exit:
+      code: nonzero
+      within: 10
+      output_contains: [missing.yaml]

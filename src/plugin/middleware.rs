@@ -31,14 +31,15 @@ use super::endpoint::{
 };
 use super::message::{AbiMessages, read_message};
 use crate::errors::{ConsumerError, PublisherError};
-use crate::middleware::deferred_commit::{DeferredCommits, run_all};
-use crate::middleware::lookup::lookup_through;
+use crate::support::deferred_commit::{DeferredCommits, run_all};
+use crate::support::lookup_answer::lookup_through;
 use crate::support::plugin_abi::{
     MQB_END_OF_STREAM, MQB_ERR_CONNECTION, MQB_ERR_INVALID_CONFIG, MQB_ERR_PANIC,
     MQB_ERR_PERMANENT, MQB_ERR_UNSUPPORTED, MQB_MESSAGE_DROPPED, MQB_MESSAGE_KEPT,
-    MQB_MESSAGE_REPLACED, MQB_MIDDLEWARE_RECEIVE, MQB_MIDDLEWARE_SEND, MQB_OK, MQB_PENDING,
-    MqbBuffer, MqbCompletion, MqbConsumerHandle, MqbFilterHandle, MqbMessage,
-    MqbMiddlewareApplyAsync, MqbMiddlewareHandle, MqbPublisherHandle, MqbSlice, MqbStatus,
+    MQB_MESSAGE_REPLACED, MQB_MIDDLEWARE_DEAD_LETTERS, MQB_MIDDLEWARE_RECEIVE,
+    MQB_MIDDLEWARE_RETRIES, MQB_MIDDLEWARE_SEND, MQB_OK, MQB_PENDING, MqbBuffer, MqbCompletion,
+    MqbConsumerHandle, MqbFilterHandle, MqbMessage, MqbMiddlewareApplyAsync, MqbMiddlewareHandle,
+    MqbPublisherHandle, MqbSlice, MqbStatus,
 };
 use crate::traits::{
     BatchCommitFunc, BoxFuture, CustomMiddlewareFactory, EndpointStatus, MessageConsumer,
@@ -98,6 +99,35 @@ impl PluginMiddlewareFactory {
             spare: Mutex::default(),
         })
     }
+
+    /// The plugin's `MQB_MIDDLEWARE_*` answer for `config`; none when it predates 1.6 or fails.
+    fn delivery_flags(&self, config: &serde_json::Value) -> u8 {
+        let Some(hook) = self.plugin.table().middleware_delivery_hook() else {
+            return 0;
+        };
+        let config = config.to_string();
+        let mut flags = 0;
+        let mut error = MqbBuffer::EMPTY;
+        // SAFETY: the hook comes from the plugin's table, gated on its size; the factory
+        // handle lives as long as `self.plugin`, and both out-pointers are valid locals.
+        let status = unsafe {
+            hook(
+                self.plugin.factory(),
+                MqbSlice::from_str(&config),
+                &mut flags,
+                &mut error,
+            )
+        };
+        if status != MQB_OK {
+            tracing::warn!(
+                plugin = %self.plugin.name(),
+                error = %self.plugin.take_error(error),
+                "middleware plugin could not say whether it retries or dead-letters"
+            );
+            return 0;
+        }
+        flags
+    }
 }
 
 impl std::fmt::Debug for PluginMiddlewareFactory {
@@ -113,6 +143,14 @@ impl std::fmt::Debug for PluginMiddlewareFactory {
 impl CustomMiddlewareFactory for PluginMiddlewareFactory {
     fn config_schema(&self) -> Option<serde_json::Value> {
         self.plugin.info.middleware_schema()
+    }
+
+    fn retries(&self, config: &serde_json::Value) -> bool {
+        self.delivery_flags(config) & MQB_MIDDLEWARE_RETRIES != 0
+    }
+
+    fn dead_letters(&self, config: &serde_json::Value) -> bool {
+        self.delivery_flags(config) & MQB_MIDDLEWARE_DEAD_LETTERS != 0
     }
 
     async fn apply_consumer(
@@ -221,7 +259,7 @@ struct Filtered {
 struct Original {
     message_id: u128,
     payload: Option<Bytes>,
-    metadata: Option<HashMap<String, String>>,
+    metadata: Option<crate::Metadata>,
     /// The payload sent on, to tell apart messages that share an id.
     rewritten: Bytes,
 }
@@ -694,13 +732,13 @@ unsafe fn replace_in_place(
         fresh.payload = message.payload.clone();
     }
     if metadata {
-        *fresh.metadata_map_mut() = std::mem::take(message.metadata_map_mut());
+        fresh.metadata = std::mem::take(&mut message.metadata);
     }
     let mut source = std::mem::replace(message, fresh);
     Original {
         message_id: source.message_id,
         payload: (!payload).then(|| std::mem::take(&mut source.payload)),
-        metadata: (!metadata).then(|| std::mem::take(source.metadata_map_mut())),
+        metadata: (!metadata).then(|| std::mem::take(&mut source.metadata)),
         rewritten: message.payload.clone(),
     }
 }
@@ -732,7 +770,7 @@ fn restore_originals(originals: Vec<Original>, failed: &mut [(CanonicalMessage, 
             message.payload = payload;
         }
         if let Some(metadata) = original.metadata {
-            *message.metadata_map_mut() = metadata;
+            message.metadata = metadata;
         }
     }
 }
@@ -841,13 +879,7 @@ impl MessageConsumer for PluginMiddlewareConsumer {
         }
     }
 
-    fn commit_requires_order(&self) -> bool {
-        self.inner.commit_requires_order()
-    }
-
-    fn set_exit_on_empty(&mut self, exit_on_empty: bool) {
-        self.inner.set_exit_on_empty(exit_on_empty);
-    }
+    crate::traits::forward_consumer_meta!(flags; inner);
 
     fn on_connect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
         self.inner.on_connect_hook()
@@ -962,6 +994,7 @@ mod tests {
         NoEndpoint, Verdict, build_vtable,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     struct Passthrough;
     impl BatchFilter for Passthrough {}
@@ -1237,12 +1270,12 @@ mod tests {
         let mut message = CanonicalMessage::new(b"body".to_vec(), None);
         message.set_metadata("kind", "order");
         let payload = message.payload.as_ptr();
-        let key = message.metadata_map().keys().next().unwrap().as_ptr();
+        let key = message.metadata_iter().next().unwrap().0.as_ptr();
         publisher.send_batch(vec![message]).await.unwrap();
 
         let sent = sent.lock().unwrap();
         assert_eq!(sent[0].payload.as_ptr(), payload);
-        assert_eq!(sent[0].metadata_map().keys().next().unwrap().as_ptr(), key);
+        assert_eq!(sent[0].metadata_iter().next().unwrap().0.as_ptr(), key);
     }
 
     /// Reads the batch in place: drops `kind=drop`, keeps `keep`, uppercases the rest.
@@ -1717,5 +1750,230 @@ mod tests {
         let acks = vec![MessageDisposition::Ack; batch.messages.len()];
         (batch.commit)(acks).await.unwrap();
         consumer.close().await.unwrap();
+    }
+
+    /// Retries when its config says so, and never dead-letters.
+    #[derive(Debug, Default)]
+    struct RetriesFactory;
+
+    impl CustomMiddlewareFactory for RetriesFactory {
+        fn retries(&self, config: &serde_json::Value) -> bool {
+            config["retries"] == true
+        }
+    }
+
+    static RETRIES_TABLE: ExportedVTable =
+        crate::plugin::sdk::build_wrap_vtable::<RetriesFactory>("wrap-retries", "0.0.0");
+
+    #[test]
+    fn a_wrapping_middleware_says_whether_it_retries_or_dead_letters() {
+        unsafe { crate::plugin::register_plugin_table(RETRIES_TABLE.as_ptr()) }.unwrap();
+        let factory = get_middleware_factory("wrap-retries").unwrap();
+        let retrying = serde_json::json!({ "retries": true });
+        assert!(factory.retries(&retrying));
+        assert!(!factory.retries(&serde_json::json!({})));
+        assert!(!factory.dead_letters(&retrying));
+    }
+    /// Records the first payload of each batch it gets.
+    struct Arrivals(Arc<Mutex<Vec<String>>>);
+
+    #[async_trait]
+    impl MessagePublisher for Arrivals {
+        async fn send_batch(
+            &self,
+            messages: Vec<CanonicalMessage>,
+        ) -> Result<SentBatch, PublisherError> {
+            let mut arrived = self.0.lock().unwrap();
+            arrived.extend(messages.iter().map(|m| m.get_payload_str().to_string()));
+            Ok(SentBatch::Ack)
+        }
+
+        fn requires_ordered_publish(&self) -> bool {
+            true
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    /// Waits for the batch's turn where it sits, as a `parallel` marker does: after `delay`,
+    /// and giving up after `limit` if set.
+    struct TurnProbe {
+        inner: Box<dyn MessagePublisher>,
+        delay: Duration,
+        limit: Option<Duration>,
+    }
+
+    #[async_trait]
+    impl MessagePublisher for TurnProbe {
+        async fn send_batch(
+            &self,
+            messages: Vec<CanonicalMessage>,
+        ) -> Result<SentBatch, PublisherError> {
+            use crate::route::TURN;
+            tokio::time::sleep(self.delay).await;
+            let mut turn = TURN.try_with(std::cell::Cell::take).ok().flatten();
+            assert!(turn.is_some(), "the host lent the turn");
+            let mut sent = Err(PublisherError::Retryable(anyhow::anyhow!(
+                "gave up the wait"
+            )));
+            if let Some(waited) = turn.as_mut() {
+                let wait = waited.wait();
+                let reached = match self.limit {
+                    Some(limit) => tokio::time::timeout(limit, wait).await.is_ok(),
+                    None => {
+                        wait.await;
+                        true
+                    }
+                };
+                if reached {
+                    sent = self.inner.send_batch(messages).await;
+                }
+            }
+            let _ = TURN.try_with(|cell| cell.set(turn));
+            sent
+        }
+
+        fn takes_publish_turn(&self) -> bool {
+            true
+        }
+
+        fn requires_ordered_publish(&self) -> bool {
+            self.inner.requires_ordered_publish()
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct TurnProbeFactory;
+
+    #[async_trait]
+    impl CustomMiddlewareFactory for TurnProbeFactory {
+        async fn apply_publisher(
+            &self,
+            inner: Box<dyn MessagePublisher>,
+            _: &str,
+            config: &serde_json::Value,
+        ) -> anyhow::Result<Box<dyn MessagePublisher>> {
+            let millis = |key: &str| config[key].as_u64().map(Duration::from_millis);
+            Ok(Box::new(TurnProbe {
+                inner,
+                delay: millis("delay_ms").unwrap_or_default(),
+                limit: millis("limit_ms"),
+            }))
+        }
+    }
+
+    static TURN_TABLE: ExportedVTable =
+        crate::plugin::sdk::build_wrap_vtable::<TurnProbeFactory>("wrap-turn", "0.0.0");
+
+    /// A plugin chain with the probe in front of a sink that records arrivals.
+    async fn turn_chain(
+        config: serde_json::Value,
+    ) -> (Arc<dyn MessagePublisher>, Arc<Mutex<Vec<String>>>) {
+        let arrived = Arc::new(Mutex::new(Vec::new()));
+        (turn_chain_into(config, Arc::clone(&arrived)).await, arrived)
+    }
+
+    async fn turn_chain_into(
+        config: serde_json::Value,
+        arrived: Arc<Mutex<Vec<String>>>,
+    ) -> Arc<dyn MessagePublisher> {
+        static REGISTERED: std::sync::Once = std::sync::Once::new();
+        REGISTERED.call_once(|| {
+            unsafe { crate::plugin::register_plugin_table(TURN_TABLE.as_ptr()) }.unwrap();
+        });
+        let factory = get_middleware_factory("wrap-turn").unwrap();
+        let sink = Box::new(Arrivals(arrived));
+        let chain = factory.apply_publisher(sink, "r", &config).await.unwrap();
+        chain.into()
+    }
+
+    /// `count` turns in sequence, each waiting for the one before.
+    fn turns(count: usize) -> Vec<crate::route::PublishTurn> {
+        use crate::route::{OrderTicket, PublishTurn};
+        let mut prev = None;
+        (0..count)
+            .map(|_| {
+                let (release, next) = tokio::sync::oneshot::channel();
+                PublishTurn {
+                    ticket: OrderTicket {
+                        prev: prev.replace(next),
+                        _release: release,
+                        failed: Default::default(),
+                        sending: false,
+                    },
+                    waiting: None,
+                    reached: None,
+                }
+            })
+            .collect()
+    }
+
+    /// Batches started in reverse still reach the sink in order: the plugin waits for each
+    /// batch's turn through the ABI, where its marker sits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_marker_in_a_plugin_waits_for_the_turn_the_host_lends() {
+        use crate::route::with_publish_turn;
+        let (chain, arrived) = turn_chain(serde_json::json!({})).await;
+        assert!(chain.takes_publish_turn() && chain.requires_ordered_publish());
+        let turns = turns(5);
+        let mut sends = tokio::task::JoinSet::new();
+        for (seq, turn) in turns.into_iter().enumerate().rev() {
+            let chain = Arc::clone(&chain);
+            let batch = vec![CanonicalMessage::from(seq.to_string())];
+            sends.spawn(with_publish_turn(turn, async move {
+                chain.send_batch(batch).await
+            }));
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        while let Some(sent) = sends.join_next().await {
+            sent.unwrap().0.unwrap();
+        }
+        assert_eq!(*arrived.lock().unwrap(), ["0", "1", "2", "3", "4"]);
+    }
+
+    /// A send the host abandons keeps its turn until the plugin is done with it, so the batch
+    /// behind it, on a chain without the delay, still waits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_abandoned_send_holds_its_turn_until_the_plugin_completes() {
+        use crate::route::with_publish_turn;
+        let (chain, arrived) = turn_chain(serde_json::json!({ "delay_ms": 100 })).await;
+        let mut turns = turns(3).into_iter();
+        drop(turns.next());
+        let (first, second) = (turns.next().unwrap(), turns.next().unwrap());
+        let send = with_publish_turn(first, chain.send_batch(vec!["1".into()]));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), send)
+                .await
+                .is_err()
+        );
+        let quick = turn_chain_into(serde_json::json!({}), Arc::clone(&arrived)).await;
+        let (sent, _) = with_publish_turn(second, quick.send_batch(vec!["2".into()])).await;
+        sent.unwrap();
+        assert_eq!(*arrived.lock().unwrap(), ["1", "2"]);
+    }
+
+    /// A failed send whose wait in the plugin was given up still returns its turn, so the
+    /// route keeps the ticket that holds the next batch back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_wait_given_up_in_the_plugin_returns_the_turn() {
+        use crate::route::with_publish_turn;
+        let (chain, arrived) = turn_chain(serde_json::json!({ "limit_ms": 10 })).await;
+        let mut turns = turns(2).into_iter();
+        let earlier = turns.next().unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(earlier);
+        });
+        let (sent, kept) =
+            with_publish_turn(turns.next().unwrap(), chain.send_batch(vec!["1".into()])).await;
+        assert!(sent.is_err());
+        assert!(kept.is_some(), "the failed batch keeps its turn");
+        assert!(arrived.lock().unwrap().is_empty());
     }
 }

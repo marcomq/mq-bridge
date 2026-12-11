@@ -99,73 +99,105 @@ macro_rules! with_optional_string_setters {
     };
 }
 
-impl RouteOptions {
-    /// Fail the route at startup unless it can deliver at least `guarantee`.
-    pub fn with_required_delivery(mut self, guarantee: DeliveryGuarantee) -> Self {
-        self.required_delivery = Some(guarantee);
-        self
+impl Middleware {
+    /// The endpoints that a `dlq` or `lookup` sends to.
+    pub(crate) fn endpoints(&self) -> Vec<&Endpoint> {
+        match self {
+            Self::Dlq(config) => vec![&config.endpoint],
+            Self::Lookup(config) => {
+                let entries = config.entries.iter().map(|entry| &entry.from);
+                config.from.iter().chain(entries).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+impl Endpoint {
+    /// Every endpoint directly inside this one, in its config or middlewares. Doesn't follow `ref`.
+    pub(crate) fn nested(&self) -> Vec<&Endpoint> {
+        let in_middlewares = self.middlewares.iter().flat_map(Middleware::endpoints);
+        let streams = crate::endpoints::streaming_endpoints(&self.endpoint_type);
+        let mut nested: Vec<_> = in_middlewares
+            .chain(streams.into_iter().flatten())
+            .collect();
+        match &self.endpoint_type {
+            EndpointType::Sequence(config) => nested.extend(&config.endpoints),
+            EndpointType::Reader(inner) => nested.push(inner),
+            EndpointType::Http(config) => nested.extend(config.stream_response_to.as_deref()),
+            EndpointType::LlmAgent(config) => {
+                nested.extend(config.tools.iter().map(|tool| &*tool.endpoint));
+            }
+            other => nested.extend(other.output_legs()),
+        }
+        nested
     }
 
-    pub fn validate(&self) -> anyhow::Result<()> {
-        if self.concurrency == 0 {
-            return Err(anyhow::anyhow!("route concurrency must be at least 1"));
+    /// As [`Self::nested`], in the same order. A new nesting field goes into both, and into the
+    /// test `nested_and_nested_mut_visit_the_same_endpoints`.
+    pub(crate) fn nested_mut(&mut self) -> Vec<&mut Endpoint> {
+        let mut nested: Vec<&mut Endpoint> = Vec::new();
+        for middleware in &mut self.middlewares {
+            match middleware {
+                Middleware::Dlq(config) => nested.push(&mut config.endpoint),
+                Middleware::Lookup(config) => {
+                    nested.extend(config.from.as_mut());
+                    nested.extend(config.entries.iter_mut().map(|entry| &mut entry.from));
+                }
+                _ => {}
+            }
         }
-        if self.batch_size == 0 {
-            return Err(anyhow::anyhow!("route batch_size must be at least 1"));
+        match &mut self.endpoint_type {
+            EndpointType::HttpBulk(config) => {
+                if let Some(query) = &mut config.query {
+                    nested.extend(query.stream_to.as_deref_mut());
+                    nested.extend(query.cancel_from.as_deref_mut());
+                }
+            }
+            EndpointType::OpenAiChat(config) => {
+                nested.extend(config.stream_to.as_deref_mut());
+                nested.extend(config.cancel_from.as_deref_mut());
+            }
+            EndpointType::Sequence(config) => nested.extend(&mut config.endpoints),
+            EndpointType::Reader(inner) => nested.push(inner),
+            EndpointType::Http(config) => nested.extend(config.stream_response_to.as_deref_mut()),
+            EndpointType::LlmAgent(config) => {
+                nested.extend(config.tools.iter_mut().map(|tool| &mut *tool.endpoint));
+            }
+            other => nested.extend(other.output_legs_mut()),
         }
-        if self.commit_concurrency_limit == 0 {
-            return Err(anyhow::anyhow!(
-                "route commit_concurrency_limit must be at least 1"
-            ));
-        }
-        if self.batch_size > Self::MAX_BATCH_SIZE {
-            return Err(anyhow::anyhow!(
-                "route batch_size {} is above the limit of {}",
-                self.batch_size,
-                Self::MAX_BATCH_SIZE
-            ));
-        }
-        if self.concurrency > Self::MAX_CONCURRENCY {
-            return Err(anyhow::anyhow!(
-                "route concurrency {} is above the limit of {}",
-                self.concurrency,
-                Self::MAX_CONCURRENCY
-            ));
-        }
-        if self.reconnect_interval_ms == 0 {
-            return Err(anyhow::anyhow!(
-                "route reconnect_interval_ms must be at least 1"
-            ));
-        }
-        if self.startup_timeout_ms == 0 {
-            return Err(anyhow::anyhow!(
-                "route startup_timeout_ms must be at least 1"
-            ));
-        }
-        Ok(())
-    }
-
-    /// Largest `batch_size` a route accepts; above it the batch buffers cannot be allocated.
-    pub const MAX_BATCH_SIZE: usize = 100_000_000;
-    /// Largest `concurrency` a route accepts; each unit is a worker task.
-    pub const MAX_CONCURRENCY: usize = 1_000_000;
-    /// `batch_size * concurrency` above which [`Self::in_flight_warning`] reports.
-    pub const IN_FLIGHT_WARN_THRESHOLD: usize = 100_000_000;
-
-    /// Warns when the route may hold more messages in memory than is usually intended.
-    pub fn in_flight_warning(&self) -> Option<String> {
-        let in_flight = self.batch_size.saturating_mul(self.concurrency);
-        (in_flight > Self::IN_FLIGHT_WARN_THRESHOLD).then(|| {
-            format!(
-                "batch_size {} with concurrency {} lets up to {in_flight} messages be in memory \
-                 at once. Lower one of them unless the host has the memory for it.",
-                self.batch_size, self.concurrency
-            )
-        })
+        nested
     }
 }
 
 impl EndpointType {
+    /// The endpoints that a `fanout`, `switch` or `request` sends to.
+    pub(crate) fn output_legs(&self) -> Vec<&Endpoint> {
+        match self {
+            Self::Fanout(legs) => legs.iter().collect(),
+            Self::Switch(config) => {
+                let when = config.when.iter().map(|case| &case.to);
+                let cases = config.cases.values().chain(when);
+                cases.chain(config.default.as_deref()).collect()
+            }
+            Self::Request(config) => vec![&config.to, &config.forward_to],
+            _ => Vec::new(),
+        }
+    }
+
+    pub(crate) fn output_legs_mut(&mut self) -> Vec<&mut Endpoint> {
+        match self {
+            Self::Fanout(legs) => legs.iter_mut().collect(),
+            Self::Switch(config) => {
+                let when = config.when.iter_mut().map(|case| &mut case.to);
+                let cases = config.cases.values_mut().chain(when);
+                cases.chain(config.default.as_deref_mut()).collect()
+            }
+            Self::Request(config) => vec![&mut config.to, &mut config.forward_to],
+            _ => Vec::new(),
+        }
+    }
+
     pub fn name(&self) -> &'static str {
         match self {
             EndpointType::Aws(_) => "aws",
@@ -513,6 +545,12 @@ impl NatsConfig {
 }
 
 impl MemoryConfig {
+    pub fn with_enable_nack(mut self, enable_nack: bool) -> Self {
+        self.enable_nack = enable_nack;
+        self.enable_nack_overridden = true;
+        self
+    }
+
     pub fn new(topic: impl Into<String>, capacity: Option<usize>) -> Self {
         Self {
             topic: topic.into(),
@@ -566,7 +604,6 @@ impl MemoryConfig {
     }
 
     /// Check if the transport URL scheme suggests IPC (inter-process communication).
-    /// IPC transports should enable nack by default for reliability.
     pub fn is_ipc_transport(&self) -> bool {
         if let Ok(identifier) = self.get_transport_identifier() {
             identifier.starts_with("ipc://")
@@ -577,12 +614,8 @@ impl MemoryConfig {
         }
     }
 
-    /// Apply smart defaults based on the transport type.
-    /// For IPC transports, enable_nack defaults to true for reliability.
-    pub fn with_smart_defaults(mut self) -> Self {
-        if !self.enable_nack_overridden && self.is_ipc_transport() {
-            self.enable_nack = true;
-        }
+    /// Returns the config unchanged: since 2.0, the defaults are the same for every transport.
+    pub fn with_smart_defaults(self) -> Self {
         self
     }
 }
@@ -1112,7 +1145,6 @@ with_value_setters!(NatsConfig { with_tls => tls: TlsConfig, with_request_reply 
 with_optional_setters!(NatsConfig { with_request_timeout_ms => request_timeout_ms: u64, with_stream_max_messages => stream_max_messages: i64, with_stream_max_bytes => stream_max_bytes: i64, with_prefetch_count => prefetch_count: usize, with_shared => shared: bool });
 with_optional_string_setters!(NatsConfig { with_token => token });
 with_optional_setters!(MemoryConfig { with_request_timeout_ms => request_timeout_ms: u64 });
-with_value_setters!(MemoryConfig { with_enable_nack => enable_nack: bool });
 
 with_value_setters!(AmqpConfig { with_subscribe_mode => subscribe_mode: bool, with_source_metadata => source_metadata: bool, with_tls => tls: TlsConfig, with_no_persistence => no_persistence: bool, with_no_declare_queue => no_declare_queue: bool, with_delayed_ack => delayed_ack: bool });
 with_optional_setters!(AmqpConfig { with_prefetch_count => prefetch_count: u16 });
@@ -1173,6 +1205,24 @@ impl DeduplicationMiddleware {
             key: None,
             replay_response: false,
         }
+    }
+}
+
+impl DeadLetterQueueMiddleware {
+    /// Sends messages that failed on the way to the sink, or that the output's handler
+    /// rejected permanently, to `endpoint`.
+    pub fn new(endpoint: impl Into<Endpoint>) -> Self {
+        Self {
+            endpoint: endpoint.into(),
+            handler_errors: true,
+        }
+    }
+
+    /// Whether to dead-letter messages the output's handler rejects permanently; `false`
+    /// leaves them to the route, which drops and counts them.
+    pub fn with_handler_errors(mut self, handler_errors: bool) -> Self {
+        self.handler_errors = handler_errors;
+        self
     }
 }
 
@@ -1315,6 +1365,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn nested_and_nested_mut_visit_the_same_endpoints() {
+        let memory = |topic: &str| serde_json::json!({ "memory": { "topic": topic } });
+        let configs = [
+            serde_json::json!({
+                "fanout": [memory("a"), memory("b")],
+                "middlewares": [
+                    { "dlq": { "endpoint": memory("dlq") } },
+                    { "lookup": { "from": memory("f"), "into": "x",
+                        "entries": [{ "from": memory("e"), "into": "y" }] } }
+                ]
+            }),
+            serde_json::json!({ "switch": { "metadata_key": "k",
+                "cases": { "x": memory("c") }, "default": memory("d") } }),
+            serde_json::json!({ "request": { "to": memory("t"), "forward_to": memory("f") } }),
+            serde_json::json!({ "sequence": { "endpoints": [memory("a"), memory("b")] } }),
+            serde_json::json!({ "reader": memory("r") }),
+            serde_json::json!({ "http": { "url": "http://h", "stream_response_to": memory("s") } }),
+            serde_json::json!({ "http_bulk": { "url": "http://h", "query": { "path": "/q", "request": "r",
+                "stream_to": memory("s"), "cancel_from": memory("c") } } }),
+            serde_json::json!({ "openai_chat": { "model": "m",
+                "stream_to": memory("s"), "cancel_from": memory("c") } }),
+            serde_json::json!({ "llm_agent": { "model": "m",
+                "tools": [{ "name": "t", "endpoint": memory("t") }] } }),
+        ];
+        for config in configs {
+            let mut endpoint: Endpoint = serde_json::from_value(config.clone()).unwrap();
+            let shared: Vec<*const Endpoint> = endpoint
+                .nested()
+                .into_iter()
+                .map(std::ptr::from_ref)
+                .collect();
+            let mutable: Vec<*const Endpoint> = endpoint
+                .nested_mut()
+                .into_iter()
+                .map(|nested| std::ptr::from_ref(nested))
+                .collect();
+            assert!(!shared.is_empty(), "{config}");
+            assert_eq!(shared, mutable, "{config}");
+        }
+    }
+
+    #[test]
     fn endpoint_names_match_their_config_keys() {
         let named = [
             (EndpointType::Aws(AwsConfig::new()), "aws"),
@@ -1442,30 +1534,33 @@ mod tests {
         assert!(many_workers.in_flight_warning().is_none());
         let both = large_batch.with_concurrency(16);
         assert!(both.validate().is_ok());
-        assert!(both.in_flight_warning().unwrap().contains("160000000"));
+        assert!(both.in_flight_warning().unwrap().contains("330000000"));
     }
 
     #[test]
-    fn a_memory_topic_becomes_a_url_and_ipc_schemes_enable_nack() {
+    fn a_memory_topic_becomes_a_url_and_nacks_are_on_for_every_transport() {
         let plain = MemoryConfig::new("orders", Some(4));
         assert_eq!(plain.get_transport_identifier().unwrap(), "memory://orders");
         assert!(!plain.is_ipc_transport());
-        assert!(!plain.with_smart_defaults().enable_nack);
+        assert!(plain.enable_nack);
 
         for url in ["ipc:///tmp/a.sock", "unix:///tmp/a.sock", "pipe://a"] {
             let config = MemoryConfig::new_with_url(url, None);
             assert_eq!(config.get_transport_identifier().unwrap(), url);
             assert!(config.is_ipc_transport(), "{url}");
-            assert!(config.with_smart_defaults().enable_nack, "{url}");
+            assert!(config.enable_nack, "{url}");
+            let off = config.with_enable_nack(false);
+            assert!(off.enable_nack_overridden);
+            assert!(!off.with_smart_defaults().enable_nack, "{url}");
         }
+
+        let parse = |json| serde_json::from_value::<MemoryConfig>(json).unwrap();
+        assert!(parse(serde_json::json!({"topic": "a"})).enable_nack);
+        assert!(!parse(serde_json::json!({"topic": "a", "enable_nack": false})).enable_nack);
 
         let mut url_only = MemoryConfig::new_with_url("ipc://b", None);
         url_only.topic.clear();
         assert_eq!(url_only.get_transport_identifier().unwrap(), "ipc://b");
-
-        let mut overridden = MemoryConfig::new_with_url("ipc://c", None);
-        overridden.enable_nack_overridden = true;
-        assert!(!overridden.with_smart_defaults().enable_nack);
 
         let empty = MemoryConfig::new("", None);
         assert!(empty.get_transport_identifier().is_err());

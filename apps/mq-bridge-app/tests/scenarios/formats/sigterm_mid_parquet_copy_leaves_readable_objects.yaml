@@ -1,0 +1,28 @@
+# yaml-language-server: $schema=../scenario.schema.json
+description: |
+  A continuous copy into Parquet objects stopped with SIGTERM closes what it wrote: every
+  object it left reads back, and the resumed copy adds the rest.
+files:
+  in.jsonl: {rows: 3000}
+  config.yaml: |
+    routes:
+      copy:
+        batch_size: 50
+        concurrency: 1
+        input: {file: {path: '{{dir}}/in.jsonl', format: json, mode: group_subscribe, group_id: g}}
+        output:
+          object_store: {url: 'file://{{dir}}/pq', format: parquet}
+          middlewares: [{delay: {delay_ms: 2}}]
+steps:
+  - spawn: [--no-ui, --no-metrics, --config, config.yaml]
+  - wait_rows: {files: [in.jsonl.g.offset], at_least: 1}
+  - sleep_ms: 500
+  - signal: TERM
+  - exit: {within: 10}
+  - run: [copy, --from, "file://{{dir}}/in.jsonl?format=json&mode=group_subscribe&group_id=g",
+          --to, "local-store://{{dir}}/pq?format=parquet", --drain]
+  - run: [copy, --from, "local-store://{{dir}}/pq?format=parquet", --to, "file://{{dir}}/back.jsonl?format=raw", --drain]
+expect:
+  - files: [back.jsonl]
+    ids: 3000
+    max_duplicates: 50

@@ -41,18 +41,30 @@ jobs:
       
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       
       - name: Check formatting
         run: cargo fmt --all -- --check
       
       - name: Run clippy
-        # The cfg turns on the deprecation of `CanonicalMessage::metadata` for this crate only.
         run: cargo clippy --all-targets --features lint-all -- -D warnings
+
+      - name: Check the core
+        run: |
+          for f in compat-2-0 plugin-host plugin-sdk; do
+            cargo clippy --lib --no-default-features --features "$f" -- -D warnings
+          done
+          python3 scripts/ci/core_manifest.py
 
       # Not a workspace default member, so nothing else builds it. It pins the
       # exhaustive `GrpcConfig` literal a downstream crate would write.
       - name: Check downstream config-compat fixture
         run: cargo check -p grpc-config-compat
+
+      # Routes in a build without `config`, on endpoints and middlewares from factories.
+      - name: Test the core host
+        run: cargo test -p core-host
 
   # Every feature subset still gets its own `cargo check`, but sequentially in one
   # job: the matrix cost 8 runner slots at the moment integration-build's dependents
@@ -68,6 +80,8 @@ jobs:
 
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
       # amqp/aws/zeromq are omitted: unchanged for a while and covered by `full`.
       - name: Check each feature subset
@@ -96,8 +110,10 @@ jobs:
       matrix:
         include:
           - toolchain: "1.91.0"
-            features: "file,dir-spool,middleware,yaml,plugin,mongodb,kafka,amqp,nats,mqtt,http,zeromq,redis-streams,sled,grpc,clickhouse,http-bulk,websocket,object-store,parquet,avro,rustls-aws-lc,ibm-mq"
+            features: "file,dir-spool,middleware,yaml,plugin,kafka,amqp,nats,mqtt,http,zeromq,redis-streams,sled,grpc,clickhouse,http-bulk,websocket,object-store,parquet,rustls-aws-lc"
           - toolchain: "1.94.1"
+            features: "full-common,kafka-ssl"
+          - toolchain: "1.95.0"
             features: "full"
     steps:
       - uses: actions/checkout@v7
@@ -109,6 +125,8 @@ jobs:
 
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
       - name: Check with the minimum Rust version
         run: cargo check --lib --locked --features ${{ matrix.features }}
@@ -125,6 +143,8 @@ jobs:
 
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
       # setup-python provides a non-PEP-668 interpreter; the system python3 on
       # ubuntu-latest is externally managed and rejects a plain pip install.
@@ -144,8 +164,10 @@ jobs:
       - name: Run non-Docker integration tests
         run: cargo test --test ref_test --test sqlite_test --test tls_example --test websocket_test --test perf_invariants --features=full
 
-      - name: C plugin header is current and a C plugin loads
-        run: cargo test -p mq-bridge-plugin-fixture --test plugin_c_header --test plugin_c_abi
+      # Every fixture test: the plugin boundary, discovery, the C ABI and header, and the
+      # chaos runs (native and through the loaded plugin, a few seconds in this mode).
+      - name: Plugin fixture tests
+        run: cargo test -p mq-bridge-plugin-fixture
 
       - name: C library header is current and a C program links and runs
         run: cargo test -p mq-bridge-c --no-default-features
@@ -178,6 +200,7 @@ jobs:
           # Own key: the `ci` profile builds different artifacts than the
           # benchmark job's `release` profile.
           shared-key: ci-integration
+          cache-on-failure: true
 
       - name: Build nextest archive
         run: |
@@ -321,6 +344,8 @@ jobs:
       
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       
       - name: Build documentation (deny warnings)
         run: RUSTDOCFLAGS="-D warnings" cargo doc --features lint-all --no-deps

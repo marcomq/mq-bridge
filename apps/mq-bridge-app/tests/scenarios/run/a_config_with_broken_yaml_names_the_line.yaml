@@ -1,0 +1,15 @@
+# yaml-language-server: $schema=../scenario.schema.json
+description: |
+  A config that is not valid YAML fails at once and says where it broke.
+files:
+  config.yaml: |
+    routes:
+      r:
+        input: {file: {path: '{{dir}}/in.jsonl', format: raw}
+        output: {file: {path: '{{dir}}/out.jsonl', format: raw}}
+steps:
+  - run: [--no-ui, --no-metrics, --config, config.yaml]
+    exit:
+      code: nonzero
+      within: 10
+      output_contains: [line 4]

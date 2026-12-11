@@ -244,7 +244,8 @@ Alongside `input` and `output`, a route accepts `batch_size`, `concurrency`,
 
 1. the top-level argument, if given;
 2. otherwise the same key inside `route`, if given;
-3. otherwise the app default — **1024** and **4**, rather than the library's
+3. otherwise the app default — **1024** (or what the sink asks for, e.g. 8192 for
+   `file` and `object_store`, 16384 for `kafka`) and **one per CPU core**, rather than the library's
    `512`/`1`.
 
 Only a value you never wrote is replaced, so an explicit `1` is honoured either
@@ -288,7 +289,10 @@ For a job started with `exit_on_empty`, call `wait_route` rather than polling
 ```
 
 It returns once the route's task ends, reporting `finished`, `outcome`,
-`messages`, `elapsed_s` and `average_messages_per_second`. On timeout it returns
+`messages`, `dropped`, `elapsed_s` and `average_messages_per_second`. A sink that
+refuses a message for good, with no `dlq` to take it, drops it and the route
+still ends `completed`: `dropped` above 0 means messages were lost, and `error`
+says why. On timeout it returns
 `finished: false` and **leaves the route running**, so the agent can wait again
 or stop it. The default timeout is 60 s and the ceiling is 5 h; the server polls
 internally every 50 ms, which the client never pays for.
@@ -363,13 +367,10 @@ Tail a live Kafka topic and keep the last 20 messages for inspection:
 ## Performance
 
 The interface costs **one round-trip, not a per-row tax**: a route started through
-`start_route` moves data at the rate the `copy` CLI does, and what separates them is
-a fixed **~72 ms** of route startup and completion polling — 0.426 s against the CLI's
-0.354 s on the same 1M-row dataset in the same session. Most of that is the measuring
-client asking `route_status` every 50 ms, so completion is noticed up to one poll
-late; the two tool calls bracketing the job cost ~0.05 ms each at p50. The gap is
-fixed, so it shrinks to nothing as a proportion as the dataset grows — and it is more
-visible than it used to be only because the job itself got ~2.6x faster.
+`start_route` moves data at the rate the `copy` CLI does: 0.216 s against the CLI's
+0.223 s on the same 1M-row dataset (mq-bridge 2.0.0, Apple M5). The measuring client
+asks `route_status` every 50 ms, so completion is noticed up to one poll late; the two
+tool calls bracketing the job cost ~0.02 ms each at p50.
 
 {{#include ../../apps/mq-bridge-app/benches/etl/README.md:mcp_results}}
 

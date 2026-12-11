@@ -1,3 +1,4 @@
+use super::legs;
 use crate::CanonicalMessage;
 use crate::traits::{BoxFuture, MessagePublisher, PublisherError, Sent, SentBatch};
 use async_trait::async_trait;
@@ -33,35 +34,20 @@ impl RequestForwardPublisher {
     pub fn new(request: Arc<dyn MessagePublisher>, forward: Arc<dyn MessagePublisher>) -> Self {
         Self { request, forward }
     }
+
+    fn legs(&self) -> [&Arc<dyn MessagePublisher>; 2] {
+        [&self.request, &self.forward]
+    }
 }
 
 #[async_trait]
 impl MessagePublisher for RequestForwardPublisher {
     fn on_connect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
-        Some(Box::pin(async move {
-            if let Some(hook) = self.request.on_connect_hook() {
-                hook.await?;
-            }
-            if let Some(hook) = self.forward.on_connect_hook() {
-                hook.await?;
-            }
-            Ok(())
-        }))
+        legs::connect(self.legs().into_iter())
     }
 
     fn on_disconnect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
-        Some(Box::pin(async move {
-            // Both legs are torn down even if the first fails; the first error is reported.
-            let mut first_error = None;
-            for publisher in [&self.request, &self.forward] {
-                if let Some(hook) = publisher.on_disconnect_hook() {
-                    if let Err(e) = hook.await {
-                        first_error.get_or_insert(e);
-                    }
-                }
-            }
-            first_error.map_or(Ok(()), Err)
-        }))
+        legs::disconnect(self.legs().into_iter())
     }
 
     async fn send(&self, message: CanonicalMessage) -> Result<Sent, PublisherError> {
@@ -250,21 +236,15 @@ impl MessagePublisher for RequestForwardPublisher {
     }
 
     fn requires_ordered_publish(&self) -> bool {
-        self.request.requires_ordered_publish() || self.forward.requires_ordered_publish()
+        legs::ordered(self.legs().into_iter())
     }
 
-    /// Either leg may ack before its data is durable, so the shorter interval decides.
     fn deferred_commit_interval(&self) -> Option<std::time::Duration> {
-        [
-            self.request.deferred_commit_interval(),
-            self.forward.deferred_commit_interval(),
-        ]
-        .into_iter()
-        .flatten()
-        .min()
+        legs::deferred_commit_interval(self.legs().into_iter())
     }
 
     async fn flush(&self) -> anyhow::Result<()> {
+        // In order: what the request leg flushes may still be forwarded.
         self.request.flush().await?;
         self.forward.flush().await
     }

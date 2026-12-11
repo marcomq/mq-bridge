@@ -175,7 +175,7 @@ Two consequences worth knowing:
 
 ### Acknowledgements and redelivery over IPC
 
-`enable_nack` defaults to **`true`** for IPC transports (`ipc://`, `unix://`, `pipe://`) and `false` for `memory://`; an explicit `enable_nack` in config always wins.
+`enable_nack` defaults to **`true`** for IPC transports (`ipc://`, `unix://`, `pipe://`) and, since 2.0, for `memory://` too; an explicit `enable_nack` in config always wins.
 
 Redelivery over IPC is **consumer-local**. The socket carries publisher → consumer traffic only, so a nack cannot travel back to the producer — the publisher never reads, and writing to it would strand the messages and eventually block the commit on a full socket buffer. A nacked message is therefore requeued inside the consumer and redelivered ahead of new traffic. It does **not** survive a consumer crash, and the publisher is never told.
 
@@ -204,6 +204,7 @@ Batch processing is a core concept in mq-bridge and is required for all endpoint
 ### Concurrency
 - Each route can be configured with a `concurrency` parameter, which determines how many worker tasks will process batches in parallel.
 - Batch size is also configurable per route.
+- A sink can cap how many `send`/`send_batch` calls it takes at once with `MessagePublisher::max_concurrent_sends()` (default `None`, no cap). The route wraps the endpoint publisher in a semaphore (`support/send_limit.rs`) before middlewares and the handler go around it, so handlers and middlewares still run on every worker and only the call into the sink waits. `fanout` and `switch` build each branch the same way, so each branch keeps its own cap. Plugins answer through ABI 1.6's `publisher_max_concurrent_sends`.
 
 #### Ordering
 Two independent guarantees, each decided once per route by the endpoint itself:
@@ -435,10 +436,12 @@ src/
 ├── lib.rs                 # Main library entry point
 ├── canonical_message.rs   # Unified message format
 ├── traits.rs             # Core traits (MessageConsumer, MessagePublisher, Handler)
-├── models.rs             # Configuration models (Route, Endpoint, Middleware)
+├── models.rs             # (feature `config`) Configuration models (Route, Endpoint, Middleware)
 ├── models/               # models.rs submodules: builders, defaults, secrets, serde support
 ├── config_file.rs        # Loading routes from YAML/JSON files
 ├── route.rs              # Route execution logic (sequential/concurrent)
+├── route/                # run loops, send, commit, hooks, options
+│   └── config/          # What reads a route's configuration (feature `config`): checks, connect, registry
 ├── shutdown.rs           # Graceful shutdown signalling
 ├── endpoints.rs          # Factory functions for creating consumers/publishers
 ├── endpoints/            # Endpoint implementations
@@ -482,7 +485,6 @@ src/
 │   ├── deduplication.rs # Message deduplication
 │   ├── deduplication/   # Dedup stores (sled, memory, SQL, MongoDB)
 │   ├── delay.rs         # Artificial delay
-│   ├── deferred_commit.rs # Hold commits for batches a middleware emptied
 │   ├── dlq.rs           # Dead-letter queue
 │   ├── encryption.rs    # AEAD payload encryption
 │   ├── filter.rs        # Expression predicate: keep only matching messages
@@ -496,13 +498,16 @@ src/
 │   ├── raw_json.rs      # Shared raw-JSON payload helpers
 │   ├── retry.rs         # Exponential backoff retry
 │   ├── timeout.rs       # Bound each send; fail as retryable
-│   ├── transform/       # Declarative JSON mapping + schema coercion
+│   ├── transform/       # Declarative JSON mapping and the compiled stages
 │   └── weak_join.rs     # Correlation-keyed join
 ├── support/              # Cross-cutting helpers
 │   ├── compression.rs   # gzip / lz4 / zstd
 │   ├── connection_registry.rs # Shared connection reuse
 │   ├── crypto.rs        # AEAD core (used by encryption middleware + at-rest)
+│   ├── deferred_commit.rs # Hold commits for batches a middleware emptied
 │   ├── interpolation.rs # `${namespace:selector}` templating
+│   ├── json_schema/     # JSON Schema subset: checks and type conversion
+│   ├── lookup_answer.rs # How a publisher answers a `lookup`
 │   ├── parquet.rs       # Parquet encode/decode for object_store
 │   ├── source_ranges.rs # Covered-range recovery for replay-safe file/object sinks
 │   ├── pack.rs          # Batch envelope used by pack / unpack

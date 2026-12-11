@@ -1,19 +1,23 @@
 import { get } from "svelte/store";
-import { appShell, getAppState, switchMainTab } from "./app-shell";
-import { initSchemaForm } from "./forms/form-cache";
+import { alertDialog, confirmDialog, promptDialog } from "./dialogs";
+import { appShell, getAppState, switchMainTab, workspaceRuntime } from "./app-shell";
+import { mountSchemaForm } from "./forms/schema-form.svelte";
+import { ADVANCED_ROUTE_OPTION_FIELDS } from "./forms/schema-model";
 import { browserWindow, replaceHash } from "./browser";
 import { pickFilePath } from "./desktop-file-dialog";
-import { createLocalEntityId, getEntityDisplayLabel } from "./utils";
+import { createLocalEntityId, getEntityDisplayLabel, replaceContents } from "./utils";
 import { buildPublisherTree } from "./publisher-grouping";
-import { PUBLISHER_TYPE_OPTIONS, REQUEST_BAR_LAYOUTS, formatEndpointTypeLabel, type RequestBarFieldDescriptor } from "./endpoint-metadata";
+import { PUBLISHER_TYPE_OPTIONS, REQUEST_BAR_LAYOUTS, collectPublisherIdSuggestions, formatEndpointTypeLabel, type RequestBarFieldDescriptor } from "./endpoint-metadata";
 import { createConsumerEndpointFromPublisherEndpoint, createDefaultEndpoint, ensureEndpointDefaults, getEndpointType } from "./endpoint-utils";
 import { publishersPanelState } from "./stores";
 import { buildPublisherConfigDocument, buildPublisherConfigRouteDocument, extractImportedRequests, type ConfigJsonVariant } from "./import-export";
+import { describeImport, parseDocumentText } from "./request-import";
 import { applyEndpointSchemaDefaults } from "./routes";
 import { dropAliasBranches, forceRefOnlyEndpoints, hideUnusedDeprecatedProperties, nameMappingRuleBranches, resolveRootArrayItemSchema } from "./schema-utils";
 import { ensureWorkspaceCollections, sanitizePublisherHistory, type PublisherHistoryEntry, type PublisherHistoryStore } from "./workspace-config";
 import type { ConsumerConfig, PublisherConfig, PublisherResponseState, PublishersAppConfig, PublishersSchemaRoot } from "./panel-types";
 import type { PublishRequest } from "./generated/ui-types";
+import { apiFetch } from "./api";
 
 const PUBLISHER_STATE_KEY = "mqb_publisher_state";
 const PUBLISHER_HISTORY_KEY = "mqb_publisher_history";
@@ -60,18 +64,14 @@ export async function initPublishers(config: PublishersAppConfig, schema: Publis
   syncConsumerPublisherReferences();
   const initialPublishersSnapshot = deepClone(activeConfig.publishers);
   getAppState().saved_sections.publishers = deepClone(initialPublishersSnapshot);
-  browserWindow()._mqb_saved_sections = {
-    ...(browserWindow()._mqb_saved_sections || {}),
-    publishers: deepClone(initialPublishersSnapshot),
-  };
 
-  browserWindow().registerDirtySection?.("publishers", {
+  workspaceRuntime.registerDirtySection("publishers", {
     buttonId: "workspace-save-button",
     getValue: () => activeConfig.publishers,
   });
 
   const hashMatch = browserWindow().location.hash.match(/^#publishers:(\d+)$/);
-  const selectedIndex = hashMatch ? Number(hashMatch[1]) : Math.min((browserWindow()._mqb_last_publisher_idx as number | undefined) ?? 0, Math.max(activeConfig.publishers.length - 1, 0));
+  const selectedIndex = hashMatch ? Number(hashMatch[1]) : Math.min((getAppState().last_publisher_idx as number | undefined) ?? 0, Math.max(activeConfig.publishers.length - 1, 0));
   publishersPanelState.update((state) => ({
     ...state,
     hasPublishers: activeConfig.publishers.length > 0,
@@ -84,7 +84,7 @@ export async function initPublishers(config: PublishersAppConfig, schema: Publis
     selectedIndex,
     selectedHistoryIndex: -1,
   }));
-  await restorePublisherStateFromView(selectedIndex, { tab: (browserWindow()._mqb_last_publisher_tab as string | undefined) || "payload" });
+  await restorePublisherStateFromView(selectedIndex, { tab: (getAppState().last_publisher_tab as string | undefined) || "payload" });
 }
 
 export async function restorePublisherStateFromView(idx: number, options?: { tab?: string }) {
@@ -92,8 +92,6 @@ export async function restorePublisherStateFromView(idx: number, options?: { tab
   const tab = (options?.tab as "payload" | "headers" | "history" | "definition" | undefined) || get(publishersPanelState).activeSubtab || "payload";
   getAppState().last_publisher_idx = clamped;
   getAppState().last_publisher_tab = tab;
-  browserWindow()._mqb_last_publisher_idx = clamped;
-  browserWindow()._mqb_last_publisher_tab = tab;
   publishersPanelState.update((state) => ({ ...state, selectedIndex: clamped, selectedHistoryIndex: -1, activeSubtab: tab }));
   replaceHash(`#publishers:${clamped}`);
   renderSelectedPublisher();
@@ -104,7 +102,6 @@ export async function restorePublisherStateFromView(idx: number, options?: { tab
 export function selectPublisherSubtab(tab: string) {
   getAppState().last_publisher_tab = tab as any;
   publishersPanelState.update((state) => ({ ...state, activeSubtab: tab as any }));
-  browserWindow()._mqb_last_publisher_tab = tab;
 }
 
 export async function addPublisherAction(endpointType: string) {
@@ -117,6 +114,7 @@ export async function addPublisherAction(endpointType: string) {
     headers: [],
   } as PublisherConfig));
   await restorePublisherStateFromView(activeConfig.publishers.length - 1, { tab: "definition" });
+  refreshPublisherDirty();
 }
 
 export function updatePublisherPayload(value: string) {
@@ -202,7 +200,7 @@ export async function saveCurrentPublisherAction(button?: HTMLElement | null) {
     activeConfig.publishers[idx] = next;
   }
   syncConsumerPublisherReferences(previousPublisherName, previousPublisherId);
-  const saved = await browserWindow().saveConfigSection?.("publishers", activeConfig.publishers, false, button) ?? null;
+  const saved = await workspaceRuntime.saveConfigSection("publishers", activeConfig.publishers, false, button) ?? null;
   if (saved && Array.isArray((saved as any).publishers)) {
     activeConfig.publishers = (saved as any).publishers.map(normalizePublisher);
   }
@@ -220,7 +218,7 @@ export async function sendPublisherAction() {
   const timeoutId = window.setTimeout(() => controller.abort(), 10000);
 
   try {
-    const response = await fetch("/publish", {
+    const response = await apiFetch("/publish", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(requestDetails.request),
@@ -306,7 +304,7 @@ export async function showPublisherHistoryEntry(historyIndex: number) {
 export async function saveCurrentPublisherVariantAction() {
   const publisher = currentPublisher();
   if (!publisher) return;
-  const name = await browserWindow().mqbPrompt?.("Choose a name for the saved publisher variant.", "Save Publisher Variant");
+  const name = await promptDialog("Choose a name for the saved publisher variant.", "Save Publisher Variant");
   if (!name) return;
   const next = normalizePublisher(deepClone(publisher));
   next.id = createLocalEntityId("publisher");
@@ -327,15 +325,11 @@ export async function copyCurrentPublisherAction() {
     output: { mode: "none" },
     response: null,
   } as ConsumerConfig);
-  if (!browserWindow()._mqb_saved_sections || !("consumers" in browserWindow()._mqb_saved_sections)) {
-    browserWindow()._mqb_saved_sections = {
-      ...(browserWindow()._mqb_saved_sections || {}),
-      consumers: previousConsumers,
-    };
+  if (!("consumers" in getAppState().saved_sections)) {
     getAppState().saved_sections.consumers = deepClone(previousConsumers);
   }
   getAppState().pending_consumer_restore = { idx: consumers.length - 1, tab: "definition" };
-  browserWindow().refreshDirtySection?.("consumers");
+  workspaceRuntime.refreshDirtySection("consumers");
   await switchMainTab("consumers");
 }
 
@@ -399,7 +393,7 @@ export async function applyCurrentPublisherRawConfig(value: Record<string, unkno
 export async function deleteCurrentPublisherAction() {
   const publisher = currentPublisher();
   if (!publisher) return;
-  const confirmed = await browserWindow().mqbConfirm?.(
+  const confirmed = await confirmDialog(
     `Delete publisher "${publisher.name || "Untitled Publisher"}"?`,
     "Delete Publisher",
   );
@@ -415,11 +409,11 @@ export async function deleteCurrentPublisherAction() {
   persistLocalState();
   persistHistory();
 
-  const saved = await browserWindow().saveConfigSection?.("publishers", activeConfig.publishers, false, undefined) ?? null;
+  const saved = await workspaceRuntime.saveConfigSection("publishers", activeConfig.publishers, false, undefined) ?? null;
   if (saved && Array.isArray((saved as any).publishers)) {
     activeConfig.publishers = (saved as any).publishers.map(normalizePublisher);
   }
-  browserWindow().markSectionSaved?.("publishers", activeConfig.publishers);
+  workspaceRuntime.markSectionSaved("publishers", activeConfig.publishers);
 
   if (activeConfig.publishers.length === 0) {
     publishersPanelState.update((state) => ({
@@ -439,14 +433,15 @@ export async function deleteCurrentPublisherAction() {
 }
 
 export async function importAsyncApiToPublisherAction(jsonText: string) {
-  importRequestsToPublishers(jsonText);
+  await importRequestsToPublishers(jsonText);
 }
 
-function importRequestsToPublishers(jsonText: string) {
-  // Malformed JSON, an unsupported document or an unknown endpoint type all throw
-  // from here; the callers are async, so an escaping error is an unhandled rejection.
+async function importRequestsToPublishers(jsonText: string) {
+  // Malformed JSON, an unsupported document or an unknown endpoint type all throw from
+  // here; they are reported in a dialog rather than left to the callers.
   try {
     const imported = extractImportedRequests(jsonText);
+    if (!(await confirmDialog(describeImport(imported.kind, imported.requests, "publisher"), "Import"))) return;
     for (const request of imported.requests) {
       const endpointType = String(request.endpoint_type || "http");
       const endpoint = createDefaultPublisherEndpoint(endpointType);
@@ -456,8 +451,10 @@ function importRequestsToPublishers(jsonText: string) {
         if (request.method) endpointConfig.method = request.method;
       }
       for (const [field, value] of Object.entries(request.request_fields || {})) {
-        if (value) endpointConfig[field] = value;
+        // The HTTP URL was already split into `url` and `path` above.
+        if (value && !(endpointType === "http" && field === "url")) endpointConfig[field] = value;
       }
+      if (request.tls) endpointConfig.tls = { ...(endpointConfig.tls as object | undefined), required: true };
       const headers = Array.isArray(request.headers) ? request.headers : [];
       const publisher = normalizePublisher({
         id: createLocalEntityId("publisher"),
@@ -475,33 +472,53 @@ function importRequestsToPublishers(jsonText: string) {
     }
   } catch (error) {
     console.error("Failed to import requests:", error);
-    void browserWindow().mqbAlert?.(`Import failed: ${(error as Error)?.message || error}`);
+    void alertDialog(`Import failed: ${(error as Error)?.message || error}`);
   }
   renderSelectedPublisher();
 }
 
-export async function importMqbToPublisherAction(jsonText: string) {
-  const parsed = JSON.parse(jsonText) as any;
-  if (parsed?.type !== "mqb-presets") {
-    throw new Error("Selected file is not a valid mq-bridge export/presets file.");
+/** Adds the publishers of an app export, config export or mq-bridge config file (JSON or YAML). */
+export async function importMqbToPublisherAction(text: string) {
+  const parsed = parseDocumentText(text) as Record<string, any> | null;
+  if (parsed?.type === "mqb-presets") {
+    // Presets from earlier versions become publishers named `<publisher> - <preset>`.
+    const migrated = ensureWorkspaceCollections({
+      publishers: activeConfig.publishers,
+      consumers: activeConfig.consumers || [],
+      routes: activeConfig.routes || {},
+      presets: parsed.presets,
+    } as any);
+    activeConfig.publishers = migrated.publishers as PublisherConfig[];
+    renderSelectedPublisher();
+    return;
   }
-  const imported = ensureWorkspaceCollections({
-    publishers: activeConfig.publishers,
-    consumers: activeConfig.consumers || [],
-    routes: activeConfig.routes || {},
-    presets: parsed.presets,
-  } as any);
-  activeConfig.publishers = imported.publishers as any;
-  browserWindow().appConfig = { ...(browserWindow().appConfig || {}), publishers: activeConfig.publishers };
+  const config = parsed?.type === "mqb-export" || parsed?.type === "mqb-config" ? parsed.config : parsed;
+  const incoming = Array.isArray(config?.publishers) ? config.publishers : [];
+  if (incoming.length === 0) {
+    throw new Error("The file has no publishers. Use an mq-bridge export or a config file with `publishers:`.");
+  }
+  const names = new Set(activeConfig.publishers.map((publisher) => publisher.name));
+  for (const raw of incoming) {
+    const publisher = normalizePublisher({ ...structuredClone(raw), id: createLocalEntityId("publisher") } as PublisherConfig);
+    let name = String(publisher.name || "publisher");
+    for (let index = 1; names.has(name); index += 1) name = `${publisher.name || "publisher"}_${index}`;
+    names.add(name);
+    publisher.name = name;
+    activeConfig.publishers.push(publisher);
+    setLocalPublisherState(publisher, {
+      payload: publisher.payload,
+      headers: (publisher.headers || []).map((row) => ({ id: nextHeaderRowId++, ...row })),
+    });
+  }
   renderSelectedPublisher();
 }
 
 export async function importPostmanToPublisherAction(jsonText: string) {
-  importRequestsToPublishers(jsonText);
+  await importRequestsToPublishers(jsonText);
 }
 
 export async function importOpenApiToPublisherAction(jsonText: string) {
-  importRequestsToPublishers(jsonText);
+  await importRequestsToPublishers(jsonText);
 }
 
 export function copyPublisherResponse() {
@@ -523,7 +540,7 @@ export function copyPublisherAsCurl() {
   if (!publisher) return;
   const { endpointType, endpointConfig, values } = currentRequestBarValues(publisher);
   if (endpointType !== "http") {
-    void browserWindow().mqbAlert?.("Copy as curl is only available for HTTP publishers.");
+    void alertDialog("Copy as curl is only available for HTTP publishers.");
     return;
   }
   const method = String(endpointConfig.method || "POST").trim() || "POST";
@@ -543,7 +560,7 @@ export async function savePublisherHistoryAsPublisherAction(historyIndex: number
   if (!publisher) return;
   const entry = currentHistoryEntries()[historyIndex];
   if (!entry) return;
-  const name = await browserWindow().mqbPrompt?.("Choose a name for the new publisher.", "Save History Entry As Publisher");
+  const name = await promptDialog("Choose a name for the new publisher.", "Save History Entry As Publisher");
   if (!name) return;
   const next = normalizePublisher(deepClone(publisher));
   next.id = createLocalEntityId("publisher");
@@ -572,7 +589,7 @@ export function beautifyPublisherPayloadAction() {
     publisher.payload = JSON.stringify(JSON.parse(String(publisher.payload || "")), null, 2);
     renderSelectedPublisher();
   } catch {
-    void browserWindow().mqbAlert?.("Invalid JSON");
+    void alertDialog("Invalid JSON");
   }
 }
 
@@ -581,7 +598,7 @@ async function writeClipboardText(text: string) {
     await navigator.clipboard.writeText(text);
   } catch (error) {
     console.error("Failed to copy to clipboard:", error);
-    void browserWindow().mqbAlert?.("Failed to copy to clipboard");
+    void alertDialog("Failed to copy to clipboard");
   }
 }
 
@@ -659,9 +676,9 @@ function currentPublisher(): PublisherConfig | null {
 }
 
 function loadLocalState() {
-  const preloaded = browserWindow()._mqb_storage_cache?.publisher_state;
+  const preloaded = getAppState().storage_cache?.publisher_state;
   if (preloaded && typeof preloaded === "object") {
-    localPublisherState = preloaded;
+    localPublisherState = preloaded as typeof localPublisherState;
     return;
   }
   try {
@@ -673,7 +690,7 @@ function loadLocalState() {
 }
 
 function hydrateHistory() {
-  const preloaded = browserWindow()._mqb_storage_cache?.publisher_history;
+  const preloaded = getAppState().storage_cache?.publisher_history;
   if (preloaded) {
     const sanitizedPreloaded = sanitizePublisherHistory(preloaded);
     if (hasPublisherHistoryEntries(sanitizedPreloaded)) {
@@ -871,7 +888,7 @@ export async function browsePublisherFilePath() {
 }
 
 function refreshPublisherDirty() {
-  browserWindow().refreshDirtySection?.("publishers");
+  workspaceRuntime.refreshDirtySection("publishers");
 }
 
 function syncMetadataRowsToPublisher() {
@@ -916,8 +933,6 @@ async function renderPublisherForm() {
   const signature = JSON.stringify(publisher);
   if (container.childElementCount > 0 && renderedPublisherFormSignature === signature) return;
   renderedPublisherFormSignature = signature;
-  const forms = appShell.forms() as any;
-  (window as any)._mqb_form_mode = "publisher";
   const schema = resolveRootArrayItemSchema(activeSchema as Record<string, any>, "publishers");
   applyEndpointSchemaDefaults(schema as any);
   forceRefOnlyEndpoints(schema as any);
@@ -927,7 +942,7 @@ async function renderPublisherForm() {
   Object.entries(SCHEMA_CONFIG_ENDPOINT_TYPES).forEach(([defName, endpointType]) => {
     const endpointSchema = (schema as any).$defs?.[defName];
     if (!endpointSchema?.properties) return;
-    (REQUEST_BAR_LAYOUTS[endpointType]?.fields || []).forEach(({ field: fieldName }) => {
+    requestBarFields(endpointType).forEach((fieldName) => {
       if (endpointSchema.properties[fieldName]) {
         endpointSchema.properties[fieldName].hidden = true;
       }
@@ -946,15 +961,53 @@ async function renderPublisherForm() {
   if (Array.isArray((schema as any).required)) {
     (schema as any).required = (schema as any).required.filter((key: string) => key !== "name");
   }
-  await initSchemaForm(forms, container, schema, deepClone(publisher), (updated: PublisherConfig) => {
+  mountSchemaForm(container, schema, publisher, (updated: PublisherConfig) => {
     formDrafts.set(get(publishersPanelState).selectedIndex, updated);
     const current = currentPublisher();
     if (!current) return;
-    Object.assign(current, normalizePublisher({ ...current, ...updated }));
+    replaceContents(current, normalizePublisher(withFieldsEditedElsewhere(updated, current)));
     renderedPublisherFormSignature = JSON.stringify(current);
     refreshPublisherDirty();
     renderSelectedPublisher();
+  }, {
+    mode: "publisher",
+    hiddenKeys: PUBLISHER_FORM_HIDDEN_KEYS,
+    advancedKeys: ADVANCED_ROUTE_OPTION_FIELDS,
+    isDesktop: appShell.isDesktop(),
+    publisherIds: () => collectPublisherIdSuggestions(appShell.config<Record<string, any>>()?.publishers),
   });
+}
+
+/** Kept out of the Definition form: other panels edit them after the form was mounted. */
+const PUBLISHER_FORM_HIDDEN_KEYS = ["id", "presets", "payload", "headers", "sort_order"];
+
+/** Endpoint fields the request bar edits; the Definition form hides them. */
+function requestBarFields(endpointType: string): string[] {
+  const layout = REQUEST_BAR_LAYOUTS[endpointType];
+  const fields = (layout?.fields || []).map(({ field }) => field);
+  // The HTTP URL field writes the path too (`applyHttpUrlToEndpoint`).
+  if (endpointType === "http" && fields.includes("url")) fields.push("path");
+  return layout?.showMethod ? [...fields, "method"] : fields;
+}
+
+/** The form holds a copy from when it was mounted: what other panels own comes from `current`. */
+function withFieldsEditedElsewhere(updated: PublisherConfig, current: PublisherConfig): PublisherConfig {
+  const next = structuredClone(updated) as PublisherConfig & Record<string, any>;
+  for (const key of PUBLISHER_FORM_HIDDEN_KEYS) {
+    const value = (current as Record<string, unknown>)[key];
+    if (value === undefined) delete next[key];
+    else next[key] = value;
+  }
+  const endpointType = getEndpointType(next.endpoint);
+  const from = (current.endpoint as Record<string, any> | undefined)?.[endpointType];
+  const to = (next.endpoint as Record<string, any> | undefined)?.[endpointType];
+  if (from && to && typeof from === "object" && typeof to === "object") {
+    for (const field of [...requestBarFields(endpointType), "custom_headers"]) {
+      if (from[field] === undefined) delete to[field];
+      else to[field] = from[field];
+    }
+  }
+  return next;
 }
 
 function applyHttpUrlToEndpoint(endpointConfig: Record<string, unknown>, value: string) {
@@ -1335,7 +1388,7 @@ function syncConsumerPublisherReferences(previousPublisherName?: string, previou
 function scheduleHistorySync() {
   if (historySyncTimer != null) window.clearTimeout(historySyncTimer);
   historySyncTimer = window.setTimeout(() => {
-    void browserWindow().saveConfigSection?.("history", historyStore, true, undefined);
+    void workspaceRuntime.saveConfigSection("history", historyStore, true, undefined);
   }, 2000) as unknown as number;
 }
 

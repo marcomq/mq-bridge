@@ -10,11 +10,13 @@
 //! batches in source order, because the order is enforced at the marker instead of the route.
 
 use super::buffer::merge_commits;
-use super::deferred_commit::{DeferredCommits, run_all, run_all_keeping_nacks};
-use super::served_by_plugin;
+use super::plugin_fallback::served_by_plugin;
 use crate::CanonicalMessage;
 use crate::errors::InvalidConfig;
+use crate::extensions::get_middleware_factory;
 use crate::models::{Middleware, ParallelMiddleware};
+use crate::route::{TURN, Turn, send_in_turn};
+use crate::support::deferred_commit::{DeferredCommits, run_all, run_all_keeping_nacks};
 use crate::traits::{
     BatchCommitFunc, BoxFuture, ConsumerError, EndpointStatus, MessageConsumer, MessageDisposition,
     MessagePublisher, PublisherError, ReceivedBatch, Sent, SentBatch,
@@ -61,6 +63,11 @@ fn why_serial(middleware: &Middleware) -> Option<&'static str> {
         | Middleware::Id(_)
         | Middleware::Compression(_)
         | Middleware::Encryption(_) => None,
+        Middleware::Custom { name, config } => {
+            let factory = get_middleware_factory(name);
+            let allowed = factory.is_some_and(|factory| factory.can_run_in_parallel(config));
+            (!allowed).then_some("its factory doesn't allow it (`can_run_in_parallel`)")
+        }
         Middleware::Parallel(_) => Some("an endpoint takes one `parallel` marker"),
         _ => Some("it keeps state across batches"),
     }
@@ -307,6 +314,9 @@ impl MessageConsumer for ParallelConsumer {
         }
     }
 
+    /// Not passed on: a lane's middlewares may nack on their own, so the source must redeliver.
+    fn set_redelivery_needed(&mut self, _needed: bool) {}
+
     fn commit_requires_order(&self) -> bool {
         self.ordered
     }
@@ -523,45 +533,6 @@ fn check_above(above: &[Middleware], route_name: &str, below_runs: &str) -> anyh
     Ok(())
 }
 
-/// The right of one batch to reach an ordered sink: `prev` resolves once the batch before it
-/// was sent; dropping `release` lets the next one in. `waiting` and `reached` signal when the
-/// marker starts and stops waiting, so the route can leave the queued time out of its stall check.
-pub(crate) struct PublishTurn {
-    pub(crate) prev: Option<tokio::sync::oneshot::Receiver<()>>,
-    pub(crate) _release: tokio::sync::oneshot::Sender<()>,
-    pub(crate) waiting: Option<tokio::sync::oneshot::Sender<()>>,
-    pub(crate) reached: Option<tokio::sync::oneshot::Sender<()>>,
-    /// Set once a batch stopped the route: the batches behind it are not sent any more.
-    pub(crate) failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
-}
-
-tokio::task_local! {
-    static TURN: Cell<Option<PublishTurn>>;
-}
-
-/// Runs `send` with `turn` handed to the output marker inside it. The turn always comes back,
-/// so the caller decides from the outer result when the next batch may go: a middleware above
-/// the marker can still fail a batch the sink accepted.
-pub(crate) async fn with_publish_turn<F: Future>(
-    turn: PublishTurn,
-    send: F,
-) -> (F::Output, Option<PublishTurn>) {
-    TURN.scope(Cell::new(Some(turn)), async {
-        let sent = send.await;
-        (sent, TURN.with(Cell::take))
-    })
-    .await
-}
-
-/// Whether a send left messages unsent.
-pub(crate) fn send_failed(sent: &Result<SentBatch, PublisherError>) -> bool {
-    match sent {
-        Ok(SentBatch::Ack) => false,
-        Ok(SentBatch::Partial { failed, .. }) => !failed.is_empty(),
-        Err(_) => true,
-    }
-}
-
 /// The `parallel` output marker: waits for the batch's turn, then hands it to the entries
 /// below the marker and the sink.
 pub(super) struct TurnPublisher {
@@ -574,21 +545,33 @@ impl TurnPublisher {
     }
 }
 
-async fn wait_for_turn() -> Option<PublishTurn> {
+async fn wait_for_turn() -> Option<Turn> {
     let mut turn = TURN.try_with(Cell::take).ok().flatten()?;
-    if let Some(prev) = turn.prev.take() {
-        turn.waiting.take().map(|tx| tx.send(()));
-        let _ = prev.await;
-        turn.reached.take().map(|tx| tx.send(()));
-    }
+    turn.wait().await;
     Some(turn)
+}
+
+fn keep_turn(turn: Option<Turn>) {
+    if turn.is_some() {
+        let _ = TURN.try_with(|cell| cell.set(turn));
+    }
 }
 
 #[async_trait]
 impl MessagePublisher for TurnPublisher {
+    /// A wrapper above the marker may split its batch into single sends, so the turn goes
+    /// back after each one and is only released when the outer `send_batch` returns.
     async fn send(&self, message: CanonicalMessage) -> Result<Sent, PublisherError> {
-        let _turn = wait_for_turn().await;
-        self.inner.send(message).await
+        let turn = wait_for_turn().await;
+        let failed = turn.as_ref().is_some_and(Turn::failed);
+        let sent = match failed {
+            true => Err(PublisherError::Retryable(anyhow::anyhow!(
+                "An earlier batch failed; this message is not sent, to keep the output in source order"
+            ))),
+            false => self.inner.send(message).await,
+        };
+        keep_turn(turn);
+        sent
     }
 
     async fn send_batch(
@@ -596,19 +579,9 @@ impl MessagePublisher for TurnPublisher {
         messages: Vec<CanonicalMessage>,
     ) -> Result<SentBatch, PublisherError> {
         let turn = wait_for_turn().await;
-        let stopped = turn
-            .as_ref()
-            .is_some_and(|turn| turn.failed.load(std::sync::atomic::Ordering::Relaxed));
-        let sent = if stopped {
-            Err(PublisherError::Retryable(anyhow::anyhow!(
-                "An earlier batch failed; this one is not sent, to keep the output in source order"
-            )))
-        } else {
-            self.inner.send_batch(messages).await
-        };
-        if turn.is_some() {
-            let _ = TURN.try_with(|cell| cell.set(turn));
-        }
+        let failed = turn.as_ref().is_some_and(Turn::failed);
+        let sent = send_in_turn(failed, self.inner.as_ref(), messages).await;
+        keep_turn(turn);
         sent
     }
 
@@ -632,6 +605,10 @@ impl MessagePublisher for TurnPublisher {
         true
     }
 
+    fn accepts_packed(&self, format: &str) -> crate::traits::PackSupport {
+        self.inner.accepts_packed(format)
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -641,7 +618,7 @@ impl MessagePublisher for TurnPublisher {
 mod tests {
     use super::*;
     use crate::CanonicalMessage;
-    use crate::models::{Endpoint, Route};
+    use crate::route::{OrderTicket, PublishTurn, with_publish_turn};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
@@ -967,6 +944,53 @@ mod tests {
         assert!(check_output(&sized, &[], "r").is_err());
     }
 
+    #[derive(Debug)]
+    struct CustomFactory;
+
+    impl crate::traits::CustomMiddlewareFactory for CustomFactory {
+        fn can_run_in_parallel(&self, config: &serde_json::Value) -> bool {
+            config["stateless"] == true
+        }
+    }
+
+    #[test]
+    fn a_custom_middleware_may_sit_above_the_marker_if_its_factory_allows_it() {
+        let name = "parallel_custom";
+        crate::extensions::register_middleware_factory(name, Arc::new(CustomFactory)).unwrap();
+        let above = |stateless: bool| {
+            let config = serde_json::json!({ "stateless": stateless });
+            let name = name.into();
+            [Middleware::Custom { name, config }]
+        };
+        let config = ParallelMiddleware::default();
+        assert!(lane_count(&config, &above(true), "r").is_ok());
+        assert!(check_output(&config, &above(true), "r").is_ok());
+
+        assert!(lane_count(&config, &above(false), "r").is_err());
+        let err = check_output(&config, &above(false), "r").unwrap_err();
+        assert!(err.to_string().contains("can_run_in_parallel"), "{err}");
+    }
+
+    #[derive(Debug)]
+    struct DeclaringFactory;
+
+    impl crate::traits::CustomMiddlewareFactory for DeclaringFactory {
+        fn config_schema(&self) -> Option<serde_json::Value> {
+            Some(serde_json::json!({ "type": "object", "x-mqb-parallel": true }))
+        }
+    }
+
+    #[test]
+    fn a_middleware_declares_it_in_its_schema_as_a_plugin_would() {
+        let name = "parallel_declared";
+        crate::extensions::register_middleware_factory(name, Arc::new(DeclaringFactory)).unwrap();
+        let above = [Middleware::Custom {
+            name: name.into(),
+            config: serde_json::json!({}),
+        }];
+        assert!(lane_count(&ParallelMiddleware::default(), &above, "r").is_ok());
+    }
+
     #[derive(Default)]
     struct Stats {
         arrived: Mutex<Vec<u64>>,
@@ -1015,6 +1039,193 @@ mod tests {
         }
     }
 
+    /// Above the marker, sends each message of its batch on its own, slower for early batches.
+    struct Splitter(Box<dyn MessagePublisher>);
+
+    #[async_trait]
+    impl MessagePublisher for Splitter {
+        async fn send_batch(
+            &self,
+            messages: Vec<CanonicalMessage>,
+        ) -> Result<SentBatch, PublisherError> {
+            for message in messages {
+                let n: u64 = message.get_payload_str().parse().unwrap();
+                tokio::time::sleep(Duration::from_millis(12 - n)).await;
+                self.0.send(message).await?;
+            }
+            Ok(SentBatch::Ack)
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    /// An ordered sink that records every message number in arrival order.
+    struct Recorder(Arc<Stats>);
+
+    #[async_trait]
+    impl MessagePublisher for Recorder {
+        async fn send_batch(
+            &self,
+            messages: Vec<CanonicalMessage>,
+        ) -> Result<SentBatch, PublisherError> {
+            let numbers = messages
+                .iter()
+                .map(|m| m.get_payload_str().parse::<u64>().unwrap());
+            self.0.arrived.lock().unwrap().extend(numbers);
+            Ok(SentBatch::Ack)
+        }
+
+        fn requires_ordered_publish(&self) -> bool {
+            true
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    /// The turn must cover the whole outer batch, also when a wrapper splits it into sends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn single_sends_above_the_marker_keep_the_turn_for_the_whole_batch() {
+        let sink = Arc::new(Stats::default());
+        let recorder = Box::new(Recorder(sink.clone()));
+        let chain: Arc<dyn MessagePublisher> =
+            Arc::new(Splitter(Box::new(TurnPublisher::new(recorder))));
+        let mut prev = None;
+        let mut sends = tokio::task::JoinSet::new();
+        for seq in 0..6u64 {
+            let (release, next) = tokio::sync::oneshot::channel();
+            let turn = PublishTurn {
+                ticket: OrderTicket {
+                    prev: prev.replace(next),
+                    _release: release,
+                    failed: Default::default(),
+                    sending: false,
+                },
+                waiting: None,
+                reached: None,
+            };
+            let chain = chain.clone();
+            let batch = [2 * seq, 2 * seq + 1].map(|n| CanonicalMessage::from(n.to_string()));
+            sends.spawn(with_publish_turn(turn, async move {
+                chain.send_batch(batch.to_vec()).await
+            }));
+        }
+        while let Some(sent) = sends.join_next().await {
+            sent.unwrap().0.unwrap();
+        }
+        assert_eq!(*sink.arrived.lock().unwrap(), (0..12).collect::<Vec<_>>());
+    }
+
+    /// A batch that skips the marker waits for its predecessor after its send; that wait is
+    /// reported as queued, so the stall check leaves it out.
+    #[tokio::test]
+    async fn a_batch_that_skips_the_marker_reports_its_wait_as_queued() {
+        let (_release_prev, prev) = tokio::sync::oneshot::channel();
+        let (release, _next) = tokio::sync::oneshot::channel();
+        let (waiting, waiting_rx) = tokio::sync::oneshot::channel();
+        let turn = PublishTurn {
+            ticket: OrderTicket {
+                prev: Some(prev),
+                _release: release,
+                failed: Default::default(),
+                sending: false,
+            },
+            waiting: Some(waiting),
+            reached: None,
+        };
+        let send = tokio::spawn(with_publish_turn(turn, async {}));
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiting_rx)
+            .await
+            .expect("the wait for the predecessor is reported")
+            .unwrap();
+        assert!(!send.is_finished(), "it still waits for its predecessor");
+        send.abort();
+    }
+
+    /// Above the marker, answers batch 1 without sending it on, as a handler that only acks.
+    struct SkipOne(Box<dyn MessagePublisher>);
+
+    #[async_trait]
+    impl MessagePublisher for SkipOne {
+        async fn send_batch(
+            &self,
+            messages: Vec<CanonicalMessage>,
+        ) -> Result<SentBatch, PublisherError> {
+            match messages[0].get_payload_str().as_ref() {
+                "1" => Ok(SentBatch::Ack),
+                _ => self.0.send_batch(messages).await,
+            }
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    /// An ordered sink that is slow for batch 0.
+    struct SlowFirst(Arc<Stats>);
+
+    #[async_trait]
+    impl MessagePublisher for SlowFirst {
+        async fn send_batch(
+            &self,
+            messages: Vec<CanonicalMessage>,
+        ) -> Result<SentBatch, PublisherError> {
+            let seq: u64 = messages[0].get_payload_str().parse().unwrap();
+            if seq == 0 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            self.0.arrived.lock().unwrap().push(seq);
+            Ok(SentBatch::Ack)
+        }
+
+        fn requires_ordered_publish(&self) -> bool {
+            true
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    /// A batch that never reaches the marker must still pass its turn on in order.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_batch_that_skips_the_marker_keeps_the_order() {
+        let sink = Arc::new(Stats::default());
+        let chain: Arc<dyn MessagePublisher> = Arc::new(SkipOne(Box::new(TurnPublisher::new(
+            Box::new(SlowFirst(sink.clone())),
+        ))));
+        let mut prev = None;
+        let mut sends = tokio::task::JoinSet::new();
+        for seq in 0..3u64 {
+            let (release, next) = tokio::sync::oneshot::channel();
+            let turn = PublishTurn {
+                ticket: OrderTicket {
+                    prev: prev.replace(next),
+                    _release: release,
+                    failed: Default::default(),
+                    sending: false,
+                },
+                waiting: None,
+                reached: None,
+            };
+            let chain = chain.clone();
+            sends.spawn(with_publish_turn(turn, async move {
+                chain
+                    .send_batch(vec![CanonicalMessage::from(seq.to_string())])
+                    .await
+            }));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        while let Some(sent) = sends.join_next().await {
+            sent.unwrap().0.unwrap();
+        }
+        assert_eq!(*sink.arrived.lock().unwrap(), vec![0, 2]);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_output_marker_overlaps_above_and_orders_below() {
         let (above, sink) = (Arc::new(Stats::default()), Arc::new(Stats::default()));
@@ -1032,11 +1243,14 @@ mod tests {
         for seq in 0..6u64 {
             let (release, next) = tokio::sync::oneshot::channel();
             let turn = PublishTurn {
-                prev: prev.replace(next),
-                _release: release,
+                ticket: OrderTicket {
+                    prev: prev.replace(next),
+                    _release: release,
+                    failed: Default::default(),
+                    sending: false,
+                },
                 waiting: None,
                 reached: None,
-                failed: Default::default(),
             };
             let chain = chain.clone();
             sends.spawn(with_publish_turn(turn, async move {
@@ -1059,12 +1273,14 @@ mod tests {
 
     /// A memory route keeps every message, with a transform in the lanes. Output workers
     /// publish concurrently, so source order is only checked at concurrency 1.
+    #[cfg(feature = "zen")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_route_keeps_every_message_in_read_order() {
+        use crate::models::{Endpoint, Route};
         const TOTAL: usize = 10_000;
         for concurrency in [1, 8] {
             let middlewares: Vec<Middleware> = serde_json::from_value(serde_json::json!([
-                {"transform": {"expression": "{n: n, tag: 'x'}"}},
+                {"transform": {"mapping": {"n": "$.n", "tag": {"path": "$.tag", "default": "x"}}}},
                 {"parallel": {"max_in_flight": 4}},
             ]))
             .unwrap();

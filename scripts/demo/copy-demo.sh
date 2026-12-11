@@ -93,7 +93,7 @@ up() {
 
 down() {
   # shellcheck disable=SC2086
-  docker rm -f $CONTAINERS >/dev/null 2>&1 || true
+  docker rm -f -v $CONTAINERS >/dev/null 2>&1 || true
 }
 
 # Each of these silently yields a run that copies nothing and still renders fine:
@@ -164,7 +164,7 @@ shoot() {
   local opt1="--drain --batch-size 131072"
   local src2="'postgres://analytics:demo@127.0.0.1:5433/shop?table=orders&cursor_column=id'"
   local dst2="'nats://127.0.0.1:4222?subject=orders&no_jetstream=true'"
-  local opt2="--drain --resume --batch-size 32768 --filter 'number(amount) > 50'"
+  local opt2="--drain --resume --batch-size 32768 --filter 'amount > 50'"
   local src3="'clickhouse://127.0.0.1:8123?username=demo&table=orders&cursor_column=id&checkpoint_store=file://$CHECKPOINT'"
   local dst3="'kafka://127.0.0.1:9092?topic=orders'"
   local opt3="--drain --resume --batch-size 32768"
@@ -204,7 +204,7 @@ print(f"{kept:_}")
   echo "-- guards passed"
 
   freeze transcript.txt -o copy-demo.png --language ansi --theme charm --font.size 15 \
-    --padding 30 --margin 20 --border.radius 8 --window
+    --padding 30 --margin 20 --border.radius 8 --window < /dev/null
   echo "rendered $WORK/copy-demo.png — review it, then copy it to docs/assets/copy-demo.png"
 }
 

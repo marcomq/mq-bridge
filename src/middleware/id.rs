@@ -7,7 +7,7 @@ use crate::CanonicalMessage;
 use crate::canonical_message::MESSAGE_IDENTITY_KEY;
 use crate::support::interpolation::CompiledTemplate;
 use crate::traits::{
-    BoxFuture, ConsumerError, EndpointStatus, MessageConsumer, Received, ReceivedBatch,
+    ConsumerError, EndpointStatus, MessageConsumer, Received, ReceivedBatch,
 };
 use anyhow::Context;
 use async_trait::async_trait;
@@ -34,7 +34,7 @@ impl IdConsumer {
             .context("invalid `id` middleware template")?;
         if !template.is_dynamic() {
             anyhow::bail!(
-                "`id` middleware template has no `${{namespace:selector}}` token, so every message would be given the same identity"
+                "`id` middleware template has no `%{{namespace:selector}}` token, so every message would be given the same identity"
             );
         }
         if !template.has_only_replay_stable_tokens() {
@@ -83,21 +83,7 @@ impl IdConsumer {
 
 #[async_trait]
 impl MessageConsumer for IdConsumer {
-    fn set_exit_on_empty(&mut self, exit_on_empty: bool) {
-        self.inner.set_exit_on_empty(exit_on_empty);
-    }
-
-    fn commit_requires_order(&self) -> bool {
-        self.inner.commit_requires_order()
-    }
-
-    fn on_connect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
-        self.inner.on_connect_hook()
-    }
-
-    fn on_disconnect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
-        self.inner.on_disconnect_hook()
-    }
+    crate::traits::forward_consumer_meta!(inner);
 
     async fn receive(&mut self) -> Result<Received, ConsumerError> {
         let mut received = self.inner.receive().await?;

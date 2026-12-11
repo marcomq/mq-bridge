@@ -113,18 +113,14 @@ because it embeds the whole config, these settings included.
 
 ### Route names in config mode
 
-Config mode runs each route under an internal name: `ui_collector_route_` followed by
-the hex-encoded route id. A route without an `id`, such as one from a config file, gets
-an id derived from its name, so the internal name is stable across restarts but not
-readable. The log at startup prints it:
-`Route 'orders_cdc' runs as 'ui_collector_route_3965…3832'`. Other log lines and errors
-show the configured name.
-Every default that the endpoint and middleware pages describe as the route name
-uses the internal name instead: the deduplication store (`mqb_dedup_<route>`), the
-aggregate store (`mqb_aggregate_<route>`), a Redis stream, IBM MQ queue or
-Meilisearch index with no name, the Pulsar subscription and the MQTT client id. Set
-these explicitly when you want a name you choose. `mqb copy` and the MCP
-`start_route` tool are not affected; they run a route under its own name.
+Config mode runs each route under its configured name. Every default that the endpoint and
+middleware pages describe as the route name uses it: the deduplication store
+(`mqb_dedup_<route>`), the aggregate store (`mqb_aggregate_<route>`), a Redis stream, IBM MQ
+queue or Meilisearch index with no name, the Pulsar subscription and the MQTT client id. Names
+must be unique in the config. If a route started outside it, such as over MCP, already has the
+name, the route runs as `<name>#2` (then `#3`, …) and the log says so; a configured route
+named `<name>#2` then moves on to `<name>#2#2`. Renaming a route therefore starts these defaults afresh; set them explicitly to keep
+them across a rename. 1.x ran config routes as `ui_collector_route_<hex>` instead.
 
 ## `copy` — ad-hoc one-route job
 
@@ -156,8 +152,8 @@ mqb copy \
 | `--load-mode <mode>` | off | `atomic_append` or `replace`: load a SQL destination as one transaction, committed when the drain completes; a failed copy leaves the table unchanged. Implies `--drain`, conflicts with `--resume`. See [Loading as one unit](../connectors/postgres.md#loading-as-one-unit). |
 | `--limit <n>` | off | Stop after `n` rows reached the destination (with `--filter`: `n` matching rows). Ends the copy with or without `--drain`. For previews; conflicts with `--resume`. |
 | `-v`, `--verbose` | off | Log endpoints, connections and shutdown. Without it only warnings and errors are logged. |
-| `--concurrency <N>` | `4` | Route concurrency. |
-| `--batch-size <N>` | `1024` | Batch size. |
+| `--concurrency <N>` | the parallelism available to the process, as `available_parallelism()` estimates it (`4` if unknown) | Route concurrency. |
+| `--batch-size <N>` | the destination's, else `1024` | Batch size. `file` and `object_store` destinations ask for 8192, `kafka` for 16384, `meilisearch` for 50000. |
 
 `copy` prints the `copied …` summary on stdout and its log lines on stderr, so a script can
 read the summary alone. Set `MQB_LOG_STDOUT=1` to get the log lines on stdout as before
@@ -169,19 +165,20 @@ Two `copy` processes can listen on the same HTTP address: the port is opened wit
 `SO_REUSEPORT` and the kernel spreads the connections over them. That is how several
 processes share one port; a second process started by mistake raises no error.
 
-> Note: `copy`'s defaults (`--concurrency 4`, `--batch-size 1024`) are higher than the
+> Note: `copy`'s defaults (one worker per thread the process may run in parallel, the destination's batch size or 1024) are higher than the
 > library's route defaults (`concurrency: 1`, `batch_size: 512`), because `copy` is built for
 > bulk throughput. See [Performance tuning](../operations/tuning.md).
 
 ### Pipes: stdin and stdout
 
-`-` as SOURCE reads stdin, `-` as TARGET writes stdout. Parameters follow as usual
-(`-?format=csv`). The copy ends when the input does, with or without `--drain`, and the
+`-` as SOURCE reads stdin, `-` as TARGET writes stdout, one bare payload per line
+(`format=payload`). Parameters follow as usual (`-?format=csv`; `-?format=normal` writes the
+message envelope). The copy ends when the input does, with or without `--drain`, and the
 `copied …` summary goes to stderr so it does not land among the rows.
 
 ```bash
-pg_dump_rows | mqb copy '-?format=payload' 'kafka://localhost:9092?topic=rows'
-mqb copy 'postgres://…/shop?table=orders&cursor_column=id' '-?format=payload' --limit 5
+pg_dump_rows | mqb copy - 'kafka://localhost:9092?topic=rows'
+mqb copy 'postgres://…/shop?table=orders&cursor_column=id' - --limit 5
 ```
 
 When the reader of stdout goes away (`mqb copy … - | head -2`), the copy ends with one
@@ -286,7 +283,7 @@ unchanged (e.g. `postgres://…/db?table=src&sslmode=disable`).
   `s3` / `gs` / `az` / `abfs` → cloud object storage (credentials from the environment), and
   the rest by name.
 - **Common config params**: `table`, `insert_query` (URL-encoded; supports
-  `${metadata:<key>}` / `${payload:<field>}` token mapping), `delete_after_read`, `subject`,
+  `%{metadata:<key>}` / `%{payload:<field>}` token mapping), `delete_after_read`, `subject`,
   `stream`, `collection`, `database`, `format`, … — anything on the endpoint's config struct.
 - For `nats`, the dominant target field can be given as the URL path
   (`nats://localhost:4222/orders` ≡ `?subject=orders`); the query form wins if both are given.

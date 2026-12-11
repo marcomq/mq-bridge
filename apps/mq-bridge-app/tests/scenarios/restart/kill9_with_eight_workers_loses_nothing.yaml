@@ -1,0 +1,20 @@
+# yaml-language-server: $schema=../scenario.schema.json
+description: |
+  SIGKILL while eight workers send small batches: the group offset only moves past
+  batches that were written, so the resumed copy fills every gap. Duplicates are bounded
+  by the batches in flight and the uncommitted ones.
+files:
+  in.jsonl: {rows: 5000}
+steps:
+  - spawn: [copy, --from, "file://{{dir}}/in.jsonl?format=raw&mode=group_subscribe&group_id=g",
+            --to, "file://{{dir}}/out.jsonl?format=raw|delay?delay_ms=1", --drain,
+            --batch-size, "16", --concurrency, "8"]
+  - wait_rows: {files: [out.jsonl], at_least: 1000}
+  - signal: KILL
+  - exit: {code: killed}
+  - run: [copy, --from, "file://{{dir}}/in.jsonl?format=raw&mode=group_subscribe&group_id=g",
+          --to, "file://{{dir}}/out.jsonl?format=raw", --drain]
+expect:
+  - files: [out.jsonl]
+    ids: 5000
+    max_duplicates: 512

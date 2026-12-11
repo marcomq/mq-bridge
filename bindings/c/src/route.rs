@@ -20,6 +20,7 @@ use crate::{guard, guard_new, handle, optional_name, parse_config, text};
 
 /// How often a running route is checked for having ended on its own.
 const ROUTE_END_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const STOP_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 /// Handles one message of a route. `message` is valid for the call only. Leave
 /// `*out` null to acknowledge, or set it to a new message to publish that instead
@@ -153,6 +154,9 @@ impl Handler for CBatchHandler {
 #[derive(Default)]
 struct RunState {
     running: bool,
+    // Runs started and runs ended, so `stop` waits for its own run, not a later one.
+    started: u64,
+    ended: u64,
     stop_tx: Option<oneshot::Sender<()>>,
     join_handle: Option<thread::JoinHandle<()>>,
     // Why a started route ended on a permanent failure; taken by join.
@@ -169,7 +173,7 @@ pub struct mqb_route_t {
 
 fn build(route: Route, name: Option<&str>) -> anyhow::Result<mqb_route_t> {
     Ok(mqb_route_t {
-        runtime: Arc::new(crate::build_runtime()?),
+        runtime: crate::build_runtime()?,
         route: Mutex::new(route),
         name: name.map_or_else(common::default_route_name, str::to_string),
         run_state: Arc::new(Mutex::new(RunState::default())),
@@ -187,6 +191,7 @@ fn finish_run(run_state: &Mutex<RunState>, name: &str) {
     }
     if let Ok(mut state) = run_state.lock() {
         state.running = false;
+        state.ended = state.started;
         state.stop_tx = None;
     }
 }
@@ -253,6 +258,7 @@ impl mqb_route_t {
         active.insert(self.name.clone());
         let (stop_tx, stop_rx) = oneshot::channel();
         state.running = true;
+        state.started += 1;
         state.stop_tx = Some(stop_tx);
         state.failure = None;
         Ok(stop_rx)
@@ -319,9 +325,21 @@ impl mqb_route_t {
         Ok((Arc::clone(&self.runtime), route, self.name.clone()))
     }
 
+    /// Returns once the route has ended and its name is free. Called inside a Tokio runtime,
+    /// such as from a handler of any route, it returns at once: waiting could block a route.
     fn stop(&self) -> anyhow::Result<()> {
-        if let Some(stop_tx) = self.lock_state()?.stop_tx.take() {
-            let _ = stop_tx.send(());
+        let run = {
+            let mut state = self.lock_state()?;
+            if let Some(stop_tx) = state.stop_tx.take() {
+                let _ = stop_tx.send(());
+            }
+            state.running.then_some(state.started)
+        };
+        let Some(run) = run.filter(|_| tokio::runtime::Handle::try_current().is_err()) else {
+            return Ok(());
+        };
+        while self.lock_state()?.ended < run {
+            thread::sleep(STOP_POLL_INTERVAL);
         }
         Ok(())
     }
@@ -442,7 +460,9 @@ pub unsafe extern "C" fn mqb_route_start(route: *const mqb_route_t) -> MqbStatus
     guard(|| unsafe { handle(route) }?.start())
 }
 
-/// Asks a running route to stop; `mqb_route_join` waits for it.
+/// Stops a running route and returns once it has ended and its name is free. Called inside a
+/// Tokio runtime, such as from a handler of any route, it only asks and returns at once.
+/// `mqb_route_join` reports how it ended.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mqb_route_stop(route: *const mqb_route_t) -> MqbStatus {
     guard(|| unsafe { handle(route) }?.stop())
@@ -462,5 +482,32 @@ pub unsafe extern "C" fn mqb_route_free(route: *mut mqb_route_t) {
         let route = unsafe { Box::from_raw(route) };
         let _ = route.stop();
         let _ = route.join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mqb::models::Endpoint;
+
+    #[test]
+    fn a_stopped_route_frees_its_name_before_stop_returns() {
+        let route = || {
+            let input = Endpoint::new_memory("c_stop_name_in", 10);
+            build(
+                Route::new(input, Endpoint::new_memory("c_stop_name_out", 10)),
+                Some("c_stop_name"),
+            )
+            .unwrap()
+        };
+        let (first, second) = (route(), route());
+        for _ in 0..20 {
+            first.start().unwrap();
+            first.stop().unwrap();
+            second.start().unwrap();
+            second.stop().unwrap();
+        }
+        first.join().unwrap();
+        second.join().unwrap();
     }
 }

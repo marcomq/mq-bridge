@@ -95,7 +95,7 @@ impl MessagePublisher for StaticEndpointPublisher {
         // response these become headers (e.g. `content-type`), so the server
         // emits them instead of defaulting to `application/octet-stream`.
         for (key, value) in &self.metadata {
-            response_msg.set_metadata(key.clone(), value.clone());
+            response_msg.set_metadata(key, value);
         }
         trace!(
             message_id = %format!("{:032x}", response_msg.message_id),
@@ -129,7 +129,7 @@ pub struct StaticRequestConsumer {
     template: Arc<CompiledTemplate>,
     /// Precomputed payload for a template with no tokens (the common case).
     static_payload: Option<Bytes>,
-    metadata: std::collections::HashMap<String, String>,
+    metadata: crate::Metadata,
     /// Under `exit_on_empty` the source ends after one `receive` or one full batch.
     exit_on_empty: bool,
     emitted: bool,
@@ -149,14 +149,14 @@ impl StaticRequestConsumer {
         Ok(Self {
             template: Arc::new(template),
             static_payload,
-            metadata: config.metadata.clone(),
+            metadata: config.metadata.clone().into(),
             exit_on_empty: false,
             emitted: false,
         })
     }
 
     /// The payload for the next produced message: cheap clone when static, a
-    /// fresh render otherwise (so `${gen:…}` tokens vary per message).
+    /// fresh render otherwise (so `%{gen:…}` tokens vary per message).
     fn next_payload(&self) -> Bytes {
         match &self.static_payload {
             Some(p) => p.clone(),
@@ -179,7 +179,7 @@ impl MessageConsumer for StaticRequestConsumer {
             return Err(ConsumerError::EndOfStream);
         }
         let mut message = CanonicalMessage::new_bytes(self.next_payload(), None);
-        message = message.with_metadata(self.metadata.clone());
+        message.metadata = self.metadata.clone();
         trace!(message_id = %format!("{:032x}", message.message_id), "Producing static message");
         let commit = Box::new(|_disposition: MessageDisposition| {
             Box::pin(async { Ok(()) }) as BoxFuture<'static, anyhow::Result<()>>
@@ -199,7 +199,7 @@ impl MessageConsumer for StaticRequestConsumer {
         let mut messages = Vec::with_capacity(_max_messages);
         for _ in 0.._max_messages {
             let mut message = CanonicalMessage::new_bytes(self.next_payload(), None);
-            message = message.with_metadata(self.metadata.clone());
+            message.metadata = self.metadata.clone();
             messages.push(message);
         }
         // For a static consumer, committing is a no-op, so we provide a simple async no-op closure.

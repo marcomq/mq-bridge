@@ -132,9 +132,8 @@ the CLI serves in a browser, only packaged as a native app.
 brew install --cask marcomq/tap/mq-bridge
 ```
 
-Homebrew quarantines cask apps by default and the desktop binaries are not
-notarized yet, so macOS blocks the app on first launch. See the note below for how
-to open it (via System Settings or Terminal).
+The cask removes the quarantine attribute after installing, so the app opens
+without the Gatekeeper prompt described below.
 
 ### Prebuilt bundles (macOS, Windows, Linux)
 
@@ -149,8 +148,8 @@ Bundles for every platform are attached to each release on the
 > [!NOTE]
 > The desktop binaries are currently **not notarized**, so on macOS Gatekeeper
 > blocks the app on first launch — it's reported as "damaged" or "cannot be opened
-> because the developer cannot be verified". This applies to **both** the Homebrew
-> cask and a downloaded bundle. There are two ways to open it:
+> because the developer cannot be verified". This applies to a bundle downloaded
+> with a browser; the Homebrew cask handles it for you. There are two ways to open it:
 >
 > **Option 1 — System Settings (no Terminal).** Try to open the app once so the
 > block is triggered, then go to **System Settings → Privacy & Security**, scroll to
@@ -159,7 +158,7 @@ Bundles for every platform are attached to each release on the
 >
 > **Option 2 — Terminal.** Remove the quarantine attribute directly:
 > ```bash
-> # app in /Applications (where the cask and the .dmg install it)
+> # app in /Applications (where the .dmg installs it)
 > sudo xattr -rd com.apple.quarantine /Applications/mq-bridge.app
 > # app in a user-owned directory (e.g. ~/Downloads) — no sudo needed
 > xattr -rd com.apple.quarantine ~/Downloads/mq-bridge.app

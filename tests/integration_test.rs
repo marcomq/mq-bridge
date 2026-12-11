@@ -52,6 +52,13 @@ async fn test_kafka_nack_replay() {
     integration::kafka::test_kafka_nack_replays_from_committed_offset().await;
 }
 
+#[cfg(feature = "kafka")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires docker compose"]
+async fn test_kafka_batch_larger_than_producer_queue() {
+    integration::kafka::test_kafka_batch_larger_than_producer_queue().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires docker compose"]
 async fn test_all_request_reply() {
@@ -267,12 +274,48 @@ async fn test_sqlx_auto_columns_changing_bind_types() {
     }
 }
 
+#[cfg(all(feature = "sqlx", feature = "parquet"))]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires docker compose"]
+async fn test_sqlx_cursor_arrow_blocks() {
+    if should_run("sqlx") || should_run("postgres") {
+        integration::postgres::test_postgres_cursor_arrow_blocks().await;
+    }
+}
+
+#[cfg(all(feature = "sqlx", feature = "arrow"))]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires docker compose"]
+async fn test_sqlx_arrow_blocks_copy() {
+    if should_run("sqlx") || should_run("postgres") {
+        integration::postgres::test_postgres_arrow_blocks_copy().await;
+    }
+}
+
 #[cfg(feature = "sqlx")]
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires docker compose"]
 async fn test_sqlx_cursor_timestamptz_to_json() {
     if should_run("sqlx") || should_run("postgres") {
         integration::postgres::test_postgres_cursor_timestamptz_to_json().await;
+    }
+}
+
+#[cfg(feature = "sqlx")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires docker compose"]
+async fn test_sqlx_cursor_range_reads() {
+    if should_run("sqlx") || should_run("postgres") {
+        integration::postgres::test_postgres_cursor_range_reads().await;
+    }
+}
+
+#[cfg(all(feature = "clickhouse", feature = "arrow"))]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires docker compose"]
+async fn test_clickhouse_arrow_blocks() {
+    if should_run("clickhouse") {
+        integration::clickhouse::test_clickhouse_arrow_blocks().await;
     }
 }
 
@@ -664,7 +707,7 @@ async fn test_all_performance_pipeline() {
             integration::ibm_mq::test_ibm_mq_performance_pipeline().await;
         }
     }
-    #[cfg(feature = "zeromq")]
+    #[cfg(any(feature = "zeromq", feature = "zeromq-omq"))]
     {
         if should_run("zeromq") {
             println!("\n\n>>> Starting ZeroMQ Performance Pipeline Test...");

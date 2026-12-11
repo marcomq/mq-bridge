@@ -63,7 +63,7 @@ books_to_search:
       url: "typesense://localhost:8108"
       api_key: "<api key>"
       collection: books
-      operation: "${metadata:postgres.operation}"
+      operation: "%{metadata:postgres.operation}"
 ```
 
 Inserts and updates become upserts. A delete removes the document whose `id`
@@ -104,7 +104,7 @@ output:
     url: http://localhost:8108
     headers:
       X-TYPESENSE-API-KEY: <api key>
-    operation: "${metadata:postgres.operation}"
+    operation: "%{metadata:postgres.operation}"
     upsert:
       path: /collections/books/documents/import?action=upsert
       content_type: text/plain

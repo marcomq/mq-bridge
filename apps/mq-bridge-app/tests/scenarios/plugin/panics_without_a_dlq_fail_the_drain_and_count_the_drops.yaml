@@ -1,0 +1,19 @@
+# yaml-language-server: $schema=../scenario.schema.json
+description: |
+  Without a `dlq`, rows of a send that panicked in the plugin are dropped: the draining run
+  must not report success, and must say how many it dropped and why.
+files:
+  in.jsonl: {rows: 2000}
+  config.yaml: |
+    routes:
+      load:
+        exit_on_empty: true
+        batch_size: 32
+        input: {file: {path: '{{dir}}/in.jsonl', format: raw}}
+        output:
+          custom: {name: fixture, config: {queue: q, chaos: {seed: 7, fault_percent: 30, faults: [panic]}}}
+steps:
+  - run: [--no-ui, --no-metrics, --plugin, "{{fixture_plugin}}", --config, config.yaml]
+    exit:
+      code: 1
+      output_contains: ["not every route drained cleanly: route 'load': dropped", "plugin panicked"]

@@ -1,0 +1,19 @@
+# yaml-language-server: $schema=../scenario.schema.json
+description: |
+  A `--load-mode replace` copy killed with SIGKILL mid-run leaves the table as the
+  previous load wrote it: readers see every old row once, none of the new half-load.
+files:
+  in.jsonl: {rows: 2000}
+steps:
+  - run: [copy, --from, "file://{{dir}}/in.jsonl?format=raw",
+          --to, "sqlite://{{dir}}/db.sqlite?table=t&auto_create_table=true", --load-mode, replace]
+  - spawn: [copy, --from, "file://{{dir}}/in.jsonl?format=raw",
+            --to, "sqlite://{{dir}}/db.sqlite?table=t&auto_create_table=true|delay?delay_ms=50",
+            --load-mode, replace, --batch-size, "10", --concurrency, "1"]
+  - sleep_ms: 1500
+  - signal: KILL
+  - exit: {code: killed}
+  - run: [copy, --from, "sqlite://{{dir}}/db.sqlite?table=t", --to, "file://{{dir}}/out.jsonl?format=raw", --drain]
+expect:
+  - files: [out.jsonl]
+    ids: 2000

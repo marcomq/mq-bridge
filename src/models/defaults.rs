@@ -10,65 +10,6 @@
 
 use super::*;
 
-impl Default for Route {
-    fn default() -> Self {
-        Self {
-            input: Endpoint::null(),
-            output: Endpoint::null(),
-            options: RouteOptions::default(),
-        }
-    }
-}
-
-impl Default for RouteOptions {
-    fn default() -> Self {
-        Self {
-            description: String::new(),
-            concurrency: default_concurrency(),
-            batch_size: default_batch_size(),
-            commit_concurrency_limit: default_commit_concurrency_limit(),
-            startup_timeout_ms: default_startup_timeout_ms(),
-            reconnect_interval_ms: default_reconnect_interval_ms(),
-            empty_batch_delay_ms: default_empty_batch_delay_ms(),
-            allow_fault_injection: false,
-            exit_on_empty: false,
-            required_delivery: None,
-        }
-    }
-}
-
-pub(crate) fn default_concurrency() -> usize {
-    1
-}
-
-pub(crate) fn default_batch_size() -> usize {
-    512
-}
-
-pub(crate) fn default_commit_concurrency_limit() -> usize {
-    4096
-}
-
-pub(crate) fn default_startup_timeout_ms() -> u64 {
-    5000
-}
-
-pub(crate) fn default_reconnect_interval_ms() -> u64 {
-    5000
-}
-
-pub(crate) fn default_empty_batch_delay_ms() -> u64 {
-    10
-}
-
-pub(crate) fn is_false(value: &bool) -> bool {
-    !*value
-}
-
-pub(crate) fn default_false() -> bool {
-    false
-}
-
 #[cfg(feature = "schema")]
 pub(crate) fn default_inline_response_fast_path_schema() -> Option<bool> {
     Some(true)
@@ -89,10 +30,6 @@ pub(crate) fn default_kafka_partitions_schema() -> Option<i32> {
 /// Partition count used when auto-creating a Kafka topic if none is configured.
 /// ordering is per-key (we key by message_id), not global across the topic if > 1
 pub const DEFAULT_KAFKA_PARTITIONS: i32 = 6;
-
-pub(crate) fn default_output_endpoint() -> Endpoint {
-    Endpoint::new(EndpointType::Null)
-}
 
 pub(crate) fn default_retry_attempts() -> usize {
     3
@@ -184,6 +121,21 @@ impl Default for TransformMiddleware {
             apply_defaults: default_true(),
             coerce_empty_as_null: false,
             on_error: TransformErrorPolicy::default(),
+        }
+    }
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            topic: String::new(),
+            url: None,
+            capacity: None,
+            request_reply: false,
+            request_timeout_ms: None,
+            subscribe_mode: false,
+            enable_nack: default_true(),
+            enable_nack_overridden: false,
         }
     }
 }

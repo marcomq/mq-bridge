@@ -4,9 +4,13 @@ These exercise the actual compiled extension (not just internal Rust units)
 over in-memory endpoints, so no Docker services are required.
 """
 
+import asyncio
+import gc
+import json
 import threading
 import time
 import uuid
+from pathlib import Path
 
 import pytest
 
@@ -119,6 +123,79 @@ def test_run_blocks_until_stop() -> None:
     thread.join(timeout=5.0)
 
 
+def test_stop_frees_the_name_for_a_route_started_right_after() -> None:
+    """stop() returns once the name is free, so a new route of that name starts at once."""
+    config = _transform_config(_unique("pytest.again.in"), _unique("pytest.again.out"))
+    out_topic = config["routes"]["transform_route"]["output"]["memory"]["topic"]
+    publisher = Publisher.from_config(config, "pub")
+    drainer = MemoryDrainer.from_topic(out_topic, 4096)
+
+    first = Route.from_config(config, "transform_route").add_handler("bench.tick", lambda d: d)
+    for _ in range(5):
+        first.start()
+        first.stop()
+    first.join()
+
+    second = Route.from_config(config, "transform_route").add_handler("bench.tick", lambda d: d)
+    with second:
+        for value in range(10):
+            publisher.send_json({"value": value}, {"kind": "bench.tick"})
+        assert drainer.drain(10, timeout=10.0) == 10
+
+
+def test_a_deleted_publisher_leaves_another_on_its_shared_pool_working(tmp_path: Path) -> None:
+    """Two publishers on one SQLite file share a pool; it must outlive the one that opened it."""
+    endpoint = {
+        "sqlite": {
+            "url": f"sqlite://{tmp_path / 'shared.db'}",
+            "table": "events",
+            "auto_create_table": True,
+        }
+    }
+    first = Publisher.from_config(endpoint)
+    second = Publisher.from_config(endpoint)
+    first.send_json({"value": 0})
+    del first
+    gc.collect()
+    second.send_json({"value": 1})
+
+    reader = Consumer.from_config({"sqlite": {**endpoint["sqlite"], "cursor_column": "id"}})
+    received = []
+    deadline = time.monotonic() + 10
+    while len(received) < 2 and time.monotonic() < deadline:
+        received.extend(reader.poll(max=10, timeout_ms=1000))
+    # A row comes back with its columns; the payload column is a BLOB, shown as hex.
+    values = [json.loads(bytes.fromhex(m.json()["payload"]))["value"] for m in received]
+    assert sorted(values) == [0, 1]
+
+
+def _threads() -> "int | None":
+    status = Path("/proc/self/status")
+    if not status.exists():
+        return None
+    line = next(l for l in status.read_text().splitlines() if l.startswith("Threads:"))
+    return int(line.split()[1])
+
+
+def test_many_objects_share_one_runtime() -> None:
+    """Each object must not bring its own thread pool: 1.7 started one per object."""
+    if _threads() is None:
+        pytest.skip("counts threads through /proc")
+    endpoint = {"memory": {"topic": _unique("pytest.threads"), "capacity": 4096}}
+    warm = Publisher.from_config(endpoint)
+    warm.send_json({"value": 0})
+    before = _threads()
+
+    publishers = [Publisher.from_config(endpoint) for _ in range(50)]
+    consumers = [Consumer.from_config({"memory": {"topic": _unique("pytest.t"), "capacity": 8}}) for _ in range(20)]
+    for publisher in publishers:
+        publisher.send_json({"value": 1})
+
+    grown = _threads() - before
+    assert grown < 10, f"{grown} threads for 70 objects"
+    del publishers, consumers
+
+
 def test_consumer_poll_and_commit_round_trip() -> None:
     topic = _unique("pytest.consumer")
     endpoint = {"memory": {"topic": topic, "capacity": 4096}}
@@ -172,9 +249,8 @@ def test_consumer_poll_batch_timeout_returns_none_token() -> None:
 
 def test_consumer_nack_token_redelivers_batch() -> None:
     topic = _unique("pytest.consumer.nack")
-    # enable_nack makes the in-memory endpoint requeue nacked messages (brokers
-    # redeliver natively); without it nack is a no-op on memory.
-    endpoint = {"memory": {"topic": topic, "capacity": 4096, "enable_nack": True}}
+    # Since 2.0, the in-memory endpoint redelivers nacked messages by default.
+    endpoint = {"memory": {"topic": topic, "capacity": 4096}}
 
     publisher = Publisher.from_config(endpoint)
     consumer = Consumer.from_config(endpoint)
@@ -192,7 +268,7 @@ def test_consumer_nack_token_redelivers_batch() -> None:
 
 def test_consumer_nack_all_redelivers() -> None:
     topic = _unique("pytest.consumer.nackall")
-    endpoint = {"memory": {"topic": topic, "capacity": 4096, "enable_nack": True}}
+    endpoint = {"memory": {"topic": topic, "capacity": 4096}}
 
     publisher = Publisher.from_config(endpoint)
     consumer = Consumer.from_config(endpoint)
@@ -376,4 +452,28 @@ def test_caller_returns_the_answer_and_raises_a_handler_error() -> None:
 
         [message] = caller.call_many_messages([b'{"n": 6}'])
         assert message.json() == {"double": 12}
+
+        async def acalls():
+            calls = [caller.acall(n=n) for n in range(8)] + [caller.acall({"n": -1})]
+            return await asyncio.gather(*calls, return_exceptions=True)
+
+        *answers, failed = asyncio.run(acalls())
+        assert [a["double"] for a in answers] == [n * 2 for n in range(8)]
+        assert isinstance(failed, RuntimeError) and "negative input" in str(failed)
+        with pytest.raises(RuntimeError, match="no running event loop"):
+            caller.acall(n=1)
+
+
+def test_caller_from_str_answers_with_the_message() -> None:
+    text = f"input: {{ memory: {{ topic: {_unique('pytest.str_caller')} }} }}"
+    with Caller.from_str(text, _unique("str_caller")) as caller:
+        assert caller.call(n=1) == {"n": 1}
+
+
+def test_acall_answers_after_its_caller_is_gone() -> None:
+    async def call_a_temporary_caller():
+        config = {"input": {"memory": {"topic": _unique("pytest.tmp_caller")}}}
+        return await Caller.from_config(config, _unique("tmp_caller")).acall(n=1)
+
+    assert asyncio.run(asyncio.wait_for(call_a_temporary_caller(), 10)) == {"n": 1}
 

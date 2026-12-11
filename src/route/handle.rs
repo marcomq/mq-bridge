@@ -57,9 +57,13 @@ pub(super) struct OutcomeGuard {
 /// ends, rather than written to the status directly: the reconnect loop clears
 /// `EndpointStatus::error` when a pass reports ready, so a drop recorded inline
 /// races that reset and is usually erased before anyone can read it.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct DropReport {
     pub(super) count: u64,
+    /// Of `count`, the messages a `transform` schema rejected as invalid data.
+    pub(super) invalid: u64,
+    /// Rows in the dropped messages: a packed block counts its records.
+    pub(super) rows: u64,
     pub(super) last_cause: Option<String>,
     /// Messages per distinct cause, for the first [`MAX_DROP_CAUSES`] causes seen.
     pub(super) causes: Vec<(String, u64)>,
@@ -70,14 +74,29 @@ pub(crate) struct DropReport {
 #[derive(Debug)]
 pub(crate) struct PendingSends {
     pub(super) epoch: std::time::Instant,
-    /// Nanoseconds since `epoch` plus one; zero while the worker is not sending.
+    /// Nanoseconds since `epoch` plus one; zero while the worker is not sending, [`PAUSED`]
+    /// while its send waits in a queue.
     pub(super) slots: Box<[AtomicU64]>,
     /// Set once the sink accepted a batch at least in part: the drain rule's sign of progress.
     pub(super) delivered: std::sync::atomic::AtomicBool,
 }
 
+/// A slot whose send waits in a queue: not counted as pending.
+const PAUSED: u64 = u64::MAX;
+
 /// Clears its slot on drop, so a cancelled send does not read as stuck.
-pub(super) struct PendingSendGuard<'a>(pub(super) &'a AtomicU64);
+pub(crate) struct PendingSendGuard<'a>(pub(super) &'a AtomicU64);
+
+/// What [`RouteHandle::dropped`] reports.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DroppedMessages {
+    /// Every message the route dropped.
+    pub total: u64,
+    /// Of `total`, the messages a `transform` schema rejected as invalid data.
+    pub invalid: u64,
+    /// Rows in the dropped messages: a packed block counts its records.
+    pub rows: u64,
+}
 
 #[derive(Debug)]
 pub struct RouteHandle {
@@ -91,10 +110,19 @@ pub struct RouteHandle {
     pub(super) outcome: Arc<RwLock<Option<RouteOutcome>>>,
     /// In-flight sends, folded into [`RouteHandle::status`].
     pub(super) sends: Option<Arc<PendingSends>>,
+    /// Tally of discarded messages, read via [`RouteHandle::dropped`].
+    pub(super) drops: Option<Arc<RwLock<DropReport>>>,
 }
 
 impl DropReport {
     pub(super) fn add(&mut self, cause: &PublisherError) {
+        if let PublisherError::NonRetryable(error) = cause
+            && error
+                .chain()
+                .any(|e| e.is::<crate::support::json_schema::error::TransformError>())
+        {
+            self.invalid += 1;
+        }
         let cause = cause.to_string();
         self.count += 1;
         if let Some((_, count)) = self.causes.iter_mut().find(|(known, _)| *known == cause) {
@@ -131,7 +159,7 @@ impl DropReport {
 }
 
 impl PendingSends {
-    pub(super) fn new(workers: usize) -> Self {
+    pub(crate) fn new(workers: usize) -> Self {
         Self {
             epoch: std::time::Instant::now(),
             slots: (0..workers.max(1)).map(|_| AtomicU64::new(0)).collect(),
@@ -140,20 +168,41 @@ impl PendingSends {
     }
 
     /// Marks worker `index` as sending until the returned guard drops.
-    pub(super) fn begin(&self, index: usize) -> Option<PendingSendGuard<'_>> {
+    pub(crate) fn begin(&self, index: usize) -> Option<PendingSendGuard<'_>> {
         let slot = self.slots.get(index)?;
         let started = self.epoch.elapsed().as_nanos() as u64 + 1;
         slot.store(started, Ordering::Relaxed);
         Some(PendingSendGuard(slot))
     }
 
+    /// Marks worker `index`'s send as waiting in a queue; `true` if it was sending.
+    pub(crate) fn pause(&self, index: usize) -> bool {
+        self.slots.get(index).is_some_and(|slot| {
+            // `try_update`, its replacement, is newer than the MSRV.
+            #[allow(deprecated)]
+            (slot.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |started| {
+                (started != 0 && started != PAUSED).then_some(PAUSED)
+            }))
+            .is_ok()
+        })
+    }
+
+    /// Starts worker `index`'s clock again once its queued send goes on or gives up waiting,
+    /// unless the send ended in the meantime.
+    pub(crate) fn resume(&self, index: usize) {
+        if let Some(slot) = self.slots.get(index) {
+            let now = self.epoch.elapsed().as_nanos() as u64 + 1;
+            let _ = slot.compare_exchange(PAUSED, now, Ordering::Relaxed, Ordering::Relaxed);
+        }
+    }
+
     /// Age of the oldest send still pending.
-    pub(super) fn oldest(&self) -> Option<std::time::Duration> {
+    pub(crate) fn oldest(&self) -> Option<std::time::Duration> {
         let started = self
             .slots
             .iter()
             .map(|slot| slot.load(Ordering::Relaxed))
-            .filter(|&started| started != 0)
+            .filter(|&started| started != 0 && started != PAUSED)
             .min()?;
         let now = self.epoch.elapsed().as_nanos() as u64 + 1;
         Some(std::time::Duration::from_nanos(now.saturating_sub(started)))
@@ -235,6 +284,21 @@ impl RouteHandle {
         *recover_read_lock(&self.outcome, "route_handle_outcome")
     }
 
+    /// Messages dropped so far because the sink rejected them permanently and no `dlq`
+    /// caught them, and how many of those a `transform` schema rejected as invalid data.
+    pub fn dropped(&self) -> DroppedMessages {
+        self.drops
+            .as_ref()
+            .map_or_else(DroppedMessages::default, |drops| {
+                let report = recover_read_lock(drops, "route_drop_report");
+                DroppedMessages {
+                    total: report.count,
+                    invalid: report.invalid,
+                    rows: report.rows,
+                }
+            })
+    }
+
     /// Returns the live health of the running route without opening a new connection.
     ///
     /// The reconnect loop updates this on every (re)connect attempt and failure, so a
@@ -294,6 +358,7 @@ impl From<(JoinHandle<()>, Sender<()>)> for RouteHandle {
             status: Arc::new(RwLock::new(EndpointStatus::default())),
             outcome: Arc::new(RwLock::new(None)),
             sends: None,
+            drops: None,
         }
     }
 }

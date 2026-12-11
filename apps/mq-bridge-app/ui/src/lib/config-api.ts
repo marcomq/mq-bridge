@@ -11,6 +11,15 @@ export async function fetchConfigFromServer<T>(fetchImpl: typeof fetch): Promise
   return response.json() as Promise<T>;
 }
 
+/** The saved config with every secret replaced by a `${NAME}` reference, and those names. */
+export async function fetchConfigExport(fetchImpl: typeof fetch): Promise<{ config: Record<string, unknown>; secrets: string[] }> {
+  const response = await fetchImpl("/config-export", { cache: "no-store" });
+  if (!response.ok) {
+    throw await readResponseError(response, "Exporting the config");
+  }
+  return response.json();
+}
+
 export async function fetchStorageSecurityFromServer<T>(fetchImpl: typeof fetch): Promise<T> {
   const response = await fetchImpl("/storage-security", { cache: "no-store" });
   if (!response.ok) {

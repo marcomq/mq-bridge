@@ -1,0 +1,27 @@
+# yaml-language-server: $schema=../scenario.schema.json
+description: |
+  One route of the config drains, the other is continuous: the drained one finishing does
+  not end the run, which keeps going until SIGTERM and then exits with code 0.
+files:
+  drained.jsonl: {rows: 300}
+  continuous.jsonl: {rows: 300}
+  config.yaml: |
+    routes:
+      drained:
+        exit_on_empty: true
+        input: {file: {path: '{{dir}}/drained.jsonl', format: raw}}
+        output: {file: {path: '{{dir}}/drained.out.jsonl', format: raw}}
+      continuous:
+        input: {file: {path: '{{dir}}/continuous.jsonl', format: raw}}
+        output: {file: {path: '{{dir}}/continuous.out.jsonl', format: raw}}
+steps:
+  - spawn: [--no-ui, --no-metrics, --config, config.yaml]
+  - wait_rows: {files: [drained.out.jsonl, continuous.out.jsonl], at_least: 600}
+  - sleep_ms: 2000
+  - signal: TERM
+  - exit: {within: 10}
+expect:
+  - files: [drained.out.jsonl]
+    ids: 300
+  - files: [continuous.out.jsonl]
+    ids: 300

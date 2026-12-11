@@ -29,22 +29,39 @@
     onChange,
   }: Props = $props();
 
+  // The rows being edited stay here: the caller's rows come back sorted and without blank
+  // keys, and taking them over mid-edit would move rows under the cursor and drop a cleared
+  // key with its value. They are taken over only when they say something new.
+  const contentOf = (list: HeaderItem[]) =>
+    JSON.stringify(list.filter((row) => row.key.trim()).map((row) => [row.key.trim(), row.value]).sort());
+  let items = $state<HeaderItem[]>([]);
+  let emitted: string | null = null;
+
+  $effect.pre(() => {
+    const incoming = contentOf(rows);
+    if (incoming === emitted) return;
+    emitted = incoming;
+    items = rows.map((row) => ({ ...row }));
+  });
+
   function sync() {
-    onChange(rows.filter((row) => row.key.trim().length > 0 || row.value.trim().length > 0));
+    const next = items.filter((row) => row.key.trim().length > 0 || row.value.trim().length > 0);
+    emitted = contentOf(next);
+    onChange(next);
   }
 
   function addRow() {
-    rows = [...rows, { key: "", value: "" }];
+    items = [...items, { key: "", value: "" }];
     sync();
   }
 
   function removeRow(index: number) {
-    rows = rows.filter((_, currentIndex) => currentIndex !== index);
+    items = items.filter((_, currentIndex) => currentIndex !== index);
     sync();
   }
 
   function updateRow(index: number, field: "key" | "value", value: string) {
-    rows = rows.map((row, currentIndex) =>
+    items = items.map((row, currentIndex) =>
       currentIndex === index ? { ...row, [field]: value } : row,
     );
     sync();
@@ -62,11 +79,11 @@
     <div class="section-label">{sectionLabel}</div>
   {/if}
   <div class="response-editor-grid mqb-headers-grid">
-    {#if rows.length === 0}
+    {#if items.length === 0}
       <div class="mqb-empty-inline-note">{emptyLabel}</div>
     {/if}
 
-    {#each rows as row, index}
+    {#each items as row, index}
       <div class="response-header-row mqb-header-row">
         <input
           class="field-input cons-response-header-key"

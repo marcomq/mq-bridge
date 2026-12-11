@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use futures::{FutureExt, StreamExt};
 use rdkafka::Offset;
 use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
-use rdkafka::message::OwnedHeaders;
+use rdkafka::message::{OwnedHeaders, ToBytes};
 use rdkafka::producer::{DeliveryFuture, FutureProducer, FutureRecord, Producer};
 use rdkafka::{
     ClientConfig, ClientContext, Message, TopicPartitionList,
@@ -18,13 +18,14 @@ use rdkafka::{
     error::{KafkaError, RDKafkaErrorCode},
     message::Headers,
 };
+use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing::{debug, error, info, trace};
 use uuid::Uuid;
 
-/// How long a `delayed_ack` send waits for room in a full local producer queue.
+/// How long a send waits for room in a full local producer queue before trying again.
 const QUEUE_FULL_BACKOFF: Duration = Duration::from_millis(10);
 
 /// After this, a message that still finds the queue full fails as retryable. Longer than the
@@ -40,10 +41,68 @@ const DELAYED_ACK_FLUSH_TIMEOUT: Duration = Duration::from_secs(30);
 /// Pending reports are pruned once this many pile up between flushes.
 const DELIVERY_PRUNE_FLOOR: usize = 4096;
 
+/// A send waiting for room scans the pending reports for a failure at most this often.
+const FAILURE_SCAN_INTERVAL: Duration = Duration::from_secs(1);
+
 type Confirmation = futures::future::Map<
     DeliveryFuture,
     fn(<DeliveryFuture as Future>::Output) -> Result<(), String>,
 >;
+
+/// A full local queue is backpressure: the send waits for room instead of failing.
+fn is_queue_full(error: &KafkaError) -> bool {
+    matches!(
+        error,
+        KafkaError::MessageProduction(RDKafkaErrorCode::QueueFull)
+    )
+}
+
+/// Enqueues `record`; a full local queue is backpressure, so it waits for room until
+/// [`QUEUE_FULL_TIMEOUT`] instead of failing the send. Meanwhile `failed` is asked at once
+/// and then each second: after a failed delivery the queue only drains by timing out.
+async fn enqueue<K: ToBytes + ?Sized, P: ToBytes + ?Sized>(
+    producer: &FutureProducer,
+    mut record: FutureRecord<'_, K, P>,
+    mut failed: impl FnMut() -> Option<PublisherError>,
+) -> Result<DeliveryFuture, PublisherError> {
+    let deadline = tokio::time::Instant::now() + QUEUE_FULL_TIMEOUT;
+    loop {
+        match producer.send_result(record) {
+            Ok(delivery) => return Ok(delivery),
+            Err((e, _)) if is_queue_full(&e) && tokio::time::Instant::now() >= deadline => {
+                return Err(delivery_error("Kafka producer queue stayed full", e));
+            }
+            Err((e, back)) if is_queue_full(&e) => {
+                record = back;
+                if let Some(e) = failed() {
+                    return Err(e);
+                }
+                tokio::time::sleep(QUEUE_FULL_BACKOFF).await;
+            }
+            Err((e, _)) => return Err(delivery_error("Kafka enqueue failed", e)),
+        }
+    }
+}
+
+fn queue_stayed_full() -> PublisherError {
+    let full = KafkaError::MessageProduction(RDKafkaErrorCode::QueueFull);
+    delivery_error("Kafka producer queue stayed full", full)
+}
+
+fn batch_aborted() -> PublisherError {
+    PublisherError::Retryable(anyhow!("Batch aborted due to previous error"))
+}
+
+/// A delivery report as a send result.
+fn settle(result: <DeliveryFuture as Future>::Output) -> Result<(), PublisherError> {
+    match result {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err((e, _))) => Err(delivery_error("Kafka delivery failed", e)),
+        Err(_) => Err(PublisherError::Retryable(anyhow!(
+            "Kafka delivery future cancelled"
+        ))),
+    }
+}
 
 fn delivery_outcome(result: <DeliveryFuture as Future>::Output) -> Result<(), String> {
     match result {
@@ -58,6 +117,7 @@ struct PendingDeliveries<F> {
     futures: Vec<F>,
     failure: Option<String>,
     prune_at: usize,
+    scanned_at: Option<tokio::time::Instant>,
 }
 
 impl<F: Future<Output = Result<(), String>> + Unpin> PendingDeliveries<F> {
@@ -66,6 +126,7 @@ impl<F: Future<Output = Result<(), String>> + Unpin> PendingDeliveries<F> {
             futures: Vec::new(),
             failure: None,
             prune_at: DELIVERY_PRUNE_FLOOR,
+            scanned_at: None,
         }
     }
 
@@ -73,9 +134,31 @@ impl<F: Future<Output = Result<(), String>> + Unpin> PendingDeliveries<F> {
     /// so a publisher that is never flushed stays bounded.
     fn push(&mut self, delivery: F) {
         self.futures.push(delivery);
-        if self.futures.len() < self.prune_at {
-            return;
+        if self.futures.len() >= self.prune_at {
+            self.prune();
         }
+    }
+
+    /// The first failure among the reports checked so far.
+    fn known_failure(&self) -> Option<String> {
+        self.failure.clone()
+    }
+
+    /// The first failure among the reports settled so far, scanning them at most once per
+    /// [`FAILURE_SCAN_INTERVAL`] across all sends.
+    fn failed(&mut self) -> Option<String> {
+        let now = tokio::time::Instant::now();
+        if self
+            .scanned_at
+            .is_none_or(|at| now.duration_since(at) >= FAILURE_SCAN_INTERVAL)
+        {
+            self.scanned_at = Some(now);
+            self.prune();
+        }
+        self.failure.clone()
+    }
+
+    fn prune(&mut self) {
         let failure = &mut self.failure;
         self.futures.retain_mut(|f| match f.now_or_never() {
             None => true,
@@ -137,6 +220,9 @@ pub struct KafkaPublisher {
     pending: Option<Mutex<PendingDeliveries<Confirmation>>>,
     // Metadata field whose value is used as the record key; falls back to message_id.
     partition_key: Option<String>,
+    /// Held while a batch enqueues, not while it awaits its reports: route workers
+    /// enqueueing at once only contend for the producer's partition queues.
+    enqueue_turn: tokio::sync::Mutex<()>,
 }
 
 impl KafkaPublisher {
@@ -266,34 +352,37 @@ impl KafkaPublisher {
                 .delayed_ack
                 .then(|| Mutex::new(PendingDeliveries::new())),
             partition_key: config.partition_key.clone(),
+            enqueue_turn: Default::default(),
         })
     }
-}
 
-#[async_trait]
-impl MessagePublisher for KafkaPublisher {
-    async fn send(&self, message: CanonicalMessage) -> Result<Sent, PublisherError> {
+    /// The record for `message`, keyed by `key` (see [`record_key`]).
+    fn record<'a>(
+        &'a self,
+        message: &'a CanonicalMessage,
+        key: &'a [u8],
+    ) -> FutureRecord<'a, [u8], [u8]> {
+        let mut record = FutureRecord::to(&self.topic)
+            .payload(&message.payload[..])
+            .key(key)
+            .headers(message_headers(message));
+        // A tombstone must go out with a null value, not a zero-length one, or the broker
+        // stores an empty record and the key is never compacted away.
+        if is_tombstone(message) {
+            record.payload = None;
+        }
+        record
+    }
+
+    async fn send_one(&self, message: CanonicalMessage) -> Result<Sent, PublisherError> {
         trace!(
             topic = %self.topic,
             message_id = %format!("{:032x}", message.message_id),
             payload_size = message.payload.len(),
             "Publishing Kafka message"
         );
-        let mut record = FutureRecord::to(&self.topic).payload(&message.payload[..]);
-
-        record = record.headers(message_headers(&message));
-
-        // Key on the configured metadata field when set (and present on this message);
-        // otherwise fall back to message_id, which the consumer also recovers from the
-        // mq_bridge.message_id header set above.
         let key = record_key(self.partition_key.as_deref(), &message);
-        record = record.key(&key);
-
-        // A tombstone must go out with a null value, not a zero-length one, or the broker
-        // stores an empty record and the key is never compacted away.
-        if is_tombstone(&message) {
-            record.payload = None;
-        }
+        let record = self.record(&message, &key);
 
         if !self.delayed_ack {
             // Await the delivery report from Kafka, providing at-least-once guarantees per message.
@@ -301,36 +390,96 @@ impl MessagePublisher for KafkaPublisher {
                 .send(record, Duration::from_secs(0))
                 .await
                 .map_err(|(e, _)| delivery_error("Kafka message delivery failed", e))?;
-        } else {
-            // Enqueue only; `flush` awaits the delivery report. A full queue is backpressure.
-            let deadline = tokio::time::Instant::now() + QUEUE_FULL_TIMEOUT;
-            loop {
-                match self.producer.send_result(record) {
-                    Ok(delivery) => {
-                        if let Some(pending) = &self.pending {
-                            pending
-                                .lock()
-                                .expect("Kafka pending deliveries lock poisoned")
-                                .push(delivery.map(delivery_outcome as fn(_) -> _));
-                        }
-                        break;
-                    }
-                    Err((e @ KafkaError::MessageProduction(RDKafkaErrorCode::QueueFull), _))
-                        if tokio::time::Instant::now() >= deadline =>
-                    {
-                        return Err(delivery_error("Kafka producer queue stayed full", e));
-                    }
-                    Err((KafkaError::MessageProduction(RDKafkaErrorCode::QueueFull), back)) => {
-                        record = back;
-                        tokio::time::sleep(QUEUE_FULL_BACKOFF).await;
-                    }
-                    Err((e, _)) => {
-                        return Err(delivery_error("Failed to enqueue Kafka message", e));
+            return Ok(Sent::Ack);
+        }
+
+        // Enqueue only; `flush` awaits the delivery report. Once one failed, that flush
+        // fails and its batches come back anyway, so later sends stop here. As a connection
+        // error: a `retry` would only spend its budget on it and a `dlq` would take batches
+        // never sent, while the route reconnects with a fresh producer.
+        if let Some(error) = self.delivery_failure() {
+            return Err(error);
+        }
+        let delivery = enqueue(&self.producer, record, || {
+            let failed = self.pending.as_ref()?.lock().ok()?.failed()?;
+            Some(PublisherError::Connection(anyhow!(
+                "Kafka delivery failed: {failed}"
+            )))
+        })
+        .await?;
+        if let Some(pending) = &self.pending {
+            pending
+                .lock()
+                .expect("Kafka pending deliveries lock poisoned")
+                .push(delivery.map(delivery_outcome as fn(_) -> _));
+        }
+        Ok(Sent::Ack)
+    }
+
+    /// The first failed `delayed_ack` delivery among the reports checked so far.
+    fn delivery_failure(&self) -> Option<PublisherError> {
+        let failed = self.pending.as_ref()?.lock().ok()?.known_failure()?;
+        Some(PublisherError::Connection(anyhow!(
+            "Kafka delivery failed: {failed}"
+        )))
+    }
+
+    /// Enqueues `message` of a batch whose earlier messages wait in `queued`. When the
+    /// producer queue is full, the enqueue is retried each backoff while the oldest of them
+    /// settles, so room freed by any delivery is used. A retryable failure of a settled one
+    /// means the broker is out of reach: the batch stops rather than wait for every queued
+    /// record to time out. Entries carry their input index so failures can be reordered.
+    async fn enqueue_in_batch(
+        &self,
+        message: &CanonicalMessage,
+        queued: &mut VecDeque<(usize, CanonicalMessage, DeliveryFuture)>,
+        failed: &mut Vec<(usize, CanonicalMessage, PublisherError)>,
+    ) -> Result<DeliveryFuture, PublisherError> {
+        let key = record_key(self.partition_key.as_deref(), message);
+        let mut record = self.record(message, &key);
+        let started = tokio::time::Instant::now();
+        loop {
+            match self.producer.send_result(record) {
+                Ok(delivery) => return Ok(delivery),
+                Err((e, back)) if is_queue_full(&e) => record = back,
+                Err((e, _)) => return Err(delivery_error("Kafka enqueue failed", e)),
+            }
+            let Some((_, _, oldest)) = queued.front_mut() else {
+                if started.elapsed() >= QUEUE_FULL_TIMEOUT {
+                    return Err(queue_stayed_full());
+                }
+                tokio::time::sleep(QUEUE_FULL_BACKOFF).await;
+                continue;
+            };
+            let settled = tokio::select! {
+                biased;
+                result = oldest => Some(result),
+                () = tokio::time::sleep(QUEUE_FULL_BACKOFF) => None,
+            };
+            if let Some(result) = settled {
+                let (index, sent, _) = queued.pop_front().expect("front was present");
+                if let Err(error) = settle(result) {
+                    let retryable = matches!(error, PublisherError::Retryable(_));
+                    failed.push((index, sent, error));
+                    if retryable {
+                        return Err(batch_aborted());
                     }
                 }
             }
         }
-        Ok(Sent::Ack)
+    }
+}
+
+#[async_trait]
+impl MessagePublisher for KafkaPublisher {
+    async fn send(&self, message: CanonicalMessage) -> Result<Sent, PublisherError> {
+        if self.delayed_ack {
+            // A send only enqueues, so it takes the same turn as a batch.
+            let _turn = self.enqueue_turn.lock().await;
+            return self.send_one(message).await;
+        }
+        // It awaits its own report; others may enqueue meanwhile.
+        self.send_one(message).await
     }
 
     async fn send_batch(
@@ -343,70 +492,48 @@ impl MessagePublisher for KafkaPublisher {
             message_ids = ?LazyMessageIds(&messages),
             "Publishing batch of Kafka messages"
         );
+        let turn = self.enqueue_turn.lock().await;
         if self.delayed_ack {
             return crate::traits::send_batch_helper(self, messages, |publisher, message| {
-                Box::pin(publisher.send(message))
+                Box::pin(publisher.send_one(message))
             })
             .await;
         }
 
-        let mut delivery_futures = Vec::with_capacity(messages.len());
-        let mut failed_messages = Vec::new();
-
-        let mut iter = messages.into_iter();
-        while let Some(message) = iter.next() {
-            let mut record = FutureRecord::to(&self.topic).payload(&message.payload[..]);
-            // Key on the configured metadata field when set (and present on this message);
-            // otherwise fall back to message_id, which the consumer also recovers from the
-            // mq_bridge.message_id header set below.
-            let key_bytes = record_key(self.partition_key.as_deref(), &message);
-            record = record.key(&key_bytes);
-
-            record = record.headers(message_headers(&message));
-            // See `send`: a tombstone needs a null value, not an empty one.
-            if is_tombstone(&message) {
-                record.payload = None;
-            }
-
-            match self.producer.send_result(record) {
-                Ok(fut) => delivery_futures.push((message, fut)),
-                Err((e, _)) => {
-                    let permanent = is_permanent_delivery_error(&e);
-                    failed_messages.push((message, delivery_error("Kafka enqueue failed", e)));
-                    // Never retried, so skipping it cannot reorder anything.
-                    if permanent {
-                        continue;
-                    }
-                    // Abort the batch to preserve ordering.
-                    // If we continued, subsequent messages might succeed while this one failed,
-                    // causing out-of-order delivery on retry.
-                    for skipped_msg in iter {
-                        failed_messages.push((
-                            skipped_msg,
-                            PublisherError::Retryable(anyhow!(
-                                "Batch aborted due to previous error"
-                            )),
-                        ));
-                    }
+        let mut queued = VecDeque::with_capacity(messages.len());
+        let mut failed = Vec::new();
+        let mut messages = messages.into_iter().enumerate();
+        while let Some((index, message)) = messages.next() {
+            match self.enqueue_in_batch(&message, &mut queued, &mut failed).await {
+                Ok(delivery) => queued.push_back((index, message, delivery)),
+                // Never retried, so skipping it cannot reorder anything.
+                Err(error @ PublisherError::NonRetryable(_)) => {
+                    failed.push((index, message, error))
+                }
+                // Abort the batch to preserve ordering: had the rest gone on, a retry would
+                // deliver this message after them.
+                Err(error) => {
+                    failed.push((index, message, error));
+                    failed.extend(messages.map(|(index, skipped)| (index, skipped, batch_aborted())));
                     break;
                 }
             }
         }
+        // Only enqueueing takes turns; the reports of several batches may be awaited at once.
+        drop(turn);
 
-        for (message, fut) in delivery_futures {
-            match fut.await {
-                Ok(Ok(_)) => {}
-                Ok(Err((e, _))) => {
-                    failed_messages.push((message, delivery_error("Kafka delivery failed", e)))
-                }
-                Err(_) => failed_messages.push((
-                    message,
-                    PublisherError::Retryable(anyhow!("Kafka delivery future cancelled")),
-                )),
+        for (index, message, delivery) in queued {
+            if let Err(error) = settle(delivery.await) {
+                failed.push((index, message, error));
             }
         }
-
-        Ok(SentBatch::from_failures(failed_messages))
+        // Failures were collected as they settled; retries must see them in input order.
+        failed.sort_unstable_by_key(|(index, _, _)| *index);
+        let failed = failed
+            .into_iter()
+            .map(|(_, message, error)| (message, error))
+            .collect();
+        Ok(SentBatch::from_failures(failed))
     }
 
     async fn flush(&self) -> anyhow::Result<()> {
@@ -824,12 +951,7 @@ impl MessageConsumer for KafkaConsumer {
         let tpl = offsets_to_tpl(&last_offsets)?;
         let canonical_message = item.message;
 
-        let reply_topic = canonical_message
-            .get_metadata("reply_to")
-            .map(str::to_owned);
-        let correlation_id = canonical_message
-            .get_metadata("correlation_id")
-            .map(str::to_owned);
+        let (reply_topic, correlation_id) = canonical_message.reply_address();
 
         // The commit function for Kafka needs to commit the offset of the processed message.
         // We can't move `self.consumer` into the closure, but we can commit by position.
@@ -1018,10 +1140,10 @@ fn message_headers(message: &CanonicalMessage) -> OwnedHeaders {
         key: "mq_bridge.message_id",
         value: Some(format!("{:032x}", message.message_id).as_bytes()),
     });
-    for (key, value) in message.metadata_iter() {
+    for (key, value) in message.forwarded_metadata() {
         // The tombstone flag is our own marker for a null value; it is re-expressed by
         // omitting the payload, not by shipping a header the next consumer would keep.
-        if key == KAFKA_TOMBSTONE_KEY || crate::canonical_message::is_source_metadata_key(key) {
+        if key == KAFKA_TOMBSTONE_KEY {
             continue;
         }
         headers = headers.insert(rdkafka::message::Header {
@@ -1563,21 +1685,10 @@ fn to_canonical_with_topic_id<M: Message>(
 
     // Process headers into metadata
     if let Some(headers) = message.headers() {
-        if headers.count() > 0 {
-            let mut metadata = std::collections::HashMap::new();
-            for header in headers.iter() {
-                // Never let an inbound header spoof a reserved `mqb.src.*` value;
-                // the authoritative cursor keys are injected below.
-                if crate::canonical_message::is_source_metadata_key(header.key) {
-                    continue;
-                }
-                metadata.insert(
-                    header.key.to_string(),
-                    String::from_utf8_lossy(header.value.unwrap_or_default()).to_string(),
-                );
-            }
-            canonical_message = canonical_message.with_metadata(metadata);
-        }
+        canonical_message.extend_received_metadata(headers.iter().map(|header| {
+            let value = String::from_utf8_lossy(header.value.unwrap_or_default());
+            (header.key, value)
+        }));
     }
 
     if tombstone {
@@ -1592,7 +1703,7 @@ fn to_canonical_with_source_metadata<M: Message>(
     topic_in_id: bool,
 ) -> anyhow::Result<CanonicalMessage> {
     let mut canonical_message = to_canonical_with_topic_id(message, topic_in_id)?;
-    canonical_message.set_metadata("mqb.src.kafka_topic", message.topic().to_string());
+    canonical_message.set_metadata("mqb.src.kafka_topic", message.topic());
     canonical_message.set_metadata("mqb.src.kafka_partition", message.partition().to_string());
     canonical_message.set_metadata("mqb.src.kafka_offset", message.offset().to_string());
     Ok(canonical_message)
@@ -2103,12 +2214,7 @@ fn assemble_batch(
     while let Some(item) = next.take() {
         match item {
             Ok(item) => {
-                parts.reply_infos.push((
-                    item.message.get_metadata("reply_to").map(str::to_owned),
-                    item.message
-                        .get_metadata("correlation_id")
-                        .map(str::to_owned),
-                ));
+                parts.reply_infos.push(item.message.reply_address());
                 parts.messages.push(item.message);
                 let slot =
                     record_offset(&mut parts.offsets, &item.topic, item.partition, item.offset);
@@ -2884,6 +2990,7 @@ mod tests {
             delayed_ack: false,
             pending: None,
             partition_key: None,
+            enqueue_turn: Default::default(),
         }
     }
 
@@ -2939,6 +3046,51 @@ mod tests {
         let created =
             tokio::time::timeout(Duration::from_secs(2), KafkaPublisher::new(&config(None))).await;
         assert!(!matches!(created, Ok(Ok(_))), "the default asks the broker");
+    }
+
+    /// Without a broker every queued record times out; a batch larger than the queue
+    /// returns after the first timeout instead of one timeout per queue's worth.
+    #[tokio::test]
+    async fn test_a_full_queue_stops_waiting_once_a_delivery_failed() {
+        let options = [
+            ("socket.connection.setup.timeout.ms", "1000"),
+            ("queue.buffering.max.messages", "50"),
+            ("message.timeout.ms", "1000"),
+        ];
+        for delayed_ack in [false, true] {
+            let config = KafkaConfig {
+                url: "127.0.0.1:1".to_string(),
+                topic: Some("t".to_string()),
+                create_topic: Some(false),
+                shared: Some(false),
+                delayed_ack,
+                producer_options: Some(
+                    (options.iter())
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .collect(),
+                ),
+                ..Default::default()
+            };
+            let publisher = KafkaPublisher::new(&config).await.unwrap();
+            let messages = (0..2000)
+                .map(|i| CanonicalMessage::from(format!("{i}")))
+                .collect();
+            let sent =
+                tokio::time::timeout(Duration::from_secs(10), publisher.send_batch(messages))
+                    .await
+                    .expect("the batch waited out one timeout per queue's worth");
+            let failed = match sent {
+                Ok(SentBatch::Partial { failed, .. }) => failed.len(),
+                other => panic!("delayed_ack {delayed_ack}: expected failures, got {other:?}"),
+            };
+            assert!(failed >= 1900, "delayed_ack {delayed_ack}: {failed} failed");
+            if delayed_ack {
+                assert!(
+                    publisher.flush().await.is_err(),
+                    "the queued records failed"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3318,6 +3470,27 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sends_waiting_for_room_scan_the_reports_at_most_once_a_second() {
+        let mut pending = PendingDeliveries::new();
+        assert_eq!(pending.failed(), None);
+        pending.push(futures::future::ready(Err("broker rejected".to_string())));
+        assert_eq!(pending.failed(), None);
+        tokio::time::advance(FAILURE_SCAN_INTERVAL).await;
+        assert_eq!(pending.failed().as_deref(), Some("broker rejected"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_delivery_stops_later_sends_as_a_connection_error() {
+        let mut publisher = offline_publisher();
+        publisher.delayed_ack = true;
+        let mut pending = PendingDeliveries::new();
+        pending.failure = Some("broker rejected".to_string());
+        publisher.pending = Some(Mutex::new(pending));
+        let err = publisher.send(CanonicalMessage::from("x")).await.unwrap_err();
+        assert!(matches!(err, PublisherError::Connection(_)), "{err:?}");
     }
 
     #[tokio::test]

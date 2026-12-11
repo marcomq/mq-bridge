@@ -50,17 +50,16 @@ mq_bridge_app = { workspace = true }
 anyhow = { workspace = true }
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 uuid = { version = "1.24", features = ["v4"] }
-metrics = "0.24.6"
+metrics = "0.25.1"
 # `http-listener` serves the `--metrics-addr` endpoint; this crate is the only
 # one that needs it.
-metrics-exporter-prometheus = { version = "0.18.3", default-features = false, features = ["http-listener"] }
+metrics-exporter-prometheus = { version = "0.19.0", default-features = false, features = ["http-listener"] }
 mimalloc = { version = "0.1", default-features = false, optional = true }
 # Only used to install the process-wide crypto provider; see `rustls-aws-lc`.
 rustls = { version = "0.23.43", optional = true }
 # Reads the `CONSUMER` pid lock so `server_info` can tell a live agent listener
 # from one that crashed and left its lock behind. Same version dir_spool uses.
 percent-encoding = "2.3.2"
-pidlock = "0.2.2"
 schemars = "1.2.2"
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
@@ -94,8 +93,8 @@ arm64-cross-compile = ["mq_bridge_app/arm64-cross-compile"]
 # The extension features are named again rather than left to `mq_bridge_app/full`:
 # that enables them on the core crate, but this crate's own `cfg` — the scheme
 # list in an unsupported-scheme error — reads the flags declared here.
-full = ["mq_bridge_app/full", "otel", "mimalloc", "rustls-aws-lc", "pulsar", "http-bulk"]
-full-dynamic = ["mq_bridge_app/full-dynamic", "otel", "mimalloc", "rustls-aws-lc", "pulsar", "http-bulk"]
+full = ["mq_bridge_app/full", "otel", "mimalloc", "rustls-aws-lc", "http-bulk"]
+full-dynamic = ["mq_bridge_app/full-dynamic", "otel", "mimalloc", "rustls-aws-lc", "http-bulk"]
 middleware = ["mq_bridge_app/middleware"]
 otel = ["mq_bridge_app/otel"]
 compression = ["mq_bridge_app/compression"]
@@ -114,12 +113,11 @@ sled = ["mq_bridge_app/sled"]
 grpc = ["mq_bridge_app/grpc"]
 amqp = ["mq_bridge_app/amqp"]
 redis-streams = ["mq_bridge_app/redis-streams"]
-pulsar = ["mq_bridge_app/pulsar"]
 http-bulk = ["mq_bridge_app/http-bulk"]
 
 [dev-dependencies]
-metrics = "0.24.6"
-metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
+metrics = "0.25.1"
+metrics-exporter-prometheus = { version = "0.19.0", default-features = false }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "sync", "io-util", "net", "rt", "time"] }
 # Only to create the table the `--resume` test reads: the copy CLI can populate a
@@ -129,3 +127,9 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "
 sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite"] }
 # Certificates for the TLS listener tests; the engine uses the same version in its own tests.
 rcgen = "0.14"
+# One test per scenario file in `tests/scenarios`, so `cargo test --test scenarios <name>` filters.
+libtest-mimic = "0.8.2"
+
+[[test]]
+name = "scenarios"
+harness = false

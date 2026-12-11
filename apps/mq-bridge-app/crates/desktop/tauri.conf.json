@@ -37,10 +37,13 @@
       "../../LICENSE-MIT": "LICENSE-MIT",
       "../../LICENSE-APACHE": "LICENSE-APACHE",
       "../core/THIRD_PARTY_LICENSES.txt": "THIRD_PARTY_LICENSES.txt"
+    },
+    "macOS": {
+      "signingIdentity": "-"
     }
   },
   "identifier": "com.marcomq.mqbridgeapp",
   "mainBinaryName": "mq-bridge",
   "productName": "mq-bridge",
-  "version": "1.8.0"
+  "version": "2.0.0"
 }

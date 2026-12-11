@@ -3,7 +3,7 @@
 //  Licensed under MIT OR Apache-2.0, see LICENSE file for more details
 //  git clone https://github.com/marcomq/mq-bridge
 
-//! Committing in source order: sequencer, commit router, response mapping.
+//! Committing: sequencer for source order, commit router, response mapping.
 
 use super::*;
 
@@ -12,22 +12,6 @@ pub(super) type SequencerItem = (
     BatchCommitFunc,
     tokio::sync::oneshot::Sender<anyhow::Result<()>>,
 );
-
-/// Closes the work channel when its worker exits, however it exits.
-pub(super) struct CloseOnDrop<T>(pub(super) async_channel::Receiver<T>);
-
-/// Hands the right to call `send_batch` from one batch to the next when the sink
-/// declares [`MessagePublisher::requires_ordered_publish`]. `prev` resolves once the
-/// preceding batch's send returned (or its worker went away); dropping `_release` lets
-/// the batch behind it in. The `send_batch` call, output middlewares included, is serialised
-/// unless a `parallel` output marker waits in its place; per-batch prep, disposition mapping
-/// and commits still run concurrently across the worker pool.
-pub(super) struct OrderTicket {
-    pub(super) prev: Option<tokio::sync::oneshot::Receiver<()>>,
-    pub(super) _release: tokio::sync::oneshot::Sender<()>,
-    /// Set once a batch stopped the route: the batches behind it are not sent any more.
-    pub(super) failed: Arc<std::sync::atomic::AtomicBool>,
-}
 
 /// Routes batch commits either through the ordered sequencer (cumulative-ack
 /// transports) or concurrently under a semaphore (individual-ack transports),
@@ -44,12 +28,6 @@ pub(super) enum CommitRouter {
         semaphore: Arc<tokio::sync::Semaphore>,
         capacity: usize,
     },
-}
-
-impl<T> Drop for CloseOnDrop<T> {
-    fn drop(&mut self) {
-        self.0.close();
-    }
 }
 
 pub(super) fn spawn_sequencer(
@@ -258,36 +236,29 @@ pub(super) async fn acquire_commit_permit(
     }
 }
 
-/// Reads the next batch, first waiting for room to commit it when commits are ordered.
-/// A permit left in `permit` by a cancelled or empty read is reused.
-pub(super) async fn receive_with_permit(
-    consumer: &mut dyn MessageConsumer,
-    batch_size: usize,
-    semaphore: Option<&Arc<tokio::sync::Semaphore>>,
-    permit: &mut Option<tokio::sync::OwnedSemaphorePermit>,
-    flush_gate: Option<&FlushGate>,
-) -> Result<crate::traits::ReceivedBatch, ConsumerError> {
-    if permit.is_none() {
-        if let Some(sem) = semaphore {
-            *permit = Arc::clone(sem).try_acquire_owned().ok();
-            if permit.is_none() {
-                // Out of room: what is held at the gate may be what the reader waits on.
-                if let Some(gate) = flush_gate {
-                    gate.nudge();
-                }
-                *permit = acquire_commit_permit(semaphore).await;
-            }
-        }
-    }
-    consumer.receive_batch(batch_size).await
-}
-
 pub(super) fn warn_reply_missing(id: u128) {
     warn!(
         "Message {id:032x} expected a reply (reply_to set), but the output only acknowledged it. Committing it without a reply."
     );
 }
 
+/// Whether the route drops a failed message: a final refusal no `dlq` can take.
+pub(super) fn route_drops(error: &PublisherError, has_dlq: bool) -> bool {
+    matches!(error, PublisherError::NonRetryable(_))
+        && (!has_dlq || crate::command_handler::is_unclaimed(error))
+}
+
+/// A message the sink refused is acked (dropped) when the refusal is final and no `dlq` takes
+/// it, and nacked for redelivery otherwise.
+pub(super) fn failure_disposition(error: &PublisherError, has_dlq: bool) -> MessageDisposition {
+    if route_drops(error, has_dlq) {
+        MessageDisposition::Ack
+    } else {
+        MessageDisposition::Nack
+    }
+}
+
+/// Answers each message: `Reply` with its response, `Nack` or `Ack` when it failed, `Ack` otherwise.
 pub(super) fn map_responses_to_dispositions(
     message_ids: &[u128],
     responses: Option<Vec<crate::CanonicalMessage>>,
@@ -299,63 +270,57 @@ pub(super) fn map_responses_to_dispositions(
     if responses.is_none() && failed.is_empty() && (len == 0 || request_ids.is_empty()) {
         return vec![MessageDisposition::Ack; len];
     }
-
-    // Fast path for single message batches (very common for high-concurrency low-batch setups)
-    if len == 1 {
-        let id = message_ids[0];
-        if let Some((_, error)) = failed.first() {
-            return vec![
-                if matches!(error, PublisherError::NonRetryable(_)) && !has_dlq_middleware {
-                    MessageDisposition::Ack
-                } else {
-                    MessageDisposition::Nack
-                },
-            ];
-        }
-        if let Some(mut resps) = responses {
-            if let Some(resp) = resps.pop() {
-                return vec![MessageDisposition::Reply(resp)];
-            }
-        }
-        if request_ids.contains(&id) {
-            warn_reply_missing(id);
-        }
-        return vec![MessageDisposition::Ack];
-    }
-
-    let mut dispositions = Vec::with_capacity(len);
-    // Build failed_ids manually to avoid collect() overhead
-    let mut failed_ids = std::collections::HashMap::with_capacity(failed.len());
-    for (message, error) in failed {
-        failed_ids.insert(message.message_id, error);
-    }
-
-    // Create a map from message_id to response message for efficient lookup.
-    let mut response_map: std::collections::HashMap<u128, crate::CanonicalMessage> = responses
-        .unwrap_or_default()
-        .into_iter()
-        .map(|r| (r.message_id, r))
-        .collect();
-
-    for id in message_ids {
-        if let Some(error) = failed_ids.get(id) {
-            dispositions.push(
-                if matches!(error, PublisherError::NonRetryable(_)) && !has_dlq_middleware {
-                    MessageDisposition::Ack
-                } else {
-                    MessageDisposition::Nack
-                },
-            );
-        } else if let Some(resp) = response_map.remove(id) {
-            // If a response exists for this specific ID, use it.
-            dispositions.push(MessageDisposition::Reply(resp));
+    let redeliver = |error| {
+        let disposition = failure_disposition(error, has_dlq_middleware);
+        matches!(disposition, MessageDisposition::Nack)
+    };
+    // A single message fails as a whole, whatever ids its failures carry.
+    if len == 1 && !failed.is_empty() {
+        let any = failed.iter().any(|(_, error)| redeliver(error));
+        return vec![if any {
+            MessageDisposition::Nack
         } else {
-            // The sink accepted it. A nack would redeliver a request it would only ack again.
-            if request_ids.contains(id) {
-                warn_reply_missing(*id);
-            }
-            dispositions.push(MessageDisposition::Ack);
-        }
+            MessageDisposition::Ack
+        }];
+    }
+    // A block's rows fail one by one under its id: one that needs redelivery decides.
+    let mut failed_ids = HashMap::with_capacity(failed.len());
+    for (message, error) in failed {
+        *failed_ids.entry(message.message_id).or_insert(false) |= redeliver(error);
+    }
+    let mut responses = responses.unwrap_or_default();
+    // A single message is answered by its batch's last response, whatever id that carries.
+    if len == 1
+        && let Some(response) = responses.pop()
+    {
+        return vec![MessageDisposition::Reply(response)];
+    }
+    // Responses usually come in message order; only others are looked up by id.
+    let aligned = responses.len() == len
+        && (responses.iter().zip(message_ids)).all(|(r, id)| r.message_id == *id);
+    let (mut in_order, mut by_id) = if aligned {
+        (responses.into_iter(), HashMap::new())
+    } else {
+        let by_id = responses.into_iter().map(|r| (r.message_id, r)).collect();
+        (Vec::new().into_iter(), by_id)
+    };
+    let mut dispositions = Vec::with_capacity(len);
+    for id in message_ids {
+        let response = in_order.next();
+        dispositions.push(match failed_ids.get(id) {
+            Some(true) => MessageDisposition::Nack,
+            Some(false) => MessageDisposition::Ack,
+            None => match response.or_else(|| by_id.remove(id)) {
+                Some(response) => MessageDisposition::Reply(response),
+                // The sink accepted it. A nack would redeliver a request it would only ack again.
+                None => {
+                    if request_ids.contains(id) {
+                        warn_reply_missing(*id);
+                    }
+                    MessageDisposition::Ack
+                }
+            },
+        });
     }
     dispositions
 }
@@ -400,4 +365,98 @@ pub(super) fn test_map_responses_to_dispositions_logic() {
     let dlq_dispositions =
         map_responses_to_dispositions(&ids, None, &dlq_failed, &request_ids, true);
     assert!(matches!(dlq_dispositions[1], MessageDisposition::Nack));
+
+    // A handler may answer a single request with a message of its own id.
+    let mut answer = CanonicalMessage::from("answer");
+    answer.message_id = 99;
+    let single = map_responses_to_dispositions(&[1], Some(vec![answer]), &[], &request_ids, false);
+    assert!(matches!(&single[0], MessageDisposition::Reply(r) if r.message_id == 99));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    /// A batch commit that records `seq` when it runs.
+    fn recording(seq: u64, ran: &Arc<Mutex<Vec<u64>>>) -> BatchCommitFunc {
+        let ran = Arc::clone(ran);
+        Box::new(move |_| {
+            Box::pin(async move {
+                ran.lock().unwrap().push(seq);
+                Ok(())
+            })
+        })
+    }
+
+    #[tokio::test]
+    async fn ordered_commits_run_in_sequence_whatever_order_they_arrive() {
+        let router = CommitRouter::new(true, 4, 4);
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let commits: Vec<_> = [3, 1, 0, 2]
+            .into_iter()
+            .map(|seq| tokio::spawn(router.wrap(recording(seq, &ran), seq, None)(Vec::new())))
+            .collect();
+        for commit in commits {
+            commit.await.unwrap().unwrap();
+        }
+        assert_eq!(*ran.lock().unwrap(), [0, 1, 2, 3]);
+        router.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn abandoning_the_sequence_fails_the_commits_behind_a_gap_instead_of_waiting() {
+        let router = CommitRouter::new(true, 4, 4);
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let behind_gap = tokio::spawn(router.wrap(recording(1, &ran), 1, None)(Vec::new()));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!behind_gap.is_finished(), "committed past a missing batch");
+        router.abandon();
+        let result = tokio::time::timeout(Duration::from_secs(5), behind_gap)
+            .await
+            .expect("a commit behind the gap waited forever")
+            .unwrap();
+        assert!(result.is_err());
+        assert!(
+            ran.lock().unwrap().is_empty(),
+            "committed past a missing batch"
+        );
+        router.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_commit_arriving_after_its_turn_has_passed_fails() {
+        let router = CommitRouter::new(true, 4, 4);
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        router.wrap(recording(0, &ran), 0, None)(Vec::new())
+            .await
+            .unwrap();
+        let late = router.wrap(recording(0, &ran), 0, None)(Vec::new()).await;
+        assert!(late.is_err());
+        assert_eq!(*ran.lock().unwrap(), [0]);
+        router.shutdown().await;
+    }
+
+    #[test]
+    fn only_a_final_refusal_without_a_dlq_is_acked_as_dropped() {
+        let refused = || PublisherError::NonRetryable(anyhow::anyhow!("refused"));
+        let retry = || PublisherError::Retryable(anyhow::anyhow!("busy"));
+        assert!(matches!(
+            failure_disposition(&refused(), false),
+            MessageDisposition::Ack
+        ));
+        assert!(matches!(
+            failure_disposition(&refused(), true),
+            MessageDisposition::Nack
+        ));
+        assert!(matches!(
+            failure_disposition(&retry(), false),
+            MessageDisposition::Nack
+        ));
+        assert!(matches!(
+            failure_disposition(&retry(), true),
+            MessageDisposition::Nack
+        ));
+    }
 }

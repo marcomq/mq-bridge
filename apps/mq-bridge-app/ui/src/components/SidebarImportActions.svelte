@@ -40,7 +40,7 @@
   <input
     bind:this={importInputEl}
     type="file"
-    accept=".json,application/json"
+    accept=".json,.yaml,.yml,application/json,application/yaml"
     hidden
     class="hidden-file-input"
     onchange={handleImportSelected}

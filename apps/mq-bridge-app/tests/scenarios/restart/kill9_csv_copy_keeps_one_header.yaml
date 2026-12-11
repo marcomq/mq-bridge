@@ -1,0 +1,39 @@
+# yaml-language-server: $schema=../scenario.schema.json
+description: |
+  A CSV copy killed with SIGKILL and resumed appends to the same file: the header stays
+  the first line and is not written again, and no row is lost. File to file is
+  at-least-once: the batches written but not yet committed come again, at most
+  `commit_concurrency_limit` plus the batch in flight (here 3 × 10 rows).
+files:
+  in.csv: {rows: 3000, csv: true}
+  first.yaml: |
+    routes:
+      copy:
+        exit_on_empty: true
+        batch_size: 10
+        concurrency: 1
+        commit_concurrency_limit: 2
+        input: {file: {path: '{{dir}}/in.csv', format: csv, mode: group_subscribe, group_id: g}}
+        output:
+          file: {path: '{{dir}}/out.csv', format: csv}
+          middlewares: [{delay: {delay_ms: 2}}]
+  second.yaml: |
+    routes:
+      copy:
+        exit_on_empty: true
+        batch_size: 10
+        concurrency: 1
+        commit_concurrency_limit: 2
+        input: {file: {path: '{{dir}}/in.csv', format: csv, mode: group_subscribe, group_id: g}}
+        output: {file: {path: '{{dir}}/out.csv', format: csv}}
+steps:
+  - spawn: [--no-ui, --no-metrics, --config, first.yaml]
+  - wait_rows: {files: [out.csv], at_least: 300}
+  - signal: KILL
+  - exit: {code: killed}
+  - run: [--no-ui, --no-metrics, --config, second.yaml]
+expect:
+  - files: [out.csv]
+    header: id,name
+    ids: 3000
+    max_duplicates: 30

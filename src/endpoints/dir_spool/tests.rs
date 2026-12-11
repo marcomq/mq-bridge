@@ -9,7 +9,7 @@ fn config(path: &std::path::Path) -> DirSpoolConfig {
 
 fn message(payload: &str, kind: &str) -> CanonicalMessage {
     let mut msg = CanonicalMessage::from_vec(payload.as_bytes().to_vec());
-    msg.set_metadata("kind", kind.to_string());
+    msg.set_metadata("kind", kind);
     msg
 }
 
@@ -21,6 +21,18 @@ fn entries(dir: &std::path::Path) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+/// Whether `role`'s lock is free. A child process spawned by a parallel test shares the
+/// lock until it execs, so a just-released lock may read as held for a moment.
+fn released(dir: &std::path::Path, role: SpoolRole, config: &DirSpoolConfig) -> bool {
+    (0..50).any(|_| {
+        let free = !lock_holder(dir, role, config).is_held();
+        if !free {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        free
+    })
 }
 
 /// Closes a producer the way the route does, with the outcome in scope.
@@ -484,7 +496,7 @@ async fn ends_the_stream_once_the_queue_is_empty_and_done_is_present() {
     // The route calls this hook when the publisher goes away: sentinel down, lock released.
     close_producer(&publisher, DisconnectOutcome::Completed).await;
     assert!(dir.path().join("DONE").exists());
-    assert!(!dir.path().join("PRODUCER").exists());
+    assert!(released(dir.path(), SpoolRole::Producer, &cfg));
     match consumer.receive_batch(10).await {
         Err(ConsumerError::EndOfStream) => {}
         other => panic!("expected EndOfStream once production finished, got {other:?}"),
@@ -638,7 +650,7 @@ async fn a_close_without_an_outcome_is_not_a_success() {
     publisher.on_disconnect_hook().unwrap().await.unwrap();
     assert!(!dir.path().join("DONE").exists());
     // The lock is still released, so the next producer is not blocked.
-    assert!(!dir.path().join("PRODUCER").exists());
+    assert!(released(dir.path(), SpoolRole::Producer, &cfg));
 }
 
 /// The point of keeping a sentinel rather than reading the producer lock: production can
@@ -1201,8 +1213,8 @@ async fn a_route_drains_a_sharded_spool() {
     let lines: Vec<&str> = written.lines().collect();
     let expected: Vec<String> = (0..15).map(|index| index.to_string()).collect();
     assert_eq!(lines, expected, "a sharded spool must drain in queue order");
-    // Chunks gone, shards pruned, only the sentinel left.
-    assert_eq!(tree_entries(&spool), vec!["DONE".to_string()]);
+    // Chunks gone, shards pruned: the sentinel and the two released lock files are left.
+    assert_eq!(tree_entries(&spool), ["CONSUMER", "DONE", "PRODUCER"]);
 }
 
 /// Sharding cuts the directory names out of the front of every rendered name, so a pattern
@@ -1272,11 +1284,11 @@ async fn a_second_producer_is_refused_while_the_first_holds_the_claim() {
         .to_string();
     assert!(
         error.contains("already held by a producer") && error.contains("PRODUCER"),
-        "the error must name the holder and the file to delete, got: {error}"
+        "the error must name the holder and the lock file, got: {error}"
     );
     // The refusal must not have disturbed the live claim.
     drop(first);
-    assert!(!dir.path().join("PRODUCER").exists());
+    assert!(released(dir.path(), SpoolRole::Producer, &cfg));
     DirSpoolPublisher::new(&cfg)
         .await
         .expect("the claim is released when the holder is dropped");
@@ -1305,8 +1317,8 @@ async fn a_shared_spool_is_still_possible_with_claim_off_or_warn() {
         .expect("'warn' logs the conflict and runs anyway");
 }
 
-/// A crash must not wedge the next start: the lock it left behind names a process that is
-/// no longer running, which `pidlock` checks before refusing.
+/// A crash must not wedge the next start: the file it left behind names a process that is
+/// gone, and nothing holds the OS lock on it any more.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_lock_left_by_a_dead_process_is_taken_over() {
@@ -1332,27 +1344,32 @@ async fn a_lock_left_by_a_dead_process_is_taken_over() {
     drop(publisher);
 }
 
-/// The other direction: a lock naming a process that *is* running is respected, whoever
-/// wrote it.
+/// The other direction: a held lock is respected, whoever holds it, and the error names it.
 #[tokio::test]
-async fn a_lock_naming_a_live_process_is_respected() {
+async fn a_held_lock_is_respected() {
     let dir = tempdir().unwrap();
     let cfg = config(dir.path());
-    // Our own pid stands in for "some live process wrote this".
-    std::fs::write(dir.path().join("PRODUCER"), std::process::id().to_string()).unwrap();
+    // Another holder, as another process would take it.
+    let path = dir.path().join("PRODUCER");
+    std::fs::write(&path, std::process::id().to_string()).unwrap();
+    let holder = std::fs::File::open(&path).unwrap();
+    holder.try_lock().unwrap();
 
     let error = DirSpoolPublisher::new(&cfg)
         .await
         .expect_err("a live lock must be respected, not broken")
         .to_string();
+    // Windows refuses to read a locked range, so only unix can name the pid.
+    #[cfg(unix)]
     assert!(
         error.contains(&format!("pid {}", std::process::id())),
         "the error must name the holder, got: {error}"
     );
+    assert!(error.contains("already held"), "got: {error}");
+    drop(holder);
 }
 
-/// A lock file that holds no readable pid names nobody, so there is no one to defer to and
-/// nothing to alarm about: `pidlock` clears it and the endpoint starts.
+/// A lock file that holds no readable pid and no OS lock is free: the endpoint takes it.
 #[tokio::test]
 async fn a_corrupt_lock_file_is_cleared() {
     let dir = tempdir().unwrap();
@@ -1362,8 +1379,12 @@ async fn a_corrupt_lock_file_is_cleared() {
     let publisher = DirSpoolPublisher::new(&cfg)
         .await
         .expect("a lock file with no readable pid must be cleared");
-    let held = std::fs::read_to_string(dir.path().join("PRODUCER")).unwrap();
-    assert_eq!(held.trim(), std::process::id().to_string());
+    // Windows refuses to read a locked range.
+    #[cfg(unix)]
+    {
+        let held = std::fs::read_to_string(dir.path().join("PRODUCER")).unwrap();
+        assert_eq!(held.trim(), std::process::id().to_string());
+    }
     drop(publisher);
 }
 
@@ -1396,7 +1417,7 @@ async fn a_draining_consumer_excludes_another_but_readers_share_the_spool() {
     let _second_reader = DirSpoolConsumer::new(&archive)
         .await
         .expect("non-draining readers are a supported fan-out");
-    assert!(!dir.path().join("CONSUMER").exists());
+    assert!(released(dir.path(), SpoolRole::Consumer, &cfg));
 }
 
 #[tokio::test]
@@ -1463,7 +1484,7 @@ async fn rejects_control_file_names_that_would_collide() {
             (cfg, ".tmp")
         },
         {
-            // One file cannot be two locks: each role's release would delete the other's.
+            // One file cannot be two locks: the producer and the consumer would block each other.
             let mut cfg = config(dir.path());
             cfg.consumer_file = cfg.producer_file.clone();
             (cfg, "three different files")
@@ -1652,8 +1673,13 @@ async fn a_route_drains_a_spool_its_producer_has_already_finished_writing() {
     let expected: Vec<String> = (0..20).map(|index| index.to_string()).collect();
     assert_eq!(lines, expected, "the spool must drain in queue order");
     // Every chunk was acked and both ends have closed, so all that is left is the
-    // sentinel: the two locks were released by the producer and the route's consumer.
-    assert_eq!(entries(&spool), vec!["DONE".to_string()]);
+    // sentinel and the two lock files, released by the producer and the route's consumer.
+    assert_eq!(entries(&spool), ["CONSUMER", "DONE", "PRODUCER"]);
+    assert!(released(
+        &spool,
+        SpoolRole::Consumer,
+        &DirSpoolConfig::new(spool.to_str().unwrap())
+    ));
 }
 
 /// The producing half of the same story, driven by a real route rather than a hand-closed
@@ -1951,33 +1977,45 @@ async fn end_of_queue_outlasts_the_settle_timeout() {
 }
 
 /// A commit cancelled part-way releases the chunks it had not settled yet.
-#[tokio::test]
-async fn a_cancelled_commit_requeues_the_unsettled_chunks() {
-    let dir = tempdir().unwrap();
-    let cfg = config(dir.path());
-    let publisher = DirSpoolPublisher::new(&cfg).await.unwrap();
-    publisher
-        .send_batch(vec![message("a", "x"), message("b", "x")])
-        .await
+#[test]
+fn a_cancelled_commit_requeues_the_unsettled_chunks() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
         .unwrap();
-    drop(publisher);
+    runtime.block_on(async {
+        let dir = tempdir().unwrap();
+        let cfg = config(dir.path());
+        let publisher = DirSpoolPublisher::new(&cfg).await.unwrap();
+        publisher
+            .send_batch(vec![message("a", "x"), message("b", "x")])
+            .await
+            .unwrap();
+        drop(publisher);
 
-    let mut consumer = DirSpoolConsumer::new(&cfg).await.unwrap();
-    let batch = consumer.receive_batch(10).await.unwrap();
-    assert_eq!(batch.messages.len(), 2);
-    let mut commit = (batch.commit)(vec![MessageDisposition::Ack; 2]);
-    // The first delete is a blocking call, so one poll leaves the commit in the middle.
-    assert!(futures::poll!(commit.as_mut()).is_pending());
-    drop(commit);
+        let mut consumer = DirSpoolConsumer::new(&cfg).await.unwrap();
+        let batch = consumer.receive_batch(10).await.unwrap();
+        assert_eq!(batch.messages.len(), 2);
+        // The only blocking thread is busy, so the first delete cannot finish and one
+        // poll leaves the commit in the middle.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || held.recv());
+        let mut commit = (batch.commit)(vec![MessageDisposition::Ack; 2]);
+        assert!(futures::poll!(commit.as_mut()).is_pending());
+        drop(commit);
+        release.send(()).unwrap();
+        blocker.await.unwrap().unwrap();
 
-    assert!(!consumer.claimed.lock().unwrap().contains("000000001"));
-    assert!(
-        consumer
-            .requeued
-            .lock()
-            .unwrap()
-            .contains(&"000000001".to_string())
-    );
+        assert!(!consumer.claimed.lock().unwrap().contains("000000001"));
+        assert!(
+            consumer
+                .requeued
+                .lock()
+                .unwrap()
+                .contains(&"000000001".to_string())
+        );
+    });
 }
 
 #[test]

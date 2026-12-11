@@ -67,6 +67,8 @@ pub struct SequenceConsumer {
     current: Option<Box<dyn MessageConsumer>>,
     /// The route's own drain intent, forwarded only to the last phase.
     exit_on_empty: bool,
+    /// Forwarded to every phase as it opens.
+    redelivery_needed: bool,
     marker: Option<Arc<dyn CheckpointStore>>,
     /// The endpoint types in order, stored with the marker to detect a changed list.
     shape: String,
@@ -154,6 +156,7 @@ impl SequenceConsumer {
             phase,
             current: None,
             exit_on_empty: false,
+            redelivery_needed: true,
             marker,
             shape,
             unsettled: Arc::default(),
@@ -250,6 +253,7 @@ impl SequenceConsumer {
                 true
             };
             consumer.set_exit_on_empty(drain);
+            consumer.set_redelivery_needed(self.redelivery_needed);
             if let Some(hook) = consumer.on_connect_hook() {
                 hook.await.map_err(ConsumerError::from)?;
             }
@@ -397,6 +401,13 @@ impl MessageConsumer for SequenceConsumer {
             if let Some(consumer) = self.current.as_mut() {
                 consumer.set_exit_on_empty(exit_on_empty);
             }
+        }
+    }
+
+    fn set_redelivery_needed(&mut self, needed: bool) {
+        self.redelivery_needed = needed;
+        if let Some(consumer) = self.current.as_mut() {
+            consumer.set_redelivery_needed(needed);
         }
     }
 

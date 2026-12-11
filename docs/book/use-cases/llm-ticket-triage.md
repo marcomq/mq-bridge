@@ -49,7 +49,7 @@ tickets_triage:
                 "technical" for bugs, crashes, errors and outages;
                 "account" for login, password, email and profile changes;
                 "other" for everything else.
-              prompt: "Subject: ${payload:subject}\n\n${payload:body}"
+              prompt: "Subject: %{payload:subject}\n\n%{payload:body}"
               options: { temperature: 0, reasoning_effort: none }
           into: triage
       - retry: { max_attempts: 5 }
@@ -109,7 +109,7 @@ curl -sS http://localhost:8080/tickets -H 'Content-Type: application/json' \
 docker compose exec redis redis-cli XRANGE tickets.billing - +
 ```
 
-The stack is Redis 8.8, Ollama 0.12.3 with `qwen2.5:3b` and mq-bridge-app 1.0.1. `./test.sh`
+The stack is Redis 8.8, Ollama 0.12.3 with `qwen2.5:3b` and mq-bridge-app. `./test.sh`
 posts six tickets and checks the stream each one lands in, including one that tries to name its
 own queue; it runs in CI.
 

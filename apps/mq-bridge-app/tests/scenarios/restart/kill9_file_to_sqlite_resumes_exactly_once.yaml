@@ -1,0 +1,22 @@
+# yaml-language-server: $schema=../scenario.schema.json
+description: |
+  A copy killed with SIGKILL mid-run continues from its group offset on the next run:
+  every row reaches the SQLite table, at most one batch twice.
+files:
+  in.jsonl: {rows: 2000}
+steps:
+  - spawn: [copy, --from, "file://{{dir}}/in.jsonl?format=raw&mode=group_subscribe&group_id=g",
+            --to, "sqlite://{{dir}}/db.sqlite?table=t&auto_create_table=true|delay?delay_ms=2",
+            --drain, --batch-size, "10", --concurrency, "1"]
+  - wait_rows: {files: [in.jsonl.g.offset], at_least: 1}
+  - sleep_ms: 600
+  - signal: KILL
+  - exit: {code: killed}
+  - run: [copy, --from, "file://{{dir}}/in.jsonl?format=raw&mode=group_subscribe&group_id=g",
+          --to, "sqlite://{{dir}}/db.sqlite?table=t&auto_create_table=true", --drain,
+          --batch-size, "10", --concurrency, "1"]
+  - run: [copy, --from, "sqlite://{{dir}}/db.sqlite?table=t", --to, "file://{{dir}}/out.jsonl?format=raw", --drain]
+expect:
+  - files: [out.jsonl]
+    ids: 2000
+    max_duplicates: 10

@@ -399,8 +399,8 @@ impl MessagePublisher for BufferPublisher {
 /// Linger for `receive_batch`: coalesces trickling reads into real batches, up to
 /// `max_messages` or `max_delay`. Needs `batch_size` >= the desired buffer.
 ///
-/// For cancel-safe consumers only (mpsc-backed: HTTP, WebSocket, memory, channels): the
-/// linger may cancel an in-flight inner `receive_batch`.
+/// Only for consumers with [`receive_is_cancel_safe`](MessageConsumer::receive_is_cancel_safe),
+/// directly above the source: the linger may cancel an in-flight inner `receive_batch`.
 pub struct BufferConsumer {
     inner: Box<dyn MessageConsumer>,
     max_messages: usize,
@@ -412,37 +412,11 @@ pub struct BufferConsumer {
     deadline: Instant,
 }
 
-/// Consumer types whose `receive_batch` is cancel-safe: an in-flight read can be
-/// dropped on linger without losing or double-delivering a message (they are
-/// mpsc-backed). Buffer's linger relies on this, so `new` refuses anything else.
-///
-/// This is a closed list of the immediate inner type. If Buffer is not the
-/// innermost input middleware, `inner` is another middleware wrapper and won't
-/// match — place Buffer directly above the source endpoint.
-fn inner_is_cancel_safe(inner: &dyn MessageConsumer) -> bool {
-    let any = inner.as_any();
-    #[cfg(feature = "http")]
-    if any.is::<crate::endpoints::http::HttpConsumer>() {
-        return true;
-    }
-    #[cfg(feature = "websocket")]
-    if any.is::<crate::endpoints::websocket::WebSocketConsumer>() {
-        return true;
-    }
-    // gRPC is cancel-safe only in server mode; both modes share one type, so we
-    // downcast and ask the instance which variant it is.
-    #[cfg(feature = "grpc")]
-    if let Some(grpc) = any.downcast_ref::<crate::endpoints::grpc::GrpcConsumer>() {
-        return grpc.is_cancel_safe();
-    }
-    any.is::<crate::endpoints::memory::MemoryConsumer>()
-}
-
 impl BufferConsumer {
     pub fn new(inner: Box<dyn MessageConsumer>, config: &BufferMiddleware) -> anyhow::Result<Self> {
-        if !inner_is_cancel_safe(inner.as_ref()) {
+        if !inner.receive_is_cancel_safe() {
             return Err(anyhow!(
-                "Buffer middleware requires a cancel-safe input consumer (memory, HTTP, WebSocket or gRPC server) \
+                "Buffer middleware requires a cancel-safe input consumer (such as memory, HTTP, WebSocket or gRPC server) \
                  placed directly above the source endpoint; its linger may cancel an in-flight \
                  inner receive_batch, which would corrupt delivery on other transports"
             ));
@@ -491,20 +465,7 @@ pub(super) fn merge_commits(commits: Vec<(usize, BatchCommitFunc)>) -> BatchComm
 
 #[async_trait]
 impl MessageConsumer for BufferConsumer {
-    fn set_exit_on_empty(&mut self, exit_on_empty: bool) {
-        self.inner.set_exit_on_empty(exit_on_empty);
-    }
-
-    fn commit_requires_order(&self) -> bool {
-        self.inner.commit_requires_order()
-    }
-    fn on_connect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
-        self.inner.on_connect_hook()
-    }
-
-    fn on_disconnect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
-        self.inner.on_disconnect_hook()
-    }
+    crate::traits::forward_consumer_meta!(inner);
 
     async fn receive(&mut self) -> Result<Received, ConsumerError> {
         self.inner.receive().await
@@ -1040,26 +1001,33 @@ mod tests {
         assert_eq!(ids, vec![0, 1]);
     }
 
+    struct CancelSafe(bool);
+
+    #[async_trait]
+    impl MessageConsumer for CancelSafe {
+        fn receive_is_cancel_safe(&self) -> bool {
+            self.0
+        }
+        async fn receive_batch(&mut self, _: usize) -> Result<ReceivedBatch, ConsumerError> {
+            std::future::pending().await
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
     #[test]
-    fn test_buffer_new_rejects_non_cancel_safe_consumer() {
-        // TrickleConsumer is not on the cancel-safe whitelist, so the checked
-        // `new` must refuse it (the linger could cancel its in-flight read).
-        let result = BufferConsumer::new(
-            Box::new(TrickleConsumer {
-                next_id: Arc::new(StdMutex::new(0)),
-                limit: 1,
-                block_when_empty: false,
-                committed: Arc::new(StdMutex::new(Vec::new())),
-            }),
-            &BufferMiddleware {
-                max_messages: 8,
-                max_delay_ms: 30,
-            },
-        );
-        let err = match result {
-            Ok(_) => panic!("expected cancel-safety rejection"),
-            Err(e) => e.to_string(),
+    fn test_buffer_new_asks_any_consumer_if_it_is_cancel_safe() {
+        let config = BufferMiddleware {
+            max_messages: 8,
+            max_delay_ms: 30,
         };
-        assert!(err.contains("cancel-safe"), "unexpected error: {err}");
+        assert!(BufferConsumer::new(Box::new(CancelSafe(true)), &config).is_ok());
+        let rejected = BufferConsumer::new(Box::new(CancelSafe(false)), &config);
+        let err = rejected.err().expect("the linger could cancel its read");
+        assert!(
+            err.to_string().contains("cancel-safe"),
+            "unexpected error: {err}"
+        );
     }
 }

@@ -741,8 +741,8 @@ fn tls_config() -> Option<TlsConfig> {
         return None;
     }
     // rustls needs a process-default crypto provider before any TLS endpoint.
-    if let Err(provider) = rustls::crypto::ring::default_provider().install_default() {
-        eprintln!("rustls ring provider not installed; a default is already set ({provider:?})");
+    if let Err(provider) = rustls::crypto::aws_lc_rs::default_provider().install_default() {
+        eprintln!("rustls aws-lc provider not installed; a default is already set ({provider:?})");
     }
     let mut tls = TlsConfig::new();
     tls.required = true;
@@ -760,6 +760,8 @@ fn make_http(listen: String, tls: Option<TlsConfig>) -> HttpConfig {
     // `Accept-Encoding: gzip, br`, so the measured path here is gzip.
     http.compression_enabled = Some(true);
     http.compression_threshold_bytes = Some(256);
+    // The handler reads only `accept-encoding`; the other headers would be copied for nothing.
+    http.forward_headers = Some(vec!["accept-encoding".to_string()]);
     if let Some(tls) = tls {
         http.tls = tls;
     }

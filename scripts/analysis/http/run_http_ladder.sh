@@ -27,7 +27,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/../../.."
 
-FEATURES="${FEATURES:-http,rustls-ring}"
+FEATURES="${FEATURES:-http,rustls-aws-lc}"
 if command -v nproc >/dev/null 2>&1; then
   CORES="$(nproc)"
 else

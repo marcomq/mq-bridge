@@ -407,10 +407,10 @@ py-test-lean: _require-python
     #!/usr/bin/env bash
     set -euo pipefail
     unset CONDA_PREFIX
-    cargo test -p mq-bridge-py --no-default-features --features http,rustls-ring test_config_schema_is_always_available
-    cargo test -p mq-bridge-py --no-default-features --features http,rustls-ring test_module_init_installs_rustls_provider
+    cargo test -p mq-bridge-py --no-default-features --features http,rustls-aws-lc test_config_schema_is_always_available
+    cargo test -p mq-bridge-py --no-default-features --features http,rustls-aws-lc test_module_init_installs_rustls_provider
     cd bindings/python
-    uv run maturin develop --no-default-features -F http -F rustls-ring -F pyo3/extension-module
+    uv run maturin develop --no-default-features -F http -F rustls-aws-lc -F pyo3/extension-module
     uv run pytest -q tests/test_public_api.py tests/test_config_types.py
 
 # --- Application (separate workspace) -----------------------------------------

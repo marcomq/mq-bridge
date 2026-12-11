@@ -110,16 +110,21 @@ export function normalizeConsumerResponse(response: unknown): { headers: Record<
   return Object.keys(headers).length > 0 || payload.trim() ? { headers, payload } : null;
 }
 
+// Without a scheme, `new URL("host:1234")` reads "host:" as the scheme and "1234" as the path.
+export function parseUrlDefaultHttp(value: string) {
+  return new URL(/^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//.test(value) ? value : `http://${value}`);
+}
+
 function sanitizeUrlHost(rawUrl: string) {
   const value = String(rawUrl || "").trim();
   if (!value) return "";
   try {
-    const parsed = new URL(value);
+    const parsed = parseUrlDefaultHttp(value);
     parsed.username = "";
     parsed.password = "";
     return parsed.host;
   } catch {
-    return value.replace(/^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//, "");
+    return value.replace(/^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//, "").replace(/^[^/?#]*@/, "");
   }
 }
 
@@ -129,7 +134,7 @@ function sanitizeUrlTarget(rawUrl: string, includePath: boolean) {
   const host = sanitizeUrlHost(value);
   if (!includePath) return host;
   try {
-    const parsed = new URL(value);
+    const parsed = parseUrlDefaultHttp(value);
     const path = `${parsed.pathname || ""}${parsed.search || ""}`;
     return `${host}${path && path !== "/" ? path : ""}`.trim();
   } catch {
@@ -271,4 +276,12 @@ export function createLocalEntityId(prefix = "ui"): string {
     return `${prefix}_${crypto.randomUUID()}`;
   }
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/** Makes `target` hold exactly `source`'s keys, keeping its identity for the code that holds it. */
+export function replaceContents<T extends object>(target: T, source: T): void {
+  for (const key of Object.keys(target)) {
+    if (!(key in source)) delete (target as Record<string, unknown>)[key];
+  }
+  Object.assign(target, source);
 }

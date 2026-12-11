@@ -90,7 +90,12 @@ impl HttpPublisher {
         config: &HttpConfig,
         stream_response_sink: Option<std::sync::Arc<dyn MessagePublisher>>,
     ) -> anyhow::Result<Self> {
-        let batch_concurrency = config.batch_concurrency.unwrap_or(20).max(1);
+        // One send_batch opens up to this many sockets, so it stays within the send budget too.
+        let batch_concurrency = config
+            .batch_concurrency
+            .unwrap_or(20)
+            .min(open_file_limit().map_or(usize::MAX, |limit| (limit / 2) as usize))
+            .max(1);
         let url = config.tls.normalize_url(&config.url);
 
         let base_uri = url.parse::<hyper::Uri>().map_err(|e| {
@@ -196,7 +201,7 @@ impl HttpPublisher {
 
         let mut request_builder = Request::builder().method(method).uri(uri);
 
-        for (key, value) in message.metadata_iter() {
+        for (key, value) in message.forwarded_metadata() {
             if key == HTTP_METHOD
                 || key == HTTP_PATH
                 || key == HTTP_QUERY
@@ -213,7 +218,6 @@ impl HttpPublisher {
                 // Belong to the connection the message came in on, not to this one.
                 || key.eq_ignore_ascii_case("host")
                 || super::is_connection_header(key)
-                || crate::canonical_message::is_source_metadata_key(key)
             {
                 continue;
             }
@@ -284,11 +288,9 @@ impl HttpPublisher {
         let stream_response_format = self.stream_response_sink.as_ref().and_then(|_| {
             super::stream::streaming_response_format_from_headers(response.headers())
         });
-        let mut response_metadata = HashMap::with_capacity(response.headers().len() + 2);
-        response_metadata.insert(
-            HTTP_VERSION.to_string(),
-            format!("{:?}", response.version()),
-        );
+        let mut response_metadata = Metadata::new();
+        response_metadata.reserve(response.headers().len() + 2);
+        response_metadata.insert(HTTP_VERSION, super::http_version_str(response.version()));
         let mut content_encoding = None;
         for (key, value) in response.headers() {
             if let Ok(value_str) = value.to_str() {
@@ -297,21 +299,18 @@ impl HttpPublisher {
                 }
                 // One line per cookie: a response may carry several `Set-Cookie` headers.
                 if key == hyper::header::SET_COOKIE {
-                    if let Some(cookies) = response_metadata.get_mut(key.as_str()) {
-                        cookies.push('\n');
-                        cookies.push_str(value_str);
+                    if let Some(cookies) = response_metadata.get(key.as_str()) {
+                        let cookies = format!("{cookies}\n{value_str}");
+                        response_metadata.insert(key, cookies);
                         continue;
                     }
                 }
-                response_metadata.insert(key.as_str().to_string(), value_str.to_string());
+                response_metadata.insert(key, value_str);
             }
         }
         // Expose the response status alongside the headers/version — mirrors the consumer
         // side (which records http_method/http_path/…) so responses carry their status code.
-        response_metadata.insert(
-            HTTP_STATUS_CODE.to_string(),
-            response_status.as_u16().to_string(),
-        );
+        response_metadata.insert(HTTP_STATUS_CODE, response_status.as_str());
 
         if response_status.is_success() {
             if let (Some(stream_response_sink), Some(stream_response_format)) =
@@ -419,7 +418,7 @@ impl HttpPublisher {
 
         let mut response_message =
             CanonicalMessage::new_bytes(response_bytes, Some(message.message_id));
-        response_message = response_message.with_metadata(response_metadata);
+        response_message.metadata = response_metadata;
         Ok(Sent::Response(response_message))
     }
 
@@ -534,7 +533,38 @@ impl MessagePublisher for HttpPublisher {
         }
     }
 
+    /// Each send keeps up to `batch_concurrency` requests, one connection each, in flight.
+    /// The sends of this publisher stay within half the process's open-file limit, leaving the
+    /// rest for sources and files. The budget is per publisher, not shared across them. A guard against `EMFILE`, not a tuned value: the app raises
+    /// the soft limit to the hard one at startup, so it rarely binds there.
+    fn max_concurrent_sends(&self) -> Option<std::num::NonZeroUsize> {
+        let budget = open_file_limit()? / 2;
+        std::num::NonZeroUsize::new((budget / self.batch_concurrency as u64).max(1) as usize)
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
+}
+
+/// The soft `RLIMIT_NOFILE`, or `None` where there is none to respect.
+#[cfg(unix)]
+fn open_file_limit() -> Option<u64> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid, writable `rlimit` for the duration of the call.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0
+        || limit.rlim_cur == libc::RLIM_INFINITY
+    {
+        return None;
+    }
+    #[allow(clippy::unnecessary_cast, reason = "rlim_t is 32 bits on some targets")]
+    Some(limit.rlim_cur as u64)
+}
+
+#[cfg(not(unix))]
+fn open_file_limit() -> Option<u64> {
+    None
 }

@@ -230,9 +230,9 @@ impl WeakJoinConsumer {
         let mut new_msg =
             CanonicalMessage::new(payload, Some(fast_uuid_v7::gen_id_with_sub_ms_4()));
         if let Some(first) = first {
-            new_msg.extend_metadata(first.metadata_iter());
+            new_msg.metadata.extend(first.metadata_iter());
         }
-        new_msg.set_metadata(self.config.group_by.clone(), key.to_string());
+        new_msg.set_metadata(&self.config.group_by, key);
         new_msg
     }
 
@@ -373,6 +373,14 @@ impl MessageConsumer for WeakJoinConsumer {
         self.exit_on_empty = exit_on_empty;
         self.exit_on_empty_forwarded = false;
         self.forward_exit_on_empty();
+    }
+
+    /// Its own nacks only pass on the route's, so the source needs what the route needs.
+    /// Called before the first receive, when the source is free.
+    fn set_redelivery_needed(&mut self, needed: bool) {
+        if let Ok(mut inner) = self.inner.try_lock() {
+            inner.set_redelivery_needed(needed);
+        }
     }
 
     fn commit_requires_order(&self) -> bool {

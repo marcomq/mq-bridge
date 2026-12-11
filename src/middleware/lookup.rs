@@ -11,20 +11,19 @@ use crate::errors::InvalidConfig;
 use crate::middleware::raw_json::write_at;
 use crate::models::{Endpoint, LookupMiddleware};
 use crate::support::interpolation::CompiledTemplate;
+use crate::support::lookup_answer::{CONCURRENCY, answer_all, answer_payload, is_skipped};
 use crate::traits::{
-    BatchCommitFunc, BoxFuture, ConsumerError, EndpointStatus, MessageConsumer, MessageDisposition,
+    BatchCommitFunc, ConsumerError, EndpointStatus, MessageConsumer, MessageDisposition,
     MessagePublisher, PublisherError, ReceivedBatch, Sent, SentBatch,
 };
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures::StreamExt;
 use serde_json::{Value, value::RawValue};
 use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 const FOUND: &str = "lookup.found";
-const HTTP_STATUS_CODE: &str = "http_status_code";
 
 struct Entry {
     from: Arc<dyn MessagePublisher>,
@@ -112,7 +111,7 @@ impl Entry {
         };
         for (key, template) in &self.metadata {
             let value = String::from_utf8_lossy(&template.render(Some(msg))).into_owned();
-            request.set_metadata(key.clone(), value);
+            request.set_metadata(key, value);
         }
         request
     }
@@ -131,94 +130,6 @@ impl Entry {
             )
             .await
     }
-}
-
-tokio::task_local! {
-    /// The asking lookup's `concurrency`, for a middleware on `from` that answers it.
-    static CONCURRENCY: usize;
-}
-
-/// Answers every request, in order: one batched lookup when `from` supports it, else one
-/// request per message, the lookup's `concurrency` at a time. `None` = not found.
-async fn answer_all<T>(
-    from: &dyn MessagePublisher,
-    requests: Vec<CanonicalMessage>,
-    read: fn(Sent) -> Result<Option<T>, PublisherError>,
-    from_value: fn(Value) -> T,
-) -> Vec<Result<Option<T>, PublisherError>> {
-    let n = requests.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    let short = |answered: usize| {
-        let error = || anyhow::anyhow!("lookup: `from` answered {answered} of {n} requests");
-        (0..n)
-            .map(|_| Err(PublisherError::NonRetryable(error())))
-            .collect()
-    };
-    match from.lookup_each(&requests).await {
-        Some(found) if found.len() == n => {
-            return found
-                .into_iter()
-                .map(|r| r.map(|o| o.map(from_value)))
-                .collect();
-        }
-        Some(found) => return short(found.len()),
-        None => {}
-    }
-    match from.lookup_batch(&requests).await {
-        Some(Ok(found)) if found.len() == n => {
-            found.into_iter().map(|o| Ok(o.map(from_value))).collect()
-        }
-        Some(Ok(found)) => short(found.len()),
-        Some(Err(e)) => (0..n).map(|_| Err(duplicate(&e))).collect(),
-        None => {
-            let concurrency = CONCURRENCY.try_with(|c| *c).unwrap_or(1);
-            futures::stream::iter(requests)
-                .map(|r| async move { read(from.send(r).await?) })
-                .buffered(concurrency)
-                .collect()
-                .await
-        }
-    }
-}
-
-/// Answers a lookup for a middleware on `from`, given what it made of each request:
-/// rewritten, `None` when it dropped it, or its error. The rest go to `inner` together.
-pub(crate) async fn lookup_through(
-    inner: &dyn MessagePublisher,
-    outcomes: Vec<Result<Option<CanonicalMessage>, PublisherError>>,
-) -> Vec<Result<Option<Value>, PublisherError>> {
-    let mut forwarded = Vec::with_capacity(outcomes.len());
-    let slots: Vec<_> = outcomes
-        .into_iter()
-        .map(|outcome| match outcome {
-            Ok(Some(request)) => {
-                forwarded.push(request);
-                None
-            }
-            // As when `send` drops it: the lookup gets no response.
-            Ok(None) => Some(answer_of(Sent::Ack)),
-            Err(e) => Some(Err(e)),
-        })
-        .collect();
-    let mut answers = answer_all(inner, forwarded, answer_of, |v| v)
-        .await
-        .into_iter();
-    slots
-        .into_iter()
-        .map(|slot| slot.unwrap_or_else(|| answers.next().expect("one answer per request")))
-        .collect()
-}
-
-/// What a lookup reads from one answer of `from`; `None` when it found nothing.
-pub(crate) fn answer_of(sent: Sent) -> Result<Option<Value>, PublisherError> {
-    let Some(payload) = answer_payload(sent)? else {
-        return Ok(None);
-    };
-    let value = serde_json::from_slice(&payload)
-        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&payload).into_owned()));
-    Ok((!value.is_null()).then_some(value))
 }
 
 /// As `answer_of`, as JSON bytes: a valid JSON answer is passed on unparsed.
@@ -241,42 +152,6 @@ fn json_bytes(value: Value) -> Bytes {
         .into()
 }
 
-/// The payload of one answer of `from`; `None` when it found nothing.
-fn answer_payload(sent: Sent) -> Result<Option<Bytes>, PublisherError> {
-    let response = match sent {
-        Sent::Response(response) => response,
-        Sent::Ack => {
-            return Err(PublisherError::NonRetryable(anyhow::anyhow!(
-                "lookup: the `from` endpoint returned no response; it must be request-capable"
-            )));
-        }
-    };
-    if let Some(status) = response
-        .get_metadata(HTTP_STATUS_CODE)
-        .and_then(|s| s.parse::<u16>().ok())
-    {
-        match status {
-            404 => return Ok(None),
-            // 401 and 403 are a credential problem, not a fault of the message.
-            401 | 403 | 408 | 429 | 500..=504 => {
-                return Err(PublisherError::Retryable(anyhow::anyhow!(
-                    "lookup: HTTP status {status}"
-                )));
-            }
-            400.. => {
-                return Err(PublisherError::NonRetryable(anyhow::anyhow!(
-                    "lookup: HTTP status {status}"
-                )));
-            }
-            _ => {}
-        }
-    }
-    if response.payload.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(response.payload))
-}
-
 /// An `http` source hands its status to the lookup, which decides: 404 is "not found",
 /// 401 and 403 are retried. Its own classification would drop those messages.
 fn with_status(from: &crate::models::Endpoint) -> crate::models::Endpoint {
@@ -285,16 +160,6 @@ fn with_status(from: &crate::models::Endpoint) -> crate::models::Endpoint {
         http.pass_through_status = true;
     }
     from
-}
-
-/// A copy of a batch-wide error for each message it fails.
-pub(crate) fn duplicate(e: &PublisherError) -> PublisherError {
-    let copy = anyhow::anyhow!("{e:#}");
-    match e {
-        PublisherError::Retryable(_) => PublisherError::Retryable(copy),
-        PublisherError::NonRetryable(_) => PublisherError::NonRetryable(copy),
-        PublisherError::Connection(_) => PublisherError::Connection(copy),
-    }
 }
 
 /// The entries of one `lookup` middleware, shared by its publisher and consumer side.
@@ -404,26 +269,34 @@ impl Lookup {
             .collect()
     }
 
-    /// Writes each entry's result into the message, or fails it on the first entry error.
+    /// Writes each entry's result into the message, or fails it on the first entry error. An
+    /// entry whose request was dropped on its way to `from` leaves its field and flag alone.
     fn apply(
         &self,
         mut msg: CanonicalMessage,
         results: impl Iterator<Item = Result<Option<Bytes>, PublisherError>>,
     ) -> Result<CanonicalMessage, (CanonicalMessage, PublisherError)> {
         // Drain every entry first, so the per-entry iterators stay aligned across messages.
-        let results = match results
+        let results = match self
+            .entries
+            .iter()
+            .zip(results)
+            .filter(|(_, result)| !is_skipped(result))
+            .map(|(entry, result)| result.map(|found| (entry, found)))
             .collect::<Vec<_>>()
             .into_iter()
             .collect::<Result<Vec<_>, _>>()
         {
+            Ok(results) if results.is_empty() => return Ok(msg),
             Ok(results) => results,
             Err(e) => return Err((msg, e)),
         };
-        let mut all_found = true;
+        // A skipped entry found nothing either.
+        let mut all_found = results.len() == self.entries.len();
         let mut values = Vec::with_capacity(results.len());
-        for (entry, found) in self.entries.iter().zip(results) {
+        for (entry, found) in results {
             all_found &= found.is_some();
-            msg.set_metadata(entry.found_key.clone(), found.is_some().to_string());
+            msg.set_metadata(&entry.found_key, found.is_some().to_string());
             let json = found.map_or_else(|| b"null".to_vec(), |found| found.to_vec());
             values.push((entry.into.as_slice(), json));
         }
@@ -444,6 +317,7 @@ fn replace(
 ) -> Result<CanonicalMessage, (CanonicalMessage, PublisherError)> {
     let found = match answer {
         Ok(found) => found,
+        Err(_) if is_skipped(&answer) => return Ok(msg),
         Err(e) => return Err((msg, e)),
     };
     msg.set_metadata(FOUND, found.is_some().to_string());
@@ -549,21 +423,7 @@ impl LookupConsumer {
 
 #[async_trait]
 impl MessageConsumer for LookupConsumer {
-    fn set_exit_on_empty(&mut self, exit_on_empty: bool) {
-        self.inner.set_exit_on_empty(exit_on_empty);
-    }
-
-    fn commit_requires_order(&self) -> bool {
-        self.inner.commit_requires_order()
-    }
-
-    fn on_connect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
-        self.inner.on_connect_hook()
-    }
-
-    fn on_disconnect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
-        self.inner.on_disconnect_hook()
-    }
+    crate::traits::forward_consumer_meta!(inner);
 
     async fn receive_batch(&mut self, max_messages: usize) -> Result<ReceivedBatch, ConsumerError> {
         loop {
@@ -1039,7 +899,7 @@ entries:
 
     #[cfg(feature = "filter")]
     #[tokio::test]
-    async fn middlewares_on_from_keep_the_lookup_batched() {
+    async fn middlewares_on_from_keep_the_lookup_batched_and_skip_dropped_requests() {
         use crate::middleware::filter::FilterPublisher;
         use crate::middleware::transform::TransformPublisher;
         let mapping = serde_yaml_ng::from_str(r#"{ mapping: { id: "$.user_id" } }"#).unwrap();
@@ -1058,14 +918,55 @@ entries:
         };
         let batch = (1..=3).map(|id| msg(json!({"user_id": id}))).collect();
         let out = lookup.enrich_batch(batch).await;
-        let (_, dropped) = out[0].as_ref().unwrap_err();
-        assert!(
-            format!("{dropped:#}").contains("no response"),
-            "{dropped:#}"
-        );
+        // Dropped by the filter: the message goes on as it was, without a `found` flag.
+        let skipped = out[0].as_ref().unwrap();
+        assert_eq!(payload(skipped), json!({"user_id": 1}));
+        assert_eq!(skipped.get_metadata("lookup.user.found"), None);
         let (_, refused) = out[1].as_ref().unwrap_err();
         assert!(format!("{refused:#}").contains("refused"), "{refused:#}");
         assert_eq!(payload(out[2].as_ref().unwrap())["user"], json!({"id": 3}));
+    }
+
+    /// Drops every request on its way to `from`, as a filter on it would.
+    struct Drops;
+
+    #[async_trait]
+    impl MessagePublisher for Drops {
+        async fn send_batch(&self, _: Vec<CanonicalMessage>) -> Result<SentBatch, PublisherError> {
+            unreachable!()
+        }
+
+        async fn lookup_each(
+            &self,
+            requests: &[CanonicalMessage],
+        ) -> Option<Vec<Result<Option<Value>, PublisherError>>> {
+            let dropped = requests.iter().map(|_| Ok(None)).collect();
+            Some(crate::support::lookup_answer::lookup_through(&Each, dropped).await)
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    #[tokio::test]
+    async fn a_skipped_entry_leaves_lookup_found_false() {
+        let entry = |from: Arc<dyn MessagePublisher>, into: &str| Entry {
+            from,
+            metadata: Vec::new(),
+            payload: None,
+            into: vec![into.into()],
+            found_key: format!("lookup.{into}.found"),
+        };
+        let lookup = Lookup {
+            entries: vec![entry(Arc::new(Drops), "skipped"), entry(Arc::new(Each), "user")],
+            concurrency: 16,
+        };
+        let out = lookup.enrich_batch(vec![msg(json!({"id": 1}))]).await;
+        let enriched = out[0].as_ref().unwrap();
+        assert_eq!(payload(enriched)["user"], json!({"id": 1}));
+        assert_eq!(enriched.get_metadata("lookup.user.found"), Some("true"));
+        assert_eq!(enriched.get_metadata(FOUND), Some("false"));
     }
 
     fn batched_lookup(answer: Answer) -> (Lookup, Arc<Batched>) {
@@ -1168,7 +1069,7 @@ entries:
         );
     }
 
-    #[cfg(all(feature = "http-bulk", feature = "plugin", feature = "test-utils"))]
+    #[cfg(all(feature = "http-bulk", feature = "plugin-host", feature = "test-utils"))]
     #[tokio::test]
     async fn an_http_bulk_query_answers_a_whole_batch_with_one_request() {
         use crate::plugin::test_support::StubHttpServer;

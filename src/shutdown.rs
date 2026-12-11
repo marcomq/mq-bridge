@@ -75,13 +75,8 @@ pub async fn shutdown_requested() {
     global().requested().await
 }
 
-/// Stops every deployed route. Returns the names that were running.
-pub async fn stop_all_routes() -> Vec<String> {
-    let names = crate::route::list_routes();
-    // Together, so stuck routes do not add up their stop timeouts.
-    futures::future::join_all(names.iter().map(|name| crate::route::stop_route(name))).await;
-    names
-}
+#[cfg(feature = "config")]
+pub use crate::route::stop_all_routes;
 
 /// Routes SIGINT and SIGTERM (Ctrl+C on Windows) into the global latch.
 ///

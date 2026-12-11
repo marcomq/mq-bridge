@@ -10,6 +10,7 @@ use crate::event_store::{
     EventStore, EventStoreConsumer, event_store_exists, get_or_create_event_store,
 };
 use crate::models::MemoryConfig;
+use crate::outcomes::{OUTCOME_ACK, OUTCOME_RETRYABLE, REQUEST_OUTCOME, outcome_message};
 use crate::traits::{
     BatchCommitFunc, BoxFuture, ConsumerError, EndpointStatus, MessageConsumer, MessageDisposition,
     MessagePublisher, PublisherError, Received, ReceivedBatch, Sent, SentBatch,
@@ -282,7 +283,7 @@ fn normalized_memory_config(config: &MemoryConfig) -> anyhow::Result<MemoryConfi
     let mut normalized = config.clone();
     normalized.topic = memory_namespace(config)?;
     normalized.url = None;
-    Ok(normalized.with_smart_defaults())
+    Ok(normalized)
 }
 
 /// Create a transport based on the URL scheme
@@ -442,13 +443,32 @@ impl MemoryPublisher {
     /// Needs [`Self::answers_requests`].
     pub(crate) async fn request_many(
         &self,
-        mut messages: Vec<CanonicalMessage>,
+        messages: Vec<CanonicalMessage>,
     ) -> Vec<Result<Sent, PublisherError>> {
+        let mut results: Vec<_> = messages.iter().map(|_| None).collect();
+        self.request_many_each(messages, |index, sent| results[index] = Some(sent))
+            .await;
+        (results.into_iter())
+            .map(|sent| sent.unwrap_or_else(|| Err(anyhow!("no reply was recorded").into())))
+            .collect()
+    }
+
+    /// Like [`Self::request_many`], but hands each result to `each` with its index as soon
+    /// as it is known, so one slow reply does not hold back the others of the batch.
+    pub(crate) async fn request_many_each(
+        &self,
+        mut messages: Vec<CanonicalMessage>,
+        mut each: impl FnMut(usize, Result<Sent, PublisherError>),
+    ) {
+        use futures::StreamExt as _;
         let PublisherBackend::Queue(sender) = &self.backend else {
-            return messages
-                .into_iter()
-                .map(|_| Err(anyhow!("this memory publisher does not answer requests").into()))
-                .collect();
+            for index in 0..messages.len() {
+                each(
+                    index,
+                    Err(anyhow!("this memory publisher does not answer requests").into()),
+                );
+            }
+            return;
         };
         let responses = self
             .responses
@@ -456,14 +476,7 @@ impl MemoryPublisher {
         let mut cids = Vec::with_capacity(messages.len());
         let mut requests = Vec::with_capacity(messages.len());
         for message in &mut messages {
-            let cid = match message.get_metadata("correlation_id") {
-                Some(cid) => cid.to_owned(),
-                None => {
-                    let cid = fast_uuid_v7::gen_id_string();
-                    message.set_metadata("correlation_id", cid.clone());
-                    cid
-                }
-            };
+            let cid = message.ensure_correlation_id();
             let (tx, rx) = oneshot::channel();
             requests.push((
                 message.message_id,
@@ -484,6 +497,18 @@ impl MemoryPublisher {
             .filter(|(_, (_, registered))| registered.is_ok())
             .map(|(message, _)| message)
             .collect();
+        // A request that could not register is answered now, not after the wait for room.
+        let mut registered_requests = Vec::with_capacity(requests.len());
+        for (index, (request_id, registered)) in requests.into_iter().enumerate() {
+            let rx = match registered {
+                Ok(rx) => Some(rx),
+                Err(e) => {
+                    each(index, Err(PublisherError::NonRetryable(e)));
+                    None
+                }
+            };
+            registered_requests.push((request_id, rx));
+        }
         let deadline = tokio::time::Instant::now() + self.request_timeout;
         let sent = if batch.is_empty() {
             Ok(())
@@ -496,28 +521,32 @@ impl MemoryPublisher {
                 )),
             }
         };
-        let mut results = Vec::with_capacity(requests.len());
-        for (((request_id, registered), waiter), cid) in
-            requests.into_iter().zip(waiters).zip(&cids)
+        let mut replies = futures::stream::FuturesUnordered::new();
+        for (index, (((request_id, registered), waiter), cid)) in
+            registered_requests.into_iter().zip(waiters).zip(&cids).enumerate()
         {
             let rx = match (registered, &sent) {
-                (Err(e), _) => {
-                    results.push(Err(PublisherError::NonRetryable(e)));
+                (None, _) => continue,
+                (Some(_), Err(e)) => {
+                    each(
+                        index,
+                        Err(anyhow!("Failed to send to memory channel: {e}").into()),
+                    );
                     continue;
                 }
-                (Ok(_), Err(e)) => {
-                    results.push(Err(anyhow!("Failed to send to memory channel: {e}").into()));
-                    continue;
-                }
-                (Ok(rx), Ok(())) => rx,
+                (Some(rx), Ok(())) => rx,
             };
-            let received = tokio::time::timeout_at(deadline, rx).await;
-            if let (Ok(Ok(_)), Some(mut waiter)) = (&received, waiter) {
-                waiter.disarm();
-            }
-            results.push(reply_result(cid, request_id, received));
+            replies.push(async move {
+                let received = tokio::time::timeout_at(deadline, rx).await;
+                if let (Ok(Ok(_)), Some(mut waiter)) = (&received, waiter) {
+                    waiter.disarm();
+                }
+                (index, reply_result(cid, request_id, received))
+            });
         }
-        results
+        while let Some((index, reply)) = replies.next().await {
+            each(index, reply);
+        }
     }
 
     /// Note: This helper is primarily for tests expecting a Queue.
@@ -542,14 +571,7 @@ impl MessagePublisher for MemoryPublisher {
             PublisherBackend::Queue(sender) => {
                 if self.request_reply {
                     let request_id = message.message_id;
-                    let cid = match message.get_metadata("correlation_id") {
-                        Some(cid) => cid.to_owned(),
-                        None => {
-                            let cid = fast_uuid_v7::gen_id_string();
-                            message.set_metadata("correlation_id", cid.clone());
-                            cid
-                        }
-                    };
+                    let cid = message.ensure_correlation_id();
                     let cid = cid.as_str();
 
                     let (tx, rx) = oneshot::channel();
@@ -694,6 +716,8 @@ pub struct MemoryQueueConsumer {
     /// The rest of a received batch larger than one `receive_batch` asked for.
     buffer: std::vec::IntoIter<CanonicalMessage>,
     enable_nack: bool,
+    /// A message with a correlation id is a request, so a nack whose requester gave up drops it.
+    request_reply: bool,
     /// Drain mode: only then does an idle recv time out into an empty batch.
     exit_on_empty: bool,
 }
@@ -786,7 +810,6 @@ impl MemoryConsumer {
                         "IPC memory consumers do not support subscribe_mode"
                     ));
                 }
-                let config = config.clone().with_smart_defaults();
                 let capacity = config.capacity.unwrap_or(100);
                 let transport = create_transport_from_url(&url, capacity, true).await?;
                 Ok(Self::Transport(TransportQueueConsumer {
@@ -850,6 +873,7 @@ impl MemoryQueueConsumer {
             receiver: channel.receiver.clone(),
             buffer: Vec::new().into_iter(),
             enable_nack: config.enable_nack,
+            request_reply: config.request_reply,
             exit_on_empty: false,
         })
     }
@@ -1008,6 +1032,7 @@ impl MessageConsumer for MemoryQueueConsumer {
         }
 
         let topic = self.topic.clone();
+        let request_reply = self.request_reply;
         let expected_count = messages.len();
         // Only request/reply traffic carries them; an empty list costs no allocation.
         let correlation_ids: Vec<Option<String>> =
@@ -1061,19 +1086,23 @@ impl MessageConsumer for MemoryQueueConsumer {
                             }
                         }
                         MessageDisposition::Nack => {
-                            // The guard stays armed across the awaits above.
-                            if guard.is_some() {
-                                nack_or_drop(&topic, guard.as_ref(), i, &mut to_requeue);
-                                continue;
-                            }
+                            // A waiting requester can decide whether to try again. Redelivering
+                            // could run its request after it has given up.
                             let channel = response_channel
                                 .get_or_insert_with(|| get_or_create_response_channel(&topic));
                             let rejected = || {
                                 let text = "rejected by the route; see its log".to_string();
                                 outcome_message(OUTCOME_RETRYABLE, text, None)
                             };
-                            if !answer_waiter(i, &correlation_ids, channel, rejected).await {
-                                nack_or_drop(&topic, None, i, &mut to_requeue);
+                            if answer_waiter(i, &correlation_ids, channel, rejected).await {
+                                continue;
+                            }
+                            match correlation_ids.get(i) {
+                                Some(Some(cid)) if request_reply => {
+                                    warn!(topic = %topic, correlation_id = %cid, "Dropping rejected request: its requester no longer waits");
+                                }
+                                // The guard stays armed across the awaits above.
+                                _ => nack_or_drop(&topic, guard.as_ref(), i, &mut to_requeue),
                             }
                         }
                         MessageDisposition::Ack if !correlation_ids.is_empty() => {
@@ -1247,28 +1276,6 @@ impl MessageConsumer for TransportQueueConsumer {
     }
 }
 
-/// Marks a reply that only carries how a request ended: `ack`, or a failure whose
-/// error text is the payload. The requester turns it back into `Sent::Ack` or an error.
-pub(crate) const REQUEST_OUTCOME: &str = "mqb.request.outcome";
-const OUTCOME_ACK: &str = "ack";
-const OUTCOME_RETRYABLE: &str = "retryable";
-const OUTCOME_FAILED: &str = "failed";
-
-/// The reply a route gives a waiting requester whose message failed.
-pub(crate) fn failure_reply(message_id: u128, error: &PublisherError) -> CanonicalMessage {
-    let (outcome, inner) = match error {
-        PublisherError::Retryable(e) | PublisherError::Connection(e) => (OUTCOME_RETRYABLE, e),
-        PublisherError::NonRetryable(e) => (OUTCOME_FAILED, e),
-    };
-    outcome_message(outcome, format!("{inner:#}"), Some(message_id))
-}
-
-fn outcome_message(outcome: &str, text: String, message_id: Option<u128>) -> CanonicalMessage {
-    let mut message = CanonicalMessage::new(text.into_bytes(), message_id);
-    message.set_metadata(REQUEST_OUTCOME, outcome.to_string());
-    message
-}
-
 /// Turns what a requester received (or its timeout) into the result of its send.
 fn reply_result(
     cid: &str,
@@ -1335,7 +1342,7 @@ async fn handle_memory_reply(
 ) -> Option<CanonicalMessage> {
     if !resp.has_metadata("correlation_id") {
         if let Some(Some(cid)) = correlation_ids.get(index) {
-            resp.set_metadata("correlation_id", cid.clone());
+            resp.set_metadata("correlation_id", cid);
         }
     }
 
@@ -1360,6 +1367,9 @@ async fn handle_memory_reply(
 
 #[async_trait]
 impl MessageConsumer for MemoryConsumer {
+    fn receive_is_cancel_safe(&self) -> bool {
+        true
+    }
     // Delegate to the active backend: channel backends commit order-independently;
     // the Log (event-store) backend keeps the conservative default because its
     // per-subscriber cursor is position-based.
@@ -1468,6 +1478,7 @@ impl MessageConsumer for MemorySubscriber {
 mod tests {
     use super::*;
     use crate::models::{Endpoint, Route};
+    use crate::outcomes::failure_reply;
     use crate::traits::Handled;
     use crate::{CanonicalMessage, msg};
     use serde_json::json;
@@ -1746,6 +1757,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_request_that_cannot_register_is_answered_before_the_queue_has_room() {
+        let topic = format!("mem_rr_duplicate_{}", fast_uuid_v7::gen_id_str());
+        let publisher = MemoryPublisher::new(&MemoryConfig {
+            topic: topic.clone(),
+            capacity: Some(1),
+            request_reply: true,
+            request_timeout_ms: Some(10_000),
+            ..Default::default()
+        })
+        .unwrap();
+        MemoryPublisher::new_local(&topic, 1)
+            .send("fills the queue".into())
+            .await
+            .unwrap();
+        let requests: Vec<CanonicalMessage> = ["a", "b"]
+            .into_iter()
+            .map(|payload| {
+                let mut message = CanonicalMessage::from(payload);
+                message.set_correlation_id("same");
+                message
+            })
+            .collect();
+        let (answered, mut first) = tokio::sync::mpsc::unbounded_channel();
+        let requested = publisher.request_many_each(requests, move |index, sent| {
+            let _ = answered.send((index, sent.is_err()));
+        });
+        tokio::pin!(requested);
+        let early = tokio::select! {
+            answer = first.recv() => answer,
+            _ = &mut requested => None,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => None,
+        };
+        assert_eq!(early, Some((1, true)), "the duplicate is rejected before the wait");
+    }
+
+    #[tokio::test]
     async fn an_ack_or_nack_answers_the_requester_at_once() {
         let topic = format!("mem_rr_outcome_{}", fast_uuid_v7::gen_id_str());
         let mut consumer = MemoryConsumer::new_local(&topic, 10);
@@ -1917,7 +1964,6 @@ mod tests {
         let config = MemoryConfig {
             topic: topic.clone(),
             capacity: Some(10),
-            enable_nack: true,
             ..Default::default()
         };
         let mut consumer = MemoryConsumer::new(&config).unwrap();
@@ -1978,6 +2024,37 @@ mod tests {
         let again = consumer.receive_batch(10).await.unwrap();
         let payloads: Vec<_> = again.messages.iter().map(|m| m.get_payload_str()).collect();
         assert_eq!(payloads, ["plain"]);
+    }
+
+    #[tokio::test]
+    async fn a_nacked_request_whose_requester_gave_up_is_dropped_on_a_request_reply_input() {
+        for (request_reply, expected) in [(true, vec!["plain"]), (false, vec!["plain", "stale"])] {
+            let topic = format!("mem_nack_stale_{}", fast_uuid_v7::gen_id_str());
+            let mut consumer = MemoryConsumer::new(&MemoryConfig {
+                topic: topic.clone(),
+                capacity: Some(10),
+                enable_nack: true,
+                request_reply,
+                ..Default::default()
+            })
+            .unwrap();
+            let channel = consumer_channel(&topic);
+            let mut stale = CanonicalMessage::from("stale");
+            stale.set_metadata("correlation_id", "gone");
+            channel
+                .fill_messages(vec!["plain".into(), stale])
+                .await
+                .unwrap();
+
+            let batch = consumer.receive_batch(2).await.unwrap();
+            (batch.commit)(vec![MessageDisposition::Nack; 2])
+                .await
+                .unwrap();
+
+            let again = consumer.receive_batch(10).await.unwrap();
+            let payloads: Vec<_> = again.messages.iter().map(|m| m.get_payload_str()).collect();
+            assert_eq!(payloads, expected, "request_reply: {request_reply}");
+        }
     }
 
     fn consumer_channel(topic: &str) -> MemoryChannel {

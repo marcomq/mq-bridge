@@ -5,7 +5,7 @@
 use crate::CanonicalMessage;
 use crate::models::MetricsMiddleware;
 use crate::traits::{
-    BoxFuture, ConsumerError, MessageConsumer, MessagePublisher, PublisherError, Received,
+    ConsumerError, MessageConsumer, MessagePublisher, PublisherError, Received,
     ReceivedBatch, Sent, SentBatch,
 };
 use async_trait::async_trait;
@@ -83,14 +83,15 @@ impl MessagePublisher for MetricsPublisher {
         &self,
         messages: Vec<CanonicalMessage>,
     ) -> Result<SentBatch, PublisherError> {
-        let total_count = messages.len();
+        let total_count = crate::support::pack::rows(&messages);
         let start = Instant::now();
         let result = self.inner.send_batch(messages).await?;
         let duration = start.elapsed();
 
         match &result {
             SentBatch::Partial { failed, .. } => {
-                let successful_count = total_count - failed.len();
+                let failed_rows = crate::support::pack::rows(failed.iter().map(|(m, _)| m));
+                let successful_count = total_count.saturating_sub(failed_rows);
                 if successful_count > 0 {
                     self.handles.record(successful_count as u64, duration);
                 }
@@ -106,6 +107,10 @@ impl MessagePublisher for MetricsPublisher {
     }
 
     crate::traits::forward_publisher_meta!(inner);
+
+    fn accepts_packed(&self, format: &str) -> crate::traits::PackSupport {
+        self.inner.accepts_packed(format)
+    }
 
     fn as_any(&self) -> &dyn Any {
         self
@@ -133,20 +138,7 @@ impl MetricsConsumer {
 
 #[async_trait]
 impl MessageConsumer for MetricsConsumer {
-    fn set_exit_on_empty(&mut self, exit_on_empty: bool) {
-        self.inner.set_exit_on_empty(exit_on_empty);
-    }
-
-    fn commit_requires_order(&self) -> bool {
-        self.inner.commit_requires_order()
-    }
-    fn on_connect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
-        self.inner.on_connect_hook()
-    }
-
-    fn on_disconnect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
-        self.inner.on_disconnect_hook()
-    }
+    crate::traits::forward_consumer_meta!(inner);
 
     async fn receive(&mut self) -> Result<Received, ConsumerError> {
         let start = Instant::now();
@@ -238,7 +230,8 @@ mod tests {
             )
         });
 
-        consumer.receive().await.unwrap();
+        // Kept, because dropping it without a commit would redeliver it.
+        let _first = consumer.receive().await.unwrap();
         let batch = consumer.receive_batch(10).await.unwrap();
 
         assert_eq!(batch.messages.len(), 2);

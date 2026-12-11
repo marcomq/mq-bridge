@@ -1,0 +1,28 @@
+# yaml-language-server: $schema=../scenario.schema.json
+description: |
+  SIGINT ends a `--config` run whose route never drains, with exit code 0 and promptly.
+  What it committed stays committed: a resumed copy adds exactly the rest.
+files:
+  in.jsonl: {rows: 3000}
+  config.yaml: |
+    routes:
+      slow:
+        concurrency: 4
+        batch_size: 16
+        input:
+          file: {path: '{{dir}}/in.jsonl', format: raw, mode: group_subscribe, group_id: g}
+        output:
+          file: {path: '{{dir}}/out.jsonl', format: raw}
+          middlewares:
+            - delay: {delay_ms: 3}
+steps:
+  - spawn: [--no-ui, --no-metrics, --config, config.yaml]
+  - wait_rows: {files: [out.jsonl], at_least: 300}
+  - signal: INT
+  - exit: {within: 10}
+  - run: [copy, --from, "file://{{dir}}/in.jsonl?format=raw&mode=group_subscribe&group_id=g",
+          --to, "file://{{dir}}/out.jsonl?format=raw", --drain]
+expect:
+  - files: [out.jsonl]
+    ids: 3000
+    max_duplicates: 64

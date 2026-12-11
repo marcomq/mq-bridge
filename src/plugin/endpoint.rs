@@ -32,7 +32,8 @@ use crate::support::plugin_abi::{
     MQB_DISCONNECT_STOPPED, MQB_DISPOSITION_ACK, MQB_DISPOSITION_NACK, MQB_DISPOSITION_REPLY,
     MQB_END_OF_STREAM, MQB_ERR_CONNECTION, MQB_ERR_INVALID_CONFIG, MQB_ERR_PANIC,
     MQB_ERR_PERMANENT, MQB_ERR_RETRYABLE, MQB_ERR_UNSUPPORTED, MQB_OK, MQB_OUTCOME_OK,
-    MQB_OUTCOME_PERMANENT, MqbAsyncHooks, MqbBatchHandle, MqbBuffer, MqbConsumerHandle, MqbMessage,
+    MQB_OUTCOME_PERMANENT, MQB_PACK_ACCEPT, MQB_PACK_DISABLED, MQB_PACK_UNSUPPORTED, MqbAsyncHooks,
+    MqbBatchHandle, MqbBuffer, MqbConsumerHandle, MqbMessage, MqbPackOffer, MqbPublishTurnHooks,
     MqbPublisherHandle, MqbResponsesHandle, MqbSlice, MqbStatus, MqbStatusHooks,
 };
 use anyhow::anyhow;
@@ -42,9 +43,25 @@ use super::{LoadedPlugin, completion};
 use crate::errors::{ConsumerError, PublisherError};
 use crate::traits::{
     BatchCommitFunc, CustomEndpointFactory, DisconnectOutcome, EndpointStatus, MessageConsumer,
-    MessageDisposition, MessagePublisher, schema_flag,
+    MessageDisposition, MessagePublisher, PackSupport, schema_flag,
 };
 use crate::{CanonicalMessage, ReceivedBatch, SentBatch};
+
+/// [`MqbPackOffer::accepts`] for the route's answer lent by `offer_packed`.
+unsafe extern "C" fn offer_accepts(ctx: *mut std::ffi::c_void, format: MqbSlice) -> u8 {
+    // SAFETY: `ctx` is the `&dyn Fn` lent by `offer_packed`, alive during the call this runs in.
+    let accepts = unsafe { &*ctx.cast::<&dyn Fn(&str) -> PackSupport>() };
+    // SAFETY: the plugin passes a valid slice, borrowed for this call.
+    let format = unsafe { format.as_bytes() };
+    let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        std::str::from_utf8(format).ok().map(accepts)
+    }));
+    match answer {
+        Ok(Some(PackSupport::Accept)) => MQB_PACK_ACCEPT,
+        Ok(Some(PackSupport::Disabled(_))) => MQB_PACK_DISABLED,
+        _ => MQB_PACK_UNSUPPORTED,
+    }
+}
 
 /// Moves a plugin handle across a `spawn_blocking` boundary.
 ///
@@ -407,6 +424,10 @@ impl completion::Slots for ReceiveSlots {
 
 struct SendSlots {
     publisher: Arc<PublisherHandle>,
+    /// The turn lent with the send, kept alive because the plugin may use it until it completes.
+    _lent: Option<Arc<super::turn::Lending>>,
+    /// The publisher's send slot, likewise held until the plugin completes.
+    _slot: Option<tokio::sync::OwnedSemaphorePermit>,
     outcomes: Vec<u8>,
     result: MqbResponsesHandle,
     responses: *const MqbMessage,
@@ -574,13 +595,20 @@ pub(crate) fn plugin_publisher(
     plugin: Arc<LoadedPlugin>,
     handle: MqbPublisherHandle,
 ) -> Box<dyn MessagePublisher> {
-    Box::new(PluginPublisher {
+    let mut publisher = PluginPublisher {
         publisher: Arc::new(PublisherHandle {
             plugin,
             handle,
             blocking: AtomicBool::new(false),
         }),
-    })
+        slots: None,
+    };
+    publisher.slots = publisher.max_concurrent_sends().map(|max| {
+        Arc::new(tokio::sync::Semaphore::new(
+            max.get().min(tokio::sync::Semaphore::MAX_PERMITS),
+        ))
+    });
+    Box::new(publisher)
 }
 
 /// Drives a consumer the other side of the ABI lent through `table`.
@@ -653,6 +681,20 @@ impl MessageConsumer for PluginConsumer {
                 exit_on_empty.into(),
             )
         };
+    }
+
+    fn offer_packed(&mut self, accepts: &dyn Fn(&str) -> PackSupport) {
+        let consumer = &self.consumer;
+        let Some(offer_packed) = consumer.plugin.table().consumer_offer_packed_hook() else {
+            return;
+        };
+        let offer = MqbPackOffer {
+            ctx: (&raw const accepts).cast_mut().cast(),
+            accepts: offer_accepts,
+        };
+        // SAFETY: the handle is live, and `offer` with the `accepts` it points to outlives the
+        // call, the only time the plugin may use it.
+        unsafe { offer_packed(consumer.handle, &offer) };
     }
 
     /// The route's only teardown call for a source, so the close goes here.
@@ -813,6 +855,16 @@ impl Drop for PublisherHandle {
 
 struct PluginPublisher {
     publisher: Arc<PublisherHandle>,
+    /// Its declared send limit, held until the plugin finishes a call: the call runs on
+    /// after a caller that gave up, so the route's gate alone would let more in.
+    slots: Option<Arc<tokio::sync::Semaphore>>,
+}
+
+impl PluginPublisher {
+    async fn slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let slots = Arc::clone(self.slots.as_ref()?);
+        Some(slots.acquire_owned().await.expect("never closed"))
+    }
 }
 
 #[async_trait]
@@ -825,14 +877,51 @@ impl MessagePublisher for PluginPublisher {
             return Ok(SentBatch::Ack);
         }
         let publisher = Arc::clone(&self.publisher);
-        let messages = match publisher.async_hooks() {
-            Some(hooks) => match send_async(Arc::clone(&publisher), hooks, messages).await {
-                Ok(sent) => return sent,
-                Err(messages) => messages,
-            },
+        let lent = (publisher.plugin.table().publish_turn_hooks())
+            .and_then(|hooks| Some((hooks, super::turn::Lending::take()?)));
+        let messages = match lent {
+            Some((hooks, lending)) => {
+                let entry = SendEntry::InTurn(hooks, Arc::clone(&lending));
+                let sent = send_async(Arc::clone(&publisher), messages, entry, None).await;
+                lending.give_back().await;
+                match sent {
+                    Ok(sent) => return sent,
+                    // It can't wait for the turn after all: wait here, as for a plugin before 1.6.
+                    Err(messages) => {
+                        if !super::turn::wait_here().await {
+                            return Err(PublisherError::Retryable(anyhow!(
+                                "An earlier batch failed; this one is not sent, to keep the output in source order"
+                            )));
+                        }
+                        messages
+                    }
+                }
+            }
             None => messages,
         };
+        let messages = match publisher.async_hooks() {
+            Some(hooks) => {
+                let slot = self.slot().await;
+                match send_async(
+                    Arc::clone(&publisher),
+                    messages,
+                    SendEntry::Async(hooks),
+                    slot,
+                )
+                .await
+                {
+                    Ok(sent) => return sent,
+                    Err(messages) => {
+                        publisher.blocking.store(true, Ordering::Relaxed);
+                        messages
+                    }
+                }
+            }
+            None => messages,
+        };
+        let slot = self.slot().await;
         tokio::task::spawn_blocking(move || {
+            let _slot = slot;
             let plugin = &publisher.plugin;
             let messages = super::message::AbiMessages::new(messages);
             let mut err = MqbBuffer::EMPTY;
@@ -923,8 +1012,8 @@ impl MessagePublisher for PluginPublisher {
         &self,
         requests: &[CanonicalMessage],
     ) -> Option<Vec<Result<Option<serde_json::Value>, PublisherError>>> {
-        use crate::middleware::lookup::{answer_of, duplicate};
         use crate::outcomes::Sent;
+        use crate::support::lookup_answer::{answer_of, duplicate};
         // Only a 1.2 plugin answers with responses; an older one is asked one request at a time.
         self.publisher.plugin.table().request_reply_hooks()?;
         let ids: Vec<u128> = requests.iter().map(|r| r.message_id).collect();
@@ -1023,6 +1112,18 @@ impl MessagePublisher for PluginPublisher {
         .await
     }
 
+    /// Asks the plugin whether a `parallel` marker inside it waits for the batch's turn.
+    /// A plugin before ABI 1.6 can't, so the route waits around the whole send.
+    fn takes_publish_turn(&self) -> bool {
+        let publisher = &self.publisher;
+        match publisher.plugin.table().publish_turn_hooks() {
+            // SAFETY: the hook comes from the plugin's table, gated on its size, and the
+            // handle stays valid while `self` owns it.
+            Some(hooks) => unsafe { (hooks.takes_publish_turn)(publisher.handle) != 0 },
+            None => false,
+        }
+    }
+
     /// Asks the plugin whether its sends must stay in source order.
     ///
     /// A plugin built against ABI 1.0 has no such entry, and answering `true`
@@ -1034,6 +1135,16 @@ impl MessagePublisher for PluginPublisher {
             Some(hook) => unsafe { hook(publisher.handle) != 0 },
             None => false,
         }
+    }
+
+    /// Asks the plugin how many sends it takes at once. A plugin before ABI 1.6, or one
+    /// answering 0, keeps the trait default: no limit.
+    fn max_concurrent_sends(&self) -> Option<std::num::NonZeroUsize> {
+        let publisher = &self.publisher;
+        let hook = publisher.plugin.table().max_concurrent_sends_hook()?;
+        // SAFETY: the hook comes from the plugin's table, gated on its size, and the
+        // handle stays valid while `self` owns it.
+        std::num::NonZeroUsize::new(unsafe { hook(publisher.handle) })
     }
 
     /// Asks the plugin whether its acks wait for a flush. A plugin before ABI 1.4,
@@ -1050,37 +1161,73 @@ impl MessagePublisher for PluginPublisher {
     }
 }
 
+/// The plugin entry a non-blocking send goes through.
+enum SendEntry {
+    /// The 1.2 send.
+    Async(MqbAsyncHooks),
+    /// The 1.6 send that lends the batch's turn.
+    InTurn(MqbPublishTurnHooks, Arc<super::turn::Lending>),
+}
+
 /// The 1.2 publish: awaited on the plugin's runtime, no blocking thread.
 /// `Err` hands the messages back when the plugin has no non-blocking send.
 async fn send_async(
     publisher: Arc<PublisherHandle>,
-    hooks: MqbAsyncHooks,
     messages: Vec<CanonicalMessage>,
+    entry: SendEntry,
+    slot: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Result<Result<SentBatch, PublisherError>, Vec<CanonicalMessage>> {
     let len = messages.len();
     let handle = AssertSend(publisher.handle);
     let (pending, messages) = {
         let messages = super::message::AbiMessages::new(messages);
+        let lent = match &entry {
+            SendEntry::InTurn(_, lending) => Some(Arc::clone(lending)),
+            SendEntry::Async(_) => None,
+        };
         let slots = SendSlots {
             publisher,
+            _lent: lent,
+            _slot: slot,
             outcomes: vec![MQB_OUTCOME_OK; len],
             result: MqbResponsesHandle::NULL,
             responses: std::ptr::null(),
             responses_len: 0,
             err: MqbBuffer::EMPTY,
         };
+        // SAFETY: the entries come from the plugin's table, gated on its size; the messages
+        // and the turn stay valid for the call, the slots, which keep the turn's `Lending`
+        // alive, until the completion runs.
         let pending = completion::call(slots, |slots, completion| unsafe {
-            (hooks.send_batch)(
-                handle.0,
-                messages.as_ptr(),
-                len,
-                (*slots).outcomes.as_mut_ptr(),
-                std::ptr::addr_of_mut!((*slots).result),
-                std::ptr::addr_of_mut!((*slots).responses),
-                std::ptr::addr_of_mut!((*slots).responses_len),
-                std::ptr::addr_of_mut!((*slots).err),
-                completion,
-            )
+            let (outcomes, result) = ((*slots).outcomes.as_mut_ptr(), &raw mut (*slots).result);
+            let (responses, responses_len) =
+                (&raw mut (*slots).responses, &raw mut (*slots).responses_len);
+            let (ptr, err) = (messages.as_ptr(), &raw mut (*slots).err);
+            match entry {
+                SendEntry::Async(hooks) => (hooks.send_batch)(
+                    handle.0,
+                    ptr,
+                    len,
+                    outcomes,
+                    result,
+                    responses,
+                    responses_len,
+                    err,
+                    completion,
+                ),
+                SendEntry::InTurn(hooks, lending) => (hooks.send_batch_in_turn)(
+                    handle.0,
+                    ptr,
+                    len,
+                    &lending.abi(),
+                    outcomes,
+                    result,
+                    responses,
+                    responses_len,
+                    err,
+                    completion,
+                ),
+            }
         });
         // The plugin copied the input before returning.
         (pending, messages.into_messages())
@@ -1090,7 +1237,6 @@ async fn send_async(
         Err(err) => return Ok(Err(PublisherError::Retryable(err))),
     };
     if status == MQB_ERR_UNSUPPORTED {
-        slots.publisher.blocking.store(true, Ordering::Relaxed);
         completion::Slots::abandon(slots);
         return Err(messages);
     }
@@ -1433,6 +1579,100 @@ mod tests {
             consumer.close().await.unwrap();
             assert_eq!(DISCONNECTS.load(Ordering::SeqCst), 1);
             assert_eq!(CLOSES.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[cfg(feature = "plugin-sdk")]
+    mod offer_packed {
+        use super::*;
+        use crate::plugin::sdk::{
+            CAPABILITIES_INPUT_ONLY, ExportedVTable, NoMiddleware, build_vtable,
+        };
+        use std::sync::Mutex;
+
+        static ANSWERS: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+
+        struct Source;
+
+        #[async_trait]
+        impl MessageConsumer for Source {
+            async fn receive_batch(&mut self, _: usize) -> Result<ReceivedBatch, ConsumerError> {
+                Err(ConsumerError::EndOfStream)
+            }
+
+            fn offer_packed(&mut self, accepts: &dyn Fn(&str) -> PackSupport) {
+                for format in ["application/vnd.apache.arrow.stream", "text/csv"] {
+                    let accepted = accepts(format).is_accept();
+                    ANSWERS.lock().unwrap().push((format.into(), accepted));
+                }
+            }
+
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+
+        #[derive(Debug, Default)]
+        struct Factory;
+
+        #[async_trait]
+        impl CustomEndpointFactory for Factory {
+            async fn create_consumer(
+                &self,
+                _: &str,
+                _: &serde_json::Value,
+            ) -> anyhow::Result<Box<dyn MessageConsumer>> {
+                Ok(Box::new(Source))
+            }
+        }
+
+        static TABLE: ExportedVTable = build_vtable::<Factory, NoMiddleware>(
+            "packing-source",
+            "0.0.0",
+            CAPABILITIES_INPUT_ONLY,
+        );
+
+        /// The plugin's source asks the host's sink, and a pre-1.6 table is never asked.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_plugin_source_learns_which_formats_the_sink_accepts() {
+            unsafe { crate::plugin::register_plugin_table(TABLE.as_ptr()) }.unwrap();
+            let factory = crate::extensions::get_endpoint_factory("packing-source").unwrap();
+            let mut consumer = factory
+                .create_consumer("r", &serde_json::json!({}))
+                .await
+                .unwrap();
+            consumer.offer_packed(&|format| match format {
+                "text/csv" => PackSupport::Accept,
+                _ => PackSupport::Disabled("off".into()),
+            });
+            assert_eq!(
+                std::mem::take(&mut *ANSWERS.lock().unwrap()),
+                [
+                    ("application/vnd.apache.arrow.stream".to_string(), false),
+                    ("text/csv".to_string(), true),
+                ]
+            );
+
+            let mut table = unsafe { std::ptr::read(TABLE.as_ptr()) };
+            table.struct_size = crate::support::plugin_abi::MQB_VTABLE_SIZE_V1_5;
+            let table: &'static _ = Box::leak(Box::new(table));
+            let mut factory = crate::support::plugin_abi::MqbFactoryHandle::NULL;
+            let mut handle = MqbConsumerHandle::NULL;
+            let mut err = MqbBuffer::EMPTY;
+            let mut consumer = unsafe {
+                assert_eq!((table.factory_create)(&mut factory, &mut err), MQB_OK);
+                let status = (table.consumer_create)(
+                    factory,
+                    MqbSlice::from_str("r"),
+                    MqbSlice::from_str("{}"),
+                    &mut handle,
+                    &mut err,
+                );
+                assert_eq!(status, MQB_OK);
+                lent_consumer(table, handle)
+            };
+            consumer.offer_packed(&|_| PackSupport::Accept);
+            assert!(ANSWERS.lock().unwrap().is_empty());
         }
     }
 

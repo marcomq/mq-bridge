@@ -13,11 +13,17 @@ license = "MIT OR Apache-2.0"
 crate-type = ["rlib", "cdylib"]
 doctest = false
 
+[features]
+# The plugin entry point. Off for a crate that links this one as an rlib into
+# its own plugin: two entry points in one library do not link.
+default = ["entry"]
+entry = []
+
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
 # `metrics` so the plugin's samples are forwarded to the host (ABI 1.2).
-metrics = "0.24"
+metrics = "0.25"
 mq-bridge = { path = "../../..", default-features = false, features = ["plugin-sdk", "metrics"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
@@ -29,6 +35,8 @@ async-channel = "2.5"
 cbindgen = { version = "0.29.4", default-features = false }
 libloading = "0.9"
 mq-bridge = { path = "../../..", default-features = false, features = ["plugin-sdk", "test-utils", "metrics"] }
+# The chaos runs generate their scenarios and shrink a failing one; mq-bridge uses the same.
+proptest = "1"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 
 [lints]

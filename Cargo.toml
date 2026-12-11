@@ -3,7 +3,7 @@ name = "mq-bridge"
 version.workspace = true
 edition = "2024"
 authors = ["Marco Mengelkoch"]
-rust-version = "1.91"  # With the checked-in lock; `aws`, `sqlx`, `postgres-cdc` and `full` need 1.94.1. CI job `msrv` tests both.
+rust-version = "1.91"  # With the checked-in lock; `mongodb`, `aws`, `sqlx` and `postgres-cdc` need 1.94.1, `ibm-mq` and so `full` 1.95. CI job `msrv` tests all three.
 description = "Embeddable async ETL and messaging library: brokers (Kafka, NATS, AMQP, MQTT), databases incl. Postgres/MongoDB CDC, Parquet on S3/GCS/Azure object storage, HTTP/gRPC."
 repository = "https://github.com/marcomq/mq-bridge"
 homepage = "https://marcomq.github.io/mq-bridge/"
@@ -39,6 +39,7 @@ members = [
     "tests/fixtures/plugin-fixture-bad-abi",
     "tests/fixtures/plugin-fixture-middleware",
     "tests/fixtures/grpc-config-compat",
+    "tests/fixtures/core-host",
 ]
 # apps/mq-bridge-app is its own workspace with its own Cargo.lock; see its manifest.
 exclude = ["apps", "examples/test-without-a-broker"]
@@ -60,7 +61,7 @@ exit = "warn"
 collapsible_if = "allow"
 
 [workspace.package]
-version = "1.8.0"
+version = "2.0.0"
 
 [workspace.dependencies]
 anyhow = "1.0"
@@ -123,12 +124,12 @@ thiserror = "2.0"
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 tracing.workspace = true
 bytes = { workspace = true, features = ["serde"] }
-memchr.workspace = true
+memchr = { workspace = true, optional = true }
 async-channel = { version = "2.5" }
 # Length-delimited framing for the memory endpoint's IPC transports (portable:
 # Unix sockets and Windows named pipes). Already in the tree transitively.
-tokio-util = { version = "0.7", features = ["codec"] }
-once_cell = { version = "1.21" }
+tokio-util = { version = "0.7", features = ["codec"], optional = true }
+once_cell = { version = "1.21", optional = true }
 # Dynamic loading for native endpoint plugins (`plugin` feature). Pure Rust,
 # no C toolchain; the ABI itself lives in src/support/plugin_abi.rs.
 # 0.9 needs Rust 1.88+, like the amqp/mongodb/nats features.
@@ -139,13 +140,11 @@ object = { version = "0.41", default-features = false, features = ["read_core", 
 sha2 = "0.11"
 uuid = { version = "1.24" }
 fast-uuid-v7.workspace = true
-rmp-serde = "1.3"
+rmp-serde = { version = "1.3", optional = true }
 
 # Common TLS dependencies.
-# `default-features = false` strips rustls' default `aws_lc_rs` crypto provider;
-# the provider is selected explicitly via the `rustls-ring` / `rustls-aws-lc`
-# features below. This is what lets the `basic`/ring build contain NO aws-lc-sys
-# (BoringSSL C), so it cross-compiles cleanly for aarch64/armv7.
+# `default-features = false` strips rustls' default crypto provider; it is
+# enabled explicitly via the `rustls-aws-lc` feature below.
 rustls = { version = "0.23", optional = true, default-features = false, features = ["std", "tls12", "logging"] }
 tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["tls12", "logging"] }
 rustls-pemfile = { version = "2.2", optional = true }
@@ -154,11 +153,9 @@ webpki-roots = { version = "1", optional = true }
 rustls-native-certs = { version = "0.8", optional = true }
 
 # Metrics
-metrics = { version = "0.24", optional = true }
+metrics = { version = "0.25", optional = true }
 # Tracing: API only; the host installs the SDK and exporter.
 opentelemetry = { version = "0.33", optional = true, default-features = false, features = ["trace"] }
-# Avro payloads with a Confluent Schema Registry.
-apache-avro = { version = "0.23", optional = true }
 
 # Storage for Deduplication
 sled = { version = "0.34", optional = true }
@@ -174,14 +171,11 @@ tracing-subscriber = { version = "0.3", features = ["json", "env-filter"], optio
 # --- Optional Endpoint Dependencies ---
 
 # Kafka
-rdkafka = { version = "0.39", default-features = false, features = ["tokio"], optional = true }
-# Unused in code: lifts the bundled librdkafka to 2.16.0 for its security fixes while rdkafka
-# stays at 0.39 (0.40 changes the `mq_bridge::rdkafka` re-export; planned for 2.0).
-rdkafka-sys = { version = "4.11", default-features = false, optional = true }
+rdkafka = { version = "0.40", default-features = false, features = ["tokio"], optional = true }
 
 # AMQP (RabbitMQ).
 # Drop lapin's defaults so the crypto provider remains wired through
-# `rustls-ring` / `rustls-aws-lc` below.
+# `rustls-aws-lc` below.
 lapin = { version = "4.10", default-features = false, features = ["tokio", "rustls"], optional = true }
 
 # MongoDB
@@ -204,10 +198,10 @@ rumqttc = { version = "0.25", default-features = false, features = ["use-rustls-
 # IBM MQ. default-features off so the version/provider features are chosen per
 # feature below: `ibm-mq` loads the client at runtime via dlopen (no SDK at
 # build), `ibm-mq-static` links the IBM C client at build (needs the SDK).
-mqi = { version = "0.3", optional = true, default-features = false }
+mqi = { version = "0.4", optional = true, default-features = false }
 # Direct dep only for the dlopen path, so we can name MqmContainer to load the
 # client at runtime. Features are unified from mqi/dlopen2.
-libmqm-sys = { version = "0.10", optional = true, default-features = false }
+libmqm-sys = { version = "0.11", optional = true, default-features = false }
 
 # HTTP
 arc-swap = { version = "1", optional = true }
@@ -229,7 +223,9 @@ zstd = { version = "0.14", optional = true }
 parquet = { version = "60", optional = true, default-features = false, features = ["arrow", "flate2-rust_backend", "lz4", "zstd", "snap"] }
 arrow-json = { version = "60", optional = true }
 arrow-array = { version = "60", optional = true }
+arrow-buffer = { version = "60", optional = true }
 arrow-schema = { version = "60", optional = true }
+arrow-ipc = { version = "60", optional = true }
 # Non-optional: `CanonicalMessage`'s JSON form encodes binary payloads as base64.
 base64 = { version = "0.23" }
 
@@ -292,19 +288,14 @@ prost-types = { version = "0.14", optional = true }
 prost-reflect = { version = "0.16", optional = true, features = ["serde"] }
 tokio-stream = { version = "0.1", optional = true, features = ["net"] }
 
-url = "2.5"
-percent-encoding = "2.3"
+url = { version = "2.5", optional = true }
+percent-encoding = { version = "2.3", optional = true }
 
 # Postgres CDC (logical replication / pgoutput). pgwire-replication is a
 # narrowly-scoped wire-protocol client (COPY-both, LSN/standby, TLS/SCRAM) that
 # deliberately avoids tokio-postgres; byteorder backs the pgoutput byte decoder.
 pgwire-replication = { version = "0.5", optional = true, default-features = false, features = ["tls-rustls", "scram", "md5"] }
 byteorder = { version = "1.5", optional = true }
-
-# dir_spool PRODUCER/CONSUMER locks: a pid file whose owner is checked for liveness, so a
-# crashed endpoint's lock is broken rather than wedging the next start. Pulls `nix` (unix)
-# or `windows` (Windows) for that one process-existence check.
-pidlock = { version = "0.2.2", optional = true }
 
 # Generate JSON schema
 schemars = { version = "1.2", optional = true }
@@ -318,15 +309,21 @@ tonic-prost-build = { version = "0.14", optional = true, default-features = fals
 protoc-bin-vendored = { version = "3.2", optional = true }
 
 [features]
-# Local-filesystem endpoints. `default-features = false` drops them (lean embedding).
-default = ["file", "dir-spool"]
+# `default-features = false` leaves only the core (lean embedding).
+default = ["compat-2-0", "config", "file", "dir-spool"]
+# Required with `default-features = false` (`url`, `config` and `plugin-host` bring it). A later
+# 2.x that moves code now always compiled behind a new feature adds that feature here.
+compat-2-0 = []
+# Configurations, with their endpoints and middlewares. Every feature that adds to them turns it
+# on. Without it, a route runs on a consumer and a publisher made in code or by a plugin.
+config = ["url", "dep:memchr", "dep:once_cell", "dep:rmp-serde", "dep:tokio-util"]
 middleware = ["metrics", "otel", "dedup", "compression", "encryption", "filter", "aggregate"]
 # Opt-in: parse JSON f64 with full precision so a number round-trips bit-exactly.
 # Off by default because it slows float parsing; without it serde_json shifts ~1 ULP
 # on ~19% of 17-significant-digit doubles (e.g. a Postgres `double precision` value
 # moved through a JSON payload). Enable if bit-exact float round-tripping matters.
 float-roundtrip = ["serde_json/float_roundtrip"]
-full-common = ["file", "dir-spool", "middleware", "yaml", "plugin", "mongodb", "kafka", "amqp", "nats", "mqtt", "http", "aws", "zeromq", "zeromq-omq", "redis-streams", "sled", "grpc", "sqlx", "clickhouse", "http-bulk", "llm-agent", "websocket", "postgres-cdc", "object-store", "parquet", "avro", "rustls-aws-lc"]
+full-common = ["file", "dir-spool", "middleware", "yaml", "plugin", "mongodb", "kafka", "amqp", "nats", "mqtt", "http", "aws", "zeromq-omq", "redis-streams", "sled", "grpc", "sqlx", "clickhouse", "http-bulk", "llm-agent", "websocket", "postgres-cdc", "object-store", "parquet", "rustls-aws-lc"]
 
 # ibm-mq (dlopen) is safe to include: it needs no IBM SDK at build, and at
 # runtime the client is loaded lazily only when an ibm-mq endpoint is opened
@@ -348,13 +345,12 @@ link-dynamic = ["rdkafka?/dynamic-linking"]
 # librdkafka >= 2.16.0 and fails where none is installed. Everything else that
 # gates code is here, `ibm-mq-static` included -- clippy never links, so it needs
 # no IBM SDK.
-lint-all = ["full", "test-utils", "schema", "plugin-sdk", "perf-diagnostics", "float-roundtrip", "ibm-mq-static", "rustls-ring"]
+lint-all = ["full", "test-utils", "schema", "plugin-sdk", "perf-diagnostics", "float-roundtrip", "ibm-mq-static"]
 
-# The fast local test set: no OpenSSL, librdkafka, aws-lc-sys or protoc build, and
-# `ring` as the only TLS provider. Leaves out kafka, aws, mongodb, grpc, amqp, ibm-mq,
-# postgres-cdc and the reqwest-based endpoints (reqwest pulls aws-lc-sys); CI covers
-# those with `full`. sqlx stays for the SQLite-backed tests.
-test = ["test-utils", "file", "dir-spool", "middleware", "yaml", "plugin", "nats", "mqtt", "http", "websocket", "zeromq", "zeromq-omq", "redis-streams", "sled", "sqlx", "rustls-ring"]
+# The fast local test set: no OpenSSL, librdkafka or protoc build. Leaves out kafka,
+# aws, mongodb, grpc, amqp, ibm-mq, postgres-cdc and the reqwest-based endpoints; CI
+# covers those with `full`. sqlx stays for the SQLite-backed tests.
+test = ["test-utils", "file", "dir-spool", "middleware", "yaml", "plugin", "nats", "mqtt", "http", "websocket", "zeromq", "zeromq-omq", "redis-streams", "sled", "sqlx", "rustls-aws-lc"]
 
 # `grpc` carries this, so every set containing grpc has a protoc without one
 # installed. build.rs prefers $PROTOC when set, so a distro or conda-forge build
@@ -369,74 +365,71 @@ vendored-protoc = ["dep:protoc-bin-vendored"]
 # kafka (librdkafka), sqlx (libsqlite3-sys), grpc (protoc), ibm-mq/ibm-mq-static
 # (IBM C client). postgres-cdc is excluded too: its wire protocol is pure Rust
 # but it pulls in sqlx (C).
-portable = ["file", "dir-spool", "metrics", "otel", "dedup", "yaml", "plugin", "mongodb", "amqp", "nats", "mqtt", "http", "aws", "zeromq", "zeromq-omq", "redis-streams", "clickhouse", "http-bulk", "websocket", "object-store", "rustls-aws-lc"]
+portable = ["file", "dir-spool", "metrics", "otel", "dedup", "yaml", "plugin", "mongodb", "amqp", "nats", "mqtt", "http", "aws", "zeromq-omq", "redis-streams", "clickhouse", "http-bulk", "websocket", "object-store", "rustls-aws-lc"]
 
 # Functionality features
 # YAML config files for Route/Publisher::from_file and deploy_file; JSON works without it.
-yaml = ["dep:serde_yaml_ng"]
-dedup = ["sled", "dep:hashbrown"]
+yaml = ["config", "dep:serde_yaml_ng"]
+dedup = ["config", "sled", "dep:hashbrown"]
 # Batch compression (`compression: gzip|lz4|zstd`) on the file and object_store
 # endpoints. flate2 is already pulled in by the http/clickhouse features.
-compression = ["dep:flate2", "dep:lz4_flex", "dep:zstd"]
+compression = ["config", "dep:flate2", "dep:lz4_flex", "dep:zstd"]
 # AEAD payload encryption: the `encryption` middleware and the at-rest
 # `encryption` field on the file/object_store endpoints.
-encryption = ["dep:chacha20poly1305", "dep:aes-gcm", "dep:zeroize"]
+encryption = ["config", "dep:chacha20poly1305", "dep:aes-gcm", "dep:zeroize"]
 # Expression predicates: the `filter` middleware and the `switch` endpoint's
 # `when` cases. Kept out of `portable` because zen-expression pulls in psm,
 # whose build.rs assembles per-target stack-switching assembly.
 filter = ["zen"]
 # Per-key running state computed in-process: the `aggregate` middleware.
 aggregate = ["zen", "dep:hashbrown"]
-zen = ["dep:zen-expression", "dep:rust_decimal"]
-metrics = ["dep:metrics"]
+zen = ["config", "dep:zen-expression", "dep:rust_decimal"]
+metrics = ["config", "dep:metrics"]
 # Per-message spans (`otel` middleware); inert until the host calls `otel::enable()`.
-otel = ["dep:opentelemetry"]
-# Confluent-framed Avro (`avro` middleware); schemas come from the registry over HTTP.
-avro = ["dep:apache-avro", "dep:reqwest"]
+otel = ["config", "dep:opentelemetry"]
 # Load endpoints from native plugin libraries at runtime (`mq_bridge::plugin`).
 # The endpoint itself lives in its own crate and package; see docs/PLUGINS.md.
-plugin = ["dep:libloading", "dep:object", "dep:libc"]
+plugin = ["config", "plugin-host"]
+# The same without `config`: a light host that creates endpoints through a plugin's factory.
+plugin-host = ["compat-2-0", "dep:libloading", "dep:object", "dep:libc"]
 # Author an endpoint plugin: the export macro, the FFI adapters and the
 # conformance suite (`mq_bridge::plugin::sdk` / `::conformance`). Endpoint
-# crates enable this; hosts only need `plugin`.
-plugin-sdk = ["plugin"]
-test-utils = ["dep:tracing-appender", "dep:tracing-subscriber", "dep:serde_yaml_ng"]
+# crates enable this; hosts only need `plugin` or `plugin-host`.
+plugin-sdk = ["plugin-host"]
+test-utils = ["config", "dep:tracing-appender", "dep:tracing-subscriber", "dep:serde_yaml_ng"]
 # Opt-in produce/consume-only isolation benchmarks (throwaway diagnostics, off by default)
 perf-diagnostics = ["test-utils"]
 
-# TLS crypto provider selection — pick exactly one when using any TLS endpoint
-# (http, grpc, mqtt, nats, amqp, …).  If neither is enabled the application binary
-# must call `rustls::crypto::CryptoProvider::install_default()` before building
-# any TLS endpoint.  This follows the same pattern as reqwest / hyper-rustls.
-rustls-ring    = ["rustls/ring",       "tokio-rustls?/ring",       "hyper-rustls?/ring",       "lapin?/rustls--ring",      "lapin?/rustls-native-certs"]
-# `prefer-post-quantum` (X25519MLKEM768) is aws-lc-rs only — `ring` cannot do PQ —
-# so it lives here, not on `rustls-ring`. It was part of rustls' default features
-# that `default-features = false` above strips, so we re-add it explicitly.
-rustls-aws-lc  = ["rustls/aws_lc_rs",  "rustls/prefer-post-quantum", "tokio-rustls?/aws_lc_rs",  "hyper-rustls?/aws-lc-rs",  "lapin?/rustls--aws_lc_rs", "lapin?/rustls-native-certs"]
+# The TLS crypto provider for any TLS endpoint (http, grpc, mqtt, nats, amqp, …).
+# Without it the application binary must call
+# `rustls::crypto::CryptoProvider::install_default()` before building any TLS
+# endpoint. `prefer-post-quantum` (X25519MLKEM768) was part of rustls' default
+# features that `default-features = false` above strips, so it is re-added here.
+rustls-aws-lc  = ["rustls/aws_lc_rs",  "rustls/prefer-post-quantum", "tokio-rustls?/aws_lc_rs",  "hyper-rustls?/aws-lc-rs",  "lapin?/rustls--aws_lc_rs", "lapin?/rustls-native-certs", "mongodb?/rustls-tls-aws-lc"]
 
 # Generate Schema file
-schema = ["dep:schemars"]
+schema = ["config", "dep:schemars"]
 
-# `url` became an unconditional dependency, which removed the implicit feature an
-# optional one had. Kept as a no-op so `features = ["url"]` still resolves.
-url = []
+# URI parsing: `UriSchema::config_from_uri`. `config` turns it on. 1.x has this feature too, but
+# it does nothing there because `url` is always compiled in.
+url = ["compat-2-0", "dep:url", "dep:percent-encoding"]
 
 # Endpoint features
 # `file` endpoint (CSV/JSONL/raw files); `object-store` reuses its codecs.
-file = ["dep:libc"]
+file = ["config", "dep:libc", "dep:windows-sys"]
 # `dir_spool` endpoint: crash-safe directory FIFO queue.
-dir-spool = ["dep:pidlock"]
-kafka = ["rdkafka", "dep:rdkafka-sys", "rdkafka/libz-static"]
+dir-spool = ["config"]
+kafka = ["config", "rdkafka", "rdkafka/libz-static"]
 # TLS and SASL for the bundled librdkafka, which has neither without OpenSSL. Compiles
 # OpenSSL from source: needs perl and make, and adds minutes to a clean build.
 kafka-ssl = ["kafka", "rdkafka/ssl-vendored"]
-amqp = ["lapin", "rustls", "rustls-pemfile"]
-nats = ["async-nats", "rustls", "rustls-pemfile", "webpki-roots", "rustls-native-certs"]
-mongodb = ["dep:mongodb"]
-mqtt = ["rumqttc", "rustls", "tokio-rustls", "rustls-pemfile", "webpki-roots", "rustls-native-certs"]
-http = ["dep:arc-swap", "hyper", "hyper-util", "hyper-rustls", "dep:tower-service", "http-body-util", "dep:http-body", "rustls", "tokio-rustls", "rustls-pemfile", "webpki-roots", "rustls-native-certs", "h2", "dep:flate2", "dep:lz4_flex", "dep:zstd"]
-websocket = ["dep:tokio-websockets", "dep:http-crate", "tokio-websockets/rustls-bring-your-own-connector", "rustls", "tokio-rustls", "rustls-pemfile", "webpki-roots", "rustls-native-certs"]
-aws = ["aws-config", "aws-sdk-sqs", "aws-sdk-sns", "aws-sigv4"]
+amqp = ["config", "lapin", "rustls", "rustls-pemfile"]
+nats = ["config", "async-nats", "rustls", "rustls-pemfile", "webpki-roots", "rustls-native-certs"]
+mongodb = ["config", "dep:mongodb"]
+mqtt = ["config", "rumqttc", "rustls", "tokio-rustls", "rustls-pemfile", "webpki-roots", "rustls-native-certs"]
+http = ["config", "dep:libc", "dep:arc-swap", "hyper", "hyper-util", "hyper-rustls", "dep:tower-service", "http-body-util", "dep:http-body", "rustls", "tokio-rustls", "rustls-pemfile", "webpki-roots", "rustls-native-certs", "h2", "dep:flate2", "dep:lz4_flex", "dep:zstd"]
+websocket = ["config", "dep:tokio-websockets", "dep:http-crate", "tokio-websockets/rustls-bring-your-own-connector", "rustls", "tokio-rustls", "rustls-pemfile", "webpki-roots", "rustls-native-certs"]
+aws = ["config", "aws-config", "aws-sdk-sqs", "aws-sdk-sns", "aws-sigv4"]
 # Runtime-loaded IBM MQ client via dlopen: builds with no SDK present; the IBM
 # redistributable client is only needed at runtime, and only if an ibm-mq
 # endpoint is actually used.
@@ -444,31 +437,33 @@ aws = ["aws-config", "aws-sdk-sqs", "aws-sdk-sns", "aws-sigv4"]
 # references MqaiLibrary on the dlopen2 path; it adds only pregen bindings, no SDK.
 # Capability level is pinned at mqc_9_3_0_0 (9.2 is EOL); this also unlocks
 # `tls.cert_password` support for password-protected CMS key repositories.
-ibm-mq = ["dep:mqi", "mqi/dlopen2", "mqi/mqai", "mqi/mqc_9_3_0_0", "dep:libmqm-sys", "libmqm-sys/dlopen2"]
+ibm-mq = ["config", "dep:mqi", "mqi/dlopen2", "mqi/mqai", "mqi/mqc_9_3_0_0", "dep:libmqm-sys", "libmqm-sys/dlopen2"]
 # Static-link IBM MQ client (needs the IBM SDK at build time). Enabling this
 # alongside `ibm-mq` (dlopen) forces static linking — the SDK is then required
 # at build.
-ibm-mq-static = ["dep:mqi", "mqi/link", "mqi/mqc_9_3_0_0"]
-zeromq = ["dep:zeromq"]
+ibm-mq-static = ["config", "dep:mqi", "mqi/link", "mqi/mqc_9_3_0_0"]
+zeromq = ["config", "dep:zeromq"]
 # Default ZeroMQ backend (omq.rs), covering PUSH/PULL, PUB/SUB and REQ/REP.
 # In `full` and `portable`.
 # The default `backend: try_omq` uses it when present and falls back to zmq.
-zeromq-omq = ["dep:omq-tokio"]
-redis-streams = ["dep:redis", "rustls", "rustls-native-certs"]
+zeromq-omq = ["config", "dep:omq-tokio"]
+redis-streams = ["config", "dep:redis", "rustls", "rustls-native-certs"]
 # Note: The grpc feature requires protobuf-src which can significantly increase build times.
-grpc = ["tonic", "tonic-reflection", "prost", "prost-types", "prost-reflect", "tokio-stream", "tonic-prost", "tonic-prost-build", "rustls", "rustls-native-certs", "vendored-protoc"]
+grpc = ["config", "tonic", "tonic-reflection", "prost", "prost-types", "prost-reflect", "tokio-stream", "tonic-prost", "tonic-prost-build", "rustls", "rustls-native-certs", "vendored-protoc"]
 # SQL endpoint with only the SQLite driver; `sqlx` adds PostgreSQL and MySQL/MariaDB.
-sqlite = ["dep:sqlx", "dep:log", "sqlx/sqlite-bundled"]
+sqlite = ["config", "dep:sqlx", "dep:log", "sqlx/sqlite-bundled"]
 sqlx = ["sqlite", "sqlx/postgres", "sqlx/mysql"]
-clickhouse = ["dep:reqwest", "dep:flate2", "dep:lz4_flex", "dep:zstd", "rustls", "rustls-pemfile", "webpki-roots", "rustls-native-certs"]
+clickhouse = ["config", "dep:reqwest", "dep:flate2", "dep:lz4_flex", "dep:zstd", "rustls", "rustls-pemfile", "webpki-roots", "rustls-native-certs"]
 # Generic bulk document sink over HTTP (search engines and similar APIs).
-http-bulk = ["dep:reqwest", "dep:flate2", "dep:lz4_flex", "dep:zstd", "rustls", "rustls-pemfile", "webpki-roots", "rustls-native-certs"]
+http-bulk = ["config", "dep:reqwest", "dep:flate2", "dep:lz4_flex", "dep:zstd", "rustls", "rustls-pemfile", "webpki-roots", "rustls-native-certs"]
 # `llm_agent`: runs the tool loop itself; tools are endpoints or MCP servers.
 llm-agent = ["http-bulk", "dep:rmcp"]
 # Cloud object-store checkpoint backend (S3/GCS/Azure/R2). Talks cloud REST via reqwest.
 object-store = ["dep:object_store", "file"]
 # `format: parquet` on object_store. Column codecs reuse the `compression` crates.
-parquet = ["object-store", "compression", "dep:parquet", "dep:arrow-json", "dep:arrow-array", "dep:arrow-schema"]
+parquet = ["object-store", "compression", "arrow", "dep:parquet", "dep:arrow-json"]
+# Arrow IPC blocks between a source and a sink that both handle them (SQL to Parquet).
+arrow = ["dep:arrow-array", "dep:arrow-buffer", "dep:arrow-schema", "dep:arrow-ipc"]
 # Postgres logical-replication CDC (pgoutput). Reuses the sqlx dependency for the
 # slot-lifecycle control plane; the streaming wire protocol is pgwire-replication.
 # Needs Rust 1.88 (pgwire-replication MSRV), like the amqp feature gate.
@@ -482,7 +477,7 @@ serde_yaml_ng = "0.10"
 tempfile = "3.27"
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "testing"] }
 chrono = "0.4"
-metrics-util = "0.20"
+metrics-util = "0.21"
 # pgoutput decoder unit tests decode hex-encoded wire fixtures.
 hex = "0.4"
 # Round-trip properties for the pure codecs (compression, crypto, zeromq frames, templates).
@@ -492,7 +487,7 @@ csv = "1"
 criterion = { version = "0.8", features = ["async", "async_tokio"] }
 # Used by the router_bench microbench to model the proposed lock-free route table.
 arc-swap = "1"
-mq-bridge = { path = ".", features = ["test-utils", "rustls-ring"] }
+mq-bridge = { path = ".", features = ["test-utils", "rustls-aws-lc"] }
 reqwest = { version = "0.13", default-features = false, features = ["stream"] }
 
 # TLS test helpers
@@ -537,6 +532,11 @@ required-features = ["test-utils", "filter", "aggregate"]
 name = "router_bench"
 harness = false
 
+# End-to-end p50/p99/p99.9 of a memory → memory route under open-loop load.
+[[bench]]
+name = "route_latency_bench"
+harness = false
+
 # A/B throughput: omq.rs (`zeromq-omq`) vs zmq.rs (`zeromq`) PUSH/PULL. Needs
 # both backends enabled; run with `cargo run --release --bench zeromq_backends
 # --no-default-features --features zeromq,zeromq-omq`.
@@ -553,8 +553,12 @@ required-features = ["test-utils"]
 # The effective uid for the plugin discovery trust check (`plugin` feature).
 libc = { version = "0.2", optional = true }
 
+[target.'cfg(windows)'.dependencies]
+# A file's volume serial number and index (`file` feature), which std only offers unstably.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"], optional = true }
+
 [target.'cfg(windows)'.dependencies.rdkafka]
-version = "0.39"
+version = "0.40"
 default-features = false
 features = ["cmake-build", "tokio"]
 optional = true

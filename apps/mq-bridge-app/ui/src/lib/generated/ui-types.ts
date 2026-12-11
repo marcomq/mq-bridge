@@ -190,6 +190,7 @@ export type AggregateOnError = "drop" | "fail" | "skip";
 
 export interface DeadLetterQueueMiddleware {
   endpoint: Endpoint;
+  handler_errors?: boolean;
 }
 
 export interface RetryMiddleware {
@@ -333,8 +334,8 @@ export interface KafkaConfig {
   group_id?: string | null;
   source_metadata?: boolean;
   delayed_ack?: boolean;
-  producer_options?: unknown[][] | null;
-  consumer_options?: unknown[][] | null;
+  producer_options?: Record<string, string | boolean | number> | unknown[][] | null;
+  consumer_options?: Record<string, string | boolean | number> | unknown[][] | null;
   shared?: boolean | null;
   partitions?: number | null;
   create_topic?: boolean | null;
@@ -452,6 +453,8 @@ export interface ObjectStoreConfig {
   encryption?: EncryptionConfig | null;
   fsync?: ObjectStoreFsync | null;
   fsync_interval_ms?: number | null;
+  roll_interval_ms?: number | null;
+  roll_bytes?: number | null;
 }
 
 export type DecodeErrorPolicy = "skip" | "fail";
@@ -1145,12 +1148,6 @@ export interface ConfigSecurity {
 }
 
 export type ConfigSecurityMode = "unencrypted" | "balanced" | "env_temporary_messages" | "temporary_messages" | "sensitive" | "durable";
-
-export interface PulsarConfig {
-  url: string;
-  topic?: string;
-  subscription?: string;
-}
 
 export interface ConsumerStatusSnapshot {
   running: boolean;

@@ -57,7 +57,7 @@ products_to_search:
       url: "http://meilisearch:7700"
       index: "products"
       primary_key: "id"
-      operation: "${metadata:mongodb.operation}"
+      operation: "%{metadata:mongodb.operation}"
 ```
 
 How it fits together:
@@ -81,7 +81,7 @@ How it fits together:
 The input and the `transform` stay the same. For Typesense or Elasticsearch, replace the output
 with the [`http_bulk`](../connectors/http-bulk.md) recipe for that engine
 ([Typesense](../connectors/typesense.md), [Elasticsearch](../connectors/elasticsearch.md)) and
-set its `operation` to `${metadata:mongodb.operation}`. Neither was run with a MongoDB source.
+set its `operation` to `%{metadata:mongodb.operation}`. Neither was run with a MongoDB source.
 
 ### Run the route from Rust or Python
 

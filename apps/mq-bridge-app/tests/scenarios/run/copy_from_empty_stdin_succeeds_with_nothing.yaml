@@ -1,0 +1,9 @@
+# yaml-language-server: $schema=../scenario.schema.json
+description: |
+  `copy --from -` with an empty stdin ends when the input does, with code 0 and no rows.
+steps:
+  - run: [copy, --from, "-", --to, "file://{{dir}}/out.jsonl?format=raw"]
+    exit: {within: 30}
+expect:
+  - files: [out.jsonl]
+    ids: 0

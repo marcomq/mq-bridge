@@ -49,7 +49,7 @@ mqb copy \
 
 The **scheme selects the endpoint** and **query parameters configure it**, so any source→sink
 pair is just one URL each. And it's quick: in benchmarks a 1,000,000-row Postgres → JSONL job
-sustained **413,907 rows/s** at **~55 MiB peak RSS** (mq-bridge 0.4.20) — see
+sustained **1,024,590 rows/s** at **~69–79 MiB peak RSS** (mq-bridge 2.0.0, Apple M5) — see
 [Performance tuning](operations/tuning.md) for the full table and the conditions each row
 was measured under.
 
@@ -62,7 +62,8 @@ route code should still be able to receive a batch, process it, publish it, and 
 
 - **Fast by default.** Every endpoint is optimized around batch-shaped APIs, and the headless
   surfaces ship tuned for throughput: every route the app runs — `copy`, MCP, config files and
-  the UI — defaults to `batch_size: 1024` and `concurrency: 4`. The library primitive defaults
+  the UI — takes the batch size its sink asks for (8192 into files and object stores, for
+  example) or else `batch_size: 1024`, and one worker per CPU core. The library primitive defaults
   to `batch_size: 512`, `concurrency: 1`: batches fill opportunistically — a route takes whatever
   is already queued rather than waiting — so throughput comes for free while parallelism stays
   a deliberate per-route choice.

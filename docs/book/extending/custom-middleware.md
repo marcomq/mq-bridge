@@ -44,6 +44,11 @@ you only implement the side you need. The consumer and publisher sides are separ
 because middleware wraps a `MessageConsumer` on the way in and a `MessagePublisher` on
 the way out; wrap order matters (see the architecture doc).
 
+By default, a custom middleware can't sit above a `parallel` marker. If it keeps no state
+across batches, return `true` from `can_run_in_parallel`, or put `"x-mqb-parallel": true` at
+the top of its `config_schema` (a plugin can only use the schema). Its publisher must then forward
+`takes_publish_turn` and `requires_ordered_publish` to the one it wraps.
+
 Registration is process-global and keyed by name: it must happen before any route that
 names it starts, and registering a name twice is an error rather than a silent
 replacement. Python and Node.js can register a middleware directly, with the same

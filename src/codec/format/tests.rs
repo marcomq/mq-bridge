@@ -61,3 +61,54 @@ fn parallel_record_decode_matches_a_sequential_one() {
         }
     }
 }
+
+/// The sink encodes a batch across cores; at every size around the split threshold the
+/// result has to match a plain loop, byte for byte, and report the same failed records.
+#[test]
+fn parallel_record_encode_matches_a_sequential_one() {
+    let message = |i: usize| {
+        let payload = match i {
+            0 | 300 => "not json".to_string(),
+            _ => format!(r#"{{"id":{i},"name":"a,b {i}","note":"say \"hi\""}}"#),
+        };
+        CanonicalMessage::new(payload.into_bytes(), None)
+    };
+    for format in [FileFormat::Csv, FileFormat::Json, FileFormat::Raw] {
+        for count in [0, 1, 2, 255, 256, 257, 1024] {
+            let messages: Vec<_> = (0..count).map(message).collect();
+            let mut expected = Vec::new();
+            let mut columns = None;
+            let mut failed = 0;
+            let mut wrote_header = false;
+            let csv = crate::codec::CsvDialect::default();
+            for msg in &messages {
+                let encoded = match format {
+                    FileFormat::Csv => super::super::csv::csv_append_record(
+                        &mut expected,
+                        msg,
+                        &mut columns,
+                        &mut Vec::new(),
+                        b"\n",
+                        &csv,
+                        true,
+                    )
+                    .map(|wrote| wrote_header |= wrote),
+                    ref format => append_record(&mut expected, msg, format, b"\n"),
+                };
+                failed += usize::from(encoded.is_err());
+            }
+
+            let encoding = RecordEncoding {
+                format: format.clone(),
+                delimiter: b"\n".to_vec(),
+                csv,
+                columns: None,
+            };
+            let (encoded, settled) = encode_records(encoding, messages, true);
+            assert_eq!(encoded.parts.concat(), expected, "{format:?} x {count}");
+            assert_eq!(encoded.failed.len(), failed, "{format:?} x {count}");
+            assert_eq!(encoded.wrote_header, wrote_header, "{format:?} x {count}");
+            assert_eq!(settled, columns, "{format:?} x {count}");
+        }
+    }
+}

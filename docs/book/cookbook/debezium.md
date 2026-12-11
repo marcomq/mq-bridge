@@ -51,7 +51,7 @@ mysql_orders_to_postgres:
       table: "orders"
       insert_query: >-
         INSERT INTO orders (id, status, amount)
-        VALUES (${payload:id}, ${payload:status}, ${payload:amount})
+        VALUES (%{payload:id}, %{payload:status}, %{payload:amount})
         ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, amount = EXCLUDED.amount
 ```
 

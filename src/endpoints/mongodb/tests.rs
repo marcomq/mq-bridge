@@ -267,12 +267,15 @@ fn resume_token_encode_decode_roundtrips() {
 fn message_to_document_strips_source_metadata_but_keeps_user_keys() {
     let mut msg = CanonicalMessage::new(b"hello".to_vec(), None);
     msg.set_metadata("kind", "order");
+    msg.set_metadata("type", "invoice");
     msg.set_metadata("mqb.src.kafka_offset", "42");
 
     let doc = message_to_document(&msg, &MongoDbFormat::Text, None, None).unwrap();
     let metadata = doc.get_document("metadata").unwrap();
 
     assert_eq!(metadata.get_str("kind").unwrap(), "order");
+    assert_eq!(metadata.get_str("type").unwrap(), "invoice");
+    assert_eq!(doc.get_str("payload_format").unwrap(), "text");
     assert!(
         !metadata.contains_key("mqb.src.kafka_offset"),
         "source/provenance keys must not be persisted to the document"
@@ -287,6 +290,7 @@ fn wrapped_documents_sort_in_the_order_they_were_built() {
         .map(|id| {
             let msg = CanonicalMessage::new(b"x".to_vec(), Some(id));
             let doc = message_to_document(&msg, &MongoDbFormat::Normal, None, None).unwrap();
+            assert!(!doc.contains_key("payload_format"));
             match doc.get(INSERT_ORDER_FIELD) {
                 Some(Bson::Binary(bin)) if bin.to_uuid().is_ok() => bin.bytes.clone(),
                 other => panic!("insert_order is not a UUID: {other:?}"),

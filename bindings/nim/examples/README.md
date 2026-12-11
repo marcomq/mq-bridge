@@ -45,7 +45,7 @@ Some examples need something besides the library:
 - `customer_lookup` seeds its database with the `sqlite3` command. Against
   Postgres only the `url` of the CRM lookup changes, e.g.
   `postgres://user:pass@localhost/crm`; cast the key there
-  (`IN (${payload:customer_id}::bigint)`).
+  (`IN (%{payload:customer_id}::bigint)`).
 - `llm_tickets` talks to [Ollama](https://ollama.com) on `localhost:11434` with
   the `qwen3.5:2b` model (`ollama pull qwen3.5:2b`, about 2.7 GB). Set
   `LLM_URL`, `LLM_MODEL` and `OPENAI_API_KEY` for any OpenAI-compatible API.

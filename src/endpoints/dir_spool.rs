@@ -38,12 +38,12 @@
 //! `drain_on_read: false` reader, and `PRINTCOMPLETE` the ack that deletes a chunk. See
 //! `docs/CONFIGURATION.md` (Directory spool → Further reading) for the sources.
 
-use crate::CanonicalMessage;
 use crate::models::{DirSpoolConfig, SpoolFsync};
 use crate::traits::{
     BoxFuture, ConsumerError, DisconnectOutcome, MessageConsumer, MessageDisposition,
     MessagePublisher, PublisherError, ReceivedBatch, SentBatch,
 };
+use crate::{CanonicalMessage, Metadata};
 use anyhow::Context;
 use async_trait::async_trait;
 use std::any::Any;
@@ -583,27 +583,21 @@ pub(crate) fn validate_control_files(config: &DirSpoolConfig) -> anyhow::Result<
     Ok(())
 }
 
-/// A `Pidlock` over `dir`'s file for `role`, not yet acquired. Also the handle used to ask
-/// who *else* holds it.
-fn role_lock(
-    dir: &Path,
-    role: SpoolRole,
-    config: &DirSpoolConfig,
-) -> anyhow::Result<pidlock::Pidlock> {
-    let path = dir.join(role.lock_file(config));
-    pidlock::Pidlock::new_validated(&path)
-        .with_context(|| format!("Unusable dir_spool lock path {}", path.display()))
-}
+/// A role's claim: an OS file lock on `dir`'s file for that role, held while this lives.
+///
+/// The OS releases the lock when the process exits, so a crash leaves nothing to break.
+/// The file stays in place and holds the holder's pid, which is only used in messages.
+#[derive(Debug)]
+struct RoleLock(#[allow(dead_code)] std::fs::File);
 
 /// Who holds a role's lock, as far as this process can tell.
 #[derive(Debug)]
 enum LockHolder {
-    /// Nothing live holds it: no file, or a file whose owner is gone (which reading it
-    /// also cleaned up).
+    /// Nothing holds it: no file, or a file nobody has locked.
     Free,
-    /// Held by a process that is still running.
-    Pid(i32),
-    /// Held by something, but the lock could not be read. Reported as held, the cautious
+    /// Held by the process with this id.
+    Pid(u32),
+    /// Held, but the holder's id could not be read. Reported as held, the cautious
     /// direction: an unreadable lock must not be mistaken for a finished producer.
     Unknown,
 }
@@ -617,27 +611,30 @@ impl LockHolder {
         match self {
             Self::Free => "nothing".to_string(),
             Self::Pid(pid) => format!("pid {pid}"),
-            Self::Unknown => "an unreadable lock file".to_string(),
+            Self::Unknown => "another process".to_string(),
         }
     }
 }
 
-/// Reads who holds `role`'s lock on `dir`.
-///
-/// A lock left behind by a process that is gone reads as [`LockHolder::Free`] *and* is
-/// deleted, which is what lets a crash heal instead of wedging the next start.
+/// Reads who holds `role`'s lock on `dir`, without taking it for longer than the probe.
 fn lock_holder(dir: &Path, role: SpoolRole, config: &DirSpoolConfig) -> LockHolder {
-    let lock = match role_lock(dir, role, config) {
-        Ok(lock) => lock,
+    let path = dir.join(role.lock_file(config));
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return LockHolder::Free,
         Err(error) => {
-            warn!(dir = %dir.display(), %error, "dir_spool could not open the {} lock", role.label());
+            warn!(dir = %dir.display(), %error, "dir_spool could not open the {} lock; treating it as held", role.label());
             return LockHolder::Unknown;
         }
     };
-    match lock.get_owner() {
-        Ok(Some(pid)) => LockHolder::Pid(pid),
-        Ok(None) => LockHolder::Free,
-        Err(error) => {
+    match file.try_lock_shared() {
+        Ok(()) => LockHolder::Free,
+        // Windows refuses to read a locked range, so the id is not always available.
+        Err(std::fs::TryLockError::WouldBlock) => std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+            .map_or(LockHolder::Unknown, LockHolder::Pid),
+        Err(std::fs::TryLockError::Error(error)) => {
             warn!(
                 dir = %dir.display(),
                 %error,
@@ -670,37 +667,51 @@ fn warn_if_drained(dir: &Path, config: &DirSpoolConfig) {
 
 /// Takes `role`'s lock on `dir`, or reports the conflict.
 ///
-/// The file is created with `O_EXCL` holding this process's id, so of two processes
-/// starting at once only one can believe it won, and a lock whose owner is no longer
-/// running is broken and retaken. A live conflict is what `claim` decides about:
-/// `Exclusive` turns it into a startup failure, `Warn` into a log line. Returns `None`
-/// when no lock is held — `claim: off`, or `Warn` deferring to the live holder.
-///
-/// Blocking, and called straight from the endpoint constructors rather than through
-/// `spawn_blocking`: `pidlock` is a blocking API, and this is one `create_new` plus one
-/// small write, once per endpoint.
+/// A live conflict is what `claim` decides about: `Exclusive` turns it into a startup
+/// failure, `Warn` into a log line. Returns `None` when no lock is held — `claim: off`, or
+/// `Warn` deferring to the live holder. Blocking, but only an open, a non-blocking lock
+/// and a small write, once per endpoint.
 fn acquire_lock(
     dir: &Path,
     role: SpoolRole,
     config: &DirSpoolConfig,
-) -> anyhow::Result<Option<pidlock::Pidlock>> {
+) -> anyhow::Result<Option<RoleLock>> {
     use crate::models::SpoolClaim;
+    use std::io::Write;
 
     let mode = config.claim;
     if matches!(mode, SpoolClaim::Off) {
         return Ok(None);
     }
-    let mut lock = role_lock(dir, role, config)?;
-    match lock.acquire() {
-        Ok(()) => {
-            debug!(
-                path = %dir.join(role.lock_file(config)).display(),
-                "dir_spool {} lock taken",
-                role.label()
-            );
-            Ok(Some(lock))
+    let path = dir.join(role.lock_file(config));
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("Unusable dir_spool lock path {}", path.display()))?;
+    // A child process being spawned shares the lock until it execs, so a lock just
+    // released can look held for a moment. A few short retries ride that out.
+    let mut attempt = 0;
+    let locked = loop {
+        match file.try_lock() {
+            Err(std::fs::TryLockError::WouldBlock) if attempt < 5 => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            other => break other,
         }
-        Err(pidlock::PidlockError::LockExists) => {
+    };
+    match locked {
+        Ok(()) => {
+            file.set_len(0)
+                .and_then(|()| write!(file, "{}", std::process::id()))
+                .with_context(|| format!("Failed to write the dir_spool lock {}", path.display()))?;
+            debug!(path = %path.display(), "dir_spool {} lock taken", role.label());
+            Ok(Some(RoleLock(file)))
+        }
+        Err(std::fs::TryLockError::WouldBlock) => {
             let holder = lock_holder(dir, role, config).describe();
             if matches!(mode, SpoolClaim::Warn) {
                 warn!(
@@ -714,16 +725,16 @@ fn acquire_lock(
                 "dir_spool directory {} is already held by a {} ({holder}). \
                  Two {}s on one spool corrupt it, so this endpoint will not start. \
                  Point them at separate directories, or set 'claim' to 'warn' or 'off' if \
-                 the spool really is shared. A lock left by a crash is broken automatically \
-                 once its process is gone; one held by a process this machine cannot see — a \
-                 spool shared across hosts or containers — has to be cleared by deleting {}.",
+                 the spool really is shared. The lock is an OS file lock on {}, released when \
+                 its process exits; on a filesystem shared across hosts it only works where \
+                 that filesystem supports file locks.",
                 dir.display(),
                 role.label(),
                 role.label(),
-                dir.join(role.lock_file(config)).display()
+                path.display()
             ))
         }
-        Err(error) => Err(anyhow::Error::new(error).context(format!(
+        Err(std::fs::TryLockError::Error(error)) => Err(anyhow::Error::new(error).context(format!(
             "Failed to take the dir_spool {} lock in {}",
             role.label(),
             dir.display()
@@ -760,7 +771,7 @@ pub struct DirSpoolPublisher {
     /// moment the route disconnects the publisher rather than whenever the publisher
     /// happens to be freed, so the next producer in a sequence can start immediately.
     /// `None` under `claim: off`, or `claim: warn` over a spool another producer holds.
-    lock: StdMutex<Option<pidlock::Pidlock>>,
+    lock: StdMutex<Option<RoleLock>>,
 }
 
 impl DirSpoolPublisher {
@@ -817,7 +828,7 @@ impl DirSpoolPublisher {
                 suffix.clone(),
                 serde_json::to_vec(&SidecarView {
                     message_id: crate::canonical_message::format_message_id(message.message_id),
-                    metadata: message.metadata_map(),
+                    metadata: &message.metadata,
                 })
                 .context("Failed to encode dir_spool metadata sidecar")?,
             )),
@@ -972,10 +983,7 @@ impl DirSpoolPublisher {
 
     /// Releases the producer lock, freeing the spool for the next producer.
     ///
-    /// Idempotent, and best effort: dropping the lock deletes the file, and a file that
-    /// cannot be deleted is reported rather than raised, since by this point the messages
-    /// are already written. The cost of a lock left behind is bounded — the next start
-    /// finds its owner gone and breaks it.
+    /// Idempotent. Dropping the lock releases it; the file stays for the next holder.
     fn release_lock(&self) {
         let released = self.lock.lock().unwrap_or_else(|e| e.into_inner()).take();
         if released.is_some() {
@@ -1012,7 +1020,7 @@ async fn clear_done(dir: &Path, done_file: &str) {
 #[derive(serde::Serialize)]
 struct SidecarView<'a> {
     message_id: String,
-    metadata: &'a HashMap<String, String>,
+    metadata: &'a Metadata,
 }
 
 #[derive(serde::Deserialize)]
@@ -1020,7 +1028,7 @@ struct SidecarOwned {
     #[serde(default)]
     message_id: Option<String>,
     #[serde(default)]
-    metadata: HashMap<String, String>,
+    metadata: Metadata,
 }
 
 /// How many unwritten messages a producer tracks for `emit_done: success`.
@@ -1137,7 +1145,7 @@ pub struct DirSpoolConsumer {
     scans: u64,
     /// The consumer lock, released when this consumer is dropped. Only a *draining*
     /// consumer takes one — see [`DirSpoolConsumer::new_with_source_metadata`].
-    _lock: Option<pidlock::Pidlock>,
+    _lock: Option<RoleLock>,
     exit_on_empty: bool,
 }
 
@@ -1387,15 +1395,15 @@ impl DirSpoolConsumer {
                 }),
                 metadata,
             ),
-            None => (None, HashMap::new()),
+            None => (None, Metadata::new()),
         };
         let mut message = CanonicalMessage::new(payload, message_id);
-        message = message.with_metadata(metadata);
+        message.metadata = metadata;
         // A sidecar is a file anyone can write; reserved keys come from this consumer only.
         message.strip_source_metadata();
         if self.source_metadata {
-            message.set_metadata(SRC_PATH_KEY, self.path.clone());
-            message.set_metadata(SRC_CHUNK_KEY, base.to_string());
+            message.set_metadata(SRC_PATH_KEY, &self.path);
+            message.set_metadata(SRC_CHUNK_KEY, base);
         }
         Ok(message)
     }

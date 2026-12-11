@@ -1,32 +1,12 @@
 // Headless `--config` runs through `aggregate` and the middlewares it is combined with:
 // `deduplication`, `transform` and `lookup`. Each route drains a file into a file.
+mod common;
+
+use common::TestDir;
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-
-struct TestDir(PathBuf);
-
-impl TestDir {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "mq-bridge-app-middleware-test-{}",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir(&path).expect("create test directory");
-        Self(path)
-    }
-
-    fn file(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
-}
-
-impl Drop for TestDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 /// One drained route `cards` from a file to a file. Middlewares are JSON, which is YAML too.
 struct Run<'a> {

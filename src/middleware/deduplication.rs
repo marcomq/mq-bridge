@@ -2,9 +2,9 @@
 //  © Copyright 2025, by Marco Mengelkoch
 //  Licensed under MIT OR Apache-2.0, see LICENSE file for more details
 //  git clone https://github.com/marcomq/mq-bridge
-use super::deferred_commit::{DeferredCommits, run_all};
 use crate::CanonicalMessage;
 use crate::models::DeduplicationMiddleware;
+use crate::support::deferred_commit::{DeferredCommits, run_all};
 use crate::support::interpolation::CompiledTemplate;
 use crate::traits::{
     BoxFuture, ConsumerError, MessageConsumer, MessageDisposition, Received, ReceivedBatch,
@@ -346,7 +346,7 @@ fn commit_all(db: &Db, claims: &Mutex<Claims>, keys: &[Vec<u8>], now: u64) {
 ///
 /// Sled's calls are synchronous and made inline: handing a batch to a blocking thread measured
 /// slower than paying them where they are. They are not this middleware's main cost — rendering
-/// the dedup key is, because a `${payload:...}` key parses the whole payload.
+/// the dedup key is, because a `%{payload:...}` key parses the whole payload.
 struct SledDedupStore {
     db: Arc<Db>,
     ttl_seconds: u64,
@@ -608,7 +608,7 @@ pub struct DeduplicationConsumer {
     /// regenerate per read — so a re-read of the same source dedupes nothing.
     key_template: Option<CompiledTemplate>,
     /// Commits for batches that were entirely duplicates. See
-    /// [`crate::middleware::deferred_commit`].
+    /// [`crate::support::deferred_commit`].
     deferred: DeferredCommits,
     /// Answer a duplicate with the reply its first delivery produced.
     replay_response: bool,
@@ -812,13 +812,8 @@ impl DeduplicationConsumer {
 
 #[async_trait]
 impl MessageConsumer for DeduplicationConsumer {
-    fn set_exit_on_empty(&mut self, exit_on_empty: bool) {
-        self.inner.set_exit_on_empty(exit_on_empty);
-    }
+    crate::traits::forward_consumer_meta!(flags; inner);
 
-    fn commit_requires_order(&self) -> bool {
-        self.inner.commit_requires_order()
-    }
     fn on_connect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
         self.inner.on_connect_hook()
     }
@@ -1407,7 +1402,7 @@ mod tests {
         }
     }
 
-    /// A message whose `id` field drives the `${payload:id}` key template.
+    /// A message whose `id` field drives the `%{payload:id}` key template.
     fn keyed(id: &str, message_id: u128) -> CanonicalMessage {
         CanonicalMessage::new(
             format!(r#"{{"id":"{id}","n":{message_id}}}"#).into_bytes(),

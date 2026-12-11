@@ -22,10 +22,15 @@ pub mod crypto;
 pub(crate) mod crypto_envelope;
 #[cfg(any(feature = "clickhouse", feature = "sqlite", feature = "sqlx"))]
 pub(crate) mod cursor_batch;
+#[cfg(any(feature = "config", feature = "plugin-host"))]
+pub(crate) mod deferred_commit;
 pub mod http_status;
 pub mod interpolation;
+pub(crate) mod json_schema;
 #[cfg(feature = "file")]
 pub(crate) mod local_staging;
+#[cfg(any(feature = "config", feature = "plugin-host"))]
+pub(crate) mod lookup_answer;
 #[cfg(any(
     feature = "sqlite",
     feature = "sqlx",
@@ -36,17 +41,21 @@ pub(crate) mod lookup_batch;
 pub mod ndjson;
 #[cfg(feature = "rustls-native-certs")]
 pub(crate) mod os_roots;
+#[cfg(feature = "config")]
 pub(crate) mod pack;
+#[cfg(feature = "config")]
 pub(crate) mod parallel;
 #[cfg(feature = "parquet")]
 pub(crate) mod parquet;
 /// The stable C ABI shared with dynamically loaded endpoint plugins.
-#[cfg(feature = "plugin")]
+#[cfg(feature = "plugin-host")]
 pub mod plugin_abi;
 pub mod poll_job;
 #[doc(hidden)]
 pub mod probe;
+#[cfg(feature = "url")]
 pub(crate) mod redact;
+pub(crate) mod send_limit;
 pub mod source_ranges;
 #[cfg(any(feature = "http", feature = "http-bulk"))]
 pub(crate) mod sse;

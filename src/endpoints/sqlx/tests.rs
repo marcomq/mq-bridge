@@ -45,9 +45,14 @@ fn only_an_enforcing_ssl_mode_counts_as_encrypted() {
 }
 
 #[test]
-fn copy_escape_text_escapes_control_chars() {
-    assert_eq!(copy_escape_text("plain"), "plain");
-    assert_eq!(copy_escape_text("a\tb\nc\r\\d"), "a\\tb\\nc\\r\\\\d");
+fn push_copy_text_escapes_control_chars() {
+    let escaped = |s| {
+        let mut out = String::new();
+        push_copy_text(&mut out, s);
+        out
+    };
+    assert_eq!(escaped("plain"), "plain");
+    assert_eq!(escaped("a\tb\nc\r\\d"), "a\\tb\\nc\\r\\\\d");
 }
 
 #[test]
@@ -193,6 +198,96 @@ async fn test_sqlx_cursor_reader_non_unique_column_no_loss() {
         ids,
         vec![1, 2, 3, 4, 5],
         "no row lost at the duplicate boundary"
+    );
+}
+
+// A table larger than four ranges is read in cursor ranges on several connections. Gaps and
+// runs of equal values must still come out in cursor order, every row once, and a nack must
+// rewind the reader to the nacked row.
+#[tokio::test]
+async fn test_sqlx_cursor_reader_range_reads_keep_order_and_rewind_on_nack() {
+    sqlx::any::install_default_drivers();
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("ranges.db");
+    let url = sqlite_url(&path);
+    drop(tokio::fs::File::create(&path).await.unwrap());
+    let pool = AnyPool::connect(&url).await.unwrap();
+    // Runs of three equal values, seven apart. `skewed` starts at `i64::MIN` and ends far
+    // away, so one range holds nearly every row and has to be cut.
+    for (table, ts) in [
+        ("events", "i / 3 * 7"),
+        (
+            "skewed",
+            "CASE i WHEN 0 THEN -9223372036854775808 WHEN 1999 THEN 1 << 50 ELSE i / 3 * 7 END",
+        ),
+    ] {
+        for sql in [
+            format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY, ts INTEGER)"),
+            format!(
+                "INSERT INTO {table} (id, ts) WITH RECURSIVE s(i) AS \
+                 (SELECT 0 UNION ALL SELECT i + 1 FROM s WHERE i < 1999) SELECT i, {ts} FROM s"
+            ),
+        ] {
+            sqlx::query(template::audited_sql(&sql))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    }
+    let config_of = |table: &str| SqlxConfig {
+        url: url.clone(),
+        table: table.to_string(),
+        cursor_column: Some("ts".to_string()),
+        ..Default::default()
+    };
+    let config = config_of("events");
+    let read = |m: &CanonicalMessage| {
+        let v: serde_json::Value = serde_json::from_slice(&m.payload).unwrap();
+        (v["ts"].as_i64().unwrap(), v["id"].as_i64().unwrap())
+    };
+
+    for table in ["events", "skewed"] {
+        let mut reader = SqlxCursorReader::new(&config_of(table)).await.unwrap();
+        let mut rows = Vec::new();
+        loop {
+            let b = reader.receive_batch(5).await.unwrap();
+            if b.messages.is_empty() {
+                break;
+            }
+            assert!(b.messages.len() <= 5);
+            rows.extend(b.messages.iter().map(read));
+            let n = b.messages.len();
+            (b.commit)(vec![MessageDisposition::Ack; n]).await.unwrap();
+        }
+        assert!(
+            rows.windows(2).all(|w| w[0].0 <= w[1].0),
+            "{table}: cursor order kept"
+        );
+        let mut ids: Vec<i64> = rows.iter().map(|r| r.1).collect();
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            (0..2000).collect::<Vec<_>>(),
+            "{table}: every row exactly once"
+        );
+    }
+
+    let mut reader = SqlxCursorReader::new(&config).await.unwrap();
+    for _ in 0..3 {
+        let b = reader.receive_batch(5).await.unwrap();
+        let n = b.messages.len();
+        (b.commit)(vec![MessageDisposition::Ack; n]).await.unwrap();
+    }
+    let b = reader.receive_batch(5).await.unwrap();
+    let nacked = read(&b.messages[0]).0;
+    let mut dispositions = vec![MessageDisposition::Ack; b.messages.len()];
+    dispositions[0] = MessageDisposition::Nack;
+    (b.commit)(dispositions).await.unwrap();
+    let again = reader.receive_batch(5).await.unwrap();
+    assert_eq!(
+        read(&again.messages[0]).0,
+        nacked,
+        "reads again from the nacked row"
     );
 }
 
@@ -643,6 +738,29 @@ async fn a_qualified_source_keeps_an_existing_meta_table_and_hashes_a_new_one() 
     .unwrap();
     SqlxCursorReader::new(&config(&url)).await.unwrap();
     assert_eq!(meta_tables(pool).await, ["mqb_cursors_main_orders"]);
+}
+
+#[tokio::test]
+async fn a_sink_without_its_table_does_not_start() {
+    let (_dir, url) = setup_db_file().await;
+    let config = SqlxConfig {
+        url,
+        table: "not_created".to_string(),
+        ..Default::default()
+    };
+    let err = SqlxPublisher::new(&config).await.err().unwrap();
+    assert!(err.to_string().contains("auto_create_table"), "{err}");
+    assert!(err.is::<crate::errors::InvalidConfig>(), "{err}");
+
+    let positions = crate::route::RunPositions::default();
+    let reconnect = crate::route::RUN_POSITIONS.scope(positions, async {
+        assert!(SqlxPublisher::new(&config).await.is_err());
+        SqlxPublisher::new(&config).await
+    });
+    assert!(
+        reconnect.await.is_ok(),
+        "a reconnect of a route that ran waits for the table"
+    );
 }
 
 #[tokio::test]
@@ -1287,16 +1405,26 @@ async fn test_classify_sql_error_constraint_is_nonretryable_others_retryable() {
         PublisherError::NonRetryable(_)
     ));
 
-    // A missing table is a deterministic schema error: every retry fails identically, so it
-    // dead-letters instead of wedging the route -> NonRetryable. (SQLite reports it as a bare
-    // SQLITE_ERROR with no SQLSTATE, so this exercises the message-based fallback.)
-    let schema = sqlx::query("INSERT INTO no_such_table (id) VALUES (1)")
+    // A missing table is the route's fault, not the message's: dropping and acking every
+    // row would lose them all, so it is retried until the table exists. (SQLite reports it
+    // as a bare SQLITE_ERROR with no SQLSTATE, so this exercises the message fallback.)
+    let table = sqlx::query("INSERT INTO no_such_table (id) VALUES (1)")
         .execute(&pool)
         .await
         .unwrap_err();
-    assert!(schema.as_database_error().is_some());
+    assert!(table.as_database_error().is_some());
     assert!(matches!(
-        classify_sql_error(schema),
+        classify_sql_error(table),
+        PublisherError::Retryable(_)
+    ));
+
+    // A missing column can depend on the message, so it stays a per-message failure.
+    let column = sqlx::query("INSERT INTO t (no_such_column) VALUES (1)")
+        .execute(&pool)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        classify_sql_error(column),
         PublisherError::NonRetryable(_)
     ));
 
@@ -1418,6 +1546,19 @@ async fn sql_dedup_store_reserve_mark_and_expire() {
         store.reserve(&other, now + lease).await.unwrap(),
         Reservation::Claimed
     );
+}
+
+#[cfg(feature = "dedup")]
+#[tokio::test(flavor = "multi_thread")]
+async fn sql_dedup_store_creates_a_missing_sqlite_file() {
+    sqlx::any::install_default_drivers();
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("dedup_new.db");
+    let store = build_sql_dedup_store(&sqlite_url(&path), None, 60, "new_route", false)
+        .await
+        .unwrap();
+    store.reserve(b"k", 1_000).await.unwrap();
+    assert!(path.exists());
 }
 
 #[cfg(feature = "dedup")]

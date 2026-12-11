@@ -1,0 +1,13 @@
+# yaml-language-server: $schema=../scenario.schema.json
+description: |
+  `--config-str` runs an inline config like a file would: the draining route copies
+  everything and the run exits by itself.
+files:
+  in.jsonl: {rows: 500}
+steps:
+  - run: [--no-ui, --no-metrics, --config-str,
+          "routes: {r: {exit_on_empty: true, input: {file: {path: '{{dir}}/in.jsonl', format: raw}}, output: {file: {path: '{{dir}}/out.jsonl', format: raw}}}}"]
+expect:
+  - files: [out.jsonl]
+    ids: 500
+    ordered: true

@@ -374,6 +374,42 @@ async fn test_file_sink_and_source_integration() {
     assert!(result.is_err(), "Expected timeout waiting for new data");
 }
 
+/// The sink keeps its handle between batches, so it must notice a rotated or deleted file.
+#[tokio::test]
+async fn file_sink_follows_a_rotated_or_deleted_file() {
+    for format in [FileFormat::Raw, FileFormat::Csv] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("out");
+        let rotated = dir.path().join("out.1");
+        let config = FileConfig {
+            path: path.to_str().unwrap().to_string(),
+            format: format.clone(),
+            ..Default::default()
+        };
+        let sink = FilePublisher::new(&config).await.unwrap();
+        let send = |n: u32| sink.send_batch(vec![msg!(json!({"n": format!("v{n}")}))]);
+
+        send(1).await.unwrap();
+        std::fs::rename(&path, &rotated).unwrap();
+        send(2).await.unwrap();
+        let recreated = std::fs::read_to_string(&path).unwrap();
+        assert!(recreated.contains("v2"), "{format:?}: {recreated}");
+        std::fs::remove_file(&path).unwrap();
+        send(3).await.unwrap();
+
+        let rotated = std::fs::read_to_string(&rotated).unwrap();
+        let current = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            rotated.contains("v1") && !rotated.contains("v2"),
+            "{format:?}: {rotated}"
+        );
+        assert!(
+            current.contains("v3") && !current.contains("v2"),
+            "{format:?}: {current}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_file_sink_creates_directory() {
     let dir = tempdir().unwrap();
@@ -1708,6 +1744,99 @@ async fn test_file_custom_delimiter() {
 
     let received2 = consumer.receive().await.unwrap();
     assert_eq!(received2.message.get_payload_str(), "msg2");
+}
+
+/// Records share one buffer while they are read, so one must not change the one before it.
+#[tokio::test]
+async fn test_file_records_do_not_run_into_each_other() {
+    // The record before ends in `a`, so `b` alone must not complete the delimiter `ab`.
+    let mut buf = b"1a".to_vec();
+    let csv = super::CsvDialect::default();
+    let n = super::read_record_sync(&mut &b"b2ab"[..], b"ab", &FileFormat::Raw, &csv, &mut buf)
+        .unwrap();
+    assert_eq!((n, &buf[..]), (4, &b"1ab2ab"[..]));
+
+    // The blank line must not take the `\r` at the end of the record before it.
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("records.log");
+    std::fs::write(&path, "a\r\r\n\nb\n").unwrap();
+    let config = FileConfig {
+        path: path.to_str().unwrap().to_string(),
+        format: FileFormat::Raw,
+        mode: Some(FileConsumerMode::Consume { delete: false }),
+        ..Default::default()
+    };
+    let mut consumer = FileConsumer::new(&config).await.unwrap();
+    for expected in ["a\r", "b"] {
+        let received = consumer.receive().await.unwrap();
+        assert_eq!(received.message.get_payload_str(), expected);
+    }
+}
+
+/// A record that can't be encoded is reported alone and leaves nothing behind in the file.
+#[tokio::test]
+async fn test_file_sink_skips_only_the_record_it_cannot_encode() {
+    // `]` is JSON syntax outside a string, so only the array can't be framed with it.
+    for (format, delimiter, payloads) in [
+        (FileFormat::Json, Some("]"), ["1", "[2]", "3"]),
+        (FileFormat::Csv, None, [r#"{"a":1}"#, "2", r#"{"a":3}"#]),
+    ] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("out");
+        let config = FileConfig {
+            path: path.to_str().unwrap().to_string(),
+            delimiter: delimiter.map(str::to_string),
+            format: format.clone(),
+            ..Default::default()
+        };
+        let publisher = FilePublisher::new(&config).await.unwrap();
+        let messages: Vec<crate::CanonicalMessage> = payloads.into_iter().map(Into::into).collect();
+        let good = [messages[0].clone(), messages[2].clone()];
+        match publisher.send_batch(messages).await.unwrap() {
+            crate::outcomes::SentBatch::Partial { failed, .. } => {
+                assert_eq!(failed.len(), 1, "{format:?}");
+                assert_eq!(failed[0].0.get_payload_str(), payloads[1]);
+            }
+            other => panic!("{format:?}: {other:?}"),
+        }
+        let written = std::fs::read(&path).unwrap();
+
+        std::fs::remove_file(&path).unwrap();
+        let publisher = FilePublisher::new(&config).await.unwrap();
+        publisher.send_batch(good.to_vec()).await.unwrap();
+        assert_eq!(written, std::fs::read(&path).unwrap(), "{format:?}");
+    }
+}
+
+/// One record without its delimiter.
+fn encode_record(
+    msg: &crate::CanonicalMessage,
+    format: &FileFormat,
+    delimiter: &[u8],
+) -> Result<Vec<u8>, serde_json::Error> {
+    let mut out = Vec::new();
+    crate::codec::format::append_record(&mut out, msg, format, delimiter)?;
+    out.truncate(out.len() - delimiter.len());
+    Ok(out)
+}
+
+/// A large batch is written in parts, which must not lose or reorder records.
+#[tokio::test]
+async fn test_file_sink_writes_a_large_batch_completely() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("out");
+    let config = FileConfig {
+        path: path.to_str().unwrap().to_string(),
+        format: FileFormat::Raw,
+        ..Default::default()
+    };
+    let publisher = FilePublisher::new(&config).await.unwrap();
+    let bodies: Vec<String> = ('a'..='h').map(|c| c.to_string().repeat(300_000)).collect();
+    let messages = bodies.iter().map(|b| b.as_str().into()).collect();
+    publisher.send_batch(messages).await.unwrap();
+
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert!(written.lines().eq(&bodies) && written.ends_with('\n'));
 }
 
 #[tokio::test]
@@ -3345,7 +3474,7 @@ fn test_json_format_payload_is_copied_verbatim() {
 #[test]
 fn test_json_format_round_trip_preserves_payload_bytes() {
     use crate::CanonicalMessage;
-    use crate::endpoints::file::{encode_record, parse_message};
+    use crate::endpoints::file::{parse_message, tests::encode_record};
 
     for payload in [
         r#"{"b":1,"a":2}"#,
@@ -3685,7 +3814,7 @@ mod at_rest_codec_mismatch {
 /// *textual* byte array `[40,181,47,…]`, so the reader's first byte was `[` (91).
 #[test]
 fn binary_payload_round_trips_through_json_and_text_formats() {
-    use crate::endpoints::file::{encode_record, parse_message};
+    use crate::endpoints::file::{parse_message, tests::encode_record};
 
     let payload = vec![0x28u8, 0xb5, 0x2f, 0xfd, 0x00, 0xff, 0xfe];
     let msg = crate::CanonicalMessage::new(payload.clone(), Some(7));
@@ -3733,7 +3862,7 @@ fn byte_payload_marker_is_only_honoured_when_it_is_ours() {
 /// `mq_bridge.retry.attempt`, a value a producer puts there is ours to overwrite.
 #[test]
 fn pre_existing_marker_does_not_break_a_binary_round_trip() {
-    use crate::endpoints::file::{encode_record, parse_message};
+    use crate::endpoints::file::{parse_message, tests::encode_record};
 
     let payload = vec![0x28u8, 0xb5, 0x2f, 0xfd, 0x00];
     let mut msg = crate::CanonicalMessage::new(payload.clone(), Some(9));
@@ -3792,7 +3921,7 @@ proptest::proptest! {
         delimiter in proptest::sample::select(vec!["|", ";;", "é", "---", "\u{1e}", "\n"]),
         format in proptest::sample::select(vec![FileFormat::Normal, FileFormat::Json, FileFormat::Text]),
     ) {
-        use crate::endpoints::file::encode_record;
+        use crate::endpoints::file::tests::encode_record;
         let payload = serde_json::to_vec(&json!({ text.clone(): [text.clone(), {"n": -1.5}] })).unwrap();
         let mut msg = crate::CanonicalMessage::new(payload.clone(), None);
         msg.set_metadata("k", text.clone());
@@ -3819,7 +3948,7 @@ proptest::proptest! {
 /// instead of being written as a record the reader would split.
 #[test]
 fn json_record_fails_when_the_delimiter_is_json_syntax() {
-    use crate::endpoints::file::encode_record;
+    use crate::endpoints::file::tests::encode_record;
     let msg = raw_msg(r#"{"a":1,"b":2}"#);
     let error = encode_record(&msg, &FileFormat::Json, b",").unwrap_err();
     assert!(
@@ -4446,4 +4575,254 @@ async fn part_files_appear_after_the_grouped_sync() {
         publisher.flush().await.unwrap();
         assert_eq!(parts(), 1, "{fsync:?}");
     }
+}
+
+/// A file replaced by a longer one (rotation by rename) is read from its start.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_tail_reads_a_replaced_file_from_the_start() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("rotated.log");
+    std::fs::write(&path, "a\nb\n").unwrap();
+    let config = FileConfig {
+        path: path.to_str().unwrap().to_string(),
+        format: FileFormat::Raw,
+        ..Default::default()
+    };
+    let mut source = FileConsumer::new(&config).await.unwrap();
+    let first = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        read_acked(&mut source, 2),
+    );
+    assert_eq!(first.await.unwrap(), ["a", "b"]);
+    let next = dir.path().join("next.log");
+    std::fs::write(&next, "c\nd\ne\n").unwrap();
+    std::fs::rename(&next, &path).unwrap();
+    let second = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        read_acked(&mut source, 3),
+    );
+    assert_eq!(second.await.unwrap(), ["c", "d", "e"]);
+}
+
+/// A replaced CSV file's first line is its header, not a record.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_tail_reads_a_replaced_csv_files_header_again() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("rotated.csv");
+    std::fs::write(&path, "x,y\n1,2\n").unwrap();
+    let config = FileConfig {
+        path: path.to_str().unwrap().to_string(),
+        format: FileFormat::Csv,
+        ..Default::default()
+    };
+    let mut source = FileConsumer::new(&config).await.unwrap();
+    let first = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        read_acked(&mut source, 1),
+    );
+    assert_eq!(first.await.unwrap(), [r#"{"x":"1","y":"2"}"#]);
+    let next = dir.path().join("next.csv");
+    std::fs::write(&next, "x,y\n3,4\n5,6\n").unwrap();
+    std::fs::rename(&next, &path).unwrap();
+    let second = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        read_acked(&mut source, 2),
+    );
+    assert_eq!(
+        second.await.unwrap(),
+        [r#"{"x":"3","y":"4"}"#, r#"{"x":"5","y":"6"}"#]
+    );
+}
+
+#[cfg(unix)]
+async fn read_acked(source: &mut FileConsumer, n: usize) -> Vec<bytes::Bytes> {
+    let mut got = Vec::new();
+    while got.len() < n {
+        let batch = source.receive_batch(10).await.unwrap();
+        got.extend(batch.messages.iter().map(|m| m.payload.clone()));
+        let acks = vec![crate::traits::MessageDisposition::Ack; batch.messages.len()];
+        (batch.commit)(acks).await.unwrap();
+    }
+    got
+}
+
+/// Reads until a batch with messages arrives; a tail reader may report empty first.
+async fn next_rows(consumer: &mut FileConsumer) -> crate::traits::ReceivedBatch {
+    use crate::traits::MessageConsumer;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let batch = consumer.receive_batch(1).await.unwrap();
+            if !batch.messages.is_empty() {
+                break batch;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for a row")
+}
+
+/// A CSV source that resumes past the header, from its offset file, still decodes the rows
+/// with the file's header instead of taking the first row it reads for one.
+#[tokio::test]
+async fn group_subscribe_resumes_csv_with_the_files_header() {
+    let dir = tempdir().unwrap();
+    let input = dir.path().join("rows.csv");
+    std::fs::write(&input, "id,name\n1,a\n2,b\n3,c\n").unwrap();
+    let config = FileConfig {
+        path: input.to_string_lossy().into_owned(),
+        format: FileFormat::Csv,
+        mode: Some(FileConsumerMode::GroupSubscribe {
+            group_id: "g".into(),
+            read_from_tail: false,
+        }),
+        ..Default::default()
+    };
+
+    let mut first = FileConsumer::new(&config).await.unwrap();
+    let batch = next_rows(&mut first).await;
+    assert_eq!(
+        batch.messages[0].get_payload_str(),
+        r#"{"id":"1","name":"a"}"#
+    );
+    (batch.commit)(vec![crate::traits::MessageDisposition::Ack])
+        .await
+        .unwrap();
+    drop(first);
+
+    let mut second = FileConsumer::new(&config).await.unwrap();
+    let batch = next_rows(&mut second).await;
+    assert_eq!(
+        batch.messages[0].get_payload_str(),
+        r#"{"id":"2","name":"b"}"#
+    );
+}
+
+/// A CSV source that starts at the end of the file decodes the rows appended later with the
+/// file's header.
+#[tokio::test]
+async fn subscribe_decodes_appended_csv_rows_with_the_files_header() {
+    let dir = tempdir().unwrap();
+    let input = dir.path().join("rows.csv");
+    std::fs::write(&input, "id,name\n1,a\n").unwrap();
+    let config = FileConfig {
+        path: input.to_string_lossy().into_owned(),
+        format: FileFormat::Csv,
+        mode: Some(FileConsumerMode::Subscribe { delete: false }),
+        ..Default::default()
+    };
+
+    let mut consumer = FileConsumer::new(&config).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    {
+        let mut file = OpenOptions::new().append(true).open(&input).await.unwrap();
+        file.write_all(b"2,b\n3,c\n").await.unwrap();
+    }
+    let batch = next_rows(&mut consumer).await;
+    assert_eq!(
+        batch.messages[0].get_payload_str(),
+        r#"{"id":"2","name":"b"}"#
+    );
+}
+
+/// The header read for a resumed CSV reader skips the blank lines before it.
+#[test]
+fn the_first_record_skips_leading_blank_lines() {
+    let dir = tempdir().unwrap();
+    let input = dir.path().join("rows.csv");
+    std::fs::write(&input, "\r\n\nid,name\r\n1,a\n").unwrap();
+    let first = super::read_first_record(
+        &input.to_string_lossy(),
+        b"\n",
+        &FileFormat::Csv,
+        &super::CsvDialect::default(),
+    );
+    assert_eq!(first.as_deref(), Some(&b"id,name"[..]));
+}
+
+/// A nacked record comes back with its own index, so a part file keeps naming it right.
+#[tokio::test]
+async fn a_redelivered_record_keeps_its_index() {
+    use crate::traits::MessageDisposition::{Ack, Nack};
+
+    let dir = tempdir().unwrap();
+    let input = dir.path().join("orders.jsonl");
+    std::fs::write(&input, "{\"id\":1}\n{\"id\":2}\n{\"id\":3}\n").unwrap();
+    let source = FileConfig {
+        path: input.to_string_lossy().into_owned(),
+        source_metadata: true,
+        ..Default::default()
+    };
+    let mut consumer = FileConsumer::new(&source).await.unwrap();
+    let records = |batch: &crate::traits::ReceivedBatch| -> Vec<String> {
+        let record =
+            |m: &crate::CanonicalMessage| m.get_metadata("mqb.src.file_record").map(str::to_owned);
+        batch.messages.iter().filter_map(record).collect()
+    };
+
+    let first = consumer.receive_batch(2).await.unwrap();
+    assert_eq!(records(&first), ["0", "1"]);
+    (first.commit)(vec![Ack, Nack]).await.unwrap();
+
+    let again = consumer.receive_batch(10).await.unwrap();
+    assert_eq!(records(&again), ["1", "2"]);
+}
+
+/// An envelope that only carries a `mqb.pack.count` is one source record; only a block in
+/// the negotiated format stands for its rows.
+#[test]
+fn only_a_negotiated_block_counts_its_rows() {
+    use crate::CanonicalMessage;
+    use crate::endpoints::file::RecordStamp;
+    let counted = || {
+        let mut message = CanonicalMessage::from("{}");
+        message.set_metadata(crate::canonical_message::PACK_COUNT_KEY, "5");
+        message
+    };
+    let mut messages = vec![counted(), counted()];
+    let mut next = 0;
+    RecordStamp::new("/in.jsonl", None, Some(crate::support::pack::CSV))
+        .apply(&mut messages, &mut next);
+    assert_eq!(next, 2);
+    assert!(!messages[0].has_metadata(crate::support::source_ranges::BLOCK_END_KEY));
+
+    let mut block = counted();
+    block.payload = b"a\nb\nc\nd\ne\n".to_vec().into();
+    block.set_metadata("mqb.pack.format", crate::support::pack::CSV);
+    let mut messages = vec![block, counted()];
+    let mut next = 0;
+    RecordStamp::new("/in.csv", None, Some(crate::support::pack::CSV))
+        .apply(&mut messages, &mut next);
+    assert_eq!(next, 6);
+    assert_eq!(
+        messages[0].get_metadata(crate::support::source_ranges::BLOCK_END_KEY),
+        Some("4")
+    );
+    assert_eq!(messages[1].get_metadata("mqb.src.file_record"), Some("5"));
+}
+
+/// A CSV batch larger than one write window gets its header once, then every row in order.
+#[tokio::test]
+async fn a_csv_batch_over_several_write_windows_keeps_one_header_and_its_order() {
+    let dir = tempdir().unwrap();
+    let file_path = dir.path().join("big.csv");
+    let config = FileConfig {
+        path: file_path.to_string_lossy().into_owned(),
+        format: FileFormat::Csv,
+        ..Default::default()
+    };
+    let sink = FilePublisher::new(&config).await.unwrap();
+    let wide = "x".repeat(5 << 20);
+    let messages = (0..3)
+        .map(|n| msg!(json!({"n": n.to_string(), "wide": wide})))
+        .collect();
+    sink.send_batch(messages).await.unwrap();
+    sink.flush().await.unwrap();
+
+    let written = std::fs::read_to_string(&file_path).unwrap();
+    let firsts: Vec<_> = (written.lines())
+        .map(|line| line.split(',').next().unwrap())
+        .collect();
+    assert_eq!(firsts, ["n", "0", "1", "2"]);
 }

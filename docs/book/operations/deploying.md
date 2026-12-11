@@ -101,8 +101,8 @@ See [Starting the web UI](../reference/cli.md#starting-the-web-ui).
 ## Security checklist for production
 
 - **TLS on every sensitive endpoint** (`tls.required: true` + `ca_file`, mTLS where supported).
-  Never set `accept_invalid_certs: true`. Pick the crypto provider feature (`rustls-aws-lc` for
-  FIPS-capable / post-quantum, or `rustls-ring`).
+  Never set `accept_invalid_certs: true`. Enable the crypto provider feature `rustls-aws-lc`
+  (FIPS-capable, post-quantum).
 - **Limit an exposed HTTP input**: set `header_read_timeout_ms` (for example `30000`) so a
   half-sent request does not hold a connection, and `max_body_bytes` to the largest body you
   expect. Both are off or wide by default; the timeout costs some throughput.

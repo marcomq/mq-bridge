@@ -606,7 +606,7 @@ impl Entry {
         }
         let key = CompiledTemplate::compile(key, None)?;
         if !key.is_dynamic() {
-            anyhow::bail!("aggregate: `key` must read the message, e.g. `${{payload:sensor_id}}`");
+            anyhow::bail!("aggregate: `key` must read the message, e.g. `%{{payload:sensor_id}}`");
         }
         let key_field = key
             .sole_payload_path()
@@ -1154,7 +1154,7 @@ impl Aggregate {
                      metadata `{key}`. Logged once."
                 );
             }
-            msg.set_metadata(key.to_string(), names);
+            msg.set_metadata(key, names);
         }
         Ok(msg)
     }
@@ -1826,6 +1826,9 @@ impl MessageConsumer for AggregateConsumer {
     fn set_exit_on_empty(&mut self, exit_on_empty: bool) {
         self.inner.set_exit_on_empty(exit_on_empty);
     }
+
+    /// Not passed on: `on_error: fail` nacks and goes on, so the source must redeliver.
+    fn set_redelivery_needed(&mut self, _needed: bool) {}
 
     fn commit_requires_order(&self) -> bool {
         self.inner.commit_requires_order()

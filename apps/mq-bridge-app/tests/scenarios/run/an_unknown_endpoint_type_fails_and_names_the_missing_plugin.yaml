@@ -1,0 +1,18 @@
+# yaml-language-server: $schema=../scenario.schema.json
+description: |
+  An endpoint type that does not exist is looked up as a plugin. Its absence fails the run
+  at once and names it, instead of a startup timeout while the other side still tries to
+  reach its (unreachable) broker.
+files:
+  config.yaml: |
+    routes:
+      r:
+        input: {no_such_endpoint: {path: x}}
+        output: {kafka: {url: '127.0.0.1:1', topic: t}}
+steps:
+  - run: [--no-ui, --no-metrics, --config, config.yaml]
+    exit:
+      code: nonzero
+      within: 4
+      output_contains: ["Custom endpoint factory 'no_such_endpoint' not found"]
+      output_not: [did not become ready]

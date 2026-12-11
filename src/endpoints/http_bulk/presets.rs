@@ -18,6 +18,7 @@ use crate::models::{
     ElasticsearchConfig, ElasticsearchMode, EndpointType, HttpBulkConfig, MeilisearchConfig,
     OpenAiChatConfig, OpenAiEmbeddingsConfig, QdrantConfig, TypesenseConfig,
 };
+use crate::support::interpolation::has_token;
 use crate::traits::{CustomEndpointFactory, MessageConsumer, MessagePublisher};
 use anyhow::{Context, anyhow, bail};
 use async_trait::async_trait;
@@ -403,7 +404,7 @@ fn meilisearch(route: &str, value: &Value) -> anyhow::Result<Value> {
     }
     let config: MeilisearchConfig = serde_json::from_value(value.clone())?;
     let index = config.index.as_deref().unwrap_or(route);
-    if index.contains("${") {
+    if has_token(index) {
         return Err(plugin_only("a template in 'index'"));
     }
     let index = segment("index", index)?;
@@ -679,8 +680,8 @@ fn bundled_chat(
     const REQUESTS: &str = "{requests}";
     const FORMAT: &str = "{answers_format}";
     // The system message is sent once per request, so it has no message to read from.
-    if system.is_some_and(|system| system.contains("${") || system.contains(REQUESTS)) {
-        bail!("'system' cannot hold '${{…}}' or '{REQUESTS}' with 'messages_per_request'");
+    if system.is_some_and(|system| has_token(system) || system.contains(REQUESTS)) {
+        bail!("'system' cannot hold '%{{…}}' or '{REQUESTS}' with 'messages_per_request'");
     }
     if prompt.contains("{index}") {
         bail!("'prompt' cannot hold '{{index}}' with 'messages_per_request'");
@@ -770,7 +771,7 @@ fn local_schema<'a>(root: &'a Value, mut node: &'a Value) -> Option<&'a Value> {
     None
 }
 
-#[cfg(all(test, feature = "plugin", feature = "test-utils"))]
+#[cfg(all(test, feature = "plugin-host", feature = "test-utils"))]
 mod tests {
     use super::*;
 

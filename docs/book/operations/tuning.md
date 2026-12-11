@@ -17,8 +17,9 @@ Two different starting points are worth knowing:
 - **Library routes** default to `batch_size: 512`, `concurrency: 1` — the engine primitive
   default. One batch is sent at a time, in source order, while the next is read.
 - **Routes the app runs** — `copy`, the MCP server, config files and the UI — default to
-  `batch_size: 1024`, `concurrency: 4` (`--batch-size` / `--concurrency` on `copy`), unless
-  the sink asks for another batch size. Write `concurrency: 1` for a route whose sink must
+  `batch_size: 1024` and one worker per CPU core the process may use (`--batch-size` /
+  `--concurrency` on `copy`), unless the sink asks for another batch size: `file` and
+  `object_store` ask for 8192, `kafka` for 16384, `meilisearch` for 50000. Write `concurrency: 1` for a route whose sink must
   see batches in source order. The benchmark numbers below use `copy`.
 
 When throughput matters, **`batch_size` is almost always the first knob to try.**
@@ -31,7 +32,7 @@ statement prep, file syscalls) across many rows.
 
 | Field | Default (library) | Default (`copy`) |
 |---|---|---|
-| `batch_size` | `512` | `1024` |
+| `batch_size` | `512` | what the sink asks for, else `1024` |
 
 **When bigger helps:** row-oriented and high-latency sinks — SQL `INSERT`, HTTP POST, object
 storage, ClickHouse. These pay a fixed cost per call, so moving from 1 to 128–1024 rows per
@@ -56,6 +57,7 @@ thousand single-row inserts.
 | Workload | Recommended `batch_size` |
 |---|---|
 | Bulk DB → file / file → DB ETL | `512`–`1024` |
+| File format conversion (CSV, JSONL, Parquet) | `8192`–`32768`, see [Converting files](#converting-files-csv-jsonl-parquet) |
 | Broker → DB sink (row inserts) | `128`–`512` |
 | Low-latency request/response or event bridge | `1`–`16` |
 | Large payloads (MB-scale) | keep small; watch peak RSS and the 100 MB IPC frame cap |
@@ -66,17 +68,30 @@ thousand single-row inserts.
 
 | Field | Default (library) | Default (`copy`) |
 |---|---|---|
-| `concurrency` | `1` | `4` |
+| `concurrency` | `1` | one per CPU core the process may use (`4` if unknown) |
 
 **When it helps:** high-latency **handlers** or **sinks** where a worker spends most of its time
 awaiting I/O — HTTP calls, remote databases. More workers keep the pipeline full while others
 wait.
+
+**A sink may take fewer sends at once.** Handlers and middlewares run on every worker, but a
+sink that slows down when many workers call it holds the extra calls back in front of
+itself. `http` opens a connection per request in flight (`batch_concurrency`, 20 per send) and keeps
+them within half the open-file limit, `ulimit -n`: 500 connections at the Linux default of
+1024. That budget belongs to each `http` output, not to the process: several of them together
+may open more. The app raises that soft limit to the hard one at startup, so there the cap rarely binds;
+a program that embeds the library keeps whatever limit it sets.
 
 **Ordering implications.** With `concurrency > 1`, batches are processed in parallel, so
 **strict per-key ordering across the route is not guaranteed.** Commits are still sequenced for
 cumulative-ack brokers (a later batch cannot ack over an earlier unresolved one), but the *order
 of side effects* at the sink can interleave. If you need ordering, keep `concurrency: 1` or
 partition upstream so each key lands on one route.
+
+**Library routes start at `concurrency: 1`.** A route built with the library is slower than
+the same route run by `copy` when its sink pays a fixed cost per batch: an object store,
+a remote database, HTTP. Set `concurrency` (and `batch_size`) explicitly; for file
+conversions, see the measurements in [Converting files](#converting-files-csv-jsonl-parquet).
 
 **When it does *not* help.** Concurrency does not speed up sources that fetch serially. A
 **MongoDB source** fetches batches serially — `concurrency` only widens the downstream side, not
@@ -94,8 +109,11 @@ against a serial source just adds idle workers.
 
 `commit_concurrency_limit` (default `4096`) caps in-flight commit operations, whether queued
 through ordered sequencing or run concurrently for independent-ack transports. Once that many
-batches wait for their commit, the route stops reading until one finishes. Rarely needs
-changing.
+batches wait for their commit, the route stops reading until one finishes. It is also what a
+crash can replay: the batches sent but not yet committed come again on the next run, so a
+source whose commit is slow (an fsynced offset file, a remote ack) can replay up to that many
+batches waiting for their commit, plus the batch being sent. Lower it to bound the duplicates after a crash; throughput drops only once
+commits, not sends, are the slow part.
 
 ## `parallel` — input middlewares on several batches
 
@@ -110,11 +128,11 @@ input:
   middlewares:
     - lookup:
         from: { http: { url: "http://customers.internal" } }
-        metadata: { http_path: "/customers/${payload:customer_id}" }
+        metadata: { http_path: "/customers/%{payload:customer_id}" }
         into: customer
     - transform: { schema_file: "order.json" }
     - parallel: { max_in_flight: 8 }
-    - deduplication: { store: "memory://orders", ttl_seconds: 3600, key: "${payload:order_id}" }
+    - deduplication: { store: "memory://orders", ttl_seconds: 3600, key: "%{payload:order_id}" }
 ```
 
 Here `lookup` and `transform` run in parallel; `deduplication` does not. Entries below the
@@ -134,23 +152,81 @@ A SQL sink writes in one of three ways, and on Postgres they differ in speed:
 | Mode | Writes | Use it for |
 |---|---|---|
 | [`columns: auto`](../connectors/postgres.md#writing-by-column-name) | each field into the column of the same name | table → table copies; nothing to write by hand |
-| `insert_query` with `${payload:field}` tokens | the fields you name, as one multi-row `INSERT` | the fastest `INSERT`, and full control of the statement |
+| `insert_query` with `%{payload:field}` tokens | the fields you name, as one multi-row `INSERT` | the fastest `INSERT`, and full control of the statement |
 | neither | the whole message into one `payload` column | a queue table that an `mq-bridge` consumer reads back |
 
 - **Batch size.** Between about 1,000 and 8,000 rows per batch is enough. Above that a multi-row
   `INSERT` gains nothing, and with `concurrency: 4` it got slower.
-- **`bulk_copy`** switches the sink to `COPY FROM STDIN`. It pays off from roughly 8,000 rows per
-  batch with an `insert_query`; with `columns: auto` too, whether it pays off depends on the
-  batch size. `COPY` cannot upsert, so it does not combine with `key` or an `ON CONFLICT` clause.
-- **`insert_query` over `columns: auto`.** Mapping every record by name costs throughput: in the
-  benchmark an `insert_query` was 1.2–1.5x faster on the same rows. Write the query out when
-  the sink is the bottleneck.
-- **The server sets the ceiling.** With `insert_query`, `bulk_copy` and large batches the sink
-  reached the rate of a `psql` `COPY` pipe into the same table. Past that point the gains are
-  in Postgres itself (indexes, WAL, disk), not in the bridge.
+- **`bulk_copy`** switches the sink to `COPY FROM STDIN`. It pays off only with large batches: at
+  32,768 rows `columns: auto` with `bulk_copy` was 15–19 % faster than without; at 1,024 rows it
+  was ~5 % slower. `COPY` cannot upsert, so it does not combine with `key` or an `ON CONFLICT`
+  clause.
+- **`columns: auto` costs nothing measurable.** In the benchmark it was as fast as an
+  `insert_query` with `bulk_copy` on the same rows.
 
 The measurements are in
 [scenario 1 of the benchmark README](https://github.com/marcomq/mq-bridge/blob/main/apps/mq-bridge-app/benches/etl/README.md#larger-batches-and-the-write-path).
+
+## Converting files: CSV, JSONL, Parquet
+
+A file or object-store conversion spends its time per row, which the engine already spreads
+over all cores inside each batch, and per batch: every batch is one write call, and to an
+object store one object, with its own Parquet footer. Small batches make that fixed cost
+dominate, so both knobs matter. The routes the app runs raise them: `file` and
+`object_store` sinks ask for `batch_size: 8192`, and `concurrency` defaults to one worker per
+core. Raise them further for a bulk job:
+
+```bash
+mqb copy 'file:///data/in.csv?format=csv' 's3://bucket/out/?format=parquet' \
+  --batch-size 32768 --concurrency 8 --drain
+```
+
+- **`batch_size`.** 8,192–32,768 rows. Every batch is held in memory, so with wide rows keep
+  it lower.
+- **`concurrency`.** 8 lets several batches encode and upload at once. A `file` sink still
+  writes its batches in source order, whatever the value.
+- **Parquet objects.** Without `roll_interval_ms`, an `object_store` sink writes one object per
+  batch, uncompressed. Larger batches give fewer, larger objects. For files other tools read
+  often, set `compression`, which works on its own, and collect several batches into one object
+  with `roll_interval_ms` (needs `name_by: write_time`), capped by `roll_bytes`; see
+  [Writing](../connectors/object-store.md#writing-sink). Both cost write time, and how much is
+  your call.
+
+Measured on an Apple M5 (10 cores): 1M rows of seven columns, CSV 121 MB, JSONL 187 MB. Each
+figure is the median of three runs, in MB/s of the text side, including process start. The
+typed rows apply a JSON-Schema `transform`. DuckDB and Polars ran on the same files with their
+own defaults; their figures are the median across the five runs of the table.
+
+The first two columns are the defaults a route starts with; the last three keep
+`batch_size: 32768` and vary only `concurrency`.
+
+| Conversion | library (`concurrency: 1`, `batch_size: 512`) | `copy` (`concurrency: 10`, one per core; `batch_size: 8192`) | 32768, `concurrency: 1` | 32768, `concurrency: 4` | 32768, `concurrency: 8` | DuckDB | Polars |
+|---|---|---|---|---|---|---|---|
+| CSV → JSONL | 856 | 957 | 957 | 948 | 975 | 703 | 739 |
+| CSV → JSONL, typed | 399 | 822 | 841 | 833 | 825 | 653 | 586 |
+| JSONL → CSV | 373 | 1046 | 1105 | 1117 | 1091 | 751 | 653 |
+| CSV → Parquet | 126 | 1350 | 542 | 1340 | 1360 | 682 | 699 |
+| CSV → Parquet, typed | 171 | 955 | 490 | 968 | 1028 | 698 | 594 |
+| Parquet → JSONL (977 objects; 123 for `copy`) | 963 | 1343 | 1059 | 1079 | 1057 | 1362 | 1154 |
+
+- **`batch_size` is the knob for a `file` sink.** It writes in source order whatever the
+  `concurrency`, so JSONL → CSV goes from 373 to 1105 MB/s with larger batches alone and
+  barely moves with more workers.
+- **`concurrency` is the knob for an object store.** It writes one Parquet object per batch,
+  and with `concurrency: 1` every object waits for the one before: CSV → Parquet runs at
+  542 MB/s with one worker, at 1340 with four, at 1360 with eight.
+- **The library defaults are the slowest column.** A library route that converts files
+  should set both knobs explicitly; the `copy` defaults reach most of the gain.
+
+Read the Parquet rows with the output size in mind: `mq-bridge` wrote ~110 MB uncompressed,
+DuckDB and Polars 17–33 MB with compression, which costs them time. With `compression: zstd`,
+`mq-bridge` writes 25 MB at about 1060 MB/s with the `copy` defaults, still ahead of both. Untyped CSV → JSONL gains
+little beyond the `copy` defaults, because reading the CSV already takes all the cores. To
+repeat the comparison, run
+[`benches/data_path/tools.py`](https://github.com/marcomq/mq-bridge/blob/main/benches/data_path/tools.py)
+with `--batch` and `--concurrency`. Those two set the measured route only. The Parquet input is
+written once by `mqb` itself and cached per batch size under `benches/data_path/.work/`:
+`--parquet-batch 1024` writes the 977 objects, the default (8192, the sink's batch size) the 123.
 
 ## Connection pooling / reuse
 
@@ -217,8 +293,8 @@ exact `batch_size` / `concurrency` next to every figure.
 
 ### Reference numbers
 
-Measured through `mq-bridge-app`'s `copy` CLI (the zero-code path) on an Apple M1, 8 cores,
-8 GB RAM. **Numbers are hardware-dependent — treat them as shape, not guarantees.**
+Measured through `mq-bridge-app`'s `copy` CLI (the zero-code path) on an Apple M5, 10 cores,
+16 GB RAM. **Numbers are hardware-dependent — treat them as shape, not guarantees.**
 
 <!-- Pulled from the benchmark harness README, which is the single source of truth for
      every measured number. Do not paste a copy here — update it there. -->
@@ -227,20 +303,20 @@ Measured through `mq-bridge-app`'s `copy` CLI (the zero-code path) on an Apple M
 All rows measured with the mimalloc allocator used by the shipped binaries. It is
 the default-on `mimalloc` cargo feature (also implied by `bench`); build with
 `--no-default-features` and without it in the feature list to fall back to the
-system allocator on platforms where mimalloc is unsupported. Rows were measured on
-different versions; see the `Version` column.
+system allocator on platforms where mimalloc is unsupported. All rows are
+mq-bridge 2.0.0.
 
 Two things the table shows:
 
 - **Typing has a real but modest cost.** Adding a `transform` that coerces `id` to an integer
-  and decodes an embedded JSON document costs ~0.26 µs/row — CSV→JSONL drops from 2.82M to 1.64M
-  rows/s, about 1.73x, but every output record is fully typed.
+  and decodes an embedded JSON document costs ~0.10 µs/row — CSV→JSONL drops from 6.90M to 4.15M
+  rows/s, about 1.66x, but every output record is fully typed.
 - **Peak RSS does not scale with dataset size**, because rows stream in batches rather than
-  being buffered whole — at the fixed batch size and concurrency above, ~28 MiB for a
+  being buffered whole — at the fixed batch size and concurrency above, ~34 MiB for a
   passthrough copy however large the input. It is not a constant: batch size, connector-side
   buffering, allocator retention and transforms all move it. The
   typing `transform` is the exception: its per-row JSON decode and buffering push peak RSS to
-  ~68 MiB, still far leaner than tools that materialize the dataset.
+  ~69 MiB, still far leaner than tools that materialize the dataset.
 
 > **Keyset cursor needs an index.** The Postgres bulk-copy reader uses keyset pagination
 > (`WHERE id > $cursor ORDER BY id LIMIT batch`). Without an index on the cursor column it does

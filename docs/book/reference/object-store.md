@@ -25,6 +25,8 @@ Query parameters recognised as config fields for this connector. The object-type
 | `name_by` | `auto` \| `source_position` \| `write_time` | no | `auto` | (Sink only) `auto`, `write_time` (uuidv7 name) or `source_position` (name carries the source range). |
 | `on_decode_error` | `skip` \| `fail` | no | `skip` | (Source only) An object that cannot be decoded: `skip` it (default) or `fail` the route. `skip` also stops the route while no object has been decoded yet. |
 | `polling_interval_ms` | integer | no | — | (Source only) Idle poll interval in milliseconds when no new objects are found. Defaults to 1000. |
+| `roll_bytes` | integer | no | — | (Sink only) With `roll_interval_ms`, write the object early once it holds this many bytes before compression. Defaults to 64 MiB. |
+| `roll_interval_ms` | integer | no | — | (Sink only) Collect batches into one object for up to this many milliseconds; commits wait for its upload. Needs `name_by: write_time`. |
 | `url` | string | yes | — | Object-store URL, e.g. `file:///var/lib/mqb/incoming`, `s3://bucket/prefix`, `gs://bucket/prefix`, or `az://container/prefix`. Credentials are resolved from the environment by the `object_store` crate (same mechanism as the checkpoint backend); Azure takes the account from `AZURE_STORAGE_ACCOUNT_NAME`, R2 uses `s3://` plus a custom `AWS_ENDPOINT_URL`. The CLI's `local-store://` is accepted as `file://`. |
 
 ## Struct-typed fields

@@ -54,6 +54,8 @@ pub struct EndpointCapabilities {
     pub acknowledges: Capability,
     /// Input: acknowledgements are applied in the order the batches were read.
     pub ordered_commit: Capability,
+    /// Input: answers its caller with the route's reply, as a `response` output sends it.
+    pub answers: Capability,
     /// Output: a send is answered with a response message.
     pub replies: Capability,
     /// Output: batches are written one after another, in order.
@@ -70,6 +72,7 @@ use Transport::{Local, Provider, TlsBlock, Unencrypted};
 
 const fn row(name: &'static str, transport: Transport) -> EndpointCapabilities {
     EndpointCapabilities {
+        answers: No,
         name,
         input: true,
         output: true,
@@ -86,6 +89,7 @@ const fn row(name: &'static str, transport: Transport) -> EndpointCapabilities {
 
 const fn output_only(name: &'static str, replies: Capability) -> EndpointCapabilities {
     EndpointCapabilities {
+        answers: Na,
         input: false,
         acknowledges: Na,
         ordered_commit: Na,
@@ -96,6 +100,7 @@ const fn output_only(name: &'static str, replies: Capability) -> EndpointCapabil
 
 const fn input_only(name: &'static str, transport: Transport) -> EndpointCapabilities {
     EndpointCapabilities {
+        answers: No,
         output: false,
         replies: Na,
         ordered_publish: Na,
@@ -107,6 +112,7 @@ const CAPABILITIES: &[EndpointCapabilities] = &[
     EndpointCapabilities {
         ordered_commit: No,
         security_note: "User and password in the URL or as fields. `accept_invalid_certs` is not available.",
+        answers: Depends,
         ..row("amqp", TlsBlock)
     },
     EndpointCapabilities {
@@ -129,6 +135,7 @@ const CAPABILITIES: &[EndpointCapabilities] = &[
         input_note: "Decided by the registered factory.",
         output_note: "Decided by the registered factory.",
         security_note: "Decided by the registered factory.",
+        answers: Depends,
         ..row("custom", Local)
     },
     EndpointCapabilities {
@@ -161,6 +168,7 @@ const CAPABILITIES: &[EndpointCapabilities] = &[
         input_note: "A server answers the caller, who resends on failure. A Bridge client acknowledges; a dynamic client (descriptor set or reflection) does not.",
         output_note: "The dynamic client returns the RPC's reply.",
         security_note: "A server checks client certificates with `tls.ca_file` and has no other authentication; reflection is always on. A client sends `api_key` or `bearer_token`.",
+        answers: Depends,
         ..row("grpc", TlsBlock)
     },
     EndpointCapabilities {
@@ -170,6 +178,7 @@ const CAPABILITIES: &[EndpointCapabilities] = &[
         input_note: "A listener. The caller gets the outcome and resends on failure.",
         output_note: "The reply is the HTTP response, with the status in `http_status_code`.",
         security_note: "A listener has `basic_auth` and checks client certificates with `tls.ca_file`. A client sends `basic_auth` or custom headers.",
+        answers: Unless("fire_and_forget: true"),
         ..row("http", TlsBlock)
     },
     EndpointCapabilities {
@@ -186,6 +195,7 @@ const CAPABILITIES: &[EndpointCapabilities] = &[
     },
     EndpointCapabilities {
         security_note: "SASL user and password; they force `sasl_ssl`.",
+        answers: Depends,
         ..row("kafka", TlsBlock)
     },
     EndpointCapabilities {
@@ -217,6 +227,7 @@ const CAPABILITIES: &[EndpointCapabilities] = &[
         replies: With("request_reply: true"),
         input_note: "A nacked message is retried inside the consumer and is lost if the process dies.",
         security_note: "In-process, or a local socket that checks the peer's user id.",
+        answers: Depends,
         ..row("memory", Local)
     },
     EndpointCapabilities {
@@ -225,12 +236,14 @@ const CAPABILITIES: &[EndpointCapabilities] = &[
         input_note: "`delete` commits in any order; `snapshot`, `capture_new` and `capture_all` in order.",
         output_note: "Replies with `request_reply`, `report_outcome`, `find` or `aggregate_query`.",
         security_note: "TLS and credentials can also be set in the URL (`tls=true`, `tlsCAFile=`).",
+        answers: Depends,
         ..row("mongodb", TlsBlock)
     },
     EndpointCapabilities {
         acknowledges: Unless("qos: 0"),
         ordered_commit: No,
         security_note: "User and password.",
+        answers: Depends,
         ..row("mqtt", TlsBlock)
     },
     EndpointCapabilities {
@@ -238,6 +251,7 @@ const CAPABILITIES: &[EndpointCapabilities] = &[
         ordered_commit: No,
         replies: With("request_reply: true"),
         security_note: "User and password, or a token.",
+        answers: Depends,
         ..row("nats", TlsBlock)
     },
     output_only("null", No),
@@ -343,6 +357,7 @@ const CAPABILITIES: &[EndpointCapabilities] = &[
         ordered_commit: No,
         input_note: "A listener. A reply goes back on the same connection; a rejected frame is not signalled and nothing is redelivered.",
         security_note: "A listener has `basic_auth`, checks client certificates with `tls.ca_file` and limits connections with `max_connections`. A client sends `basic_auth`.",
+        answers: Yes,
         ..row("websocket", TlsBlock)
     },
     EndpointCapabilities {
@@ -351,6 +366,7 @@ const CAPABILITIES: &[EndpointCapabilities] = &[
         replies: Depends,
         output_note: "Replies on a `req` socket.",
         security_note: "No encryption and no authentication. Use it on a trusted network only.",
+        answers: Depends,
         ..row("zeromq", Unencrypted)
     },
 ];
@@ -419,14 +435,15 @@ mod tests {
             ));
         }
         out.push_str(
-            "\n## Inputs\n\n| Endpoint | Acknowledges | Commits in order | Notes |\n|---|---|---|---|\n",
+            "\n## Inputs\n\n| Endpoint | Acknowledges | Commits in order | Answers | Notes |\n|---|---|---|---|---|\n",
         );
         for row in CAPABILITIES.iter().filter(|row| row.input) {
             out.push_str(&format!(
-                "| `{}` | {} | {} | {} |\n",
+                "| `{}` | {} | {} | {} | {} |\n",
                 row.name,
                 cell(row.acknowledges),
                 cell(row.ordered_commit),
+                cell(row.answers),
                 row.input_note
             ));
         }
@@ -508,7 +525,8 @@ mod tests {
 
     #[test]
     fn the_acknowledges_column_is_what_makes_a_route_at_most_once() {
-        let at_most_once = |endpoint_type| crate::route::source_is_at_most_once(&endpoint_type);
+        let at_most_once =
+            |endpoint_type| crate::endpoints::delivery::source_is_at_most_once(&endpoint_type);
         let nats = NatsConfig {
             no_jetstream: true,
             ..Default::default()

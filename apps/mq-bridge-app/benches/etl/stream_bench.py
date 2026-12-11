@@ -521,6 +521,8 @@ class SeaStreamerJob:
             "--output", f"file://{self.out}/bench",
             "--offset", "start",
         ]
+        for option in self.args.sea_kafka_option:
+            cmd += ["--kafka-option", option]
         self.log_file = open(self.log, "w")
         self.proc = subprocess.Popen(cmd, stdout=self.log_file, stderr=subprocess.STDOUT, start_new_session=True)
 
@@ -687,6 +689,8 @@ def main():
     p.add_argument("--sea-relay", default=os.environ.get("SEA_STREAMER_RELAY", "target/release/sea-streamer-relay"))
     p.add_argument("--sea-count", default=os.environ.get("SEA_STREAMER_COUNT", "target/release/sea-streamer-count"))
     p.add_argument("--sea-out-file", default="/tmp/sea_streamer_kafka_out.ss")
+    p.add_argument("--sea-kafka-option", action="append", default=[],
+                   help="librdkafka consumer option key=value for the Sea Streamer relay; repeatable")
     p.add_argument("--out-file", default="/tmp/mqb_kafka_out.jsonl")
     p.add_argument("--dedup-store", default="/tmp/mqb_kafka_dedup")
     p.add_argument("--batch-size", type=int, default=1024)

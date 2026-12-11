@@ -13,6 +13,40 @@ use std::any::Any;
 use std::sync::Arc;
 use tracing::warn;
 
+/// Whether a publisher or handler takes packed messages of a format (see
+/// [`MessagePublisher::accepts_packed`]), and why not. The route logs a decline once at start,
+/// and only when the source wanted to pack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PackSupport {
+    Accept,
+    /// It could pack, but this configuration turns it off; logged at info, as it can be changed.
+    Disabled(std::borrow::Cow<'static, str>),
+    /// It can't pack at all; logged at debug.
+    Unsupported(std::borrow::Cow<'static, str>),
+}
+
+impl PackSupport {
+    pub fn is_accept(&self) -> bool {
+        matches!(self, Self::Accept)
+    }
+
+    /// Both must accept. Of two declines, `Unsupported` wins, then the first.
+    pub fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Accept, other) => other,
+            (Self::Disabled(_), unsupported @ Self::Unsupported(_)) => unsupported,
+            (declined, _) => declined,
+        }
+    }
+
+    /// The default answer: `Self` can't pack.
+    fn unsupported_by<T: ?Sized>() -> Self {
+        let name = std::any::type_name::<T>();
+        let name = name.rsplit("::").next().unwrap_or(name);
+        Self::Unsupported(format!("{name} takes one message per record").into())
+    }
+}
+
 /// The disposition of a processed message.
 ///
 /// Implements `From<Option<CanonicalMessage>>` for compatibility:
@@ -152,6 +186,14 @@ pub trait Handler: Send + Sync + 'static {
         None
     }
 
+    /// [`PackSupport::Accept`] when `observe` forwards packed batches of `format` (see
+    /// [`MessagePublisher::accepts_packed`]); one message then holds many rows. Asked at most
+    /// once, at route start and only after the rest of the chain accepted, so `Accept` here
+    /// means blocks will come.
+    fn accepts_packed(&self, _format: &str) -> PackSupport {
+        PackSupport::unsupported_by::<Self>()
+    }
+
     /// Named outputs as `(name, target)`, for the [`Topology`](crate::Topology) diagram.
     #[doc(hidden)]
     fn declared_outputs(&self) -> Vec<(String, String)> {
@@ -185,6 +227,10 @@ impl<T: Handler + ?Sized> Handler for Arc<T> {
 
     fn observe(&self, msgs: &[CanonicalMessage]) -> Option<Passthrough> {
         (**self).observe(msgs)
+    }
+
+    fn accepts_packed(&self, format: &str) -> PackSupport {
+        (**self).accepts_packed(format)
     }
 
     fn declared_outputs(&self) -> Vec<(String, String)> {
@@ -387,6 +433,19 @@ pub trait MessageConsumer: Send + Sync {
     /// final record with no trailing delimiter is complete (drain) or torn (live tail).
     fn set_exit_on_empty(&mut self, _exit_on_empty: bool) {}
 
+    /// Called once by the route right after creation, with the publisher's
+    /// [`MessagePublisher::accepts_packed`]. A source that can read whole blocks of records
+    /// may then send packed messages in a format the publisher accepts; one that does not,
+    /// or the default, keeps sending one message per record. Ask only for a format it would
+    /// send: the route logs why a declined one was declined.
+    fn offer_packed(&mut self, _accepts: &dyn Fn(&str) -> PackSupport) {}
+
+    /// Called once by the route right after creation: whether a message it nacks must come
+    /// back within this run, as when an output with `retry` nacks what still failed and goes
+    /// on. A source that redelivers only from a copy of each batch may skip the copy when
+    /// `false`. Without the call it may be needed.
+    fn set_redelivery_needed(&mut self, _needed: bool) {}
+
     /// Whether this consumer's commits (acks) must be applied in the order the
     /// batches were received.
     ///
@@ -402,6 +461,15 @@ pub trait MessageConsumer: Send + Sync {
     /// of serially, which removes the per-batch ack round trip as a throughput cap.
     fn commit_requires_order(&self) -> bool {
         true
+    }
+
+    /// Whether an unfinished [`receive_batch`](Self::receive_batch) can be dropped and called
+    /// again without losing or repeating a message.
+    ///
+    /// Defaults to `false` (the safe choice). The `buffer` middleware only accepts an input
+    /// that returns `true`, because it may drop a read when `max_delay_ms` is over.
+    fn receive_is_cancel_safe(&self) -> bool {
+        false
     }
 
     async fn status(&self) -> EndpointStatus {
@@ -581,12 +649,43 @@ pub trait MessagePublisher: Send + Sync + 'static {
         false
     }
 
+    /// How many `send`/`send_batch` and lookup calls this sink takes at once. `None`, the
+    /// default, sets no limit.
+    ///
+    /// The route calls a sink from all its workers (`concurrency`, one per core in the
+    /// app), and handlers and middlewares need that parallelism. A sink whose client
+    /// already pipelines on its own, or that would open one connection per caller,
+    /// declares its limit here instead. The route enforces it right around the endpoint,
+    /// below its middlewares and handler, so only the calls into this sink wait.
+    ///
+    /// The route reads it once while building the sink, before `on_connect_hook` runs, so a
+    /// limit that depends on the connection must be known at construction. A sink whose
+    /// [`takes_publish_turn`](Self::takes_publish_turn) is `true` already takes its sends one
+    /// turn at a time: the limit then covers only its lookups, not `send`/`send_batch`.
+    fn max_concurrent_sends(&self) -> Option<std::num::NonZeroUsize> {
+        None
+    }
+
     /// `true` when a `parallel` marker inside this chain waits for the batch's turn at an
     /// ordered sink itself, so the route lets the middlewares above the marker overlap.
     /// A wrapper that does not forward it keeps the default: the route waits before
     /// calling `send_batch`.
     fn takes_publish_turn(&self) -> bool {
         false
+    }
+
+    /// [`PackSupport::Accept`] when this publisher takes a packed message in `format` (a media
+    /// type such as `application/x-ndjson`): one message that carries a whole block of records,
+    /// with `mqb.pack.count` naming how many. A source asks this once at route start (see
+    /// [`MessageConsumer::offer_packed`]) and then may send blocks instead of rows.
+    ///
+    /// Defaults to `Unsupported`. A wrapper accepts only if it really handles a block: one that
+    /// counts, filters or dead-letters per message would treat a block as a single row. It
+    /// says `Disabled` when only its configuration is in the way, so the route can tell why.
+    /// A failed block must mean that none of its records were written, because `retry`
+    /// sends it again whole.
+    fn accepts_packed(&self, _format: &str) -> PackSupport {
+        PackSupport::unsupported_by::<Self>()
     }
 
     /// `Some(interval)` when this publisher's acks only become durable with its next
@@ -650,6 +749,14 @@ impl<T: MessagePublisher + ?Sized> MessagePublisher for Arc<T> {
         (**self).requires_ordered_publish()
     }
 
+    fn max_concurrent_sends(&self) -> Option<std::num::NonZeroUsize> {
+        (**self).max_concurrent_sends()
+    }
+
+    fn accepts_packed(&self, format: &str) -> PackSupport {
+        (**self).accepts_packed(format)
+    }
+
     fn takes_publish_turn(&self) -> bool {
         (**self).takes_publish_turn()
     }
@@ -708,6 +815,14 @@ impl<T: MessagePublisher + ?Sized> MessagePublisher for Box<T> {
 
     fn requires_ordered_publish(&self) -> bool {
         (**self).requires_ordered_publish()
+    }
+
+    fn max_concurrent_sends(&self) -> Option<std::num::NonZeroUsize> {
+        (**self).max_concurrent_sends()
+    }
+
+    fn accepts_packed(&self, format: &str) -> PackSupport {
+        (**self).accepts_packed(format)
     }
 
     fn takes_publish_turn(&self) -> bool {
@@ -781,6 +896,39 @@ macro_rules! forward_publisher_meta {
     };
 }
 pub(crate) use forward_publisher_meta;
+
+/// Forwards the pass-through [`MessageConsumer`] methods of a wrapper to the consumer in
+/// `$field`: `set_exit_on_empty`, `set_redelivery_needed`, `commit_requires_order` and both
+/// lifecycle hooks. `flags;` forwards only the first three, for a wrapper with its own hooks.
+#[cfg(any(feature = "config", feature = "plugin-host"))]
+macro_rules! forward_consumer_meta {
+    (flags; $($field:ident).+) => {
+        fn set_exit_on_empty(&mut self, exit_on_empty: bool) {
+            self.$($field).+.set_exit_on_empty(exit_on_empty);
+        }
+
+        fn set_redelivery_needed(&mut self, needed: bool) {
+            self.$($field).+.set_redelivery_needed(needed);
+        }
+
+        fn commit_requires_order(&self) -> bool {
+            self.$($field).+.commit_requires_order()
+        }
+    };
+    ($($field:ident).+) => {
+        $crate::traits::forward_consumer_meta!(flags; $($field).+);
+
+        fn on_connect_hook(&self) -> Option<$crate::traits::BoxFuture<'_, anyhow::Result<()>>> {
+            self.$($field).+.on_connect_hook()
+        }
+
+        fn on_disconnect_hook(&self) -> Option<$crate::traits::BoxFuture<'_, anyhow::Result<()>>> {
+            self.$($field).+.on_disconnect_hook()
+        }
+    };
+}
+#[cfg(any(feature = "config", feature = "plugin-host"))]
+pub(crate) use forward_consumer_meta;
 
 /// Factory for creating custom endpoints (consumers and publishers).
 #[async_trait]
@@ -878,6 +1026,31 @@ pub trait CustomMiddlewareFactory: Send + Sync + std::fmt::Debug {
     /// of [`CustomEndpointFactory::config_schema`] applies here.
     fn config_schema(&self) -> Option<serde_json::Value> {
         None
+    }
+
+    /// Whether this middleware may sit above a `parallel` marker, where several batches
+    /// pass it at once. Only return `true` if it keeps no state across batches.
+    ///
+    /// On an input, each lane applies its own copy. On an output, all workers share one. Its
+    /// publisher must forward [`MessagePublisher::takes_publish_turn`] and
+    /// [`MessagePublisher::requires_ordered_publish`], or batches don't overlap or lose their order.
+    ///
+    /// Defaults to the `x-mqb-parallel` boolean at the top of [`Self::config_schema`], else
+    /// `false`, so a middleware loaded from a plugin declares it in its schema.
+    fn can_run_in_parallel(&self, _config: &serde_json::Value) -> bool {
+        schema_flag(self.config_schema(), "x-mqb-parallel").unwrap_or(false)
+    }
+
+    /// Whether this middleware, on a route's output, retries failed sends as `retry` does.
+    /// The route then redelivers a batch that still fails instead of reconnecting.
+    fn retries(&self, _config: &serde_json::Value) -> bool {
+        false
+    }
+
+    /// Whether this middleware, on a route's output, dead-letters failed sends as `dlq` does.
+    /// The route then redelivers a message whose dead-lettering failed instead of dropping it.
+    fn dead_letters(&self, _config: &serde_json::Value) -> bool {
+        false
     }
 }
 
@@ -994,6 +1167,28 @@ pub fn into_batch_commit_func(commit: CommitFunc) -> BatchCommitFunc {
 mod tests {
     use super::*;
     use crate::CanonicalMessage;
+
+    #[test]
+    fn pack_support_declines_with_the_strongest_reason() {
+        use PackSupport::{Accept, Disabled, Unsupported};
+        let (off, never) = (Disabled("off".into()), Unsupported("never".into()));
+        assert_eq!(Accept.and(Accept), Accept);
+        assert_eq!(Accept.and(off.clone()), off);
+        assert_eq!(off.clone().and(never.clone()), never);
+        assert_eq!(never.clone().and(off.clone()), never);
+        assert_eq!(off.clone().and(Disabled("later".into())), off);
+        struct Plain;
+        #[async_trait]
+        impl Handler for Plain {
+            async fn handle(&self, msg: CanonicalMessage) -> Result<Handled, HandlerError> {
+                Ok(Handled::Publish(msg))
+            }
+        }
+        assert_eq!(
+            Plain.accepts_packed("text/csv"),
+            Unsupported("Plain takes one message per record".into())
+        );
+    }
     use anyhow::anyhow;
     use std::sync::{
         Arc,

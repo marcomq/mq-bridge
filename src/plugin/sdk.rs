@@ -72,16 +72,17 @@ use crate::support::plugin_abi::{
     MQB_DISPOSITION_NACK, MQB_DISPOSITION_REPLY, MQB_END_OF_STREAM, MQB_ERR_CONNECTION,
     MQB_ERR_INVALID_CONFIG, MQB_ERR_PANIC, MQB_ERR_PERMANENT, MQB_ERR_RETRYABLE,
     MQB_ERR_UNSUPPORTED, MQB_MESSAGE_DROPPED, MQB_MESSAGE_KEPT, MQB_MESSAGE_REPLACED,
-    MQB_MIDDLEWARE_RECEIVE, MQB_MIDDLEWARE_SEND, MQB_OK, MQB_OUTCOME_OK, MQB_OUTCOME_PERMANENT,
-    MQB_OUTCOME_RETRYABLE, MQB_PENDING, MQB_PLUGIN_ABI_MAJOR, MQB_PLUGIN_ABI_MINOR,
+    MQB_MIDDLEWARE_DEAD_LETTERS, MQB_MIDDLEWARE_RECEIVE, MQB_MIDDLEWARE_RETRIES,
+    MQB_MIDDLEWARE_SEND, MQB_OK, MQB_OUTCOME_OK, MQB_OUTCOME_PERMANENT, MQB_OUTCOME_RETRYABLE,
+    MQB_PACK_ACCEPT, MQB_PACK_DISABLED, MQB_PENDING, MQB_PLUGIN_ABI_MAJOR, MQB_PLUGIN_ABI_MINOR,
     MQB_SCHEMA_ENDPOINT, MQB_SCHEMA_MIDDLEWARE, MqbBatchHandle, MqbBuffer, MqbCompletion,
     MqbConsumerHandle, MqbFactoryHandle, MqbFilterHandle, MqbKeyValue, MqbMessage,
-    MqbMiddlewareHandle, MqbPluginVTable, MqbPublisherHandle, MqbResponsesHandle, MqbSlice,
-    MqbStatus,
+    MqbMiddlewareHandle, MqbPackOffer, MqbPluginVTable, MqbPublishTurn, MqbPublisherHandle,
+    MqbResponsesHandle, MqbSlice, MqbStatus,
 };
 use crate::traits::{
     BatchCommitFunc, CustomEndpointFactory, CustomMiddlewareFactory, DisconnectOutcome,
-    EndpointStatus, MessageConsumer, MessageDisposition, MessagePublisher,
+    EndpointStatus, MessageConsumer, MessageDisposition, MessagePublisher, PackSupport,
 };
 use crate::{CanonicalMessage, SentBatch};
 
@@ -176,7 +177,7 @@ impl std::fmt::Display for TaskFailure {
             TaskFailure::TimedOut(limit) => write!(
                 f,
                 "plugin task did not complete within {limit:?} \
-                 (MQB_PLUGIN_CALL_TIMEOUT_SECS); it is still running"
+                 (MQB_PLUGIN_CALL_TIMEOUT_SECS); it was cancelled"
             ),
         }
     }
@@ -205,22 +206,35 @@ fn call_timeout() -> Option<std::time::Duration> {
 /// so it cannot unwind past the ABI boundary either.
 ///
 /// The wait is unbounded unless `MQB_PLUGIN_CALL_TIMEOUT_SECS` is set. On a
-/// timeout the call returns [`MQB_ERR_CONNECTION`] but the spawned future keeps
-/// running: it is never cancelled, so anything it does must be cancel-safe or
-/// self-bounded (its own read/connect timeouts), or the operation is simply
-/// reported as failed while still in flight.
+/// timeout the future is cancelled at its next `.await`, and the call returns
+/// [`MQB_ERR_CONNECTION`] only once it is gone, so a host never counts a call as
+/// finished, or frees its send slot, while it still runs.
 fn block_on<T: Send + 'static>(
     runtime: &Runtime,
     future: impl Future<Output = T> + Send + 'static,
 ) -> Result<T, TaskFailure> {
+    block_on_within(runtime, future, call_timeout())
+}
+
+/// [`block_on`], bounded by `limit` instead of `MQB_PLUGIN_CALL_TIMEOUT_SECS`.
+fn block_on_within<T: Send + 'static>(
+    runtime: &Runtime,
+    future: impl Future<Output = T> + Send + 'static,
+    limit: Option<std::time::Duration>,
+) -> Result<T, TaskFailure> {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    runtime.spawn(async move {
+    let task = runtime.spawn(async move {
         let result = AssertUnwindSafe(future).catch_unwind().await;
         let _ = tx.send(result.map_err(|payload| panic_text(payload.as_ref())));
     });
-    let received = match call_timeout() {
+    let received = match limit {
         Some(limit) => rx.recv_timeout(limit).map_err(|err| match err {
-            std::sync::mpsc::RecvTimeoutError::Timeout => TaskFailure::TimedOut(limit),
+            std::sync::mpsc::RecvTimeoutError::Timeout => {
+                task.abort();
+                // Returns once the aborted task dropped `tx`.
+                let _ = rx.recv();
+                TaskFailure::TimedOut(limit)
+            }
             std::sync::mpsc::RecvTimeoutError::Disconnected => TaskFailure::Lost,
         }),
         None => rx.recv().map_err(|_| TaskFailure::Lost),
@@ -233,20 +247,62 @@ fn block_on<T: Send + 'static>(
 }
 
 /// The async counterpart of [`block_on`]'s containment: catches a panic and
-/// applies `MQB_PLUGIN_CALL_TIMEOUT_SECS`, leaving a timed-out future running.
+/// applies `MQB_PLUGIN_CALL_TIMEOUT_SECS`, cancelling a timed-out future and
+/// waiting until it is gone.
+/// Time spent waiting for a publish turn under `expiry` does not count.
 async fn run_contained<T: Send + 'static>(
     future: impl Future<Output = T> + Send + 'static,
+    expiry: Option<&super::turn::TurnExpiry>,
+) -> Result<T, TaskFailure> {
+    run_contained_within(future, expiry, call_timeout()).await
+}
+
+/// [`run_contained`], bounded by `limit` instead of `MQB_PLUGIN_CALL_TIMEOUT_SECS`.
+async fn run_contained_within<T: Send + 'static>(
+    future: impl Future<Output = T> + Send + 'static,
+    expiry: Option<&super::turn::TurnExpiry>,
+    limit: Option<std::time::Duration>,
 ) -> Result<T, TaskFailure> {
     let caught = AssertUnwindSafe(future).catch_unwind();
-    let outcome = match call_timeout() {
+    let outcome = match limit {
         None => caught.await,
-        Some(limit) => match tokio::time::timeout(limit, tokio::spawn(caught)).await {
-            Ok(Ok(outcome)) => outcome,
-            Ok(Err(_)) => return Err(TaskFailure::Lost),
-            Err(_) => return Err(TaskFailure::TimedOut(limit)),
-        },
+        Some(limit) => {
+            let started = tokio::time::Instant::now();
+            let mut task = tokio::spawn(caught);
+            let mut deadline = started + limit;
+            loop {
+                match tokio::time::timeout_at(deadline, &mut task).await {
+                    Ok(Ok(outcome)) => break outcome,
+                    Ok(Err(_)) => return Err(TaskFailure::Lost),
+                    Err(_) => {
+                        let waited = expiry.map_or(std::time::Duration::ZERO, |e| e.waited());
+                        deadline = started + limit + waited;
+                        if deadline <= tokio::time::Instant::now() {
+                            task.abort();
+                            let _ = task.await;
+                            return Err(TaskFailure::TimedOut(limit));
+                        }
+                    }
+                }
+            }
+        }
     };
     outcome.map_err(|payload| TaskFailure::Panicked(panic_text(payload.as_ref())))
+}
+
+/// `stage` bounded by `MQB_PLUGIN_CALL_TIMEOUT_SECS`, a timeout being its error.
+async fn within_call_timeout(
+    what: &str,
+    stage: impl Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+    let Some(limit) = call_timeout() else {
+        return stage.await;
+    };
+    tokio::time::timeout(limit, stage).await.unwrap_or_else(|_| {
+        Err(anyhow::anyhow!(
+            "plugin {what} did not complete within {limit:?} (MQB_PLUGIN_CALL_TIMEOUT_SECS); it was cancelled"
+        ))
+    })
 }
 
 /// Calls the host's completion exactly once: with the task's status, or as a
@@ -254,6 +310,8 @@ async fn run_contained<T: Send + 'static>(
 struct Completion {
     completion: Option<MqbCompletion>,
     err: *mut MqbBuffer,
+    /// The borrowed publish turn, expired before the host hears of the end.
+    expiry: Option<super::turn::TurnExpiry>,
 }
 
 // The host keeps `err` and `ctx` valid, from any thread, until the callback.
@@ -262,6 +320,7 @@ unsafe impl Send for Completion {}
 impl Completion {
     fn finish(mut self, status: MqbStatus) {
         if let Some(completion) = self.completion.take() {
+            self.expiry.take().inspect(super::turn::TurnExpiry::expire);
             unsafe { (completion.callback)(completion.ctx, status) };
         }
     }
@@ -270,6 +329,7 @@ impl Completion {
 impl Drop for Completion {
     fn drop(&mut self) {
         if let Some(completion) = self.completion.take() {
+            self.expiry.take().inspect(super::turn::TurnExpiry::expire);
             let status = unsafe { task_failed(self.err, TaskFailure::Lost) };
             unsafe { (completion.callback)(completion.ctx, status) };
         }
@@ -297,10 +357,24 @@ fn start<T: Send + 'static>(
     completion: MqbCompletion,
     finish: impl FnOnce(Result<T, TaskFailure>) -> MqbStatus + 'static,
 ) -> MqbStatus {
-    if let Some(status) = poll_or_spawn(runtime, future, err, completion, finish) {
+    start_in_turn(runtime, future, err, completion, None, finish)
+}
+
+/// [`start`] for a send that borrowed a publish turn, which `expiry` ends with the call.
+fn start_in_turn<T: Send + 'static>(
+    runtime: &Runtime,
+    future: impl Future<Output = T> + Send + 'static,
+    err: *mut MqbBuffer,
+    completion: MqbCompletion,
+    expiry: Option<super::turn::TurnExpiry>,
+    finish: impl FnOnce(Result<T, TaskFailure>) -> MqbStatus + 'static,
+) -> MqbStatus {
+    let spawned = poll_or_spawn(runtime, future, err, completion, expiry.clone(), finish);
+    if let Some(status) = spawned {
         Completion {
             completion: Some(completion),
             err,
+            expiry,
         }
         .finish(status);
     }
@@ -316,7 +390,7 @@ fn start_inline<T: Send + 'static>(
     completion: MqbCompletion,
     finish: impl FnOnce(Result<T, TaskFailure>) -> MqbStatus + 'static,
 ) -> MqbStatus {
-    poll_or_spawn(runtime, future, err, completion, finish).unwrap_or(MQB_PENDING)
+    poll_or_spawn(runtime, future, err, completion, None, finish).unwrap_or(MQB_PENDING)
 }
 
 /// Polls the call once on the caller's thread: `Some(status)` if it finished there,
@@ -326,12 +400,14 @@ fn poll_or_spawn<T: Send + 'static>(
     future: impl Future<Output = T> + Send + 'static,
     err: *mut MqbBuffer,
     completion: MqbCompletion,
+    expiry: Option<super::turn::TurnExpiry>,
     finish: impl FnOnce(Result<T, TaskFailure>) -> MqbStatus + 'static,
 ) -> Option<MqbStatus> {
     let finish = SendCell(finish);
     let out = SendCell(err);
+    let timed = expiry.clone();
     let mut task = Box::pin(async move {
-        let result = run_contained(future).await;
+        let result = run_contained(future, timed.as_ref()).await;
         let finish = finish.into_inner();
         guarded(out.into_inner(), || finish(result))
     });
@@ -348,6 +424,7 @@ fn poll_or_spawn<T: Send + 'static>(
             let done = Completion {
                 completion: Some(completion),
                 err,
+                expiry,
             };
             drop(runtime.spawn(async move { done.finish(task.await) }));
             None
@@ -877,6 +954,35 @@ unsafe extern "C" fn consumer_set_exit_on_empty(consumer: MqbConsumerHandle, exi
     })
 }
 
+/// Runs on the calling thread, which `offer` may only be used on: a consumer busy receiving,
+/// which the route never asks, keeps sending one message per record.
+unsafe extern "C" fn consumer_offer_packed(
+    consumer: MqbConsumerHandle,
+    offer: *const MqbPackOffer,
+) {
+    guarded_unit(|| {
+        let Some(state) = (unsafe { borrow::<ConsumerState>(consumer.0) }) else {
+            return;
+        };
+        // SAFETY: the host passes a valid offer, borrowed for this call.
+        let Some(offer) = (unsafe { offer.as_ref() }) else {
+            return;
+        };
+        let Ok(mut consumer) = state.consumer.try_lock() else {
+            return;
+        };
+        let _runtime = state.runtime.enter();
+        consumer.offer_packed(&|format| {
+            // SAFETY: `offer` is used during the call it was lent for, on its thread.
+            match unsafe { (offer.accepts)(offer.ctx, MqbSlice::from_str(format)) } {
+                MQB_PACK_ACCEPT => PackSupport::Accept,
+                MQB_PACK_DISABLED => PackSupport::Disabled("the sink turned packing off".into()),
+                _ => PackSupport::Unsupported("the sink takes one message per record".into()),
+            }
+        });
+    })
+}
+
 unsafe extern "C" fn consumer_close(consumer: MqbConsumerHandle, err: *mut MqbBuffer) -> MqbStatus {
     guarded(err, || {
         let Some(state) = (unsafe { borrow::<ConsumerState>(consumer.0) }) else {
@@ -1269,6 +1375,104 @@ unsafe extern "C" fn publisher_send_batch_async(
     })
 }
 
+/// The 1.6 send that carries the batch's publish turn: a `parallel` marker in the publisher
+/// waits on the turn the host lent.
+unsafe extern "C" fn publisher_send_batch_in_turn(
+    publisher: MqbPublisherHandle,
+    messages: *const MqbMessage,
+    len: usize,
+    turn: *const MqbPublishTurn,
+    out_outcomes: *mut u8,
+    out_result: *mut MqbResponsesHandle,
+    out_responses: *mut *const MqbMessage,
+    out_responses_len: *mut usize,
+    err: *mut MqbBuffer,
+    completion: MqbCompletion,
+) -> MqbStatus {
+    guarded(err, || {
+        // SAFETY: the host passes a handle from `publisher_create`, or null.
+        let Some(state) = (unsafe { borrow::<PublisherState>(publisher.0) }) else {
+            // SAFETY: the host's error slot, valid for this call.
+            unsafe {
+                set_error(
+                    err,
+                    "publisher_send_batch_in_turn called with a null handle",
+                )
+            };
+            return MQB_ERR_PERMANENT;
+        };
+        // A send that timed out keeps running: the expiry stops it using the turn after that.
+        let expiry = super::turn::TurnExpiry::default();
+        // SAFETY: the host passes `turn` valid for this call, and `from_abi` copies it.
+        let turn = unsafe { super::turn::Borrowed::from_abi(turn, expiry.clone()) };
+        // SAFETY: the host passes `len` valid messages for this call; `send` copies them.
+        let (ids, send) = unsafe { send(state, messages, len) };
+        let send = crate::route::TURN.scope(std::cell::Cell::new(turn), send);
+        let borrowed = Some(expiry.clone());
+        // SAFETY: the host keeps the out slots valid until the completion runs.
+        start_in_turn(
+            &state.runtime,
+            send,
+            err,
+            completion,
+            borrowed,
+            move |sent| {
+                expiry.expire();
+                unsafe {
+                    write_sent(
+                        sent,
+                        &ids,
+                        out_outcomes,
+                        out_result,
+                        out_responses,
+                        out_responses_len,
+                        err,
+                    )
+                }
+            },
+        )
+    })
+}
+
+/// A panic answers 0, so the host waits for the turn around the whole send.
+unsafe extern "C" fn publisher_takes_publish_turn(publisher: MqbPublisherHandle) -> u8 {
+    // SAFETY: the host passes a handle from `publisher_create`, or null.
+    let Some(state) = (unsafe { borrow::<PublisherState>(publisher.0) }) else {
+        return 0;
+    };
+    let asked = std::panic::catch_unwind(AssertUnwindSafe(|| state.publisher.takes_publish_turn()));
+    asked.map_or_else(
+        |payload| {
+            tracing::warn!(
+                "takes_publish_turn panicked: {}; the host waits around the whole send",
+                panic_text(payload.as_ref())
+            );
+            0
+        },
+        u8::from,
+    )
+}
+
+/// A panic answers 0, so the host sets no limit.
+unsafe extern "C" fn publisher_max_concurrent_sends(publisher: MqbPublisherHandle) -> usize {
+    // SAFETY: the host passes a handle from `publisher_create`, or null.
+    let Some(state) = (unsafe { borrow::<PublisherState>(publisher.0) }) else {
+        return 0;
+    };
+    let asked =
+        std::panic::catch_unwind(AssertUnwindSafe(|| state.publisher.max_concurrent_sends()));
+    asked.map_or_else(
+        |payload| {
+            tracing::warn!(
+                "max_concurrent_sends panicked: {}; the host sets no limit",
+                panic_text(payload.as_ref())
+            );
+            0
+        },
+        |limit| limit.map_or(0, std::num::NonZeroUsize::get),
+    )
+}
+
 /// Copies the borrowed messages into the publish future, returning their ids too.
 ///
 /// `SentBatch::Partial` reports failures as messages, not indices, so the ids
@@ -1499,12 +1703,18 @@ unsafe extern "C" fn publisher_disconnect(
             MQB_DISCONNECT_FAILED => DisconnectOutcome::Failed,
             _ => DisconnectOutcome::Stopped,
         };
-        unsafe { disconnect(state, Some(outcome), err) }
+        let status = unsafe { disconnect(state, Some(outcome), err) };
+        // Unfinished, the cleanup is left to a later call: `publisher_close` or another disconnect.
+        if status != MQB_OK {
+            (state.disconnected).store(false, std::sync::atomic::Ordering::Release);
+        }
+        status
     })
 }
 
 /// Flushes and runs the disconnect hook, with `disconnect_outcome()` set when
-/// the host said how the route ended.
+/// the host said how the route ended. `MQB_PLUGIN_CALL_TIMEOUT_SECS` bounds each
+/// of the two on its own, so a flush that times out still lets the hook run.
 unsafe fn disconnect(
     state: &PublisherState,
     outcome: Option<DisconnectOutcome>,
@@ -1513,9 +1723,9 @@ unsafe fn disconnect(
     let shared = Arc::clone(&state.publisher);
     let teardown = async move {
         // The hook releases resources, so a failed flush must not skip it.
-        let flushed = shared.flush().await;
+        let flushed = within_call_timeout("flush", shared.flush()).await;
         let hooked = match shared.on_disconnect_hook() {
-            Some(hook) => hook.await,
+            Some(hook) => within_call_timeout("on_disconnect_hook", hook).await,
             None => Ok(()),
         };
         flushed?;
@@ -1523,11 +1733,12 @@ unsafe fn disconnect(
         Ok::<_, anyhow::Error>(())
     };
     let closed = match outcome {
-        Some(outcome) => block_on(
+        Some(outcome) => block_on_within(
             &state.runtime,
             crate::traits::with_disconnect_outcome(outcome, teardown),
+            None,
         ),
-        None => block_on(&state.runtime, teardown),
+        None => block_on_within(&state.runtime, teardown, None),
     };
     match closed {
         Ok(Ok(())) => MQB_OK,
@@ -1672,13 +1883,14 @@ impl<'a> MessageRef<'a> {
     }
 
     /// An owned copy, e.g. to hand to [`Verdict::Replace`] after changing it.
+    #[allow(clippy::wrong_self_convention)]
     pub fn to_message(&self) -> CanonicalMessage {
         // SAFETY: the batch is valid for `'a`, which outlives this call; everything is copied.
         unsafe { read_message(&self.raw, true, true) }
     }
 }
 
-impl crate::middleware::MessageView for MessageRef<'_> {
+impl crate::canonical_message::MessageView for MessageRef<'_> {
     fn payload(&self) -> &[u8] {
         MessageRef::payload(self)
     }
@@ -2123,6 +2335,43 @@ struct WrapState {
     runtime: Arc<Runtime>,
 }
 
+/// Asks the wrapping middleware `W` whether it retries or dead-letters with this config.
+unsafe extern "C" fn wrap_middleware_delivery<W>(
+    _factory: MqbFactoryHandle,
+    config_json: MqbSlice,
+    out_flags: *mut u8,
+    err: *mut MqbBuffer,
+) -> MqbStatus
+where
+    W: CustomMiddlewareFactory + Default + 'static,
+{
+    // SAFETY (all blocks below): the host passes `err` and `out_flags` valid for the call
+    // (`out_flags` is checked for null) and `config_json` borrowed for the call.
+    guarded(err, || {
+        if out_flags.is_null() {
+            unsafe { set_error(err, "middleware_delivery called with no output slot") };
+            return MQB_ERR_PERMANENT;
+        }
+        let config = match unsafe { read_config(config_json) } {
+            Ok(config) => config,
+            Err(message) => {
+                unsafe { set_error(err, &message) };
+                return MQB_ERR_INVALID_CONFIG;
+            }
+        };
+        let middleware = W::default();
+        let mut flags = 0;
+        if middleware.retries(&config) {
+            flags |= MQB_MIDDLEWARE_RETRIES;
+        }
+        if middleware.dead_letters(&config) {
+            flags |= MQB_MIDDLEWARE_DEAD_LETTERS;
+        }
+        unsafe { *out_flags = flags };
+        MQB_OK
+    })
+}
+
 unsafe extern "C" fn wrap_middleware_create<W>(
     factory: MqbFactoryHandle,
     route_name: MqbSlice,
@@ -2454,6 +2703,11 @@ where
         middleware_wrap_consumer: no_wrap_consumer,
         middleware_wrap_publisher: no_wrap_publisher,
         middleware_apply_async: Some(middleware_apply_async),
+        middleware_delivery: None,
+        publisher_takes_publish_turn: Some(publisher_takes_publish_turn),
+        publisher_send_batch_in_turn: Some(publisher_send_batch_in_turn),
+        consumer_offer_packed: Some(consumer_offer_packed),
+        publisher_max_concurrent_sends: Some(publisher_max_concurrent_sends),
     })
 }
 
@@ -2478,6 +2732,7 @@ where
     table.0.middleware_wrap_consumer = middleware_wrap_consumer;
     table.0.middleware_wrap_publisher = middleware_wrap_publisher;
     table.0.middleware_apply_async = None;
+    table.0.middleware_delivery = Some(wrap_middleware_delivery::<W>);
     table
 }
 
@@ -2654,6 +2909,89 @@ macro_rules! export_middleware_plugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    /// Sets its flag when dropped: the future that holds it is gone.
+    struct Gone(Arc<AtomicBool>);
+
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn a_timed_out_blocking_call_returns_only_once_its_task_is_gone() {
+        let runtime = build_runtime().unwrap();
+        let gone = Arc::new(AtomicBool::new(false));
+        let held = Gone(gone.clone());
+        let result = block_on_within(
+            &runtime,
+            async move {
+                let _held = held;
+                std::future::pending::<()>().await
+            },
+            Some(Duration::from_millis(50)),
+        );
+        assert!(matches!(result, Err(TaskFailure::TimedOut(_))));
+        assert!(
+            gone.load(Ordering::SeqCst),
+            "returned while the call still ran"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_async_call_returns_only_once_its_task_is_gone() {
+        let gone = Arc::new(AtomicBool::new(false));
+        let held = Gone(gone.clone());
+        let result = run_contained_within(
+            async move {
+                let _held = held;
+                std::future::pending::<()>().await
+            },
+            None,
+            Some(Duration::from_millis(50)),
+        )
+        .await;
+        assert!(matches!(result, Err(TaskFailure::TimedOut(_))));
+        assert!(
+            gone.load(Ordering::SeqCst),
+            "returned while the call still ran"
+        );
+    }
+
+    #[tokio::test]
+    async fn waiting_for_the_publish_turn_does_not_count_against_the_call_timeout() {
+        let call = |wait_for_turn: bool| async move {
+            let expiry = super::super::turn::TurnExpiry::default();
+            let queued = expiry.clone();
+            run_contained_within(
+                async move {
+                    let _waiting = wait_for_turn.then(|| queued.waiting());
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                },
+                Some(&expiry),
+                Some(Duration::from_millis(50)),
+            )
+            .await
+        };
+        assert!(
+            call(true).await.is_ok(),
+            "the wait for the turn was counted"
+        );
+        assert!(matches!(call(false).await, Err(TaskFailure::TimedOut(_))));
+    }
+
+    #[tokio::test]
+    async fn a_panicking_async_call_becomes_a_status() {
+        let result = run_contained_within(async { panic!("boom") }, None, None).await;
+        assert!(matches!(result, Err(TaskFailure::Panicked(text)) if text.contains("boom")));
+        let result =
+            run_contained_within(async { panic!("boom") }, None, Some(Duration::from_secs(5)))
+                .await;
+        assert!(matches!(result, Err(TaskFailure::Panicked(text)) if text.contains("boom")));
+    }
 
     /// A timed-out filter keeps running after the host freed its input, so with a timeout
     /// the filter must read its own copy.

@@ -15,7 +15,7 @@ use crate::CanonicalMessage;
 use crate::models::{EncryptionConfig, InputErrorPolicy};
 use crate::support::crypto::Crypto;
 use crate::traits::{
-    BoxFuture, ConsumerError, MessageConsumer, MessageDisposition, MessagePublisher,
+    ConsumerError, MessageConsumer, MessageDisposition, MessagePublisher,
     PublisherError, Received, ReceivedBatch, Sent, SentBatch,
 };
 use async_trait::async_trait;
@@ -39,7 +39,7 @@ impl EncryptionPublisher {
     }
 
     fn seal_message(&self, message: &mut CanonicalMessage) -> Result<(), PublisherError> {
-        let aad = self.crypto.metadata_aad(message.metadata_map());
+        let aad = self.crypto.message_aad(message);
         let sealed = self
             .crypto
             .seal(&message.payload, &aad)
@@ -112,7 +112,7 @@ impl EncryptionConsumer {
         // A decrypt/authentication failure is permanent: the ciphertext will never
         // open, so it must be surfaced as non-retryable rather than triggering an
         // endless reconnect-and-re-read of the same poison message.
-        let aad = self.crypto.metadata_aad(message.metadata_map());
+        let aad = self.crypto.message_aad(message);
         let opened = self
             .crypto
             .open(&message.payload, &aad)
@@ -124,21 +124,7 @@ impl EncryptionConsumer {
 
 #[async_trait]
 impl MessageConsumer for EncryptionConsumer {
-    fn set_exit_on_empty(&mut self, exit_on_empty: bool) {
-        self.inner.set_exit_on_empty(exit_on_empty);
-    }
-
-    fn commit_requires_order(&self) -> bool {
-        self.inner.commit_requires_order()
-    }
-
-    fn on_connect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
-        self.inner.on_connect_hook()
-    }
-
-    fn on_disconnect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
-        self.inner.on_disconnect_hook()
-    }
+    crate::traits::forward_consumer_meta!(inner);
 
     async fn receive(&mut self) -> Result<Received, ConsumerError> {
         loop {

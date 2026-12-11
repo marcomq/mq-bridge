@@ -191,3 +191,30 @@ pub(crate) fn input_applies_no_resume(endpoint_type: &EndpointType) -> bool {
         _ => false,
     }
 }
+
+/// Rejected credentials (or a server that can never serve the request): retrying a one-shot
+/// job against them only delays the error. A continuous route keeps retrying, since
+/// credentials can be rotated under it.
+pub(crate) fn is_authentication_failure(error: &anyhow::Error) -> bool {
+    const MARKERS: &[&str] = &[
+        "password authentication failed",
+        "access_refused",
+        "authentication failed",
+        "access denied for user",
+        "invalid username or password",
+        "wrongpass",
+        "needs a replica set",
+    ];
+    let text = format!("{error:#}").to_ascii_lowercase();
+    // Any other gRPC status may quote another hop, so generic wording in it doesn't count.
+    #[cfg(feature = "grpc")]
+    let generic_marker_counts = match super::grpc::status_code(error) {
+        Some(tonic::Code::Unauthenticated) => return true,
+        status => status.is_none(),
+    };
+    #[cfg(not(feature = "grpc"))]
+    let generic_marker_counts = true;
+    MARKERS.iter().any(|marker| {
+        text.contains(marker) && (generic_marker_counts || *marker != "authentication failed")
+    })
+}

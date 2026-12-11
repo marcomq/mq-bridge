@@ -367,7 +367,7 @@ impl MessagePublisher for LlmHostedAgentPublisher {
     }
 }
 
-#[cfg(all(test, feature = "plugin", feature = "test-utils"))]
+#[cfg(all(test, feature = "plugin-host", feature = "test-utils"))]
 mod tests {
     use super::*;
     use crate::plugin::test_support::StubHttpServer;
@@ -517,7 +517,12 @@ mod tests {
         assert!(failed[0].contains("refusal"), "{failed:?}");
         assert!(failed[1].contains("call `get_weather`"), "{failed:?}");
 
-        let request = &server.requests()[0];
+        let requests = server.requests();
+        let (request, body) = requests
+            .iter()
+            .map(|r| (r, serde_json::from_slice::<Value>(&r.body).unwrap()))
+            .find(|(_, body)| body["messages"][0]["content"] == "ask")
+            .expect("the `ask` request");
         assert_eq!(request.target, "/v1/messages");
         assert_eq!(request.header("x-api-key"), Some("k"));
         assert_eq!(request.header("anthropic-version"), Some("2023-06-01"));
@@ -525,7 +530,6 @@ mod tests {
             request.header("anthropic-beta"),
             Some("mcp-client-2025-11-20")
         );
-        let body: Value = serde_json::from_slice(&request.body).unwrap();
         let expected = json!({
             "model": "m",
             "max_tokens": 16000,

@@ -1,9 +1,9 @@
-use crate::CanonicalMessage;
 use crate::models::CookieJarMiddleware;
 use crate::traits::{
-    BoxFuture, ConsumerError, MessageConsumer, MessagePublisher, PublisherError, Received,
+    ConsumerError, MessageConsumer, MessagePublisher, PublisherError, Received,
     ReceivedBatch, Sent, SentBatch,
 };
+use crate::{CanonicalMessage, Metadata};
 use async_trait::async_trait;
 use std::any::Any;
 use std::collections::HashMap;
@@ -139,11 +139,7 @@ fn render_cookie_header(cookies: &HashMap<String, (u64, String)>) -> Option<Stri
     Some(pairs.join("; "))
 }
 
-fn export_session_metadata(
-    metadata: &mut HashMap<String, String>,
-    store: &SessionStore,
-    prefix: Option<&str>,
-) {
+fn export_session_metadata(metadata: &mut Metadata, store: &SessionStore, prefix: Option<&str>) {
     let Some(prefix) = prefix else {
         return;
     };
@@ -158,7 +154,7 @@ fn export_session_metadata(
 }
 
 fn capture_session_inputs(
-    metadata: &HashMap<String, String>,
+    metadata: &Metadata,
     store: &SessionStore,
     cookie_metadata_key: &str,
     set_cookie_metadata_key: &str,
@@ -188,13 +184,13 @@ fn capture_session_inputs(
 
     for key in capture_metadata_keys {
         if let Some(value) = metadata.get(key) {
-            state.values.insert(key.clone(), value.clone());
+            state.values.insert(key.clone(), value.to_owned());
         }
     }
 }
 
 fn inject_session_metadata(
-    metadata: &mut HashMap<String, String>,
+    metadata: &mut Metadata,
     store: &SessionStore,
     cookie_metadata_key: &str,
     inject_metadata: &HashMap<String, String>,
@@ -204,7 +200,7 @@ fn inject_session_metadata(
 
     if !metadata.contains_key(cookie_metadata_key) {
         if let Some(cookie_header) = render_cookie_header(&snapshot.cookies) {
-            metadata.insert(cookie_metadata_key.to_string(), cookie_header);
+            metadata.insert(cookie_metadata_key, cookie_header);
         }
     }
 
@@ -227,7 +223,7 @@ fn inject_session_metadata(
         .or_else(|| snapshot.cookies.get(session_key).map(|(_, v)| v));
 
         if let Some(value) = value {
-            metadata.insert(metadata_key.clone(), value.clone());
+            metadata.insert(metadata_key, value);
         }
     }
 }
@@ -249,7 +245,7 @@ impl CookieJarConsumer {
 
     fn process_message(&self, message: &mut CanonicalMessage) {
         capture_session_inputs(
-            message.metadata_map(),
+            &message.metadata,
             &self.store,
             &self.config.cookie_metadata_key,
             &self.config.set_cookie_metadata_key,
@@ -257,7 +253,7 @@ impl CookieJarConsumer {
             self.config.max_cookies,
         );
         export_session_metadata(
-            message.metadata_map_mut(),
+            &mut message.metadata,
             &self.store,
             self.config.export_metadata_prefix.as_deref(),
         );
@@ -266,20 +262,7 @@ impl CookieJarConsumer {
 
 #[async_trait]
 impl MessageConsumer for CookieJarConsumer {
-    fn set_exit_on_empty(&mut self, exit_on_empty: bool) {
-        self.inner.set_exit_on_empty(exit_on_empty);
-    }
-
-    fn commit_requires_order(&self) -> bool {
-        self.inner.commit_requires_order()
-    }
-    fn on_connect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
-        self.inner.on_connect_hook()
-    }
-
-    fn on_disconnect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
-        self.inner.on_disconnect_hook()
-    }
+    crate::traits::forward_consumer_meta!(inner);
 
     async fn receive(&mut self) -> Result<Received, ConsumerError> {
         let mut received = self.inner.receive().await?;
@@ -319,7 +302,7 @@ impl CookieJarPublisher {
     /// cookie header for an outgoing request.
     fn sync_session(&self, message: &mut CanonicalMessage, inject: bool) {
         capture_session_inputs(
-            message.metadata_map(),
+            &message.metadata,
             &self.store,
             &self.config.cookie_metadata_key,
             &self.config.set_cookie_metadata_key,
@@ -328,7 +311,7 @@ impl CookieJarPublisher {
         );
         if inject {
             inject_session_metadata(
-                message.metadata_map_mut(),
+                &mut message.metadata,
                 &self.store,
                 &self.config.cookie_metadata_key,
                 &self.config.inject_metadata,
@@ -336,7 +319,7 @@ impl CookieJarPublisher {
             );
         }
         export_session_metadata(
-            message.metadata_map_mut(),
+            &mut message.metadata,
             &self.store,
             self.config.export_metadata_prefix.as_deref(),
         );
@@ -594,10 +577,7 @@ mod tests {
     async fn test_inject_metadata_resolves_a_captured_cookie_by_either_spelling() {
         let scope = format!("inject-scope-{}", fast_uuid_v7::gen_id_string());
         let mut inbound = CanonicalMessage::from("input");
-        inbound.set_metadata(
-            "set-cookie".to_string(),
-            "session=xyz789; Path=/".to_string(),
-        );
+        inbound.set_metadata("set-cookie", "session=xyz789; Path=/");
 
         let mut consumer = CookieJarConsumer::new(
             Box::new(MockConsumer {
@@ -638,7 +618,7 @@ mod tests {
                 sent[0].get_metadata("authorization"),
                 Some("xyz789"),
                 "inject_metadata did not resolve {session_key:?}, got {:?}",
-                sent[0].metadata_map()
+                sent[0].metadata
             );
         }
     }

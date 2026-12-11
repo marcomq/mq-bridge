@@ -252,6 +252,22 @@ from a `source_position` batch (see `auto` below). An object is written once and
 appended to or replaced, so the route's `batch_size` decides how large the files get: raise it
 for an analytics table, where many small files are slow to query.
 
+To collect several batches into one object, set `roll_interval_ms` (needs `name_by: write_time`).
+The sink then holds the rows in memory and writes the object when the interval ends, or earlier
+once it holds `roll_bytes` (default 64 MiB, measured before compression). The source is committed
+only after the object is written, so nothing is lost on a crash; the rows are read again
+instead. If an upload fails, the route reconnects and the uncommitted rows come again.
+
+```yaml
+output:
+  object_store:
+    url: s3://my-bucket/events
+    format: parquet
+    name_by: write_time
+    roll_interval_ms: 60000
+    roll_bytes: 134217728
+```
+
 The object key depends on `name_by`:
 
 - `write_time`: `<prefix>/2026/10/12/<uuidv7>.<ext>`. The date is the write time in UTC.
@@ -275,12 +291,44 @@ The extension follows `format`, `compression` and `encryption`: `jsonl`, `csv`, 
 A `csv` sink gives every file its own header, taken from that batch's first row, so set
 `csv.columns` when all files must share the same columns.
 
+A `parquet` sink reads numbers exactly while every value in a batch is a plain scalar of the
+kind its column started with. One row with an object or array value, a repeated key, or numbers
+and text in the same column sends the whole batch through `serde_json` instead, which can change
+the last digit of long decimal numbers (17 significant digits) in every row of that batch. Build
+with the `float-roundtrip` feature if such values must stay bit-exact.
+
+From a Postgres `sqlx` cursor source, a `parquet` sink takes the rows as Arrow blocks, and the
+columns keep their database types, as the ADBC driver maps them. `int2`, `int4` and `int8` become
+16-, 32- and 64-bit integers, and `float4`/`float8` become floats. Timestamps become microsecond
+timestamps, UTC for `timestamptz`, with `±infinity` as the largest and smallest value. `date`
+becomes a date and `time` a time, and `bytea` becomes binary. `numeric`, `json`/`jsonb`, `uuid`
+and other types become text with the database's exact value. A column that is NULL in every row
+keeps its type, and SQL NULL stays distinct from a JSON `null`. Named by source position, each
+block becomes one object covering its first to last cursor value; a replay writes only the rows
+no object holds yet. A table with an array column, or a sink that is wrapped in a middleware
+that handles rows one by one, reads one message per row instead, with the column types taken
+from the values.
+
+From a CSV `file` source through a schema-only `transform` (with the default `on_error:
+reject`), a `parquet` sink takes typed Arrow blocks, and the columns get the schema's types in
+every object: `integer` becomes a 64-bit integer, `number` a 64-bit float (also when a batch
+holds only whole numbers), `boolean` a boolean, and `string`, undeclared and untyped columns
+text. A `string` with `contentMediaType: application/json` is kept as the document's text. A
+record that doesn't convert fails alone, with the error the row path gives; that includes an
+integer beyond the signed 64-bit range and a record whose cells don't match the header. A schema
+that uses `enum`, `default`, nested properties or `contentSchema` on a top-level field keeps the
+NDJSON blocks, whose column types are taken from the values. The `transform` can sit on either
+side: as the first entry of the input it runs on the output, unless the route has a handler, a
+`dlq` or a `parallel` input.
+
 ## Reading (source)
 
 New objects are discovered by polling (`polling_interval_ms`, default 1000). Objects are
 processed in lexicographic key order, and the checkpoint advances once every record of an
 object has been acknowledged. Objects are not deleted or changed.
 
+- Write each object once. The source reads a key once, possibly ahead of the one it hands
+  out, and does not notice when that object is replaced later.
 - Set `cursor_id` and `checkpoint_store` to resume after a restart. Without them every start
   reads all objects again.
 - Keep `checkpoint_store` outside the prefix that is read, otherwise the cursor object would

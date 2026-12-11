@@ -46,7 +46,7 @@ sensor_stats:
     middlewares:
       - aggregate:
           store: "postgres://localhost/telemetry/sensor_states"
-          key: "${payload:sensor_id}"
+          key: "%{payload:sensor_id}"
           into: sensor
           fields: { total: sum(reading), count: count }
   output:
@@ -100,7 +100,7 @@ Where the built-in aggregates do not fit, `expression` returns the new state:
 ```yaml
 - aggregate:
     store: "postgres://localhost/telemetry/sensor_states"
-    key: "${payload:sensor_id}"
+    key: "%{payload:sensor_id}"
     into: sensor
     expression: "{ total: (state.total ?? 0) + reading, count: (state.count ?? 0) + 1 }"
 ```
@@ -116,7 +116,7 @@ of messages to forget it. Keep the weighted sum and the weight, and divide when 
 ```yaml
 - aggregate:
     store: "postgres://localhost/telemetry/sensor_states"
-    key: "${payload:sensor_id}"
+    key: "%{payload:sensor_id}"
     into: sensor.avg_reading
     expression: "{ s: (state.s ?? 0) * 0.99 + reading, w: (state.w ?? 0) * 0.99 + 1 }"
     output: "state.s / state.w"
@@ -134,7 +134,7 @@ a rule such as "this reading is five times the sensor's average" needs:
 ```yaml
 - aggregate:
     store: "postgres://localhost/telemetry/sensor_states"
-    key: "${payload:sensor_id}"
+    key: "%{payload:sensor_id}"
     into: sensor.avg_before
     emit: previous
     expression: "{ s: (state.s ?? 0) * 0.99 + reading, w: (state.w ?? 0) * 0.99 + 1 }"
@@ -150,7 +150,7 @@ carry the average and the standard deviation from before its own update, and a `
 ```yaml
 - aggregate:
     store: "postgres://localhost/telemetry/sensor_states"
-    key: "${payload:sensor_id}"
+    key: "%{payload:sensor_id}"
     into: before
     emit: previous
     fields:
@@ -170,10 +170,10 @@ values (divided by n − 1) and `null` for the first message of a key, which has
 - aggregate:
     store: "postgres://localhost/telemetry/sensor_states"
     entries:
-      - key: "${payload:sensor_id}"
+      - key: "%{payload:sensor_id}"
         into: stats.sensor
         expression: "{ sum: (state.sum ?? 0) + reading, n: (state.n ?? 0) + 1 }"
-      - key: "${payload:site_id}"
+      - key: "%{payload:site_id}"
         into: stats.site
         expression: "{ max: max([state.max ?? reading, reading]) }"
 ```
@@ -187,13 +187,13 @@ what each one computes:
 - aggregate:
     store: "postgres://localhost/telemetry/sensor_states"
     entries:
-      - key: "${payload:sensor_id}"
+      - key: "%{payload:sensor_id}"
         into: sensor
         fields:
           n: count
           total: sum(reading)
           avg: ema(reading, 0.01)
-      - key: "${payload:site_id}"
+      - key: "%{payload:site_id}"
         into: site
         fields: { high: max(reading), usual: mean(reading) }
 ```
@@ -214,7 +214,7 @@ instead of `alpha` and the weight follows the time between two messages of a key
 ```yaml
 - aggregate:
     store: "postgres://localhost/telemetry/sensor_states"
-    key: "${payload:sensor_id}"
+    key: "%{payload:sensor_id}"
     into: sensor
     time: measured_at
     fields:
@@ -249,7 +249,7 @@ half-life side by side compare the recent activity of a key with its own usual l
 ```yaml
 - aggregate:
     store: "postgres://localhost/telemetry/sensor_states"
-    key: "${payload:customer_id}"
+    key: "%{payload:customer_id}"
     into: orders
     time: created_at
     fields:
@@ -278,8 +278,8 @@ what happens then:
     store: "postgres://localhost/telemetry/sensor_states"
     on_error: skip
     entries:
-      - { key: "${payload:sensor_id}", into: sensor, fields: { avg: "ema(reading, 0.01)" } }
-      - { key: "${payload:site_id}", into: site, fields: { high: max(reading) } }
+      - { key: "%{payload:sensor_id}", into: sensor, fields: { avg: "ema(reading, 0.01)" } }
+      - { key: "%{payload:site_id}", into: site, fields: { high: max(reading) } }
 ```
 
 A message without `site_id` leaves with `sensor` filled, without `site`, and with the
@@ -296,7 +296,7 @@ the stored state as it is; with `emit: updated` what it would become.
 - aggregate:
     store: "postgres://localhost/telemetry/sensor_states"
     read_only: true
-    key: "${payload:sensor_id}"
+    key: "%{payload:sensor_id}"
     into: sensor
     fields: { n: count, avg: "ema(reading, 0.01)" }
 ```
@@ -310,7 +310,7 @@ memory and writes the changed ones to the store behind the batches:
 - aggregate:
     store: "postgres://localhost/telemetry/sensor_states"
     consistency: single_writer
-    key: "${payload:sensor_id}"
+    key: "%{payload:sensor_id}"
     into: sensor
     fields: { n: count, avg: "ema(reading, 0.01)" }
 ```
@@ -329,7 +329,7 @@ result of a forgotten `store`.
 ```yaml
 - aggregate:
     consistency: single_writer
-    key: "${payload:sensor_id}"
+    key: "%{payload:sensor_id}"
     into: sensor
     fields: { n: count, avg: "ema(reading, 0.01)" }
 ```
@@ -430,7 +430,7 @@ not done here, and they decide whether the middleware fits:
   that ends with a window or a time to live. A moving average stands in for a window, by
   message count or by time. States
   leave memory only when `max_keys` is reached, and rows in a store are kept for good. For fixed windows you can put the window into the key
-  (`key: "${payload:sensor_id}:${payload:hour}"`) and use a `store` with `shared`, which
+  (`key: "%{payload:sensor_id}:%{payload:hour}"`) and use a `store` with `shared`, which
   keeps nothing in memory; the rows of past windows stay until you delete them.
 
 If you need one of these, compute the aggregate in the database with a
@@ -526,7 +526,7 @@ weeks: set `max_keys` to what you can afford, or use a `store` so that no state 
 ```yaml
 - aggregate:
     consistency: single_writer
-    key: "${payload:session_id}"
+    key: "%{payload:session_id}"
     into: session
     max_keys: 200000
     fields: { n: count }

@@ -1,21 +1,16 @@
 // @vitest-environment jsdom
 
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import {
-  buildConsumerConfigExport,
-  buildPublisherConfigExport,
-  exportFullBundle,
+  buildConfigFileText,
+  describeConfigImport,
+  exportConfigFile,
   importAppConfigFromJsonText,
-  importFromJsonText,
   resetAppConfigToDefaults,
 } from "../../ui/src/lib/import-export";
 import { appShell } from "../../ui/src/lib/app-shell";
 
 describe("import-export", () => {
-  const readFixture = (name: string) =>
-    readFileSync(join(process.cwd(), "tests/fixtures/import-export", name), "utf8");
 
   beforeEach(() => {
     if (typeof window.localStorage?.setItem === "function") {
@@ -52,199 +47,56 @@ describe("import-export", () => {
     }) as any;
   });
 
-  test("imports native preset bundle into target local storage keys", async () => {
-    const file = readFixture("mqb-presets.sample.json");
+  test("exports a config.yml without the publish log, listing the secret references, that imports back", async () => {
+    const config = {
+      publishers: [{ name: "orders_http", endpoint: { http: { url: "https://x", path: "/o", basic_auth: ["u", "${MQB__P}"] } } }],
+      consumers: [],
+      presets: {},
+      env_vars: { baseUrl: "https://x" },
+      history: { version: 1, updated_at: 1, publishers: { orders_http: [{ payload: "secret" }] } },
+    };
 
-    const result = await importFromJsonText(file, {
-      includeConfig: false,
-      includePresets: true,
-      targetPublisherName: "orders_http",
-    });
+    const text = buildConfigFileText(config, ["MQB__P"], new Date(0));
+    expect(text.split("\n").slice(0, 6)).toEqual([
+      "# mq-bridge config, exported 1970-01-01T00:00:00.000Z",
+      "#",
+      "# Secrets are not exported. Each is a ${NAME} reference below; set them as",
+      "# environment variables before `mqb --config <this file>`:",
+      "#   MQB__P=",
+      "publishers:",
+    ]);
+    expect(text).toContain("env_vars:\n  baseUrl: https://x");
+    expect(text).not.toContain("history");
+    expect(text).not.toContain("presets");
 
-    expect(result.importedKind).toBe("mqb-presets");
-    expect(result.importedPresetCount).toBe(1);
-    expect(window.appConfig.presets).toEqual({});
-    expect(window.appConfig.publishers.map((row: any) => row.name)).toContain("orders_http - preset_1");
-    expect(window.appConfig.env_vars).toEqual({
-      baseUrl: "https://api.local",
-    });
+    window.appConfig = { publishers: [], consumers: [], routes: {}, env_vars: {} };
+    appShell.setConfig(window.appConfig);
+    const result = await importAppConfigFromJsonText(text);
+    expect(result.importedPublishers).toBe(1);
   });
 
-  test("imports postman collection items into presets", async () => {
-    const postmanCollection = readFixture("postman.collection.sample.json");
-
-    const result = await importFromJsonText(postmanCollection, {
-      includeConfig: false,
-      includePresets: true,
-      targetPublisherName: "orders_http",
-    });
-
-    expect(result.importedKind).toBe("postman");
-    expect(result.importedPresetCount).toBe(1);
-    const importedPublisher = window.appConfig.publishers.find((row: any) => row.name === "orders_http - Create order");
-    expect(importedPublisher).toMatchObject({
-      name: "orders_http - Create order",
-      payload: "{\"order\":1}",
-    });
-    expect(importedPublisher.endpoint.http).toMatchObject({
-      method: "POST",
-      url: "https://api.test",
-      path: "/orders",
-    });
-  });
-
-  test("imports openapi paths as presets and captures baseUrl env var", async () => {
-    const openApi = readFixture("openapi.sample.json");
-
-    const result = await importFromJsonText(openApi, {
-      includeConfig: false,
-      includePresets: true,
-      targetPublisherName: "orders_http",
-    });
-
-    expect(result.importedKind).toBe("openapi");
-    const importedPublisher = window.appConfig.publishers.find((row: any) => row.name === "orders_http - Create order");
-    expect(importedPublisher).toMatchObject({
-      name: "orders_http - Create order",
-    });
-    expect(importedPublisher.endpoint.http).toMatchObject({
-      method: "POST",
-      url: "${baseUrl}",
-      path: "/orders",
-    });
-    expect(window.appConfig.env_vars.baseUrl).toBe("https://openapi.example");
-  });
-
-  test("imports asyncapi channels as presets", async () => {
-    const asyncApi = readFixture("asyncapi.sample.json");
-
-    const result = await importFromJsonText(asyncApi, {
-      includeConfig: false,
-      includePresets: true,
-      targetPublisherName: "orders_http",
-    });
-
-    expect(result.importedKind).toBe("asyncapi");
-    const importedPublisher = window.appConfig.publishers.find((row: any) => row.name === "orders_http - Publish order created");
-    expect(importedPublisher).toMatchObject({
-      name: "orders_http - Publish order created",
-    });
-    expect(importedPublisher.endpoint.http).toMatchObject({
-      method: "POST",
-      url: "${baseUrl}",
-      path: "/orders/created",
-    });
-    expect(window.appConfig.env_vars.baseUrl).toBe("mqtt://broker.local:1883");
-  });
-
-  test("imports config payload and replaces appConfig with refreshed server config", async () => {
-    const bundle = readFixture("mqb-export.sample.json");
-
-    await importFromJsonText(bundle, {
-      includeConfig: true,
-      includePresets: false,
-      targetPublisherName: "orders_http",
-    });
-
-    expect(window.appConfig.publishers[0].name).toBe("incoming");
-    expect(globalThis.fetch).toHaveBeenCalledWith(
-      "/config",
-      expect.objectContaining({ method: "POST" }),
-    );
-  });
-
-  test("exports full bundle as downloadable JSON", () => {
-    window.appConfig.presets = { orders_http: [] };
-    window.appConfig.env_vars = { baseUrl: "https://x" };
-
+  test("the export downloads the server's secret-free config as a .yml file", async () => {
+    vi.mocked(globalThis.fetch).mockImplementation(async (input: any) => ({
+      ok: true,
+      json: async () => (String(input) === "/config-export" ? { config: { publishers: [] }, secrets: [] } : {}),
+    }) as any);
     const createObjectURL = vi.fn().mockReturnValue("blob:test");
-    const revokeObjectURL = vi.fn();
-    const click = vi.fn();
-
     globalThis.URL.createObjectURL = createObjectURL as any;
-    globalThis.URL.revokeObjectURL = revokeObjectURL as any;
+    globalThis.URL.revokeObjectURL = vi.fn() as any;
+    const click = vi.fn();
     const createElementSpy = vi.spyOn(document, "createElement").mockImplementation((tagName: string) => {
       const element = document.createElementNS("http://www.w3.org/1999/xhtml", tagName) as any;
-      if (tagName.toLowerCase() === "a") {
-        element.click = click;
-      }
+      if (tagName.toLowerCase() === "a") element.click = click;
       return element;
     });
 
-    exportFullBundle();
+    await exportConfigFile();
 
-    expect(createObjectURL).toHaveBeenCalledTimes(1);
+    const anchor = createElementSpy.mock.results.find((result) => result.value?.tagName === "A")?.value as HTMLAnchorElement;
+    expect(anchor.download).toMatch(/^mq-bridge-config-.*\.yml$/);
+    expect((createObjectURL.mock.calls[0][0] as Blob).type).toBe("application/yaml");
     expect(click).toHaveBeenCalledTimes(1);
-    expect(revokeObjectURL).toHaveBeenCalledTimes(1);
     createElementSpy.mockRestore();
-  });
-
-  test("builds one consumer as an importable config payload", () => {
-    window.appConfig.env_vars = { baseUrl: "https://api.local" };
-    appShell.setConfig(window.appConfig);
-
-    const payload = buildConsumerConfigExport({
-      name: "orders_in",
-      endpoint: { http: { url: "${baseUrl}", path: "/orders" } },
-      output: { mode: "none" },
-    });
-
-    expect(payload.type).toBe("mqb-config");
-    expect(payload.config.consumers).toEqual([
-      {
-        name: "orders_in",
-        endpoint: { http: { url: "${baseUrl}", path: "/orders" } },
-        output: { mode: "none" },
-      },
-    ]);
-    expect(payload.config.env_vars).toEqual({ baseUrl: "https://api.local" });
-  });
-
-  test("preserves MongoDB consume compatibility fields in consumer exports", () => {
-    const payload = buildConsumerConfigExport({
-      name: "mongo_in",
-      endpoint: {
-        mongodb: {
-          url: "mongodb://localhost:27017",
-          database: "app",
-          collection: "orders",
-          consume: "snapshot",
-          change_stream: true,
-        },
-      },
-      output: { mode: "none" },
-    });
-
-    expect(payload.config.consumers[0].endpoint).toEqual({
-      mongodb: {
-        url: "mongodb://localhost:27017",
-        database: "app",
-        collection: "orders",
-        consume: "snapshot",
-        change_stream: true,
-      },
-    });
-  });
-
-  test("builds one publisher as an importable config payload", () => {
-    window.appConfig.env_vars = { baseUrl: "https://api.local" };
-    appShell.setConfig(window.appConfig);
-
-    const payload = buildPublisherConfigExport({
-      name: "orders_http",
-      endpoint: { http: { url: "${baseUrl}", path: "/orders" } },
-      payload: "{}",
-    });
-
-    expect(payload.type).toBe("mqb-config");
-    expect(payload.config.publishers).toEqual([
-      {
-        name: "orders_http",
-        endpoint: { http: { url: "${baseUrl}", path: "/orders" } },
-        payload: "{}",
-      },
-    ]);
-    expect(payload.config.env_vars).toEqual({ baseUrl: "https://api.local" });
   });
 
   test("app config import merges entries and keeps existing data", async () => {
@@ -277,6 +129,41 @@ describe("import-export", () => {
     expect(window.appConfig.routes).toBeUndefined();
     expect(window.appConfig.env_vars.baseUrl).toBe("http://x");
     expect(window.appConfig.history).toMatchObject({ version: 1, publishers: {} });
+  });
+
+  test("a YAML config file adds its routes and leaves this machine's settings alone", async () => {
+    window.appConfig = {
+      publishers: [],
+      consumers: [],
+      routes: { orders: { input: { memory: { topic: "a" } } } },
+      ui_addr: "127.0.0.1:9000",
+      config_security: { mode: "balanced" },
+    };
+    appShell.setConfig(window.appConfig);
+
+    await importAppConfigFromJsonText(`
+ui_addr: 0.0.0.0:80
+config_security: { mode: unencrypted }
+log_level: debug
+routes:
+  orders: { input: { memory: { topic: b } } }
+`);
+
+    const posted = JSON.parse(
+      String(vi.mocked(globalThis.fetch).mock.calls.filter(([, init]) => (init as RequestInit)?.method === "POST").at(-1)?.[1]?.body),
+    );
+    expect(posted.ui_addr).toBe("127.0.0.1:9000");
+    expect(posted.config_security).toEqual({ mode: "balanced" });
+    expect(posted.log_level).toBe("debug");
+    expect(Object.keys(posted.routes)).toEqual(["orders", "orders_1"]);
+    expect(posted.routes.orders_1.input.memory.topic).toBe("b");
+  });
+
+  test("the config import confirmation says what it adds and what stays", () => {
+    expect(describeConfigImport("publishers: [{ name: a }]\nroutes: { r: {} }")).toMatch(
+      /^Add 1 publisher, 0 consumers and 1 route\?\n\n.*security mode/,
+    );
+    expect(() => describeConfigImport("[]")).toThrow("not an mq-bridge config");
   });
 
   test("reset app config clears publishers and consumers", async () => {

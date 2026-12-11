@@ -995,6 +995,39 @@ path: "/tmp/test"
         assert_eq!(topic(serde_json::json!([])), None);
         assert_eq!(topic(serde_json::Value::Null), None);
     }
+
+    #[test]
+    fn librdkafka_options_take_a_map_or_a_list_of_pairs() {
+        let options = |value: serde_json::Value| {
+            serde_json::from_value::<KafkaConfig>(
+                serde_json::json!({ "url": "b:9092", "consumer_options": value }),
+            )
+            .unwrap()
+            .consumer_options
+        };
+        let pairs = |list: &[(&str, &str)]| {
+            Some(
+                list.iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            )
+        };
+        assert_eq!(
+            options(serde_json::json!({ "auto.offset.reset": "earliest", "fetch.min.bytes": 1 })),
+            pairs(&[("auto.offset.reset", "earliest"), ("fetch.min.bytes", "1")])
+        );
+        assert_eq!(
+            options(serde_json::json!([["enable.auto.commit", false]])),
+            pairs(&[("enable.auto.commit", "false")])
+        );
+        assert_eq!(options(serde_json::Value::Null), None);
+        let yaml = "url: b:9092\nconsumer_options:\n  auto.offset.reset: earliest\n";
+        let config: KafkaConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        assert_eq!(
+            config.consumer_options,
+            pairs(&[("auto.offset.reset", "earliest")])
+        );
+    }
 }
 
 #[cfg(feature = "schema")]
@@ -1253,30 +1286,13 @@ mod secret_extraction_tests {
         let error = check_config_secret_keys(&routes("my-route", "my_route")).unwrap_err();
         assert!(error.to_string().contains("route names"), "{error}");
 
-        let switch: Config = serde_yaml_ng::from_str(
-            r#"
-r:
-  input: { memory: { topic: a } }
-  output:
-    fanout:
-      - switch:
-          metadata_key: kind
-          cases:
-            a-b: { "null": null }
-            a_b: { "null": null }
-"#,
-        )
-        .expect("config parses");
-        let error = check_config_secret_keys(&switch).unwrap_err();
-        assert!(error.to_string().contains("switch case"), "{error}");
-
-        let clash = "{ switch: { metadata_key: kind, cases: { a-b: { \"null\": null }, a_b: { \"null\": null } } } }";
+        let switch = r#"{ switch: { metadata_key: kind, cases: { a-b: "null", a_b: "null" } } }"#;
         for output in [
-            format!("http: {{ url: \"http://localhost:1\", stream_response_to: {clash} }}"),
-            format!("openai_chat: {{ model: m, stream_to: {clash} }}"),
+            format!("{{ fanout: [{switch}] }}"),
+            format!("{{ http: {{ url: 'http://localhost', stream_response_to: {switch} }} }}"),
+            format!("{{ openai_chat: {{ model: m, stream_to: {switch} }} }}"),
         ] {
-            let yaml =
-                format!("r:\n  input: {{ memory: {{ topic: a }} }}\n  output: {{ {output} }}\n");
+            let yaml = format!("r: {{ input: {{ memory: {{ topic: a }} }}, output: {output} }}");
             let config: Config = serde_yaml_ng::from_str(&yaml).expect("config parses");
             let error = check_config_secret_keys(&config).unwrap_err();
             assert!(error.to_string().contains("switch case"), "{error}");

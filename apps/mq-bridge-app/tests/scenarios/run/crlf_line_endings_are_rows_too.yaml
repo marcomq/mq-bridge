@@ -1,0 +1,12 @@
+# yaml-language-server: $schema=../scenario.schema.json
+description: |
+  A CSV file written with CRLF line endings gives the same rows, header first, as one
+  with LF endings.
+files:
+  in.csv: "id,name\r\n0,a\r\n1,b\r\n2,c\r\n"
+steps:
+  - run: [copy, --from, "file://{{dir}}/in.csv?format=csv", --to, "file://{{dir}}/out.jsonl?format=raw", --drain]
+expect:
+  - files: [out.jsonl]
+    ids: 3
+    ordered: true

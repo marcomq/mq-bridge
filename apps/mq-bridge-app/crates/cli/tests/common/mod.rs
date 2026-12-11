@@ -1,9 +1,10 @@
-//! Helpers shared by the docker-backed CLI test targets. Each target uses a
-//! different subset, hence the blanket `dead_code` allowance.
+//! Helpers shared by the CLI test targets. Each target uses a different subset,
+//! hence the blanket `dead_code` allowance.
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, ExitStatus, Output};
+use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------- CLI driving
 
@@ -69,13 +70,17 @@ pub struct TestDir(PathBuf);
 impl TestDir {
     pub fn new() -> Self {
         let path =
-            std::env::temp_dir().join(format!("mq-bridge-app-cli-docker-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("mq-bridge-app-cli-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&path).expect("create test directory");
         Self(path)
     }
 
     pub fn path(&self) -> &Path {
         &self.0
+    }
+
+    pub fn file(&self, name: &str) -> PathBuf {
+        self.0.join(name)
     }
 }
 
@@ -151,4 +156,16 @@ pub fn assert_rows_eq<T: PartialEq + std::fmt::Debug>(actual: &[T], expected: &[
         actual.len(),
         expected.len()
     );
+}
+
+/// Waits up to `timeout` for the CLI to exit by itself.
+pub fn exit_within(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait().expect("poll CLI") {
+            return Some(status);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    None
 }

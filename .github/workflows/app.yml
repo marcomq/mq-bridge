@@ -8,6 +8,8 @@ on:
       - "Cargo.lock"
       - "src/**"
       - "apps/mq-bridge-app/**"
+      - "examples/**"
+      - ".github/docker/app-ci.Dockerfile"
       - ".github/workflows/app.yml"
   # Called by release.yml so a tag runs the same app gate a PR does, rather
   # than a second copy of it that can drift.
@@ -44,6 +46,8 @@ jobs:
           # One cache for every app job: rust, ui and both integration
           # shards compile the same crates at the same features.
           shared-key: app
+          # A failing run keeps its build, so the next push is not compiled cold.
+          cache-on-failure: true
           # rust-cache resolves its workspace at the repo root, so by default it
           # purges every crate whose manifest lives under it -- mq-bridge itself
           # included. Without this each app job recompiles the engine from
@@ -103,6 +107,8 @@ jobs:
           # One cache for every app job: rust, ui and both integration
           # shards compile the same crates at the same features.
           shared-key: app
+          # A failing run keeps its build, so the next push is not compiled cold.
+          cache-on-failure: true
           # rust-cache resolves its workspace at the repo root, so by default it
           # purges every crate whose manifest lives under it -- mq-bridge itself
           # included. Without this each app job recompiles the engine from
@@ -175,7 +181,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [cli_copy_test, web_ui_test]
+        include:
+          # The small CLI suites ride along with cli_copy_test: same build, a few seconds.
+          # `scenarios` (apps/mq-bridge-app/tests/scenarios) loads the fixture plugin.
+          - target: cli_copy_test
+            tests: --test cli_copy_test --test cli_middleware_test --test scenarios
+            fixture: true
+          - target: web_ui_test
+            tests: --test web_ui_test
     steps:
       - uses: actions/checkout@v7
 
@@ -188,6 +201,8 @@ jobs:
           # One cache for every app job: rust, ui and both integration
           # shards compile the same crates at the same features.
           shared-key: app
+          # A failing run keeps its build, so the next push is not compiled cold.
+          cache-on-failure: true
           # rust-cache resolves its workspace at the repo root, so by default it
           # purges every crate whose manifest lives under it -- mq-bridge itself
           # included. Without this each app job recompiles the engine from
@@ -198,9 +213,16 @@ jobs:
         timeout-minutes: 5
         run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev libssl-dev pkg-config zlib1g-dev protobuf-compiler
 
+      - name: Build the fixture plugin
+        if: matrix.fixture
+        run: cargo build -p mq-bridge-plugin-fixture
+
       - name: Run integration suite
         working-directory: apps/mq-bridge-app
-        run: cargo test -p mq-bridge-app --test ${{ matrix.target }}
+        env:
+          # A scenario whose plugin is missing fails instead of being ignored.
+          MQB_SCENARIO_REQUIRE_ALL: "1"
+        run: cargo test -p mq-bridge-app ${{ matrix.tests }}
 
   # Compile the docker suite ONCE. Nine runners each rebuilding the engine cost
   # ~25 runner-minutes for ~3 minutes of tests, and held slots the rest of the
@@ -220,6 +242,8 @@ jobs:
           # One cache for every app job: rust, ui and both integration
           # shards compile the same crates at the same features.
           shared-key: app
+          # A failing run keeps its build, so the next push is not compiled cold.
+          cache-on-failure: true
           # rust-cache resolves its workspace at the repo root, so by default it
           # purges every crate whose manifest lives under it -- mq-bridge itself
           # included. Without this each app job recompiles the engine from
@@ -344,10 +368,24 @@ jobs:
   # Route-level scenarios through the binary: broker restarts, SIGTERM and
   # `kill -9` resumes. A job of its own so these slower runs never hold up the
   # copy matrix above; same binaries, same one-backend-at-a-time loop.
+  #
+  # Three shards of about 3 minutes each: run as one loop (8.5 min) this job
+  # finished last in the workflow. Not one job per backend, for the runner slots
+  # the copy loop above saves.
   docker-scenario:
-    name: App docker — Scenarios
+    name: App docker — Scenarios (${{ matrix.shard }})
     runs-on: ubuntu-latest
     needs: docker-build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: 1
+            backends: kafka mqtt mariadb
+          - shard: 2
+            backends: mongodb amqp
+          - shard: 3
+            backends: nats postgres mysql
     steps:
       - uses: actions/checkout@v7
 
@@ -372,11 +410,11 @@ jobs:
       # Name filter plus MQB_TEST_BACKEND, and a zero-test run fails, for the
       # reasons given on the copy loop above.
       - name: Run the scenarios one backend after another
-        timeout-minutes: 30
+        timeout-minutes: 20
         shell: bash
         run: |
           failed=()
-          for backend in kafka postgres nats amqp mqtt mongodb mysql mariadb; do
+          for backend in ${{ matrix.backends }}; do
             stack="$backend"
             # CDC needs logical replication; the cursor scenarios run on it too.
             [ "$backend" = postgres ] && stack=postgres_cdc
@@ -401,3 +439,43 @@ jobs:
             echo "::error::failed backends: ${failed[*]}"
             exit 1
           fi
+
+  # The examples' smoke tests against the app this change builds. Their compose files
+  # default to a published image; MQB_IMAGE points them at this one.
+  examples:
+    name: Example — ${{ matrix.example }}
+    runs-on: ubuntu-latest
+    needs: docker-build
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        example:
+          - postgres-cdc-to-qdrant
+          - transactional-outbox
+          - mongodb-to-meilisearch
+          - llm-ticket-triage
+          - order-features
+          - postgres-cdc-to-warehouse
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download docker suite binaries
+        uses: actions/download-artifact@v8
+        with:
+          name: app-docker-suite
+          path: docker-suite
+
+      - name: Build the app image
+        shell: bash
+        run: |
+          mkdir app && mv docker-suite/mq-bridge-app app/
+          docker build -f .github/docker/app-ci.Dockerfile -t mq-bridge-app:ci app
+
+      - name: Run the example's smoke test
+        working-directory: examples/${{ matrix.example }}
+        env:
+          MQB_IMAGE: mq-bridge-app:ci
+        run: ./test.sh

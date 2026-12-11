@@ -123,6 +123,7 @@ class CsvConfig(TypedDict, total=False):
 class DeadLetterQueueMiddleware(TypedDict, total=False):
     """Dead-Letter Queue (DLQ) middleware configuration."""
     endpoint: Required[Endpoint]
+    handler_errors: bool
 
 
 class DeduplicationMiddleware(TypedDict, total=False):
@@ -509,14 +510,14 @@ class IbmTlsConfig(TypedDict, total=False):
 
 class KafkaConfig(TypedDict, total=False):
     """General Kafka connection configuration."""
-    consumer_options: Optional[List[List[Any]]]
+    consumer_options: Optional[Union[Dict[str, Union[str, bool, float]], List[List[Any]]]]
     create_topic: Optional[bool]
     delayed_ack: bool
     group_id: Optional[str]
     partition_key: Optional[str]
     partitions: Optional[int]
     password: Optional[str]
-    producer_options: Optional[List[List[Any]]]
+    producer_options: Optional[Union[Dict[str, Union[str, bool, float]], List[List[Any]]]]
     shared: Optional[bool]
     source_metadata: bool
     tls: TlsConfig
@@ -780,6 +781,8 @@ class ObjectStoreConfig(TypedDict, total=False):
     name_by: NameBy
     on_decode_error: DecodeErrorPolicy
     polling_interval_ms: Optional[int]
+    roll_bytes: Optional[int]
+    roll_interval_ms: Optional[int]
     url: Required[str]
 
 

@@ -24,9 +24,9 @@
 use super::buffer::rebuild_error;
 use crate::CanonicalMessage;
 use crate::models::{InputErrorPolicy, PackMiddleware, UnpackMiddleware};
-use crate::support::pack::{Packer, UnpackLimits, unpack};
+use crate::support::pack::{PACK_COUNT_KEY, Packer, UnpackLimits, unpack};
 use crate::traits::{
-    BatchCommitFunc, BoxFuture, ConsumerError, EndpointStatus, MessageConsumer, MessageDisposition,
+    BatchCommitFunc, ConsumerError, EndpointStatus, MessageConsumer, MessageDisposition,
     MessagePublisher, PublisherError, ReceivedBatch, SentBatch,
 };
 use anyhow::anyhow;
@@ -36,10 +36,6 @@ use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-
-/// Metadata key on the physical message recording how many logical messages it holds.
-/// Purely informational — `unpack` reads the count out of the envelope, not from here.
-const PACK_COUNT_KEY: &str = "mqb.pack.count";
 
 // --- publisher ---
 
@@ -366,21 +362,7 @@ impl UnpackConsumer {
 
 #[async_trait]
 impl MessageConsumer for UnpackConsumer {
-    fn set_exit_on_empty(&mut self, exit_on_empty: bool) {
-        self.inner.set_exit_on_empty(exit_on_empty);
-    }
-
-    fn commit_requires_order(&self) -> bool {
-        self.inner.commit_requires_order()
-    }
-
-    fn on_connect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
-        self.inner.on_connect_hook()
-    }
-
-    fn on_disconnect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
-        self.inner.on_disconnect_hook()
-    }
+    crate::traits::forward_consumer_meta!(inner);
 
     async fn receive_batch(&mut self, max_messages: usize) -> Result<ReceivedBatch, ConsumerError> {
         if max_messages == 0 {
@@ -529,7 +511,7 @@ mod tests {
         assert_eq!(batch.messages.len(), 1000);
         for (got, want) in batch.messages.iter().zip(&input) {
             assert_eq!(got.payload, want.payload);
-            assert_eq!(got.metadata_map(), want.metadata_map());
+            assert_eq!(&got.metadata, &want.metadata);
             assert_eq!(got.message_id, want.message_id);
         }
     }
@@ -755,7 +737,7 @@ mod tests {
             assert_eq!(batch.messages.len(), 200, "{algorithm:?}");
             for (got, want) in batch.messages.iter().zip(&input) {
                 assert_eq!(got.payload, want.payload, "{algorithm:?}");
-                assert_eq!(got.metadata_map(), want.metadata_map(), "{algorithm:?}");
+                assert_eq!(&got.metadata, &want.metadata, "{algorithm:?}");
                 assert_eq!(got.message_id, want.message_id, "{algorithm:?}");
             }
         }
@@ -827,7 +809,7 @@ mod tests {
         assert_eq!(batch.messages.len(), 200);
         for (got, want) in batch.messages.iter().zip(&input) {
             assert_eq!(got.payload, want.payload);
-            assert_eq!(got.metadata_map(), want.metadata_map());
+            assert_eq!(&got.metadata, &want.metadata);
         }
     }
 

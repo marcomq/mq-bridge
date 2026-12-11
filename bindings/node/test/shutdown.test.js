@@ -60,3 +60,28 @@ test("a SIGINT handler can stop a route while wait() is pending", { skip: proces
   `);
   assert.match(out, /OK/);
 });
+
+test("a route's name is free again once wait() resolves after stop()", () => {
+  const out = runScript(`
+    for (let i = 0; i < 5; i++) {
+      const route = makeRoute("again");
+      route.start();
+      route.stop();
+      await route.wait();
+    }
+    console.log("OK");
+  `);
+  assert.match(out, /OK/);
+});
+
+test("process.exit() with a route still running ends the process", () => {
+  const started = Date.now();
+  const out = runScript(`
+    const route = makeRoute("left");
+    route.start();
+    console.log("OK");
+    process.exit(0);
+  `);
+  assert.match(out, /OK/);
+  assert.ok(Date.now() - started < 10_000, "exit took over 10 s");
+});

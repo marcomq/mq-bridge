@@ -86,11 +86,11 @@ mqb copy --drain \
 ```
 
 (`insert_query` is shown URL-encoded above — the SQL is
-`INSERT INTO orders (id, sku, qty) VALUES (${payload:id}, ${payload:sku}, ${payload:qty})`.)
+`INSERT INTO orders (id, sku, qty) VALUES (%{payload:id}, %{payload:sku}, %{payload:qty})`.)
 
 A CSV file delivers every field as text, and PostgreSQL does not convert text into a
 `bigint`, `numeric` or `timestamp` column on its own. Cast it in the statement, for example
-`CAST(${payload:qty} AS integer)`, or use `columns: auto`, which casts every value to its
+`CAST(%{payload:qty} AS integer)`, or use `columns: auto`, which casts every value to its
 column's type. Expressions in the `VALUES (…)` tuple are fine: a batch is still one INSERT.
 
 ## Key options
@@ -105,7 +105,7 @@ column's type. Expressions in the `VALUES (…)` tuple are fine: a batch is stil
 | `columns` | (Publisher) `auto` writes each JSON field into the table column of the same name. The table must exist. |
 | `key` | (Publisher, with `columns`) Key column(s), comma-separated. A row with the same key is updated; needs a `UNIQUE` or `PRIMARY KEY` on them. |
 | `extra_column` | (Publisher, with `columns`) Column that takes the fields without a column of their own, as one JSON object (`jsonb`, `json` or text). |
-| `insert_query` | Custom statement with `${payload:field}` / `${metadata:key}` tokens: an `INSERT` for multi-column writes, or an `UPDATE` / `DELETE`. |
+| `insert_query` | Custom statement with `%{payload:field}` / `%{metadata:key}` tokens: an `INSERT` for multi-column writes, or an `UPDATE` / `DELETE`. |
 | `bulk_copy` | PostgreSQL only — use `COPY FROM STDIN` for high-throughput bulk loads; see [Fast bulk loads](#fast-bulk-loads). |
 | `load_mode` | (Publisher, drain routes) `atomic_append` or `replace`: one transaction for the whole load, committed at its end. See [Loading as one unit](#loading-as-one-unit). |
 | `before_load` / `after_load` | (Publisher, with `load_mode`) SQL run in the load's transaction before its first row / before it commits. |
@@ -123,6 +123,27 @@ With `cursor_column` the source pages through the table and leaves it unchanged:
 ```sql
 SELECT … FROM orders WHERE id > <last value> ORDER BY id LIMIT <batch size>
 ```
+
+Each page is one query, and the next one can only start after it, so for a bulk copy a larger
+`batch_size` is faster: 1M narrow rows to JSONL took 2.4 s with 1024, 1.9 s with 8192 and 1.8 s
+with 32768 (local Postgres in Docker).
+
+With an integer cursor column and more than four batches left, the source instead reads four
+cursor ranges at once (`WHERE id > a AND id <= b`), each on its own connection, and hands the
+rows out in cursor order, as DuckDB's `sqlite_scan` does with rowids. Commits, resume and order
+are the same as with pages; a range read covers the rows that existed when it started, and later
+rows are read after it. When the reader can read `xmin` (the commit-order guard described
+below), Postgres starts such a round only while no transaction is open on the server and reads
+pages otherwise; on a table without `xmin`, such as a view, a round can start while one is open.
+Either way a row whose sequence number was drawn before the round can still commit behind a
+range: the gap described under the cursor column below. The ranges in flight hold
+about five batches of rows in memory, so with wide rows keep `batch_size` moderate.
+
+Pages and ranges are read with binary `COPY (SELECT …) TO STDOUT`, as DuckDB reads Postgres,
+which takes about a third less CPU than row by row; the JSON is the same. These reads run on a
+second pool, so the source holds more connections than `max_connections` (see Pool below). A
+server that can't write binary `COPY`, such as some Postgres-compatible ones, is read row by
+row, with a warning at start.
 
 Each row becomes one message whose payload is a JSON object with one field per column:
 
@@ -157,7 +178,7 @@ arrive as text:
 | Database | As a string | As JSON |
 |---|---|---|
 | PostgreSQL | `numeric`, `uuid`, dates and timestamps, `interval`, `inet`, enums | `json` / `jsonb` and arrays, embedded as they are |
-| MySQL / MariaDB | `decimal`, dates and times, `json`, `bit`, and `tinyint` (so a `BOOLEAN` is `"0"` / `"1"`) | |
+| MySQL / MariaDB | `decimal`, dates and times, `json`, and `tinyint` (so a `BOOLEAN` is `"0"` / `"1"`) | |
 | SQLite | columns declared `BOOLEAN`, `DATE`, `TIME`, `DATETIME`, `TIMESTAMP` | |
 
 Binary columns (`bytea`, `blob`) are written as a hex string. To get numbers or timestamps in
@@ -219,11 +240,19 @@ work:
 | Goal | Setting |
 |---|---|
 | Fields into the columns of the same name, with upsert | `columns: auto`, `key`; see [Writing by column name](#writing-by-column-name) |
-| Your own statement, renamed fields, casts, `ON CONFLICT … DO NOTHING` | `insert_query` with `${payload:field}` tokens; see [Upserts](../cookbook/upserts.md) |
-| Fastest load into PostgreSQL | `bulk_copy: true`, with `columns: auto` or a token `insert_query` (one bare `${payload:…}` token per value), plus `batch_size` and `concurrency`; see [Fast bulk loads](#fast-bulk-loads) |
+| Your own statement, renamed fields, casts, `ON CONFLICT … DO NOTHING` | `insert_query` with `%{payload:field}` tokens; see [Upserts](../cookbook/upserts.md) |
+| Fastest load into PostgreSQL | `bulk_copy: true`, with `columns: auto` or a token `insert_query` (one bare `%{payload:…}` token per value), plus `batch_size` and `concurrency`; see [Fast bulk loads](#fast-bulk-loads) |
 | The whole payload in one column | neither; see [Queue tables](#queue-tables) |
 | Readers see the old rows or all new ones, never half a load | `load_mode`; see [Loading as one unit](#loading-as-one-unit) |
 | Delete or update the row a message names, e.g. a CDC `delete` | `insert_query` with `DELETE` or `UPDATE`; see [Deleting rows](#deleting-rows) |
+
+**When the table is missing.** Without `insert_query` the sink checks its `table` at start,
+and the route does not start without it (or set `auto_create_table: true`). A table or
+schema that goes missing later, or a write the user is not allowed (SQLSTATE `42501`), is
+retried and acknowledged only once the write succeeds; a copy with `--drain` stops with the
+error. The exception is a `retry` middleware followed by a `dlq`: once the retries are used
+up, the rows go to the `dlq` and the source is acknowledged, in a `--drain` copy too. A row the table refuses, such as a constraint violation or a missing column, fails on
+its own and goes to the `dlq` if there is one.
 
 ### Fast bulk loads
 
@@ -234,7 +263,7 @@ With `columns: auto`, consecutive records that name different fields need separa
 statements, so a batch only shares one statement while its records have the same field set.
 
 With `bulk_copy` and an `insert_query`, every `VALUES` entry must be one bare `${…}` token:
-expressions such as `CAST(${payload:qty} AS integer)`, `ON CONFLICT` and `RETURNING` are
+expressions such as `CAST(%{payload:qty} AS integer)`, `ON CONFLICT` and `RETURNING` are
 rejected. Use `columns: auto` to get the type casts.
 
 - **`batch_size: 5000` or more with `bulk_copy`** spreads that fixed cost over more rows.
@@ -270,6 +299,13 @@ With 1,000-row batches `COPY` brings nothing over `INSERT`; it pulls ahead from 
 rows per batch. With 1M records, `bulk_copy`, `batch_size: 5000` and `concurrency: 4` loaded
 696,000 rows/s.
 
+With `columns: auto` and `bulk_copy`, typed Arrow blocks go into `COPY` without JSON: those a
+[`transform`](../cookbook/transform.md) with a plain schema makes from CSV, and those a
+PostgreSQL source reads. Each batch is one `COPY`, and its values keep their source text form
+(floats exactly, `NaN` and `infinity` included). Fields map to columns as for records; a sink with
+`extra_column` takes records. CSV into PostgreSQL at batch 1024 took 13 to 33 % less CPU and
+was 13 to 27 % faster than as records. A refused row fails alone, as a one-row block.
+
 A row the database rejects for a reason that will not change (a type error, a violated
 constraint) fails as non-retryable and goes to a [`dlq`](../cookbook/dlq.md) if one is
 configured. Connection errors and deadlocks are reported as retryable, for a
@@ -290,7 +326,7 @@ output:
         sqlx:
           url: "postgres://user:pass@dst/app"
           table: "orders"
-          insert_query: "DELETE FROM orders WHERE id = ${payload:id}::bigint"
+          insert_query: "DELETE FROM orders WHERE id = %{payload:id}::bigint"
     default:
       sqlx:
         url: "postgres://user:pass@dst/app"
@@ -382,14 +418,19 @@ unchanged, and the copy exits non-zero.
   to plain text when the server offers no TLS.
 - **Pool.** Endpoints with the same URL share one pool of at most `max_connections` (10)
   connections. Raise it when a route's `concurrency` is higher, and set `shared: false` to
-  give an endpoint a pool of its own.
+  give an endpoint a pool of its own. On PostgreSQL, `bulk_copy` and the `cursor_column`
+  source also open a pool of their own for `COPY`, with the same settings but at most
+  `max_connections` (5) connections: count it in when the server limits connections.
 
 ## Database notes
 
 - **PostgreSQL.** A table in another schema is `table: "sales.orders"`. `bulk_copy` and the
   type casts of `columns: auto` exist only here.
 - **MySQL / MariaDB.** Both schemes use the same driver. A `key` needs a `UNIQUE` or
-  `PRIMARY KEY` index and becomes `ON DUPLICATE KEY UPDATE`.
+  `PRIMARY KEY` index and becomes `ON DUPLICATE KEY UPDATE`. Two column types are read
+  wrong, without an error: a `BIGINT UNSIGNED` above 9223372036854775807 arrives as a negative
+  number, and a `BIT` column as `null` or a raw byte. Read such a table through a view that
+  casts them, e.g. `CAST(u AS CHAR) AS u` and `b + 0 AS b`.
 - **SQLite.** `sqlite:///var/data/app.db` is an absolute path, `sqlite://app.db` a relative
   one. A sink creates the file when it does not exist.
 

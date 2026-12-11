@@ -89,10 +89,17 @@ pub async fn start_web_server(
 
     let handle = web_route.run("web_ui").await?;
     let consumer_app = app.clone();
-    tokio::spawn(async move {
+    let starting = tokio::spawn(async move {
         consumer_app.start_configured_consumers().await;
     });
-    let _ = handle.join().await;
+    // On shutdown the consumers' routes stop and end, hooks included, before this returns.
+    tokio::select! {
+        _ = handle.join() => {}
+        _ = mq_bridge::shutdown::shutdown_requested() => {
+            let _ = starting.await;
+            app.stop_all_consumers().await;
+        }
+    }
 
     Ok(())
 }

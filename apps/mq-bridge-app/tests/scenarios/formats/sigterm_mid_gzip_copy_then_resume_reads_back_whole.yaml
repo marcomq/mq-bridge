@@ -1,0 +1,29 @@
+# yaml-language-server: $schema=../scenario.schema.json
+description: |
+  A config route into a `.gz` file compresses by the extension alone, as the URI form does.
+  Stopped with SIGTERM and resumed, the copy appends a further gzip member: the file reads
+  back as one stream, with every row.
+files:
+  in.jsonl: {rows: 3000}
+  config.yaml: |
+    routes:
+      copy:
+        batch_size: 10
+        concurrency: 1
+        input: {file: {path: '{{dir}}/in.jsonl', format: raw, mode: group_subscribe, group_id: g}}
+        output:
+          file: {path: '{{dir}}/out.jsonl.gz', format: raw}
+          middlewares: [{delay: {delay_ms: 2}}]
+steps:
+  - spawn: [--no-ui, --no-metrics, --config, config.yaml]
+  - wait_rows: {files: [in.jsonl.g.offset], at_least: 1}
+  - sleep_ms: 500
+  - signal: TERM
+  - exit: {within: 10}
+  - run: [copy, --from, "file://{{dir}}/in.jsonl?format=raw&mode=group_subscribe&group_id=g",
+          --to, "file://{{dir}}/out.jsonl.gz?format=raw", --drain]
+  - run: [copy, --from, "file://{{dir}}/out.jsonl.gz?format=raw", --to, "file://{{dir}}/back.jsonl?format=raw", --drain]
+expect:
+  - files: [back.jsonl]
+    ids: 3000
+    max_duplicates: 30

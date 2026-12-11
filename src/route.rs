@@ -5,21 +5,35 @@
 
 //! Running a [`Route`]: read batches from the input, send them to the output, commit them.
 //!
+//! # One batch
+//!
+//! ```text
+//! batch = reader.next()               // consumer.receive_batch: input middlewares run here
+//! sent  = publisher.send_batch(batch) // output middlewares and the handler run here
+//! dispositions = ack, nack or reply per message, by `sent` and the failure policy
+//! commit(dispositions)                // back to the source, in its order if it needs one
+//! ```
+//!
+//! `Reader` (`run.rs`) and `send_batch_and_commit` (`send.rs`) hold these steps. The one run loop
+//! around them (`RouteParts::run`) only decides when to read and when to stop; `Senders`
+//! (`senders.rs`) decides how many sends overlap.
+//!
 //! # Lifecycle
 //!
-//! 1. **Check** (`checks.rs`): before anything connects, `check_with_resume` loads named
+//! 1. **Check** (`config/checks.rs`): before anything connects, `check_with_resume` loads named
 //!    plugins, rejects `random_panic` unless `allow_fault_injection` is set, and refuses replay setups that would
-//!    duplicate or lose data. `replay.rs` decides where the source resumes and which
+//!    duplicate or lose data. `config/replay.rs` decides where the source resumes and which
 //!    [`DeliveryGuarantee`] the route has.
-//! 2. **Start** (`run.rs`): [`Route::run`] spawns one task holding the reconnect loop and
-//!    waits until the first connection is ready. Each attempt runs `run_until_err`, which
-//!    picks a runner:
+//! 2. **Start** (`config/connect.rs`, `reconnect.rs`, `run.rs`): [`Route::run`] spawns one task holding the reconnect
+//!    loop and waits until the first connection is ready. Each attempt runs `run_attempt`:
 //!    - a fast path for endpoint pairs that copy without the batch loop
-//!      (`endpoints::try_run_fast_path_route`);
-//!    - `run_sequentially` for `concurrency: 1`: one send at a time in source order,
-//!      while the next batch is read;
-//!    - `run_concurrently` otherwise: a worker pool, with an `OrderTicket` when the sink
-//!      must see batches in order.
+//!      (`endpoints::try_run_fast_path_route`), otherwise `connect` builds the publisher and
+//!      consumer, and `RouteParts::run` runs the loop without knowing the configuration. It
+//!      hands each batch to `Senders`:
+//!    - `Inline` for `concurrency: 1`: one send at a time in source order, while the next
+//!      batch is read, with no channel in between;
+//!    - `Pool` otherwise: a worker pool, with an `OrderTicket` when the sink must see
+//!      batches in order.
 //! 3. **Send and commit** (`send.rs`, `commit.rs`): `send_batch_and_commit` sends one batch,
 //!    maps the responses to per-message dispositions, applies the failure policy (retry,
 //!    drop with a record, stop the route), then commits through the `CommitRouter`:
@@ -37,11 +51,11 @@
 //!
 //! | What | Where | Holds |
 //! |---|---|---|
-//! | deployed routes | `ROUTE_REGISTRY` (`registry.rs`) | name → route + [`RouteHandle`], filled by [`Route::deploy`] |
-//! | named endpoints | `ENDPOINT_REF_REGISTRY` (`registry.rs`) | name → endpoint for `ref:`, see [`register_endpoint`] |
-//! | ref overlay | `ENDPOINT_REF_OVERLAY` (`registry.rs`, thread-local) | see [`with_endpoint_overrides`] |
-//! | display names | `ROUTE_DISPLAY_NAMES` (`registry.rs`) | key → name shown in logs and errors |
-//! | read positions | `RUN_POSITIONS` (`send.rs`, task-local) | per run: where a source without a checkpoint resumes after a reconnect |
+//! | deployed routes | `ROUTE_REGISTRY` (`config/registry.rs`) | name → route + [`RouteHandle`], filled by [`Route::deploy`] |
+//! | named endpoints | `ENDPOINT_REF_REGISTRY` (`config/registry.rs`) | name → endpoint for `ref:`, see [`register_endpoint`] |
+//! | ref overlay | `ENDPOINT_REF_OVERLAY` (`config/registry.rs`, thread-local) | see [`with_endpoint_overrides`] |
+//! | display names | `ROUTE_DISPLAY_NAMES` (`names.rs`) | key → name shown in logs and errors |
+//! | read positions | `RUN_POSITIONS` (`reconnect.rs`, task-local) | per run: where a source without a checkpoint resumes after a reconnect; sinks that connected once |
 //! | per-route status | [`RouteHandle`] | health, outcome, dropped messages, sends in flight |
 //!
 //! [`Route::run`] does not register the route; only [`Route::deploy`] does.
@@ -50,30 +64,28 @@
 //!
 //! | File | Does |
 //! |---|---|
+//! | `reconnect.rs`, `run.rs`, `senders.rs` | reconnect loop; run loop and reader; `Inline` and `Pool` senders |
+//! | `send.rs`, `order.rs` | one batch: send and failure policy; publish order for an ordered sink |
+//! | `commit.rs`, `flush_gate.rs` | ordered or concurrent commit; deferred commits |
+//! | `options.rs`, `handle.rs` | settings of a run; its handle and outcome |
+//! | `hooks.rs`, `names.rs` | connect hooks; display names |
+//!
+//! Only `config/` reads a route's configuration:
+//!
+//! | File | Does |
+//! |---|---|
 //! | `builder.rs` | `with_*` options and handlers |
 //! | `checks.rs`, `replay.rs` | pre-start checks; resume position and delivery guarantee |
-//! | `run.rs` | reconnect loop, sequential and concurrent runners |
-//! | `send.rs`, `commit.rs`, `flush_gate.rs` | one batch: send, failure policy, ordered or concurrent commit, deferred commits |
-//! | `handle.rs`, `hooks.rs`, `registry.rs` | handle and outcome; connect hooks; process-wide registries |
+//! | `connect.rs` | start from the configuration: output settings, publisher and consumer |
+//! | `registry.rs` | deployed routes and named endpoints |
 //! | `topology.rs` | several routes declared, started and stopped from one place |
 
-use crate::endpoints::{
-    check_source_position_available, create_consumer_from_route,
-    create_consumer_from_route_with_policy, create_publisher_from_route_with_source_position,
-    output_has_write_time_named_object_store, output_keys_on_source_position,
-    output_passes_through_http_status, output_requires_source_metadata, relax_object_naming,
-    supports_source_metadata,
-};
 use crate::errors::ProcessingError;
-pub use crate::models::Route;
-use crate::models::{DeliveryGuarantee, Endpoint, EndpointType, Middleware, NameBy, RouteOptions};
 use crate::traits::{
-    BatchCommitFunc, ConsumerError, DisconnectOutcome, EndpointStatus, Handler, HandlerError,
-    MessageConsumer, MessageDisposition, MessagePublisher, PublisherError, SentBatch,
-    with_disconnect_outcome,
+    BatchCommitFunc, ConsumerError, DisconnectOutcome, EndpointStatus, MessageConsumer,
+    MessageDisposition, MessagePublisher, PublisherError, SentBatch, with_disconnect_outcome,
 };
 use async_channel::{Sender, bounded};
-use serde::de::DeserializeOwned;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -84,43 +96,71 @@ use tokio::{
 use tracing::{debug, error, info, trace, warn};
 
 mod builder;
-mod checks;
 mod commit;
+#[cfg(feature = "config")]
+mod config;
 mod flush_gate;
 mod handle;
 mod hooks;
+mod names;
+mod options;
+mod order;
+mod reconnect;
 mod registry;
-mod replay;
 mod run;
 mod send;
-#[cfg(test)]
-mod tests;
-mod topology;
+mod senders;
+mod start;
+#[cfg(not(feature = "config"))]
+mod untyped;
 
 use commit::*;
 use flush_gate::FlushGate;
-use replay::*;
+use names::*;
+use order::*;
+#[cfg(test)]
+use reconnect::{STABLE_RUN, forward_buffered_ready};
+use run::*;
 use send::*;
+use senders::Senders;
 
+pub use crate::models::Route;
+use crate::models::{Endpoint, EndpointType};
+use crate::traits::Handler;
+#[cfg(feature = "config")]
+pub use config::*;
+#[cfg(feature = "config")]
+use config::{check_load_mode, forget_caller, is_auth_failure, prepare_start, run_attempt};
 use handle::OutcomeGuard;
 pub(crate) use handle::{DropReport, PendingSends};
-pub use handle::{RouteHandle, RouteOutcome};
+pub use handle::{DroppedMessages, RouteHandle, RouteOutcome};
+use hooks::disconnect_outcome;
 pub(crate) use hooks::{
-    disconnect_outcome, publisher_disconnect_result, run_consumer_connect_hook,
-    run_consumer_disconnect_hook, run_publisher_connect_hook, run_publisher_disconnect_hook,
+    publisher_disconnect_result, run_consumer_connect_hook, run_consumer_disconnect_hook,
+    run_publisher_connect_hook, run_publisher_disconnect_hook,
 };
-pub(crate) use registry::route_display_name;
-use registry::*;
-pub(crate) use topology::endpoint_label;
-pub use topology::{DeployedTopology, Topology, TopologyError};
-
+pub(crate) use names::route_display_name;
+pub use names::set_route_display_name;
+pub use options::{DeliveryGuarantee, RouteOptions};
+#[cfg(feature = "plugin-host")]
+pub(crate) use order::LentTurn;
+#[cfg(test)]
+pub(crate) use order::PublishTurn;
+#[cfg(test)]
+pub(crate) use order::with_publish_turn;
+pub(crate) use order::{OrderTicket, TURN, Turn, send_in_turn};
+#[cfg(test)]
+pub(crate) use reconnect::run_with_connect;
+#[cfg(any(feature = "sqlite", feature = "sqlx", feature = "file"))]
+pub(crate) use reconnect::{RUN_POSITIONS, RunPositions};
 pub use registry::{
     get_endpoint, get_route, list_routes, register_endpoint, route_outcome, route_status,
-    set_route_display_name, stop_route, unregister_endpoint, with_endpoint_overrides,
+    stop_all_routes, stop_route, unregister_endpoint, with_endpoint_overrides,
 };
-#[cfg(test)]
-pub(crate) use replay::source_is_at_most_once;
-pub(crate) use send::{RUN_POSITIONS, RunPositions};
+pub(crate) use registry::{resolve_endpoint, resolve_output};
+pub(crate) use send::TransientPublishFailurePolicy;
+#[cfg(not(feature = "config"))]
+use untyped::{check_load_mode, forget_caller, is_auth_failure, prepare_start, run_attempt};
 
 // Re-export extensions for backward compatibility and internal usage
 pub use crate::extensions::{

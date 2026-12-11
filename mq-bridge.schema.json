@@ -586,7 +586,7 @@
       "description": "An enumeration of all supported middleware types.",
       "oneOf": [
         {
-          "description": "Renders a template into the `mqb.id` metadata key, e.g. `id: \"${payload:order_id}\"`.\nConsumer-only; list it *after* anything that reads `mqb.id`, since the last consumer\nmiddleware in the list runs first.",
+          "description": "Renders a template into the `mqb.id` metadata key, e.g. `id: \"%{payload:order_id}\"`.\nConsumer-only; list it *after* anything that reads `mqb.id`, since the last consumer\nmiddleware in the list runs first.",
           "type": "object",
           "properties": {
             "id": {
@@ -887,7 +887,7 @@
       "type": "object",
       "properties": {
         "store": {
-          "description": "Store URL: `sled:///path` or `memory://[name]` (local), `mongodb://host/db[/collection]`, or `postgres|mysql|mariadb|sqlite://…[/table]` (shared).",
+          "description": "Store URL: `sled:///path` or `memory://[name]` (local), `mongodb://host/db[/collection]`, or `postgres|mysql|mariadb://…[/table]` or `sqlite://…` (shared).",
           "type": [
             "string",
             "null"
@@ -909,7 +909,7 @@
           "minimum": 0
         },
         "key": {
-          "description": "Dedup key template, e.g. `${payload:order_id}`. Defaults to `message_id`.",
+          "description": "Dedup key template, e.g. `%{payload:order_id}`. Defaults to `message_id`.",
           "type": [
             "string",
             "null"
@@ -952,7 +952,7 @@
           ]
         },
         "metadata": {
-          "description": "Request metadata templates, e.g. `http_path: \"/users/${payload:user_id}\"`.",
+          "description": "Request metadata templates, e.g. `http_path: \"/users/%{payload:user_id}\"`.",
           "type": "object",
           "additionalProperties": {
             "type": "string"
@@ -999,7 +999,7 @@
           "$ref": "#/$defs/Endpoint"
         },
         "metadata": {
-          "description": "Request metadata templates, e.g. `http_path: \"/users/${payload:user_id}\"`.",
+          "description": "Request metadata templates, e.g. `http_path: \"/users/%{payload:user_id}\"`.",
           "type": "object",
           "additionalProperties": {
             "type": "string"
@@ -1029,7 +1029,7 @@
       "type": "object",
       "properties": {
         "store": {
-          "description": "Store URL keeping the states: `postgres|sqlite://…[/table]` or `mongodb://host/db[/collection]`. Without it `consistency: single_writer` is required.",
+          "description": "Store URL keeping the states: `postgres://…[/table]`, `sqlite://…` or `mongodb://host/db[/collection]`. Without it `consistency: single_writer` is required.",
           "type": [
             "string",
             "null"
@@ -1050,7 +1050,7 @@
           "minimum": 0
         },
         "key": {
-          "description": "Key template selecting the state, e.g. `${payload:sensor_id}`. Use `entries` for several.",
+          "description": "Key template selecting the state, e.g. `%{payload:sensor_id}`. Use `entries` for several.",
           "type": [
             "string",
             "null"
@@ -1153,7 +1153,7 @@
       "type": "object",
       "properties": {
         "key": {
-          "description": "Key template selecting the state, e.g. `${payload:sensor_id}`.",
+          "description": "Key template selecting the state, e.g. `%{payload:sensor_id}`.",
           "type": "string"
         },
         "expression": {
@@ -1223,6 +1223,11 @@
         "endpoint": {
           "description": "The endpoint to send failed messages to.",
           "$ref": "#/$defs/Endpoint"
+        },
+        "handler_errors": {
+          "description": "Also dead-letter messages the output's handler rejects permanently. Defaults to true.",
+          "type": "boolean",
+          "default": true
         }
       },
       "additionalProperties": false,
@@ -2040,45 +2045,81 @@
           "default": false
         },
         "producer_options": {
-          "description": "(Publisher only) Additional librdkafka producer configuration options (key-value pairs).",
-          "type": [
-            "array",
-            "null"
-          ],
-          "items": {
-            "type": "array",
-            "prefixItems": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "string"
+          "description": "(Publisher only) Additional librdkafka producer options: a map such as `{\"linger.ms\": 5}`, or a list of `[key, value]` pairs.",
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": [
+                  "string",
+                  "boolean",
+                  "number"
+                ]
               }
-            ],
-            "minItems": 2,
-            "maxItems": 2
-          },
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "prefixItems": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": [
+                      "string",
+                      "boolean",
+                      "number"
+                    ]
+                  }
+                ],
+                "minItems": 2,
+                "maxItems": 2
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
           "default": null
         },
         "consumer_options": {
-          "description": "(Consumer only) Additional librdkafka consumer configuration options (key-value pairs).",
-          "type": [
-            "array",
-            "null"
-          ],
-          "items": {
-            "type": "array",
-            "prefixItems": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "string"
+          "description": "(Consumer only) Additional librdkafka consumer options: a map such as `{\"auto.offset.reset\": \"earliest\"}`, or a list of `[key, value]` pairs.",
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": [
+                  "string",
+                  "boolean",
+                  "number"
+                ]
               }
-            ],
-            "minItems": 2,
-            "maxItems": 2
-          },
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "prefixItems": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": [
+                      "string",
+                      "boolean",
+                      "number"
+                    ]
+                  }
+                ],
+                "minItems": 2,
+                "maxItems": 2
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
           "default": null
         },
         "shared": {
@@ -2119,7 +2160,8 @@
       "additionalProperties": false,
       "required": [
         "url"
-      ]
+      ],
+      "x-mqb-default-batch-size": 16384
     },
     "TlsConfig": {
       "description": "TLS configuration for secure connections.\n\nConfigures Transport Layer Security (TLS/SSL) for encrypted communication.\nSupports both client certificate (mutual TLS) and server certificate validation.\n\n`ca_file` also takes `\"$.os\"` (the operating system's CA store) or `\"$.bundled\"` (the\nMozilla roots built into mq-bridge). Which endpoint supports which, and what it trusts\nwithout `ca_file`, is in the TLS section of the configuration guide.\n\n# Examples\n\n```\nuse mq_bridge::models::TlsConfig;\n\nlet tls = TlsConfig {\n    required: true,\n    ca_file: Some(\"/path/to/ca.pem\".to_string()),\n    cert_file: Some(\"/path/to/cert.pem\".to_string()),\n    key_file: Some(\"/path/to/key.pem\".to_string()),\n    ..Default::default()\n};\n```",
@@ -2184,7 +2226,7 @@
           ]
         },
         "stream": {
-          "description": "The JetStream stream name. Required for Consumers, even with\n`no_jetstream: true` (unused there, but still validated).",
+          "description": "The JetStream stream name. Required for JetStream consumers. With `no_jetstream: true`\na consumer only names its queue group after it, or after the subject when unset.",
           "type": [
             "string",
             "null"
@@ -2284,7 +2326,7 @@
           ]
         },
         "stream_max_bytes": {
-          "description": "(Publisher only) Maximum total bytes in the stream (if created by the bridge). Defaults to 1GB.",
+          "description": "Maximum total bytes of a stream the bridge creates. Defaults to 1 GiB, which the server reserves.",
           "type": [
             "integer",
             "null"
@@ -2462,7 +2504,8 @@
           ]
         },
         {}
-      ]
+      ],
+      "x-mqb-default-batch-size": 8192
     },
     "NameBy": {
       "description": "How a `file` or `object_store` sink names what it writes.\n\nThe name decides everything downstream: a name derived from the source position sorts by\nsource order and repeats exactly on a replay (so a re-write is a no-op), while a name\nderived from the write time sorts by write order and is unique per write.\n\n`auto` resolves against the input for `object_store` only. There the two schemes write the\nsame thing under a different name, so the choice is free; on `file` they are different sink\nstructures — one appended file versus a directory of part files — and deriving that from the\ninput would change what `path` means without the operator asking for it.",
@@ -2773,7 +2816,7 @@
       ]
     },
     "SpoolClaim": {
-      "description": "What a `dir_spool` endpoint does when a second instance opens the same directory in the\nsame role — a second producer writing it, or a second draining consumer emptying it.\n\nNeither is supported by the endpoint's design: two producers seeded from the same\nhighest sequence number overwrite each other's chunks, and two draining consumers each\ndeliver every chunk they win the race to read. So each role takes a pid lock on its own\nfile — `producer_file` or `consumer_file` — created when the endpoint opens and removed\nwhen it closes. A producer and a consumer sharing a directory do not conflict:\nthat is the whole point of the endpoint.\n\nThe locks say \"someone is running\", not \"production is finished\" — several producers\nmay fill one spool in turn, and `done_file` is what marks the end of that.\n\nA lock whose owner is no longer running is broken and retaken, so a crash does not\nwedge a restart. That check is by process id, which is only meaningful on the machine\nand in the pid namespace that wrote it: a spool shared between hosts or containers can\nhave a live holder's lock broken by a second starter that cannot see its process.",
+      "description": "What a `dir_spool` endpoint does when a second instance opens the same directory in the\nsame role — a second producer writing it, or a second draining consumer emptying it.\n\nNeither is supported by the endpoint's design: two producers seeded from the same\nhighest sequence number overwrite each other's chunks, and two draining consumers each\ndeliver every chunk they win the race to read. So each role takes an OS file lock on its\nown file — `producer_file` or `consumer_file` — while the endpoint is open. A producer and\na consumer sharing a directory do not conflict: that is the whole point of the endpoint.\n\nThe locks say \"someone is running\", not \"production is finished\" — several producers\nmay fill one spool in turn, and `done_file` is what marks the end of that.\n\nThe OS releases the lock when its process exits, so a crash does not wedge a restart.\nContainers on one host share it; across hosts it needs a filesystem with file locks.",
       "oneOf": [
         {
           "description": "Refuse to start when the role is already claimed, naming the holder (default).",
@@ -2921,12 +2964,31 @@
           ],
           "format": "uint64",
           "minimum": 0
+        },
+        "roll_interval_ms": {
+          "description": "(Sink only) Collect batches into one object for up to this many milliseconds; commits wait for its upload. Needs `name_by: write_time`.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "roll_bytes": {
+          "description": "(Sink only) With `roll_interval_ms`, write the object early once it holds this many bytes before compression. Defaults to 64 MiB.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
         }
       },
       "additionalProperties": false,
       "required": [
         "url"
-      ]
+      ],
+      "x-mqb-default-batch-size": 8192
     },
     "DecodeErrorPolicy": {
       "description": "What an `object_store` source does with an object it cannot decode after five tries.",
@@ -3049,9 +3111,9 @@
           "default": false
         },
         "enable_nack": {
-          "description": "(Consumer only) If true, enables NACK support (re-queuing), which requires cloning messages.\nDefaults to false for memory:// transports, automatically true for IPC transports (ipc://, unix://, pipe://).",
+          "description": "(Consumer only) Redelivers a nacked message. A waiting requester gets the rejection instead; on a `request_reply` input, a request whose requester no longer waits (e.g. timed out) is dropped. Keeps a copy of each message. Defaults to true.",
           "type": "boolean",
-          "default": false
+          "default": true
         },
         "url": {
           "description": "Alias for `topic`. Use either `topic` or `url`.",
@@ -3333,7 +3395,7 @@
           "default": "normal"
         },
         "id_field": {
-          "description": "(Publisher only) Top-level payload field whose value becomes the document `_id`, or a\nreplay-stable `${...}` template such as `${metadata:mqb.id}`. Enables idempotent inserts\nthrough MongoDB's unique `_id` index. Sink collections only.",
+          "description": "(Publisher only) Top-level payload field whose value becomes the document `_id`, or a\nreplay-stable `%{...}` template such as `%{metadata:mqb.id}`. Enables idempotent inserts\nthrough MongoDB's unique `_id` index. Sink collections only.",
           "type": [
             "string",
             "null"
@@ -3345,7 +3407,7 @@
           "default": false
         },
         "find": {
-          "description": "(Publisher only) Extended-JSON filter template for `lookup`, e.g. `{\"_id\": \"${payload:id}\"}`.\nAnswers with the first match. `{\"_id\": {\"$in\": [\"${payload:id}\"]}}` answers a batch at once.",
+          "description": "(Publisher only) Extended-JSON filter template for `lookup`, e.g. `{\"_id\": \"%{payload:id}\"}`.\nAnswers with the first match. `{\"_id\": {\"$in\": [\"%{payload:id}\"]}}` answers a batch at once.",
           "type": [
             "string",
             "null"
@@ -4154,7 +4216,7 @@
           "default": "raw_framed"
         },
         "backend": {
-          "description": "Backend: `try_omq` (default, prefer `omq` and fall back to `zmq`), `zmq` (the `zeromq` crate) or `omq` (the `omq-tokio` backend). `omq` needs the `zeromq-omq` build feature.",
+          "description": "Backend: `try_omq` (default, prefer `omq` and fall back to `zmq`), `zmq` (the `zeromq` crate) or `omq` (the `omq-tokio` backend). `omq` needs the `zeromq-omq` build feature, `zmq` the `zeromq` feature, which `full` leaves out.",
           "$ref": "#/$defs/ZeroMqBackend",
           "default": "try_omq"
         },
@@ -4635,14 +4697,14 @@
           "type": "string"
         },
         "insert_query": {
-          "description": "(Publisher only) Optional. A custom SQL INSERT query. Use `?` as a placeholder for the payload.\nIf not provided, a default `INSERT INTO {table} (payload) VALUES (?)` is used.\n\nFor multi-column inserts, embed explicit source tokens directly in the query:\n`${metadata:<key>}` binds `message.metadata[\"<key>\"]`, and `${payload:<field>}`\nbinds the top-level JSON field `<field>` of the payload (types preserved:\nnumbers/bools stay numeric/bool). There is no fallback between the two: an\nabsent metadata key, non-JSON payload, or missing/non-scalar field binds SQL NULL.\nExample: `INSERT INTO orders (customer_id, sku, qty) VALUES (${metadata:customer_id}, ${payload:sku}, ${payload:qty})`.\nA query with no `${...}` tokens behaves exactly as before (whole payload bound once).\n`auto_create_table` is not supported together with a token-based query.\n\nTokens bind as text/number/bool; Postgres won't implicitly cast text into a\n`numeric`/`timestamptz` column (these arrive as JSON strings from a sql source).\nAdd an explicit cast next to the token — it is preserved verbatim in the SQL:\n`VALUES (${payload:amount}::numeric, ${payload:created_at}::timestamptz)`.",
+          "description": "(Publisher only) Optional. A custom SQL INSERT query. Use `?` as a placeholder for the payload.\nIf not provided, a default `INSERT INTO {table} (payload) VALUES (?)` is used.\n\nFor multi-column inserts, embed explicit source tokens directly in the query:\n`%{metadata:<key>}` binds `message.metadata[\"<key>\"]`, and `%{payload:<field>}`\nbinds the top-level JSON field `<field>` of the payload (types preserved:\nnumbers/bools stay numeric/bool). There is no fallback between the two: an\nabsent metadata key, non-JSON payload, or missing/non-scalar field binds SQL NULL.\nExample: `INSERT INTO orders (customer_id, sku, qty) VALUES (%{metadata:customer_id}, %{payload:sku}, %{payload:qty})`.\nA query with no interpolation tokens behaves exactly as before (whole payload bound once).\n`auto_create_table` is not supported together with a token-based query.\n\nTokens bind as text/number/bool; Postgres won't implicitly cast text into a\n`numeric`/`timestamptz` column (these arrive as JSON strings from a sql source).\nAdd an explicit cast next to the token — it is preserved verbatim in the SQL:\n`VALUES (%{payload:amount}::numeric, %{payload:created_at}::timestamptz)`.",
           "type": [
             "string",
             "null"
           ]
         },
         "lookup_query": {
-          "description": "(Publisher only) SELECT for `lookup`, answering with the first row. Write `WHERE id IN\n(${payload:id})` to answer a whole batch in one query, matching rows by `id`.",
+          "description": "(Publisher only) SELECT for `lookup`, answering with the first row. Write `WHERE id IN\n(%{payload:id})` to answer a whole batch in one query, matching rows by `id`.",
           "type": [
             "string",
             "null"
@@ -4713,7 +4775,7 @@
           "default": false
         },
         "bulk_copy": {
-          "description": "(Publisher only) PostgreSQL only. Bulk-load batches via `COPY FROM STDIN` (much faster than multi-row INSERT). Requires a token-based `insert_query`; no `ON CONFLICT`/`RETURNING`.",
+          "description": "(Publisher only) PostgreSQL only. Bulk-load batches via `COPY FROM STDIN` (much faster than multi-row INSERT). Requires `columns: auto` or a token-based `insert_query`; no `ON CONFLICT`/`RETURNING`.",
           "type": "boolean",
           "default": false
         },
@@ -4908,7 +4970,7 @@
       ]
     },
     "ClickHouseConfig": {
-      "description": "ClickHouse endpoint configuration (talks the ClickHouse HTTP interface).\n\nAs a **publisher** it batch-inserts messages using `FORMAT JSONEachRow` — by default the whole\nmessage payload (which must be a JSON object) becomes one row; set `columns` to build each row\nfrom explicit `${payload:<field>}` / `${metadata:<key>}` tokens instead. As a **consumer** it\nreads an existing table **non-destructively** by paging over a monotonic `cursor_column`\n(ClickHouse has no native queue/pub-sub), serializing each row to a JSON payload.",
+      "description": "ClickHouse endpoint configuration (talks the ClickHouse HTTP interface).\n\nAs a **publisher** it batch-inserts messages using `FORMAT JSONEachRow` — by default the whole\nmessage payload (which must be a JSON object) becomes one row; set `columns` to build each row\nfrom explicit `%{payload:<field>}` / `%{metadata:<key>}` tokens instead. As a **consumer** it\nreads an existing table **non-destructively** by paging over a monotonic `cursor_column`\n(ClickHouse has no native queue/pub-sub), serializing each row to a JSON payload.",
       "type": "object",
       "properties": {
         "url": {
@@ -4945,7 +5007,7 @@
           "type": "string"
         },
         "columns": {
-          "description": "(Publisher only) Optional per-column mapping. Each entry maps a target column name to a value\ntoken: `${payload:<field>}` takes the top-level JSON field `<field>` of the payload (JSON type\npreserved), `${metadata:<key>}` takes `message.metadata[\"<key>\"]` (as a string), and any other\nvalue is inserted literally. When omitted, the whole payload JSON object is inserted as one row.",
+          "description": "(Publisher only) Optional per-column mapping. Each entry maps a target column name to a value\ntoken: `%{payload:<field>}` takes the top-level JSON field `<field>` of the payload (JSON type\npreserved), `%{metadata:<key>}` takes `message.metadata[\"<key>\"]` (as a string), and any other\nvalue is inserted literally. When omitted, the whole payload JSON object is inserted as one row.",
           "type": [
             "object",
             "null"
@@ -4968,7 +5030,7 @@
           "default": null
         },
         "lookup_query": {
-          "description": "(Publisher only) SELECT for `lookup`, answering with the first row. Write `WHERE id IN\n(${payload:id})` to answer a whole batch in one query, matching rows by `id`.",
+          "description": "(Publisher only) SELECT for `lookup`, answering with the first row. Write `WHERE id IN\n(%{payload:id})` to answer a whole batch in one query, matching rows by `id`.",
           "type": [
             "string",
             "null"
@@ -5135,7 +5197,7 @@
           ]
         },
         "operation": {
-          "description": "(Publisher only) Template for a message's operation, e.g. `${metadata:postgres.operation}`.",
+          "description": "(Publisher only) Template for a message's operation, e.g. `%{metadata:postgres.operation}`.",
           "type": [
             "string",
             "null"
@@ -5381,7 +5443,7 @@
           ]
         },
         "action": {
-          "description": "`ndjson` only: a line sent before each document, e.g. `{\"index\":{\"_id\":\"${payload:id}\"}}`.",
+          "description": "`ndjson` only: a line sent before each document, e.g. `{\"index\":{\"_id\":\"%{payload:id}\"}}`.",
           "type": [
             "string",
             "null"
@@ -5638,7 +5700,7 @@
           ]
         },
         "request": {
-          "description": "Template of one message's part of the body, e.g. `{\"_id\": \"${payload:id}\"}`. `{index}` is its number in the request.",
+          "description": "Template of one message's part of the body, e.g. `{\"_id\": \"%{payload:id}\"}`. `{index}` is its number in the request.",
           "type": "string"
         },
         "envelope": {
@@ -6166,7 +6228,7 @@
           "description": "`oauth2` or `aws_sigv4` credentials, as on `http_bulk`; JSON in a URI."
         },
         "operation": {
-          "description": "Template for a message's operation, e.g. `${metadata:postgres.operation}`.",
+          "description": "Template for a message's operation, e.g. `%{metadata:postgres.operation}`.",
           "type": [
             "string",
             "null"
@@ -6244,7 +6306,7 @@
           ]
         },
         "operation": {
-          "description": "Template for a message's operation, e.g. `${metadata:postgres.operation}`.",
+          "description": "Template for a message's operation, e.g. `%{metadata:postgres.operation}`.",
           "type": [
             "string",
             "null"
@@ -6375,7 +6437,7 @@
           ]
         },
         "prompt": {
-          "description": "Template of the user message, e.g. `Summarise: ${payload:body}`.",
+          "description": "Template of the user message, e.g. `Summarise: %{payload:body}`.",
           "type": "string",
           "default": ""
         },
@@ -6500,7 +6562,7 @@
           ]
         },
         "prompt": {
-          "description": "Template of the user input, e.g. `Triage: ${payload:body}`.",
+          "description": "Template of the user input, e.g. `Triage: %{payload:body}`.",
           "type": "string",
           "default": ""
         },
@@ -6673,7 +6735,7 @@
           ]
         },
         "prompt": {
-          "description": "Template of the user input, e.g. `Triage: ${payload:body}`.",
+          "description": "Template of the user input, e.g. `Triage: %{payload:body}`.",
           "type": "string",
           "default": ""
         },
@@ -6901,7 +6963,7 @@
           "type": "string"
         },
         "input": {
-          "description": "Template of the text to embed, e.g. `${payload:body}`.",
+          "description": "Template of the text to embed, e.g. `%{payload:body}`.",
           "type": "string"
         },
         "dimensions": {
@@ -6975,7 +7037,7 @@
           ]
         },
         "operation": {
-          "description": "Template for a message's operation, e.g. `${metadata:postgres.operation}`.",
+          "description": "Template for a message's operation, e.g. `%{metadata:postgres.operation}`.",
           "type": [
             "string",
             "null"
@@ -7044,7 +7106,7 @@
           "format": "password"
         },
         "operation": {
-          "description": "Template for a message's operation, e.g. `${metadata:postgres.operation}`.",
+          "description": "Template for a message's operation, e.g. `%{metadata:postgres.operation}`.",
           "type": [
             "string",
             "null"

@@ -44,7 +44,7 @@ orders_features:
       # Per-customer history, kept in Postgres: it survives restarts and is shared by instances.
       - aggregate:
           store: "postgres://app:app@postgres:5432/app/customer_stats"
-          key: "${payload:customer_id}"
+          key: "%{payload:customer_id}"
           into: history
           emit: previous          # the history before this order; null for a first order
           time: created_at
@@ -59,7 +59,7 @@ orders_features:
             sqlx:
               url: "postgres://app:app@postgres:5432/app"
               table: customers
-              lookup_query: "SELECT id, name, tier FROM customers WHERE id IN (${payload:customer_id}::bigint)"
+              lookup_query: "SELECT id, name, tier FROM customers WHERE id IN (%{payload:customer_id}::bigint)"
           into: customer
     switch:
       when:
@@ -120,7 +120,7 @@ curl -sS http://localhost:8080/orders -H 'Content-Type: application/json' \
 docker compose exec postgres psql -U app -d app -c 'SELECT id, amount, customer, history FROM orders_enriched'
 ```
 
-The stack is Postgres 16 and mq-bridge-app 1.0.1. `./test.sh` posts five orders with a restart
+The stack is Postgres 16 and mq-bridge-app. `./test.sh` posts five orders with a restart
 of the bridge in between and checks that the totals continue, that the outlier is in
 `orders_review`, and that an unknown customer is stored without customer data; it runs in CI.
 
@@ -138,7 +138,7 @@ of the bridge in between and checks that the totals continue, that the outlier i
 Limits of this recipe:
 
 - **No windows.** "Spend in the last 7 days" is a decayed sum, not an exact window. For exact
-  calendar windows put the window into the key (`${payload:customer_id}:${payload:day}`); old
+  calendar windows put the window into the key (`%{payload:customer_id}:%{payload:day}`); old
   rows then stay until you delete them.
 - **States are never removed.** A customer who never orders again keeps their row.
 - **Changing `fields`** changes the layout of the stored states: start with a new table or a new

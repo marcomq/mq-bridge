@@ -14,7 +14,7 @@ output:
     url: http://localhost:3000
     headers:
       Prefer: resolution=merge-duplicates
-    operation: "${metadata:postgres.operation}"
+    operation: "%{metadata:postgres.operation}"
     upsert:
       path: /books
       format: json_array

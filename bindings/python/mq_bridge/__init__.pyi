@@ -1,3 +1,4 @@
+import asyncio
 from types import TracebackType
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Type, Union
 
@@ -193,7 +194,10 @@ class Route:
         ``KeyboardInterrupt`` stops the route gracefully and is re-raised."""
         ...
 
-    def stop(self) -> None: ...
+    def stop(self) -> None:
+        """Stop the route and return once it has ended and its name is free. Called
+        from a handler of any route, it returns at once."""
+        ...
 
     def __enter__(self) -> "Route": ...
 
@@ -324,6 +328,11 @@ class Caller:
         ...
 
     @classmethod
+    def from_str(cls, text: str, name: Optional[str] = ...) -> "Caller":
+        """Like ``from_file``, but parses a YAML or JSON string."""
+        ...
+
+    @classmethod
     def from_config(
         cls, config: Mapping[str, Any], name: Optional[str] = ...
     ) -> "Caller": ...
@@ -334,6 +343,13 @@ class Caller:
     def call(
         self, fields: Optional[JsonValue] = ..., /, **kwargs: JsonValue
     ) -> JsonValue: ...
+
+    def acall(
+        self, fields: Optional[JsonValue] = ..., /, **kwargs: JsonValue
+    ) -> "asyncio.Future[JsonValue]":
+        """Like ``call``, for asyncio: ``await caller.acall(path=key)``. Must be
+        called from a running event loop."""
+        ...
 
     def call_message(
         self,

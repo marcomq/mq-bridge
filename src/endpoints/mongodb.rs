@@ -86,7 +86,7 @@ impl TryFrom<MongoMessageRaw> for CanonicalMessage {
     type Error = anyhow::Error;
 
     fn try_from(raw: MongoMessageRaw) -> Result<Self, Self::Error> {
-        let metadata: HashMap<String, String> = raw
+        let metadata: crate::Metadata = raw
             .metadata
             .map(mongodb::bson::from_document)
             .transpose()
@@ -195,10 +195,10 @@ fn message_to_document(
 
     let id_uuid = mongodb::bson::Uuid::from_bytes(message.message_id.to_be_bytes());
 
-    let mut metadata = message.metadata_map().clone();
+    let mut metadata = message.metadata.clone();
     // Source/provenance keys are per-hop context, not stored document fields.
     metadata.retain(|key, _| !crate::canonical_message::is_source_metadata_key(key));
-    // A payload the format cannot represent falls back to binary, without a `type` tag.
+    // A payload the format cannot represent falls back to binary, without a format tag.
     let typed = match format {
         MongoDbFormat::Json => serde_json::from_slice::<serde_json::Value>(&message.payload)
             .ok()
@@ -209,15 +209,15 @@ fn message_to_document(
             .map(|text| (Bson::String(text.to_string()), "text")),
         MongoDbFormat::Normal | MongoDbFormat::Raw => None,
     };
-    let payload_bson = match typed {
-        Some((bson, kind)) => {
-            metadata.insert("type".to_string(), kind.to_string());
-            bson
-        }
-        None => Bson::Binary(mongodb::bson::Binary {
-            subtype: mongodb::bson::spec::BinarySubtype::Generic,
-            bytes: message.payload.to_vec(),
-        }),
+    let (payload_bson, payload_format) = match typed {
+        Some((bson, kind)) => (bson, Some(kind)),
+        None => (
+            Bson::Binary(mongodb::bson::Binary {
+                subtype: mongodb::bson::spec::BinarySubtype::Generic,
+                bytes: message.payload.to_vec(),
+            }),
+            None,
+        ),
     };
 
     let metadata_doc =
@@ -225,14 +225,18 @@ fn message_to_document(
 
     let id_bson = explicit_id.unwrap_or_else(|| Bson::from(id_uuid));
 
-    Ok(doc! {
+    let mut doc = doc! {
         "_id": id_bson,
         "payload": payload_bson,
-        "metadata": metadata_doc,
-        INSERT_ORDER_FIELD: next_insert_order(),
-        "locked_until": null,
-        "created_at": mongodb::bson::DateTime::now()
-    })
+    };
+    if let Some(kind) = payload_format {
+        doc.insert("payload_format", kind);
+    }
+    doc.insert("metadata", metadata_doc);
+    doc.insert(INSERT_ORDER_FIELD, next_insert_order());
+    doc.insert("locked_until", Bson::Null);
+    doc.insert("created_at", mongodb::bson::DateTime::now());
+    Ok(doc)
 }
 
 /// True when `doc` is a wrapped mq-bridge message whose fields are already known to
@@ -295,7 +299,7 @@ async fn handle_reply(
     if let Some(coll_name) = reply_to {
         let mut resp = response;
         if let Some(cid) = correlation_id {
-            resp.set_metadata("correlation_id", cid.clone());
+            resp.set_metadata("correlation_id", cid);
         }
         let doc = message_to_document(&resp, &MongoDbFormat::Normal, None, None).map_err(|e| {
             tracing::error!(collection = %coll_name, error = %e, "Failed to serialize MongoDB reply");

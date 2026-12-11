@@ -14,7 +14,7 @@ docs_to_qdrant:
         delete:
           http_bulk: &qdrant
             url: "http://qdrant:6333"
-            operation: "${metadata:postgres.operation}"
+            operation: "%{metadata:postgres.operation}"
             upsert:
               method: PUT
               path: /collections/docs/points?wait=true

@@ -303,6 +303,38 @@ pub async fn test_kafka_status() {
     .await;
 }
 
+/// A batch larger than the local producer queue must wait for room, not fail: a failed
+/// batch restarted the route, which re-read the source and sent duplicates.
+pub async fn test_kafka_batch_larger_than_producer_queue() {
+    use mq_bridge::CanonicalMessage;
+    use mq_bridge::traits::MessagePublisher;
+    use mq_bridge::traits::SentBatch;
+    setup_logging();
+    run_test_with_docker("tests/integration/docker-compose/kafka.yml", || async {
+        let topic = format!("queue_full_{}", fast_uuid_v7::gen_id());
+        let config = mq_bridge::models::KafkaConfig {
+            url: "localhost:9092".to_string(),
+            topic: Some(topic),
+            ..Default::default()
+        }
+        .with_producer_option("queue.buffering.max.messages", "100");
+
+        let publisher = KafkaPublisher::new(&config).await.unwrap();
+        let batch: Vec<CanonicalMessage> = (0..5_000)
+            .map(|i| CanonicalMessage::from(format!("m{i}")))
+            .collect();
+        let sent = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            publisher.send_batch(batch),
+        )
+        .await
+        .expect("a full producer queue must drain, not stall")
+        .unwrap();
+        assert!(matches!(sent, SentBatch::Ack), "{sent:?}");
+    })
+    .await;
+}
+
 /// A nacked batch must be redelivered. Kafka commits are cumulative, so before the fix the
 /// next batch's ack committed past the nacked records and they were never read again.
 pub async fn test_kafka_nack_replays_from_committed_offset() {

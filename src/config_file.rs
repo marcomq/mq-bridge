@@ -39,12 +39,17 @@ pub(crate) fn read_file(path: &Path) -> anyhow::Result<Value> {
     parse_str(&text).with_context(|| format!("invalid config in {}", path.display()))
 }
 
-/// Strips an export's `config:` root. A `config` key next to other keys is refused: it is
-/// either a broken export or a route map with a route named `config`.
+/// Strips an export's `config:` root, including the app's `type: mqb-export` envelope. Any
+/// other `config` key next to other keys is refused: it is either a broken export or a route
+/// map with a route named `config`.
 fn unwrap_config_root(value: Value) -> anyhow::Result<Value> {
     match value {
         Value::Object(mut map) if map.contains_key("config") => {
-            if map.len() > 1 {
+            let envelope = matches!(
+                map.get("type").and_then(Value::as_str),
+                Some("mqb-export" | "mqb-config")
+            );
+            if map.len() > 1 && !envelope {
                 let siblings: Vec<&str> = map
                     .keys()
                     .filter(|key| *key != "config")
@@ -339,6 +344,9 @@ mod tests {
         assert!(err.to_string().contains("ambiguous config"), "{err}");
         assert!(err.to_string().contains("'orders'"), "{err}");
         assert!(named_publisher(mixed, "orders").is_err());
+        let export =
+            json!({"type": "mqb-export", "version": 1, "config": {"routes": {"orders": route}}});
+        assert!(Route::from_config(export, "orders").is_ok());
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //! Placeholder interpolation for template bodies (currently used by the `static`
 //! endpoint). A template is **compiled once** at endpoint construction into a list
 //! of literal/token segments; rendering a message never re-parses the template and
-//! parses the payload JSON at most once (only when a `${payload:…}` token exists).
+//! parses the payload JSON at most once (only when a `%{payload:…}` token exists).
 //!
 //! ## Token syntax
 //!
@@ -15,32 +15,34 @@
 //!
 //! | Token | Resolves to |
 //! |-------|-------------|
-//! | `${payload:a.b.c}` | nested field of the incoming JSON payload (dotted path; array indices allowed) |
-//! | `${metadata:key}` | a metadata string value |
-//! | `${message:id}` | the message id (canonical UUID string) |
-//! | `${message:payload}` | the whole payload as it is, JSON or not |
-//! | `${gen:uuid}` | a fresh UUID v7 |
-//! | `${gen:now}` | current time, RFC3339 UTC |
-//! | `${gen:timestamp}` | current time, Unix epoch milliseconds |
-//! | `${gen:counter}` | a per-template monotonic counter (starts at 0) |
-//! | `${gen:random(1,100)}` | a random integer in `[min, max]` |
-//! | `${env:VAR}` | an environment variable, **resolved once at compile time** |
+//! | `%{payload:a.b.c}` | nested field of the incoming JSON payload (dotted path; array indices allowed) |
+//! | `%{metadata:key}` | a metadata string value |
+//! | `%{message:id}` | the message id (canonical UUID string) |
+//! | `%{message:payload}` | the whole payload as it is, JSON or not |
+//! | `%{gen:uuid}` | a fresh UUID v7 |
+//! | `%{gen:now}` | current time, RFC3339 UTC |
+//! | `%{gen:timestamp}` | current time, Unix epoch milliseconds |
+//! | `%{gen:counter}` | a per-template monotonic counter (starts at 0) |
+//! | `%{gen:random(1,100)}` | a random integer in `[min, max]` |
 //!
-//! To emit a literal `${…}` that is not interpolated, write `$${…}` (only the
-//! `$${` sequence is special; a bare `$$` is left untouched). Any `${…}` whose
-//! namespace is not one of the above is also emitted verbatim, so existing bodies
-//! that happen to contain `${…}` keep their meaning.
+//! The library never reads environment variables: `${env:…}` is left as written, like any
+//! other unknown namespace. The mq-bridge app expands it when it loads a config.
+//!
+//! `${payload:id}` is the older spelling of `%{payload:id}` and still works. To emit a literal
+//! `%{…}` or `${…}`, write `%%{…}` or `$${…}` (a bare `%%` or `$$` is left untouched). A token
+//! whose namespace is not one of the above is emitted verbatim, and a `%{…}` without a
+//! `namespace:` is plain text, so existing bodies keep their meaning. See `pieces`.
 //!
 //! ## Escaping
 //!
 //! The escape context is derived **once at compile time** from the body's
 //! `content-type`. When it is a JSON type, resolved `payload`/`metadata`/`message`
 //! values are JSON-string-escaped so external data can never break the surrounding
-//! structure. Append `| raw` to a token (`${payload:x | raw}`) to splice it
+//! structure. Append `| raw` to a token (`%{payload:x | raw}`) to splice it
 //! verbatim instead, or `| base64` to insert its standard base64 encoding.
 //! `| json_array` splices verbatim only a value that is exactly one JSON array;
 //! any other value fails the whole render (`render` then yields an empty body).
-//! `gen`/`env` values are framework/operator-generated and are never escaped.
+//! `gen` values are framework-generated and are never escaped.
 
 use anyhow::{Context, anyhow, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -48,6 +50,7 @@ use serde::Deserialize;
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use std::fmt;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::canonical_message::{CanonicalMessage, format_message_id};
@@ -186,12 +189,12 @@ pub struct CompiledTemplate {
     escape: EscapeMode,
     /// True if any token reads the payload, so it is parsed once per render.
     needs_payload: bool,
-    /// The path of the only `${payload:…}` token, when there is exactly one. Rendering then
+    /// The path of the only `%{payload:…}` token, when there is exactly one. Rendering then
     /// extracts that one field instead of materializing the whole document.
     single_payload_path: Option<String>,
     /// `single_payload_path` split into its segments.
     single_payload_segments: Vec<String>,
-    /// Backs `${gen:counter}`; shared across clones via the enclosing `Arc`.
+    /// Backs `%{gen:counter}`; shared across clones via the enclosing `Arc`.
     counter: AtomicU64,
     /// Sum of literal byte lengths, used to pre-size the render buffer.
     literal_len: usize,
@@ -207,44 +210,26 @@ impl CompiledTemplate {
         let mut lit = String::new();
         let mut needs_payload = false;
 
-        let bytes = body.as_bytes();
-        let n = bytes.len();
-        let mut i = 0;
-        while i < n {
-            // `$${` -> literal `${` (escape a token so it is not interpolated).
-            // A bare `$$` is left alone, so existing bodies keep their `$$`.
-            if bytes[i] == b'$' && i + 2 < n && bytes[i + 1] == b'$' && bytes[i + 2] == b'{' {
-                lit.push_str("${");
-                i += 3;
-                continue;
-            }
-            // `${ ... }` -> maybe a token.
-            if bytes[i] == b'$' && i + 1 < n && bytes[i + 1] == b'{' {
-                if let Some(close) = body[i + 2..].find('}').map(|off| i + 2 + off) {
-                    let inner = &body[i + 2..close];
-                    match parse_token(inner)? {
-                        Parsed::Literal(s) => lit.push_str(&s),
-                        Parsed::Verbatim => lit.push_str(&body[i..=close]),
-                        Parsed::Token(tok) => {
-                            if matches!(tok.source, Source::Payload(_)) {
-                                needs_payload = true;
-                            }
-                            if !lit.is_empty() {
-                                segments.push(Segment::Literal(
-                                    std::mem::take(&mut lit).into_bytes().into_boxed_slice(),
-                                ));
-                            }
-                            segments.push(Segment::Token(tok));
-                        }
-                    }
-                    i = close + 1;
+        for piece in pieces(body) {
+            let (inner, span) = match piece {
+                Piece::Token { inner, span } => (inner, span),
+                Piece::Text(text) | Piece::Unclosed(text) => {
+                    lit.push_str(text);
                     continue;
                 }
+            };
+            match parse_token(inner)? {
+                Parsed::Verbatim => lit.push_str(&body[span]),
+                Parsed::Token(tok) => {
+                    needs_payload |= matches!(tok.source, Source::Payload(_));
+                    if !lit.is_empty() {
+                        segments.push(Segment::Literal(
+                            std::mem::take(&mut lit).into_bytes().into_boxed_slice(),
+                        ));
+                    }
+                    segments.push(Segment::Token(tok));
+                }
             }
-            // Default: copy one UTF-8 char.
-            let ch = body[i..].chars().next().unwrap();
-            lit.push(ch);
-            i += ch.len_utf8();
         }
         if !lit.is_empty() {
             segments.push(Segment::Literal(lit.into_bytes().into_boxed_slice()));
@@ -292,7 +277,7 @@ impl CompiledTemplate {
         self.segments.iter().any(|s| matches!(s, Segment::Token(_)))
     }
 
-    /// The payload path, when the whole template is one `${payload:path}` token.
+    /// The payload path, when the whole template is one `%{payload:path}` token.
     pub fn sole_payload_path(&self) -> Option<&str> {
         match self.segments.as_slice() {
             [Segment::Token(_)] => self.single_payload_path.as_deref(),
@@ -345,7 +330,7 @@ impl CompiledTemplate {
     /// Render, but `None` as soon as a token has no value for this message.
     ///
     /// Use this when the result is a key or an identity rather than a body. [`Self::render`]
-    /// substitutes an empty string for a missing selector, so `"${payload:a}-${payload:b}"`
+    /// substitutes an empty string for a missing selector, so `"%{payload:a}-%{payload:b}"`
     /// still yields `"x-"` when `b` is absent — a non-empty value that every such message
     /// shares. Only a whole-template check catches that.
     pub fn render_resolved(&self, msg: Option<&CanonicalMessage>) -> Option<Vec<u8>> {
@@ -457,17 +442,105 @@ impl CompiledTemplate {
     }
 }
 
+/// A piece of a template, as [`pieces`] splits it.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Piece<'a> {
+    /// Text kept as written; an escape gives its literal `%{` or `${`.
+    Text(&'a str),
+    /// A token: the text between the braces, and the byte range of the whole token.
+    Token { inner: &'a str, span: Range<usize> },
+    /// A `${` with no closing brace: the rest of the text.
+    Unclosed(&'a str),
+}
+
+/// Splits `text` at its `%{…}` and `${…}` tokens; `%%{` and `$${` give a literal `%{` or `${`.
+/// A `%{` without a closing brace or a `namespace:` stays text, so `LIKE '%{a}'` keeps its meaning.
+pub(crate) fn pieces(text: &str) -> impl Iterator<Item = Piece<'_>> {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        let start = at;
+        for i in start..text.len() {
+            if let Some((piece, end)) = piece_at(text, i) {
+                if i > start {
+                    at = i;
+                    return Some(Piece::Text(&text[start..i]));
+                }
+                at = end;
+                return Some(piece);
+            }
+        }
+        at = text.len();
+        (start < text.len()).then(|| Piece::Text(&text[start..]))
+    })
+}
+
+/// `text` as a rendering writes it: an escaped `%%{` or `$${` becomes `%{` or `${`.
+#[cfg_attr(
+    not(any(feature = "sqlx", feature = "clickhouse", feature = "mongodb")),
+    allow(dead_code)
+)]
+pub(crate) fn unescaped(text: &str) -> String {
+    pieces(text)
+        .map(|piece| match piece {
+            Piece::Text(text) | Piece::Unclosed(text) => text,
+            Piece::Token { span, .. } => &text[span],
+        })
+        .collect()
+}
+
+/// Whether `text` holds a token in either form.
+#[cfg_attr(
+    not(any(feature = "sqlite", feature = "mongodb", feature = "http-bulk")),
+    allow(dead_code)
+)]
+pub(crate) fn has_token(text: &str) -> bool {
+    pieces(text).any(|piece| !matches!(piece, Piece::Text(_)))
+}
+
+fn piece_at(text: &str, i: usize) -> Option<(Piece<'_>, usize)> {
+    let sigil = *text.as_bytes().get(i)?;
+    if sigil != b'$' && sigil != b'%' {
+        return None;
+    }
+    let rest = &text.as_bytes()[i + 1..];
+    if rest.starts_with(&[sigil, b'{']) {
+        return Some((Piece::Text(&text[i + 1..i + 3]), i + 3));
+    }
+    if rest.first() != Some(&b'{') {
+        return None;
+    }
+    let body = &text.as_bytes()[i + 2..];
+    let len = if sigil == b'$' {
+        let Some(len) = body.iter().position(|b| *b == b'}') else {
+            return Some((Piece::Unclosed(&text[i..]), text.len()));
+        };
+        len
+    } else {
+        // A `%{` in plain text doesn't take the `}` of a later token, and isn't searched past it.
+        let opens = |j: usize| matches!(body[j], b'$' | b'%') && body.get(j + 1) == Some(&b'{');
+        let stop = (0..body.len()).find(|&j| body[j] == b'}' || opens(j))?;
+        if body[stop] != b'}' {
+            return None;
+        }
+        stop
+    };
+    let inner = &text[i + 2..i + 2 + len];
+    let end = i + 3 + len;
+    let token = Piece::Token {
+        inner,
+        span: i..end,
+    };
+    (sigil == b'$' || inner.contains(':')).then_some((token, end))
+}
+
 enum Parsed {
-    /// A resolved constant (e.g. an env var) to fold into the surrounding literal.
-    Literal(String),
     /// Not a recognized token; emit the original `${…}` text verbatim.
     Verbatim,
     /// A per-message token.
     Token(Token),
 }
 
-/// Parse the text between `${` and `}` into a token, a folded literal, or a
-/// verbatim marker.
+/// Parse the text between `${` and `}` into a token or a verbatim marker.
 fn parse_token(inner: &str) -> anyhow::Result<Parsed> {
     // Split off an optional `| filter`. Validate it only after the namespace is
     // recognized, so an unknown namespace stays verbatim even with a bogus filter.
@@ -488,22 +561,10 @@ fn parse_token(inner: &str) -> anyhow::Result<Parsed> {
             "id" => Source::MessageId,
             "payload" => Source::MessagePayload,
             other => bail!(
-                "unknown message field '${{message:{other}}}' (only 'id' and 'payload' are supported)"
+                "unknown message field '%{{message:{other}}}' (only 'id' and 'payload' are supported)"
             ),
         },
         "gen" => Source::Gen(parse_gen(selector)?),
-        "env" => {
-            let value = std::env::var(selector).with_context(|| {
-                format!("environment variable '{selector}' for '${{{inner}}}' is not set")
-            })?;
-            return Ok(Parsed::Literal(match validate_filter(filter, inner)? {
-                Filter::Base64 => BASE64.encode(value.as_bytes()),
-                Filter::JsonArray if !is_json_array(&value) => {
-                    bail!("environment variable '{selector}' is not a JSON array")
-                }
-                Filter::None | Filter::Raw | Filter::JsonArray => value,
-            }));
-        }
         // Unknown namespace: leave the text untouched for backward compatibility,
         // regardless of any filter.
         _ => return Ok(Parsed::Verbatim),
@@ -521,7 +582,7 @@ fn validate_filter(filter: Option<&str>, inner: &str) -> anyhow::Result<Filter> 
         Some("base64") => Ok(Filter::Base64),
         Some("json_array") => Ok(Filter::JsonArray),
         Some(other) => bail!(
-            "unknown token filter '{other}' in '${{{inner}}}' (only 'raw', 'base64' and 'json_array' are supported)"
+            "unknown token filter '{other}' in '%{{{inner}}}' (only 'raw', 'base64' and 'json_array' are supported)"
         ),
     }
 }
@@ -538,7 +599,7 @@ fn parse_gen(spec: &str) -> anyhow::Result<Gen> {
                 .map(str::trim)
                 .and_then(|s| s.strip_prefix('('))
                 .and_then(|s| s.strip_suffix(')'))
-                .ok_or_else(|| anyhow!("unknown gen token '${{gen:{spec}}}'"))?;
+                .ok_or_else(|| anyhow!("unknown gen token '%{{gen:{spec}}}'"))?;
             let (min, max) = args
                 .split_once(',')
                 .ok_or_else(|| anyhow!("gen:random expects 'random(min,max)'"))?;
@@ -857,7 +918,7 @@ mod tests {
     fn msg_with(payload: &str, metadata: &[(&str, &str)]) -> CanonicalMessage {
         let mut m = CanonicalMessage::new(payload.as_bytes().to_vec(), None);
         for (k, v) in metadata {
-            m.set_metadata(k.to_string(), v.to_string());
+            m.set_metadata(k, v);
         }
         m
     }
@@ -1145,10 +1206,7 @@ mod tests {
     }
 
     #[test]
-    fn base64_filter_encodes_an_env_value_once() {
-        let path = std::env::var("PATH").unwrap();
-        let out = render_str("Basic ${env:PATH | base64}", None, None);
-        assert_eq!(out, format!("Basic {}", BASE64.encode(path)));
+    fn an_unknown_filter_is_refused() {
         assert!(CompiledTemplate::compile("${message:payload | hex}", None).is_err());
     }
 
@@ -1164,6 +1222,55 @@ mod tests {
             render_str("cost is $${payload:x}", None, None),
             "cost is ${payload:x}"
         );
+    }
+
+    #[test]
+    fn percent_tokens_render_like_dollar_tokens() {
+        let msg = msg_with(r#"{"id":7}"#, &[("k", "v")]);
+        assert_eq!(
+            render_str(
+                "%{payload:id}-${metadata:k} %%{payload:id}",
+                None,
+                Some(&msg)
+            ),
+            "7-v %{payload:id}"
+        );
+        assert_eq!(
+            render_str("LIKE '%{a}' 100%{ %{unknown:x}", None, Some(&msg)),
+            "LIKE '%{a}' 100%{ %{unknown:x}"
+        );
+        assert_eq!(
+            render_str("progress %{; id=${payload:id}", None, Some(&msg)),
+            "progress %{; id=7"
+        );
+    }
+
+    #[test]
+    fn unescaped_decodes_escapes_and_keeps_tokens() {
+        assert_eq!(
+            unescaped("tag = '%%{payload:tag}' $${x} ${payload:id} 100%"),
+            "tag = '%{payload:tag}' ${x} ${payload:id} 100%"
+        );
+    }
+
+    #[test]
+    fn pieces_split_both_forms() {
+        let found: Vec<_> = pieces("a%{p:x}b$${c${d").collect();
+        assert_eq!(
+            found,
+            [
+                Piece::Text("a"),
+                Piece::Token {
+                    inner: "p:x",
+                    span: 1..7
+                },
+                Piece::Text("b"),
+                Piece::Text("${"),
+                Piece::Text("c"),
+                Piece::Unclosed("${d"),
+            ]
+        );
+        assert!(!has_token("50% {x} $$ %{a} %{"));
     }
 
     #[test]
@@ -1230,10 +1337,14 @@ mod tests {
     }
 
     #[test]
-    fn env_is_resolved_at_compile_time() {
-        // A variable every test process has, so nothing is set here.
-        let path = std::env::var("PATH").unwrap();
-        assert_eq!(render_str("${env:PATH}", None, None), path);
+    fn env_tokens_are_left_as_written() {
+        for text in [
+            "${env:PATH}",
+            "Basic ${env:PATH | base64}",
+            "${env:PATH:-x}",
+        ] {
+            assert_eq!(render_str(text, None, None), text);
+        }
     }
 
     #[test]
@@ -1260,9 +1371,9 @@ mod proptests {
     use proptest::prelude::*;
 
     proptest! {
-        /// A body with no `$` has no tokens, so it must render back byte-identical.
+        /// A body with no `$` or `%` has no tokens, so it must render back byte-identical.
         #[test]
-        fn a_literal_body_renders_back_unchanged(body in "[^$]{0,128}") {
+        fn a_literal_body_renders_back_unchanged(body in "[^$%]{0,128}") {
             let template = CompiledTemplate::compile(&body, None).unwrap();
             prop_assert!(!template.is_dynamic());
             prop_assert_eq!(template.render(None), body.into_bytes());

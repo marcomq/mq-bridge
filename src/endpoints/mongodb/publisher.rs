@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::models::SqlLoadMode;
+use crate::support::interpolation::has_token;
 use crate::support::lookup_batch::{self, ListQuery};
 use mongodb::options::UpdateModifications;
 
@@ -62,7 +63,7 @@ impl MongoDbPublisher {
         let id_template = config
             .id_field
             .as_deref()
-            .filter(|value| value.contains("${"))
+            .filter(|value| has_token(value))
             .map(|template| {
                 let compiled = CompiledTemplate::compile(template, None)
                     .context("invalid MongoDB `id_field` template")?;
@@ -77,7 +78,7 @@ impl MongoDbPublisher {
         let id_field = config
             .id_field
             .as_ref()
-            .filter(|value| !value.contains("${"))
+            .filter(|value| !has_token(value))
             .cloned();
         let collection_name = config
             .collection
@@ -681,7 +682,7 @@ pub(crate) fn tag_outcome(
     outcome: &str,
 ) -> Sent {
     if report_outcome {
-        message.set_metadata(OUTCOME_KEY, outcome.to_string());
+        message.set_metadata(OUTCOME_KEY, outcome);
         Sent::Response(message)
     } else {
         Sent::Ack
@@ -1091,7 +1092,7 @@ pub(super) fn check_batch_pipeline(list: &ListQuery) -> anyhow::Result<()> {
         };
         if CROSS_KEY_STAGES.contains(&name.as_str()) {
             anyhow::bail!(
-                "MongoDB `aggregate_query`: `{name}` would act on the whole batch, not per key. With `$in` the pipeline runs for many keys at once; drop `{name}`, or match the key directly (`\"{}\": \"${{payload:…}}\"`) to run once per message",
+                "MongoDB `aggregate_query`: `{name}` would act on the whole batch, not per key. With `$in` the pipeline runs for many keys at once; drop `{name}`, or match the key directly (`\"{}\": \"%{{payload:…}}\"`) to run once per message",
                 list.key
             );
         }
@@ -1271,15 +1272,10 @@ impl MessagePublisher for MongoDbPublisher {
         }
 
         // --- Request-Reply Logic ---
-        let mut correlation_id = if let Some(cid) = message.get_metadata("correlation_id") {
-            cid.to_owned()
-        } else {
-            fast_uuid_v7::gen_id_string()
-        };
+        let mut correlation_id = message.ensure_correlation_id();
         // Convention: reply collection is named <request_collection>_replies
         let reply_collection_name = format!("{}_replies", self.collection_name);
 
-        message.set_metadata("correlation_id", correlation_id.clone());
         message.set_metadata("reply_to", reply_collection_name.clone());
 
         trace!(message_id = %format!("{:032x}", message.message_id), correlation_id = %correlation_id, collection = %self.collection_name, "Publishing request document to MongoDB");

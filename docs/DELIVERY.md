@@ -30,7 +30,7 @@ orders_to_postgres:
     sqlx:
       url: "postgres://localhost/shop"
       table: "orders"
-      insert_query: "INSERT INTO orders (id, body) VALUES (${payload:id}, ${payload:body}) ON CONFLICT (id) DO NOTHING"
+      insert_query: "INSERT INTO orders (id, body) VALUES (%{payload:id}, %{payload:body}) ON CONFLICT (id) DO NOTHING"
 ```
 
 `at-most-once` is inferred for inputs that forget a message once handed over: `zeromq`, core NATS
@@ -44,7 +44,7 @@ the conflict clause yourself.
 
 | Sink | How to make the write idempotent | Reported as `effectively-once` at startup? |
 |---|---|---|
-| MongoDB | `id_field` set to a payload field or replay-stable template such as `${metadata:mqb.id}` | Yes (a key read from `mqb.src.*` only over an input with a [replay position](#keying-a-sink-on-the-source-position)) |
+| MongoDB | `id_field` set to a payload field or replay-stable template such as `%{metadata:mqb.id}` | Yes (a key read from `mqb.src.*` only over an input with a [replay position](#keying-a-sink-on-the-source-position)) |
 | PostgreSQL / SQLite | `sqlx.insert_query` uses a unique key with `ON CONFLICT … DO NOTHING` | Yes (same `mqb.src.*` rule) |
 | PostgreSQL / SQLite | `sqlx.insert_query` uses a unique key with `ON CONFLICT … DO UPDATE` (convergent upsert) | No — still idempotent, but the startup line says `at-least-once` |
 | MySQL / MariaDB | `sqlx.insert_query` uses a unique key with `ON DUPLICATE KEY UPDATE` assigning replay-stable values (a convergent upsert; an accumulating assignment such as `c = c + 1` is **not** idempotent) | No — still idempotent, but the startup line says `at-least-once` |
@@ -61,7 +61,7 @@ For a source without stable identity, derive one once and consume it at the sink
 ```yaml
 input:
   middlewares:
-    - id: "${payload:order_id}"       # writes metadata mqb.id
+    - id: "%{payload:order_id}"       # writes metadata mqb.id
   file: { path: "orders.jsonl" }
 
 output:
@@ -70,7 +70,7 @@ output:
     table: orders
     insert_query: >
       INSERT INTO orders (id, body)
-      VALUES (${metadata:mqb.id}, ${payload:body})
+      VALUES (%{metadata:mqb.id}, %{payload:body})
       ON CONFLICT (id) DO NOTHING
 ```
 
@@ -130,7 +130,7 @@ stores it in the `mqb.id` metadata key:
 ```yaml
 input:
   middlewares:
-    - id: "${payload:order_id}"
+    - id: "%{payload:order_id}"
   file: { path: "orders.jsonl" }
 ```
 
@@ -144,7 +144,7 @@ Re-reading the same record now yields the same `mqb.id`, even though each read m
   forwards every non-`mqb.src.*` metadata entry as a header, so it survives that hop today.
 - **It is opt-in.** No `id` entry means no wrapper and no cost.
 
-Once set, read it anywhere metadata is available — `${metadata:mqb.id}` in a `deduplication`
+Once set, read it anywhere metadata is available — `%{metadata:mqb.id}` in a `deduplication`
 key, a Kafka `partition_key`, or a handler.
 
 **Watch the ordering.** Consumer middlewares wrap in reverse, so the entry closest to the *end*
@@ -154,8 +154,8 @@ of the list touches an incoming message *first*. Anything reading `mqb.id` must 
 ```yaml
 input:
   middlewares:
-    - deduplication: { store: "sled:///var/lib/mqb/dedup", ttl_seconds: 3600, key: "${metadata:mqb.id}" }
-    - id: "${payload:order_id}"
+    - deduplication: { store: "sled:///var/lib/mqb/dedup", ttl_seconds: 3600, key: "%{metadata:mqb.id}" }
+    - id: "%{payload:order_id}"
   file: { path: "orders.jsonl" }
 ```
 
@@ -255,7 +255,7 @@ state store is needed. Both database sinks lean on this instead of an applicatio
 ### MongoDB — `id_field`
 
 Point `id_field` at a top-level payload field and its value becomes the document `_id`. Alternatively,
-use the template form `id_field: "${metadata:mqb.id}"` to consume an identity produced by the input `id` middleware. Re-inserting
+use the template form `id_field: "%{metadata:mqb.id}"` to consume an identity produced by the input `id` middleware. Re-inserting
 the same business key then hits the unique `_id` index and is treated as an idempotent success (the
 duplicate is skipped, not errored). Only `_id` works this way: a duplicate on another unique index
 is a refused document and fails as non-retryable, so it reaches a `dlq` if one is configured.
@@ -278,11 +278,11 @@ The equivalent configuration using the shared identity carrier is:
 ```yaml
 input:
   middlewares:
-    - id: "${payload:order_id}"
+    - id: "%{payload:order_id}"
 output:
   mongodb:
     # ... connection and collection ...
-    id_field: "${metadata:mqb.id}"
+    id_field: "%{metadata:mqb.id}"
 ```
 
 A plain `id_field` preserves the payload value's BSON type; the template form renders a string and
@@ -302,22 +302,22 @@ cannot express `ON CONFLICT`) — so you trade peak throughput for deduplication
 
 ```yaml
 # PostgreSQL — insert if absent (drop duplicates):
-insert_query: "INSERT INTO orders (id, body) VALUES (${payload:id}, ${payload:body}) ON CONFLICT (id) DO NOTHING"
+insert_query: "INSERT INTO orders (id, body) VALUES (%{payload:id}, %{payload:body}) ON CONFLICT (id) DO NOTHING"
 
 # PostgreSQL — upsert (last write wins):
-insert_query: "INSERT INTO orders (id, body) VALUES (${payload:id}, ${payload:body}) ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body"
+insert_query: "INSERT INTO orders (id, body) VALUES (%{payload:id}, %{payload:body}) ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body"
 
 # MySQL / MariaDB:
-insert_query: "INSERT INTO orders (id, body) VALUES (${payload:id}, ${payload:body}) ON DUPLICATE KEY UPDATE body = VALUES(body)"
+insert_query: "INSERT INTO orders (id, body) VALUES (%{payload:id}, %{payload:body}) ON DUPLICATE KEY UPDATE body = VALUES(body)"
 
 # SQLite:
-insert_query: "INSERT INTO orders (id, body) VALUES (${payload:id}, ${payload:body}) ON CONFLICT (id) DO NOTHING"
+insert_query: "INSERT INTO orders (id, body) VALUES (%{payload:id}, %{payload:body}) ON CONFLICT (id) DO NOTHING"
 ```
 
 A plain `INSERT` without a conflict clause instead fails the row as a **non-retryable** error: a
 configured `dlq` captures it, and without one it is logged and dropped. Add the conflict clause
-when replays are expected. `${payload:field}` binds a typed value from the JSON payload;
-`${metadata:key}` binds a metadata string.
+when replays are expected. `%{payload:field}` binds a typed value from the JSON payload;
+`%{metadata:key}` binds a metadata string.
 
 ### ClickHouse — `ReplacingMergeTree`
 
@@ -355,8 +355,8 @@ kafka_to_postgres:
       table: "events"
       insert_query: >
         INSERT INTO events (topic, part, off, body)
-        VALUES (${metadata:mqb.src.kafka_topic}, ${metadata:mqb.src.kafka_partition},
-                ${metadata:mqb.src.kafka_offset}, ${payload:body})
+        VALUES (%{metadata:mqb.src.kafka_topic}, %{metadata:mqb.src.kafka_partition},
+                %{metadata:mqb.src.kafka_offset}, %{payload:body})
         ON CONFLICT (topic, part, off) DO NOTHING
 ```
 
@@ -403,7 +403,7 @@ Three things decide whether it actually works:
 - **`key`.** The default keys on `message_id`, which many sources mint fresh per read (see the
   [source table](#sources-what-identity-you-get)) — the route then looks configured and dedupes
   nothing; for the sources that always do this, startup logs a warning. Set `key` to a business
-  key, either directly (`"${payload:order_id}"`) or via `"${metadata:mqb.id}"` when an
+  key, either directly (`"%{payload:order_id}"`) or via `"%{metadata:mqb.id}"` when an
   [`id` middleware](#giving-a-source-an-identity) already derived one. An unresolvable template
   also falls back to `message_id` with only a warning, so a typo fails silently. Content hashing
   is deliberately not offered as a fallback: two legitimately equal payloads would collapse.
@@ -428,7 +428,7 @@ input:
     - deduplication:
         store: "mongodb://localhost:27017/shop"
         ttl_seconds: 86400
-        key: "${payload:order_id}"
+        key: "%{payload:order_id}"
   kafka: { topic: "orders", url: "localhost:9092" }
 ```
 
@@ -452,6 +452,13 @@ crash window does:
 
 The second row is why the middleware stays **at-least-once**: its marker is not committed in the
 sink's transaction. Only an idempotent sink closes that window.
+
+That window is wider than one batch. A batch is marked when its commit runs, and the route keeps
+sending while earlier commits wait, so after a crash every batch written but not yet committed
+comes again: up to the route's `commit_concurrency_limit` (default `4096`) plus the batch being
+sent. A small value such as `2` bounds the repeats after a crash at some throughput cost when
+commits are slow; see the
+[tuning guide](https://marcomq.github.io/mq-bridge/operations/tuning.html#choosing-concurrency).
 
 **Replaying a reply.** On a request/reply route (HTTP, gRPC, NATS or memory requests) a duplicate
 is normally acked with nothing to say, so a caller retrying a request gets an empty answer.
@@ -518,7 +525,7 @@ orders_enrich_branch:
             sqlx:
               url: "postgres://app@localhost/crm"
               table: "customers"
-              lookup_query: "SELECT id, name, tier FROM customers WHERE id IN (${payload:customer_id}::int)"
+              lookup_query: "SELECT id, name, tier FROM customers WHERE id IN (%{payload:customer_id}::int)"
           into: customer
     switch:
       metadata_key: "lookup.found"
@@ -708,10 +715,11 @@ Current limits, all of which the sink rejects or logs rather than silently misha
 *   No `csv` (each part would need its own header row).
 *   `date_partition` is ignored — parts are written flat under the prefix, since the name already
     carries the range. Logged at startup.
-*   **One part file per contiguous run per batch.** There is no size-based rolling yet, so a large
-    backfill produces many small files (~1000 per 1M rows at `batch_size: 1024`). For `postgres_cdc`
-    this is per-transaction, so a high-commit-rate stream produces one small file per commit. Rolling
-    would require buffering across batches the route has already acked, which is not safe today.
+*   **One part file per contiguous run per batch.** `roll_interval_ms` is not available here, so a
+    large backfill produces many small files (~1000 per 1M rows at `batch_size: 1024`). For
+    `postgres_cdc` this is per-transaction, so a high-commit-rate stream produces one small file per
+    commit. Use `name_by: write_time` with `roll_interval_ms` to collect batches into larger objects;
+    its commits wait for the upload.
 
 ---
 
@@ -758,6 +766,12 @@ To make a handler *effectively*-once, its own effect has to be idempotent:
 - **Fencing on checkpoint stores.** The `file`/`s3`/`mongodb`/`postgres` checkpoint stores have no
   lease, owner id or epoch. Kafka consumer groups and Postgres replication slots fence structurally;
   the checkpoint stores do not, so a zombie instance after a partial partition can re-emit.
+- **Resuming a re-read source after a reconnect.** A plain `file` source goes on after the rows
+  its route committed, for the rest of that run. A compressed or encrypted file starts over
+  after a reconnect, so a sink outage repeats what was already sent. A pipe or piped stdin cannot
+  be read again: after a reconnect it goes on where the reader stopped, and what the earlier reader
+  had taken from it but not delivered is lost. Stdin redirected from a regular file resumes like
+  any other file.
 - **A transactional outbox.** When source position and sink write live in the same database, they
   could be committed together — `mq-bridge` has no way to express that today.
 

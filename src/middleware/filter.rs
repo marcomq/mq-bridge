@@ -20,10 +20,10 @@ use zen_expression::functions::{FunctionKind, InternalFunction};
 use zen_expression::{Expression, Variable, compile_expression};
 
 use super::MessageView;
-use super::deferred_commit::{DeferredCommits, run_all};
 use super::raw_json::RawPairs;
 use crate::CanonicalMessage;
 use crate::models::InputErrorPolicy;
+use crate::support::deferred_commit::{DeferredCommits, run_all};
 use crate::traits::{
     BatchCommitFunc, BoxFuture, CommitFunc, ConsumerError, EndpointStatus, MessageConsumer,
     MessageDisposition, MessagePublisher, PublisherError, Received, ReceivedBatch, Sent, SentBatch,
@@ -1181,13 +1181,7 @@ impl MessageConsumer for FilterConsumer {
         Ok(ReceivedBatch { messages, commit })
     }
 
-    fn set_exit_on_empty(&mut self, exit_on_empty: bool) {
-        self.inner.set_exit_on_empty(exit_on_empty);
-    }
-
-    fn commit_requires_order(&self) -> bool {
-        self.inner.commit_requires_order()
-    }
+    crate::traits::forward_consumer_meta!(flags; inner);
 
     fn on_connect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
         self.inner.on_connect_hook()
@@ -1304,7 +1298,7 @@ impl MessagePublisher for FilterPublisher {
                     .map_err(PublisherError::NonRetryable)
             })
             .collect();
-        Some(crate::middleware::lookup::lookup_through(self.inner.as_ref(), outcomes).await)
+        Some(crate::support::lookup_answer::lookup_through(self.inner.as_ref(), outcomes).await)
     }
 
     crate::traits::forward_publisher_meta!(inner);

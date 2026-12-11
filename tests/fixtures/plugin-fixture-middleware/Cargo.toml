@@ -15,7 +15,7 @@ doctest = false
 mq-bridge = { path = "../../..", default-features = false, features = ["plugin-sdk"] }
 # The middleware itself is the fixture's, linked as an rlib: this crate exists
 # for its entry point, not for a second implementation.
-mq-bridge-plugin-fixture = { path = "../plugin-fixture" }
+mq-bridge-plugin-fixture = { path = "../plugin-fixture", default-features = false }
 
 [lints]
 workspace = true

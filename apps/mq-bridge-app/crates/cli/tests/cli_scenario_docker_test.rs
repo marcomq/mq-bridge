@@ -47,11 +47,13 @@ impl Headless {
         let config = dir.path().join("config.yaml");
         std::fs::write(&config, format!("routes:\n{routes}")).expect("write config");
         let log = dir.path().join("mqb.log");
+        // The CLI logs to stdout, so both streams go to the log.
+        let file = std::fs::File::create(&log).expect("create log");
         let child = cli()
             .args(["--no-ui", "--no-metrics", "--config"])
             .arg(&config)
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(&log).expect("create log"))
+            .stdout(file.try_clone().expect("clone log"))
+            .stderr(file)
             .spawn()
             .expect("start headless CLI");
         Self { child, log }
@@ -98,17 +100,6 @@ fn signal(child: &Child, name: &str) {
         .status()
         .expect("run kill");
     assert!(status.success(), "kill -{name} failed");
-}
-
-fn exit_within(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if let Some(status) = child.try_wait().expect("poll CLI") {
-            return Some(status);
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    None
 }
 
 fn tail(path: &Path) -> String {
@@ -215,10 +206,12 @@ fn killed_mid_run_resumes(case: &str, sink: &str, source: &str) {
 
     let first = dir.path().join("first.jsonl");
     // A slow sink keeps claimed batches in flight, so the kill always strands some.
+    // Small batches on one worker make the run take ~10 s on any core count.
     let slow_first = format!("{}|delay?delay_ms=20", raw_uri(&first));
     let mut child = Reap(
         cli()
             .args(["copy", "--from", source, "--to", &slow_first, "--drain"])
+            .args(["--batch-size", "100", "--concurrency", "1"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -881,6 +874,7 @@ mod postgres {
         );
 
         let first = dir.path().join("first.jsonl");
+        // Small pages keep the snapshot slow enough for the kill to land mid-snapshot.
         let mut child = cli()
             .args([
                 "copy",
@@ -889,14 +883,22 @@ mod postgres {
                 "--to",
                 &raw_uri(&first),
                 "--drain",
+                "--batch-size",
+                "100",
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .expect("start copy");
+        // Counts newlines, not parsed rows: parsing the growing file let the snapshot outrun the kill.
+        let written = || {
+            std::fs::read(&first)
+                .map(|bytes| bytes.iter().filter(|&&b| b == b'\n').count())
+                .unwrap_or(0)
+        };
         let wait_for = |rows: usize, child: &mut Child| {
             let deadline = Instant::now() + Duration::from_secs(120);
-            while complete_rows(&first).len() < rows {
+            while written() < rows {
                 assert!(
                     Instant::now() < deadline,
                     "first run stalled below {rows} rows"
@@ -909,17 +911,22 @@ mod postgres {
             }
         };
         wait_for(1, &mut child);
-        sql(
-            &compose,
-            &format!(
-                "INSERT INTO {table} SELECT g, 'during-' || g \
-                 FROM generate_series({}, {}) g",
-                SEEDED + 1,
-                SEEDED + DURING
-            ),
-        );
-        wait_for(SEEDED as usize / 4, &mut child);
-        signal(&child, "KILL");
+        // In the background: `docker exec` takes long enough for the snapshot to finish.
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                sql(
+                    &compose,
+                    &format!(
+                        "INSERT INTO {table} SELECT g, 'during-' || g \
+                         FROM generate_series({}, {}) g",
+                        SEEDED + 1,
+                        SEEDED + DURING
+                    ),
+                )
+            });
+            wait_for(SEEDED as usize / 20, &mut child);
+            signal(&child, "KILL");
+        });
         let _ = child.wait();
         let first_ids = ids(&first);
         assert!(

@@ -37,7 +37,7 @@ CI executes. `docker compose down -v` removes everything.
 | File | Purpose |
 | :--- | :--- |
 | [`routes.yaml`](routes.yaml) | The route: `mongodb` input with `capture_all`, a `transform` to the document shape, `meilisearch` output |
-| [`docker-compose.yml`](docker-compose.yml) | MongoDB 8.2 (single-member replica set), Meilisearch 1.53, mq-bridge-app 1.0.1 |
+| [`docker-compose.yml`](docker-compose.yml) | MongoDB 8.2 (single-member replica set), Meilisearch 1.53, mq-bridge-app |
 | [`init.js`](init.js) | Initiates the replica set and inserts three products |
 | [`search.sh`](search.sh) | Asks Meilisearch for the three best matches |
 

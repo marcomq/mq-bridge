@@ -53,6 +53,7 @@ write the test there. Going up a layer costs roughly 100x the runtime.
 | A flow across views, or the app talking to the server | Playwright | `ui.spec.js` |
 | Keyboard/screen-reader reachability | Playwright + axe | `a11y.spec.js` |
 | Layout and spacing | Playwright screenshot | `ui-visual.spec.js` |
+| The CLI under failure: a signal, a kill and resume, a route that cannot start, a plugin fault | Scenario file, run against the binary | `tests/scenarios/*/*.yaml` ([README](tests/scenarios/README.md)) |
 
 Two rules that decide most cases:
 

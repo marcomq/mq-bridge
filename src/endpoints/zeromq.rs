@@ -1,7 +1,7 @@
 //! ZeroMQ endpoints. Two interchangeable backends share the framing/format
 //! `codec`:
 //!
-//! * [`zmq`] — the `zeromq` crate (zmq.rs), behind the `zeromq` feature.
+//! * `zmq` — the `zeromq` crate (zmq.rs), behind the `zeromq` feature.
 //! * [`omq`] — `omq-tokio` (omq.rs), behind the `zeromq-omq` feature (MSRV 1.93 /
 //!   edition 2024; in `full` and `portable`). Faster on the per-message
 //!   `raw`/`raw_framed` path.

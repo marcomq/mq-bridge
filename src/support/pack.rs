@@ -48,7 +48,6 @@ use crate::CanonicalMessage;
 use crate::models::PackFormat;
 use anyhow::{Result, anyhow, bail};
 use bytes::Bytes;
-use std::collections::HashMap;
 
 const MAGIC: &[u8; 4] = b"MQB1";
 const VERSION: u8 = 1;
@@ -249,11 +248,6 @@ pub(crate) fn unpack(
 /// into a large allocation. Beyond this the vector grows as records are read.
 const PREALLOC_RECORDS: usize = 4096;
 
-/// Metadata pairs to reserve up front, for the same reason as [`PREALLOC_RECORDS`]:
-/// a declared pair count is bounded by the bytes that follow, but two bytes on the
-/// wire buy an entry far larger than that in the map.
-const PREALLOC_PAIRS: usize = 64;
-
 /// Metadata pairs one record may carry. `max_messages` bounds how many records a
 /// batch expands into, not how large the map inside one of them grows, so without
 /// this ceiling a single record escapes that limit.
@@ -374,16 +368,15 @@ fn unpack_mqb(payload: &Bytes, limits: &UnpackLimits) -> Result<Vec<CanonicalMes
             if pairs > (body.len() - pos) / 2 {
                 bail!("packed record declares {pairs} metadata pairs but the batch is shorter");
             }
-            let mut metadata = HashMap::with_capacity(pairs.min(PREALLOC_PAIRS));
-            for _ in 0..pairs {
+            let metadata = (0..pairs).map(|_| {
                 let key_len = get_uvarint(&body, &mut pos)? as usize;
                 let key = std::str::from_utf8(take(&body, &mut pos, key_len, "metadata key")?)?;
                 let value_len = get_uvarint(&body, &mut pos)? as usize;
                 let value =
                     std::str::from_utf8(take(&body, &mut pos, value_len, "metadata value")?)?;
-                metadata.insert(key.to_string(), value.to_string());
-            }
-            message = message.with_metadata(metadata);
+                anyhow::Ok((key, value))
+            });
+            message.metadata = metadata.collect::<Result<_, _>>()?;
         }
         messages.push(message);
     }
@@ -396,6 +389,101 @@ fn unpack_mqb(payload: &Bytes, limits: &UnpackLimits) -> Result<Vec<CanonicalMes
     Ok(messages)
 }
 
+pub(crate) use crate::canonical_message::PACK_COUNT_KEY;
+/// Metadata key on a block a source packs for its sink (see `MessagePublisher::accepts_packed`):
+/// its media type.
+pub(crate) const PACK_FORMAT_KEY: &str = "mqb.pack.format";
+/// One JSON value per line.
+pub(crate) const NDJSON: &str = "application/x-ndjson";
+/// CSV text whose first record names the columns.
+pub(crate) const CSV: &str = "text/csv";
+/// An Arrow IPC stream: a schema and its record batches.
+#[cfg_attr(
+    not(any(feature = "arrow", feature = "object-store")),
+    allow(dead_code)
+)]
+pub(crate) const ARROW_STREAM: &str = "application/vnd.apache.arrow.stream";
+
+/// A block holding `batch` as one Arrow IPC stream.
+#[cfg(feature = "arrow")]
+#[cfg_attr(not(feature = "file"), allow(dead_code))]
+pub(crate) fn arrow_block(batch: &arrow_array::RecordBatch) -> anyhow::Result<CanonicalMessage> {
+    let mut writer = arrow_ipc::writer::StreamWriter::try_new(Vec::new(), &batch.schema())?;
+    writer.write(batch)?;
+    writer.finish()?;
+    let mut message = CanonicalMessage::new(writer.into_inner()?, None);
+    message.set_metadata(PACK_FORMAT_KEY, ARROW_STREAM);
+    message.set_metadata(PACK_COUNT_KEY, batch.num_rows().to_string());
+    Ok(message)
+}
+
+/// The record batches of Arrow blocks, each with its block's message id.
+#[cfg(feature = "arrow")]
+#[cfg_attr(not(any(feature = "sqlx", feature = "clickhouse")), allow(dead_code))]
+pub(crate) fn read_arrow_blocks(
+    blocks: Vec<CanonicalMessage>,
+) -> Result<Vec<(u128, arrow_array::RecordBatch)>> {
+    use anyhow::Context;
+    let mut batches = Vec::new();
+    for block in blocks {
+        let reader = arrow_ipc::reader::StreamReader::try_new(&block.payload[..], None)
+            .context("Failed to read an Arrow block")?;
+        for batch in reader {
+            batches.push((
+                block.message_id,
+                batch.context("Failed to read an Arrow block")?,
+            ));
+        }
+    }
+    Ok(batches)
+}
+
+/// Rows `from..to` of `batches`, as slices of the record batches they are in.
+#[cfg(feature = "arrow")]
+#[cfg_attr(not(any(feature = "sqlx", feature = "clickhouse")), allow(dead_code))]
+pub(crate) fn arrow_slices(
+    batches: &[(u128, arrow_array::RecordBatch)],
+    from: usize,
+    to: usize,
+) -> impl Iterator<Item = arrow_array::RecordBatch> + '_ {
+    let mut start = 0;
+    batches.iter().filter_map(move |(_, batch)| {
+        let end = start + batch.num_rows();
+        let (lo, hi) = (from.max(start), to.min(end));
+        let offset = start;
+        start = end;
+        (lo < hi).then(|| batch.slice(lo - offset, hi - lo))
+    })
+}
+
+/// Row `at` of `batches` as a one-row block with its block's message id, to report it failed.
+#[cfg(feature = "arrow")]
+#[cfg_attr(not(any(feature = "sqlx", feature = "clickhouse")), allow(dead_code))]
+pub(crate) fn arrow_row_block(
+    batches: &[(u128, arrow_array::RecordBatch)],
+    row: usize,
+) -> Result<CanonicalMessage> {
+    let mut at = row;
+    for (id, batch) in batches {
+        if at < batch.num_rows() {
+            let mut message = arrow_block(&batch.slice(at, 1))?;
+            message.message_id = *id;
+            return Ok(message);
+        }
+        at -= batch.num_rows();
+    }
+    bail!("row {row} is past the end of the batch")
+}
+
+/// Whether a message is a block of `format`, ignoring the media type's parameters.
+pub(crate) fn is_block(message: &CanonicalMessage, format: &str) -> bool {
+    message
+        .get_metadata(PACK_FORMAT_KEY)
+        .is_some_and(|media| media.split(';').next() == Some(format))
+}
+
+pub(crate) use crate::canonical_message::packed_rows as rows;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,7 +491,7 @@ mod tests {
     fn message(payload: &str, metadata: &[(&str, &str)]) -> CanonicalMessage {
         let mut message = CanonicalMessage::from(payload);
         for (key, value) in metadata {
-            message.set_metadata((*key).to_string(), (*value).to_string());
+            message.set_metadata(*key, *value);
         }
         message
     }
@@ -449,7 +537,7 @@ mod tests {
         let out = unpack(PackFormat::Mqb, &packed, &UnpackLimits::default()).unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].payload, input[0].payload);
-        assert_eq!(out[0].metadata_map(), input[0].metadata_map());
+        assert_eq!(&out[0].metadata, &input[0].metadata);
         assert_eq!(out[0].message_id, input[0].message_id);
     }
 
@@ -469,7 +557,7 @@ mod tests {
         assert_eq!(out.len(), input.len());
         for (i, (got, want)) in out.iter().zip(&input).enumerate() {
             assert_eq!(got.payload, want.payload, "record {i}");
-            assert_eq!(got.metadata_map(), want.metadata_map(), "record {i}");
+            assert_eq!(&got.metadata, &want.metadata, "record {i}");
             assert_eq!(got.message_id, want.message_id, "record {i}");
         }
     }
@@ -549,7 +637,7 @@ mod tests {
             assert_eq!(out.len(), input.len(), "cut at {cut}");
             for (got, want) in out.iter().zip(&input) {
                 assert_eq!(got.payload, want.payload, "cut at {cut}");
-                assert_eq!(got.metadata_map(), want.metadata_map(), "cut at {cut}");
+                assert_eq!(&got.metadata, &want.metadata, "cut at {cut}");
             }
         }
     }
@@ -723,7 +811,7 @@ mod proptests {
             prop_assert_eq!(out.len(), input.len());
             for (got, want) in out.iter().zip(&input) {
                 prop_assert_eq!(&got.payload, &want.payload);
-                prop_assert_eq!(got.metadata_map(), want.metadata_map());
+                prop_assert_eq!(&got.metadata, &want.metadata);
                 prop_assert_eq!(got.message_id, want.message_id);
             }
         }

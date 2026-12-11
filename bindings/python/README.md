@@ -176,10 +176,10 @@ Route.from_config({
 
 | Job | mq-bridge | Baseline |
 | :--- | ---: | :--- |
-| Postgres → JSONL, 100k rows | **197,628 rows/s** | Meltano `tap-postgres` → `target-jsonl`: 16,330 rows/s (**~12x**) |
-| CSV → JSONL, 1M mixed-type rows | **3,134,796 rows/s**, ~29 MiB RAM | Meltano `tap-csv` → `target-jsonl`: 9,771 rows/s, ~444 MiB RAM (**~321x**) |
-| CSV → JSONL, 1M rows, typing `transform` | **1,594,896 rows/s** | Redpanda Connect, Bloblang `mapping`: 81,893 rows/s (**~19.5x**) |
-| Kafka → file, 1M rows | **878,105 rows/s** | Sea Streamer: 492,465 rows/s (**~1.8x**) |
+| Postgres → JSONL, 1M rows | **1,024,590 rows/s** | Meltano `tap-postgres` → `target-jsonl`: 14,792 rows/s (**~69x**) |
+| CSV → JSONL, 1M mixed-type rows | **6,896,551 rows/s**, ~34 MiB RAM | Meltano `tap-csv` → `target-jsonl`: 16,933 rows/s, ~1.1 GiB RAM (**~407x**) |
+| CSV → JSONL, 1M rows, typing `transform` | **4,149,377 rows/s** | Redpanda Connect, Bloblang `mapping`: 113,700 rows/s (**~36x**) |
+| Kafka → file, 1M rows | **1,402,688 rows/s** | Sea Streamer: 724,480 rows/s (**~1.9x**) |
 
 Every baseline, command and caveat is in the [ETL benchmark harness](https://github.com/marcomq/mq-bridge/blob/main/apps/mq-bridge-app/benches/etl/README.md). mq-bridge's HTTP path is also listed on the third-party [http-arena.com](https://www.http-arena.com/#sort=rps:-1&q=python) leaderboard, which updates live, so rankings shift over time.
 
@@ -239,7 +239,9 @@ with Caller.from_file("routes.yaml", "users") as users:
     found = users.call_many([{"path": "/u/7"}, {"path": "/u/8"}])
 ```
 
-`call()` sends its keyword arguments (or one mapping) as a JSON object and returns the parsed answer; `call_many()` does that for several and returns one answer or `RuntimeError` per request. `call_message()` / `call_many_messages()` take and return `Message`s, e.g. to keep metadata. `Caller.from_file` / `from_config` take the same shapes as `Route`, but a route without `input` reads from the caller and one without `output` answers with the message. `Caller.from_route(route)` deploys a route built in code, with its handler.
+`call()` sends its keyword arguments (or one mapping) as a JSON object and returns the parsed answer; `call_many()` does that for several and returns one answer or `RuntimeError` per request. `call_message()` / `call_many_messages()` take and return `Message`s, e.g. to keep metadata. `Caller.from_file` / `from_str` / `from_config` take the same shapes as `Route`, but a route without `input` reads from the caller and one without `output` answers with the message. `Caller.from_route(route)` deploys a route built in code, with its handler.
+
+In asyncio code, `await users.acall(path="/u/7")` does what `call()` does without blocking the event loop or needing a thread per call; calls awaited at the same time from many tasks reach the route as one batch. On the lookup bench (Postgres, 1,024 concurrent tasks) that is about 3x the throughput of 1,024 threads calling `call()`. Cancelling the awaiting task does not withdraw the request.
 
 A message the route fails raises `RuntimeError` with the error text at once. `send()` returns `None` when the route accepts a message without an answer; `call()` raises then, so leave out the output, end it with `response: {}`, or use an endpoint that answers.
 
@@ -348,6 +350,24 @@ route.start()
 ```
 
 Implement `send_batch(messages)` instead of `receive_batch` for an output. A middleware works the same way via `register_middleware`, with `on_receive` / `on_send` hooks that return one slot per input message (`None` drops it).
+
+An output that lists `packed_formats` can take a whole block of rows as one message. With `"application/vnd.apache.arrow.stream"`, a CSV `file` source behind a schema-only `transform`, or a Postgres `sqlx` source with `cursor_column`, sends Arrow IPC blocks instead of one JSON message per row, so a DataFrame costs one copy per block:
+
+```python
+import polars as pl
+
+class DataFrameSink:
+    packed_formats = ["application/vnd.apache.arrow.stream"]
+
+    def send_batch(self, messages):
+        if messages[0].metadata.get("mqb.pack.format") == self.packed_formats[0]:
+            for m in messages:   # m.metadata["mqb.pack.count"] is the block's row count
+                train_on(pl.read_ipc_stream(m.payload))   # pandas: pyarrow.ipc.open_stream(m.payload).read_all().to_pandas()
+        else:
+            train_on(pl.DataFrame([m.json() for m in messages]))
+```
+
+Rows still come one message each when no source in the route can write blocks, and for the first read of a CSV file, which holds its header. A batch holds either blocks or rows, never both. A failed `send_batch` fails the whole block.
 
 Each endpoint instance runs on its own thread and never sees concurrent calls, so it need not be thread-safe. Register before starting a route that names it; the registry is process-global and rejects a duplicate name, so use `unregister_endpoint(name)` / `unregister_middleware(name)` to release one once the routes using it have stopped.
 

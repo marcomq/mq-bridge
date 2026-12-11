@@ -200,7 +200,7 @@ jobs:
           # The test fns are named test_all_* (filtered to ibm-mq via
           # MQB_TEST_BACKEND). The previous test_ibm_mq_* filters matched no
           # test, so this job silently ran zero tests.
-          cargo test --test integration_test --features ibm-mq,test-utils,rustls-ring -- \
+          cargo test --test integration_test --features ibm-mq,test-utils,rustls-aws-lc -- \
             --ignored --nocapture --test-threads=1 \
             test_all_subscriber_logic \
             test_all_performance_pipeline \
@@ -210,7 +210,7 @@ jobs:
       - name: Run IBM MQ TLS tests
         if: steps.mqclient.outputs.available == 'true'
         run: |
-          cargo test --test integration_test --features ibm-mq,test-utils,rustls-ring -- \
+          cargo test --test integration_test --features ibm-mq,test-utils,rustls-aws-lc -- \
             --ignored --nocapture --test-threads=1 \
             test_ibm_mq_tls_roundtrip
 

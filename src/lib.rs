@@ -122,11 +122,12 @@
 //! | `compression`, `encryption` | gzip / lz4 / zstd and AEAD encryption for files, objects and payloads |
 //! | `dedup`, `filter`, `aggregate` | The `deduplication`, `filter` and `aggregate` middlewares |
 //! | `metrics`, `otel` | Metrics and OpenTelemetry span middlewares |
-//! | `avro` | Confluent-framed Avro payloads with a schema registry |
 //! | `yaml` | YAML config files; JSON works without it |
 //! | `plugin`, `plugin-sdk` | Load native endpoint plugins; author one |
+//! | `config` | Configurations, with their endpoints and middlewares (on by default) |
+//! | `plugin-host` | `plugin` without `config` |
 //! | `schema` | JSON Schema for the config models |
-//! | `rustls-ring`, `rustls-aws-lc` | The TLS crypto provider; pick one when using TLS |
+//! | `rustls-aws-lc` | The TLS crypto provider; needed when using TLS |
 //!
 //! The in-memory endpoint ([`endpoints::memory`]) and the `retry`, `dlq` and
 //! `transform` middlewares need no feature; the file endpoint needs `file`,
@@ -179,14 +180,19 @@
 
 #![warn(rustdoc::broken_intra_doc_links)]
 #![warn(rustdoc::missing_crate_level_docs)]
+// Some helpers in the core are only used by what `config` adds.
+#![cfg_attr(not(feature = "config"), allow(dead_code, unused_imports))]
+
+#[cfg(not(feature = "compat-2-0"))]
+compile_error!(
+    "mq-bridge with `default-features = false` needs the feature `compat-2-0` (or `url`, `config`, `plugin-host`)"
+);
 
 #[cfg(any(doc, doctest))]
 #[doc = include_str!("../docs/HANDLERS.md")]
 pub mod handlers_guide {}
 
 pub mod blocking_handler;
-pub mod bridge;
-pub mod caller;
 pub mod canonical_message;
 // Not feature-gated: the trait, the file backend and the URL parser need no
 // optional dependency, and each external backend already reports its own
@@ -195,22 +201,17 @@ pub mod checkpoint;
 #[cfg(feature = "file")]
 pub(crate) mod codec;
 pub mod command_handler;
-mod config_file;
-pub mod endpoints;
 pub mod errors;
 pub mod event_handler;
-pub mod event_store;
 pub mod extensions;
-pub mod middleware;
 pub mod models;
 pub mod outcomes;
-#[cfg(feature = "plugin")]
+#[cfg(feature = "plugin-host")]
 pub mod plugin;
 pub mod publisher;
 pub mod response;
 pub mod route;
 pub mod shutdown;
-pub mod stream_caller;
 pub mod support;
 #[cfg(feature = "test-utils")]
 pub mod test_utils;
@@ -218,22 +219,15 @@ pub mod traits;
 pub mod type_handler;
 
 pub use anyhow;
-pub use bridge::Bridge;
-pub use caller::{CallFields, Caller, CallerBuilder};
-pub use canonical_message::{CanonicalMessage, MessageContext};
-pub use config_file::deploy_file;
+pub use canonical_message::{CanonicalMessage, MessageContext, Metadata};
 pub use errors::HandlerError;
 pub use models::Route;
 pub use outcomes::{Handled, Passthrough, Received, ReceivedBatch, Sent, SentBatch};
 pub use publisher::Publisher;
-pub use stream_caller::{StreamCaller, StreamCancel, StreamEnd, StreamReply, StreamToken};
-
-pub use endpoints::memory::get_or_create_channel;
 pub use publisher::{get_publisher, list_publishers, register_publisher, unregister_publisher};
 pub use route::{
-    DeployedTopology, RouteOutcome, Topology, TopologyError, get_route, list_routes,
-    register_endpoint, route_outcome, route_status, set_route_display_name, stop_route,
-    unregister_endpoint, with_endpoint_overrides,
+    RouteOutcome, get_route, list_routes, register_endpoint, route_outcome, route_status,
+    set_route_display_name, stop_route, unregister_endpoint, with_endpoint_overrides,
 };
 
 // Re-export the underlying driver crate for each feature-gated endpoint, so
@@ -274,8 +268,31 @@ pub use pgwire_replication;
 #[cfg(any(feature = "sqlite", feature = "sqlx"))]
 pub use sqlx;
 
-pub mod consumer {
-    pub use crate::middleware::apply_middlewares_to_consumer as apply_middlewares;
+/// Marks every item in it as needing the feature `config`: configurations, endpoints and
+/// middlewares. Without it only the core is left.
+macro_rules! with_config {
+    ($($item:item)*) => { $( #[cfg(feature = "config")] $item )* };
+}
+
+with_config! {
+    pub mod bridge;
+    pub mod caller;
+    mod config_file;
+    pub mod endpoints;
+    pub mod event_store;
+    pub mod middleware;
+    pub mod stream_caller;
+
+    pub use bridge::Bridge;
+    pub use caller::{CallFields, Caller, CallerBuilder};
+    pub use config_file::deploy_file;
+    pub use stream_caller::{StreamCaller, StreamCancel, StreamEnd, StreamReply, StreamToken};
+    pub use endpoints::memory::get_or_create_channel;
+    pub use route::{DeployedTopology, Topology, TopologyError};
+
+    pub mod consumer {
+        pub use crate::middleware::apply_middlewares_to_consumer as apply_middlewares;
+    }
 }
 
 /// The application name, derived from the package name in Cargo.toml.

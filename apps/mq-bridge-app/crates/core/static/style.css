@@ -53,6 +53,13 @@ body {
     --topbar-h: 36px;
     --font: 'Geist Mono', monospace, system-ui, -apple-system, sans-serif;
     --font-ui: system-ui, -apple-system, sans-serif;
+    --radius: 6px;
+    --radius-panel: 10px;
+    --wa-form-control-border-radius: var(--radius);
+    --wa-panel-border-radius: var(--radius-panel);
+    --wa-font-family-body: var(--font-ui);
+    --wa-font-family-heading: var(--font-ui);
+    --wa-font-family-code: 'Geist Mono', monospace;
 }
 
 :root.wa-dark {
@@ -144,7 +151,7 @@ body {
     z-index: 1000;
     background: var(--wa-color-surface-default, white);
     border: 1px solid #ccc;
-    border-radius: 8px;
+    border-radius: var(--radius-panel);
     box-shadow: 0 6px 18px rgb(0 0 0 / 0.14);
     min-width: 140px;
     margin-top: 4px;
@@ -165,7 +172,7 @@ body {
     font-size: 11px;
     width: 100%;
     white-space: nowrap;
-    border-radius: 5px;
+    border-radius: var(--radius);
 }
 
 .add-menu button:hover {
@@ -194,7 +201,7 @@ body {
     width: 30px;
     height: 30px;
     border: 0;
-    border-radius: 6px;
+    border-radius: var(--radius);
     background: transparent;
     color: #666;
     cursor: pointer;
@@ -212,6 +219,11 @@ body {
     width: 54px;
 }
 
+.header-save-button.dirty {
+    color: var(--accent-blue);
+    font-weight: 600;
+}
+
 .header-save-button:disabled {
     cursor: default;
     opacity: 0.72;
@@ -219,17 +231,6 @@ body {
 
 .header-save-button .save-icon {
     display: block;
-}
-
-.header-save-button .dirty-dot {
-    position: absolute;
-    top: 6px;
-    right: -5px;
-    width: 7px;
-    height: 7px;
-    border-radius: 999px;
-    background: #2684ff;
-    box-shadow: 0 0 0 2px var(--bg-panel);
 }
 
 .header-save-button:hover,
@@ -252,7 +253,7 @@ body {
     min-width: 90px;
     padding: 4px;
     border: 1px solid #ccc;
-    border-radius: 8px;
+    border-radius: var(--radius-panel);
     background: var(--wa-color-surface-default, white);
     box-shadow: 0 6px 18px rgb(0 0 0 / 0.14);
 }
@@ -261,7 +262,7 @@ body {
     display: block;
     width: 100%;
     border: 0;
-    border-radius: 5px;
+    border-radius: var(--radius);
     padding: 6px 8px;
     background: transparent;
     color: inherit;
@@ -319,7 +320,7 @@ body {
     color: var(--text-muted);
     border: 1px solid transparent;
     border-bottom: none;
-    border-radius: 4px 4px 0 0;
+    border-radius: var(--radius) var(--radius) 0 0;
     cursor: pointer;
     display: flex;
     align-items: center;
@@ -336,9 +337,9 @@ body {
 
 .main-tab.active {
     color: var(--text-primary);
-    background: var(--bg-base);
+    background: var(--bg-panel);
     border-color: var(--border);
-    border-bottom-color: var(--bg-base);
+    border-bottom-color: var(--bg-panel);
     margin-bottom: -1px;
 }
 
@@ -389,7 +390,7 @@ body {
     flex: 1;
     background: var(--bg-input);
     border: 1px solid var(--border);
-    border-radius: 3px;
+    border-radius: var(--radius);
     padding: 5px 8px;
     font-size: 11px;
     color: var(--text-primary);
@@ -409,7 +410,7 @@ body {
     height: 22px;
     background: var(--bg-surface);
     border: 1px solid var(--border);
-    border-radius: 3px;
+    border-radius: var(--radius);
     color: var(--text-muted);
     cursor: pointer;
     display: flex;
@@ -431,7 +432,7 @@ body {
     min-height: 22px;
     height: 22px;
     padding: 0;
-    border-radius: 3px;
+    border-radius: var(--radius);
     background: var(--bg-surface);
     border-color: var(--border);
     color: var(--text-muted);
@@ -484,23 +485,65 @@ body {
     font-weight: 600;
 }
 
+.group-count {
+    font-size: 10px;
+    font-weight: 500;
+    line-height: 14px;
+    width: 21px;
+    margin-right: -7px;
+    box-sizing: border-box;
+    text-align: center;
+    border-radius: 7px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+}
+
+.sidebar-item .proto-badge {
+    box-sizing: border-box;
+    min-width: 46px;
+}
+
 .tree-guide {
     display: block;
     align-self: stretch;
     flex: 0 0 auto;
     min-width: 0;
-    background-image: repeating-linear-gradient(
-        to right,
-        transparent 0 11px,
-        color-mix(in srgb, var(--border) 80%, transparent) 11px 12px,
-        transparent 12px 14px
-    );
+    position: relative;
     opacity: 0.85;
+}
+
+.tree-guide--branch::before,
+.tree-guide--branch::after {
+    content: "";
+    position: absolute;
+    left: var(--branch-x);
+    background: var(--border);
+}
+
+/* Spans the row padding so the lines join between rows. */
+.tree-guide--branch::before {
+    top: -5px;
+    bottom: -5px;
+    width: 1px;
+}
+
+.tree-guide--last::before {
+    bottom: 50%;
+}
+
+.tree-guide--branch::after {
+    top: 50%;
+    width: calc(100% - var(--branch-x) - 2px);
+    height: 1px;
 }
 
 .tree-caret {
     width: 12px;
     flex: 0 0 12px;
+    text-align: center;
     color: var(--text-dim);
 }
 
@@ -576,7 +619,7 @@ button.sidebar-item:focus-visible {
     font-weight: 700;
     font-family: var(--font);
     padding: 1px 4px;
-    border-radius: 2px;
+    border-radius: var(--radius);
     flex-shrink: 0;
     min-width: 36px;
     text-align: center;
@@ -647,8 +690,8 @@ button.sidebar-item:focus-visible {
 }
 
 .item-status {
-    width: 5px;
-    height: 5px;
+    width: 7px;
+    height: 7px;
     border-radius: 50%;
     flex-shrink: 0;
 }
@@ -657,7 +700,8 @@ button.sidebar-item:focus-visible {
     background: var(--accent-http);
 }
 
-.status-err {
+.status-err,
+.status-error {
     background: var(--accent-kafka);
 }
 
@@ -847,7 +891,7 @@ button.content-tab:focus-visible {
 .method-select {
     background: var(--bg-input);
     border: 1px solid var(--border);
-    border-radius: 3px;
+    border-radius: var(--radius);
     font-size: 11px;
     font-weight: 700;
     font-family: var(--font);
@@ -874,7 +918,7 @@ button.content-tab:focus-visible {
     min-width: 0;
     background: var(--bg-input);
     border: 1px solid var(--border);
-    border-radius: 3px;
+    border-radius: var(--radius);
     padding: 6px 10px;
     font-size: 12px;
     font-family: var(--font);
@@ -942,11 +986,11 @@ button.content-tab:focus-visible {
 .field-input {
     background: var(--bg-input);
     border: 1px solid var(--border);
-    border-radius: 3px;
+    border-radius: var(--radius);
     padding: 9px 12px;
-    font-size: 11px;
+    font-size: 12px;
     color: var(--text-primary);
-    font-family: var(--font);
+    font-family: var(--font-ui);
     outline: none;
     width: 100%;
     transition: border-color 0.14s ease, box-shadow 0.14s ease, background 0.14s ease;
@@ -1015,7 +1059,7 @@ textarea.field-input {
 
 .field-grid fieldset {
     border: 1px solid color-mix(in srgb, var(--border) 78%, transparent);
-    border-radius: 5px;
+    border-radius: var(--radius);
     padding: 14px 16px 16px;
     margin: 10px 0 6px;
     background-color: color-mix(in srgb, var(--bg-panel) 96%, transparent);
@@ -1083,7 +1127,7 @@ textarea.field-input {
 .mqb-form-advanced-block {
     padding: 14px 16px;
     border: 1px dashed color-mix(in srgb, var(--border) 72%, transparent);
-    border-radius: 5px;
+    border-radius: var(--radius);
     background: color-mix(in srgb, var(--bg-surface) 78%, transparent);
 }
 
@@ -1115,7 +1159,7 @@ textarea.field-input {
     gap: 12px;
     padding: 16px 18px;
     border: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
-    border-radius: 5px;
+    border-radius: var(--radius);
     background: color-mix(in srgb, var(--bg-panel) 90%, transparent);
 }
 
@@ -1179,7 +1223,7 @@ textarea.field-input {
 .mqb-empty-inline-note {
     padding: 10px 12px;
     border: 1px dashed color-mix(in srgb, var(--border) 72%, transparent);
-    border-radius: 10px;
+    border-radius: var(--radius-panel);
     color: var(--text-muted);
     font-size: 11px;
 }
@@ -1196,7 +1240,7 @@ textarea.field-input {
     margin: 0;
     padding: 0;
     border: 1px solid var(--border);
-    border-radius: 4px;
+    border-radius: var(--radius);
     background: color-mix(in srgb, var(--bg-panel) 88%, #fff 12%);
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
     display: inline-block;
@@ -1340,7 +1384,7 @@ textarea.field-input {
     font-size: 10px;
     background: var(--bg-surface);
     border: 1px solid var(--border);
-    border-radius: 10px;
+    border-radius: var(--radius-panel);
     padding: 1px 7px;
     color: var(--text-muted);
 }
@@ -1524,7 +1568,7 @@ textarea.field-input {
 
 .ap-row {
     border: 1px solid var(--border);
-    border-radius: 3px;
+    border-radius: var(--radius);
     margin: 10px 0 4px;
     background: var(--bg-panel);
     overflow: hidden;
@@ -1553,11 +1597,11 @@ textarea.field-input {
     min-width: 200px;
     background: var(--bg-input);
     border: 1px solid var(--border);
-    border-radius: 3px;
+    border-radius: var(--radius);
     padding: 6px 10px;
     font-size: 11px;
     color: var(--text-primary);
-    font-family: var(--font);
+    font-family: var(--font-ui);
     outline: none;
 }
 
@@ -1662,7 +1706,7 @@ textarea.field-input {
     margin: 12px;
     padding: 20px;
     border: 1px dashed var(--border);
-    border-radius: 6px;
+    border-radius: var(--radius);
     background: color-mix(in srgb, var(--bg-surface) 82%, transparent);
     color: var(--text-muted);
 }
@@ -1674,7 +1718,7 @@ textarea.field-input {
 
 wa-button::part(base) {
     min-height: 30px;
-    border-radius: 3px;
+    border-radius: var(--radius);
     font-size: 11px;
     font-weight: 600;
     font-family: var(--font-ui);
@@ -1704,7 +1748,7 @@ wa-button[variant="neutral"]::part(base) {
     appearance: none;
     min-height: 30px;
     padding: 6px 13px;
-    border-radius: 3px;
+    border-radius: var(--radius);
     border: 1px solid transparent;
     font-size: 11px;
     font-weight: 600;
@@ -1817,7 +1861,7 @@ wa-button[variant="neutral"]::part(base) {
     height: 15px;
     background: var(--bg-surface);
     border: 1px solid var(--border);
-    border-radius: 8px;
+    border-radius: var(--radius-panel);
     cursor: pointer;
     position: relative;
     transition: background 0.2s;
@@ -1872,7 +1916,12 @@ wa-button[variant="neutral"]::part(base) {
 
 ::-webkit-scrollbar-thumb {
     background: var(--border);
-    border-radius: 3px;
+    border-radius: var(--radius);
+}
+
+#tab-config,
+#tab-status {
+    background: var(--bg-panel);
 }
 
 #tab-config {
@@ -1997,11 +2046,18 @@ wa-button[variant="neutral"]::part(base) {
     width: auto;
     max-width: none;
     margin-left: auto;
-    padding: 6px 8px;
+}
+
+/* Floating bars (editor actions, unsaved changes) share one look. */
+.editor-action-bar--compact .section-actions-right,
+.mqb-floating-bar {
+    align-items: center;
+    gap: 8px;
+    padding: 6px;
     border: 1px solid var(--border);
-    border-radius: 6px;
-    background: color-mix(in srgb, var(--bg-panel) 96%, transparent);
-    box-shadow: 0 1px 2px color-mix(in srgb, var(--text-primary) 6%, transparent);
+    border-radius: var(--radius-panel);
+    background: var(--bg-panel);
+    box-shadow: 0 4px 16px color-mix(in srgb, var(--text-primary) 12%, transparent);
 }
 
 .pane-top-form .editor-action-bar--compact,
@@ -2029,7 +2085,7 @@ wa-button.is-dirty::part(base) {
     flex: 1;
     background: var(--bg-input);
     border: 1px solid var(--border);
-    border-radius: 3px;
+    border-radius: var(--radius);
     padding: 10px 12px;
     font-family: var(--font);
     font-size: 11px;
@@ -2196,7 +2252,7 @@ wa-button.is-dirty::part(base) {
     width: 100%;
     background: transparent;
     border: 1px solid transparent;
-    border-radius: 2px;
+    border-radius: var(--radius);
     padding: 2px 4px;
     font-size: 11px;
     font-family: var(--font);
@@ -2210,7 +2266,7 @@ wa-button.is-dirty::part(base) {
 }
 
 wa-details::part(base) {
-    border-radius: 5px;
+    border-radius: var(--radius);
 }
 
 wa-details::part(header) {
@@ -2222,3 +2278,246 @@ wa-details::part(content) {
     padding-top: 2px;
     padding-bottom: 5px;
 }
+
+/* ── SCHEMA FORM ──
+   One grid for every field at every depth: labels in a fixed column, vertically centred on
+   their control; nested groups indent their rule but keep the control column aligned. */
+.mqb-schema-form {
+    --form-label-col: 200px;
+    --form-col-gap: 20px;
+    --control-h: 32px;
+    --group-indent: 14px;
+
+    display: flex;
+    flex-direction: column;
+    max-width: 1120px;
+    font-family: var(--font-ui);
+}
+
+.mqb-schema-form .mqb-form-block {
+    gap: 0;
+}
+
+.mqb-schema-form .wa-form-row {
+    grid-template-columns: var(--form-label-col) minmax(0, 1fr);
+    column-gap: var(--form-col-gap);
+    align-items: start;
+    padding: 7px 0;
+    border-bottom: 0;
+}
+
+.mqb-schema-form .mqb-group-body .wa-form-row {
+    grid-template-columns: calc(var(--form-label-col) - var(--group-indent) - 2px) minmax(0, 1fr);
+}
+
+.mqb-schema-form .mqb-group-body .mqb-group-body .wa-form-row {
+    grid-template-columns: calc(var(--form-label-col) - 2 * (var(--group-indent) + 2px)) minmax(0, 1fr);
+}
+
+.mqb-schema-form .mqb-group-body .mqb-group-body .mqb-group-body .wa-form-row {
+    grid-template-columns: calc(var(--form-label-col) - 3 * (var(--group-indent) + 2px)) minmax(0, 1fr);
+}
+
+.mqb-schema-form .wa-form-label {
+    width: auto;
+    min-height: var(--control-h);
+    padding-top: 0;
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 1.3;
+    color: var(--text-primary);
+}
+
+.mqb-schema-form .wa-form-col > :not(.form-description):last-child {
+    margin-bottom: 0;
+}
+
+.mqb-schema-form .wa-form-col > .wa-checkbox {
+    margin-top: calc((var(--control-h) - 18px) / 2);
+}
+
+.mqb-schema-form .form-description {
+    margin-top: 5px;
+    white-space: pre-line;
+    max-width: 78ch;
+    font-family: var(--font-ui);
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--text-muted);
+}
+
+.mqb-schema-form .field-input {
+    height: var(--control-h);
+    padding: 0 10px;
+    font-size: 13px;
+    border-radius: var(--radius);
+}
+
+.mqb-schema-form textarea.field-input {
+    height: auto;
+    min-height: 72px;
+    padding: 7px 10px;
+    line-height: 1.5;
+}
+
+.mqb-schema-form select.field-input,
+select.field-input {
+    appearance: none;
+    -webkit-appearance: none;
+    padding-right: 30px;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%234e5f7b' stroke-width='1.6'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 11px center;
+}
+
+.mqb-group {
+    margin: 14px 0 6px;
+}
+
+.mqb-group-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 30px;
+    padding-bottom: 5px;
+    border-bottom: 1px solid var(--border);
+}
+
+.mqb-group-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-primary);
+}
+
+.mqb-group-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    cursor: pointer;
+}
+
+.mqb-group-actions {
+    margin-left: auto;
+    display: flex;
+    gap: 8px;
+}
+
+.mqb-group-description {
+    margin: 6px 0 0;
+    white-space: pre-line;
+    max-width: 78ch;
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--text-muted);
+}
+
+.mqb-group-body {
+    margin-top: 4px;
+    padding-left: var(--group-indent);
+    border-left: 2px solid color-mix(in srgb, var(--border) 70%, transparent);
+}
+
+.mqb-group-body:empty {
+    display: none;
+}
+
+.mqb-array-items {
+    display: flex;
+    flex-direction: column;
+}
+
+.mqb-array-items > .mqb-group:first-child {
+    margin-top: 6px;
+}
+
+.mqb-array-add {
+    align-self: flex-start;
+    width: auto;
+    margin: 8px 0 4px;
+    field-sizing: content;
+}
+
+.mqb-scalar-list {
+    gap: 6px;
+}
+
+.mqb-scalar-item {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 10px;
+    align-items: center;
+}
+
+.mqb-entry-key {
+    max-width: 280px;
+}
+
+.mqb-link-button {
+    appearance: none;
+    border: 0;
+    background: none;
+    padding: 4px 0;
+    font: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--accent-blue);
+    cursor: pointer;
+}
+
+.mqb-link-button:hover {
+    text-decoration: underline;
+}
+
+.mqb-link-button--danger {
+    color: var(--accent-kafka);
+}
+
+.mqb-schema-form .mqb-form-toggle {
+    margin: 8px 0 2px;
+    display: inline-flex;
+    gap: 6px;
+    align-items: center;
+}
+
+.mqb-schema-form .mqb-form-advanced-block {
+    margin-top: 4px;
+    padding: 0;
+    border: 0;
+    background: none;
+}
+
+.mqb-disclosure {
+    display: inline-block;
+    width: 10px;
+}
+
+/* Editors that keep their own fieldset (headers, env vars, basic auth) read like the groups. */
+.mqb-schema-form fieldset.mqb-inline-editor {
+    margin: 14px 0 6px;
+    padding: 0;
+    border: 0;
+    background: none;
+    box-shadow: none;
+    gap: 8px;
+}
+
+.mqb-schema-form fieldset.mqb-inline-editor > legend {
+    width: 100%;
+    margin-bottom: 8px;
+    padding: 0 0 5px;
+    border-bottom: 1px solid var(--border);
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: normal;
+    text-transform: none;
+    color: var(--text-primary);
+}
+
+.mqb-schema-form .mqb-empty-inline-note {
+    font-size: 12px;
+}
+
+.mqb-schema-form .response-editor-actions {
+    display: flex;
+}
+

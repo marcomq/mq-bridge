@@ -4,13 +4,14 @@
 //  git clone https://github.com/marcomq/mq-bridge
 
 use super::TRANSFORM_ERROR_KEY;
-use super::coerce::{Crumb, Ty, render_path};
-use super::error::{ErrorKind, TransformError};
 use super::path::{CompiledPath, CompiledRule, Seg, insert_at, paths_are_disjoint};
-use super::schema::CompiledSchema;
 use crate::CanonicalMessage;
 use crate::middleware::raw_json::RawPairs;
 use crate::models::{MappingRule, TransformErrorPolicy, TransformMiddleware};
+use crate::support::json_schema::Opts;
+use crate::support::json_schema::coerce::{Crumb, Ty, render_path};
+use crate::support::json_schema::error::{ErrorKind, TransformError};
+use crate::support::json_schema::schema::CompiledSchema;
 use bytes::Bytes;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
@@ -20,13 +21,6 @@ use zen_expression::compiler::{FetchFastTarget, Opcode};
 use zen_expression::variable::Symbol;
 #[cfg(feature = "zen")]
 use zen_expression::{Expression, Variable, compile_expression, expression::Standard};
-
-#[derive(Debug, Clone, Copy)]
-pub(super) struct Opts {
-    pub(super) coerce: bool,
-    pub(super) apply_defaults: bool,
-    pub(super) coerce_empty_as_null: bool,
-}
 
 // --- Compiled configuration ---
 
@@ -42,20 +36,47 @@ pub(super) struct Compiled {
     pub(super) schema: Option<CompiledSchema>,
     pub(super) opts: Opts,
     pub(super) on_error: TransformErrorPolicy,
-    /// Decided once: whether a fast path may be tried at all.
-    pub(super) fast_eligible: bool,
-    /// Decided once: an expression with no mapping or schema stage beside it, which lets
-    /// the payload be read straight into the engine's own `Variable`.
-    #[cfg(feature = "zen")]
-    expression_only: bool,
-    /// `Some` when the mapping is a plain projection `project_fast` can serve; parallel
-    /// to `rules`, which stays the source of truth for everything else about a rule.
-    pub(super) fast_map: Option<Vec<FastMapRule>>,
+    pub(super) strategy: Strategy,
     /// Decided once: whether picked values can be moved out of the input, see
     /// [`paths_are_disjoint`].
     pub(super) take_inputs: bool,
     /// Decided once: see `map_sorts_keys`.
     pub(super) sort_keys: bool,
+    /// Distinguishes this configuration's root layouts from others on the same thread.
+    id: u64,
+}
+
+/// How messages are processed, decided once from the configuration. `Walk` and `Project`
+/// fall back to `General` for payloads they can't serve.
+#[derive(Debug)]
+pub(super) enum Strategy {
+    /// Schema only, see `transform_fast`.
+    Walk,
+    /// A plain projection, see `project_fast`. Parallel to `rules`, which stays the source
+    /// of truth for everything else about a rule.
+    Project(Vec<FastMapRule>),
+    /// Expression only, see `transform_expression_only`.
+    #[cfg(feature = "zen")]
+    Expression,
+    /// Parses the payload once and runs every configured stage.
+    General,
+}
+
+impl Strategy {
+    fn new(rules: &[CompiledRule], schema: Option<&CompiledSchema>, has_expression: bool) -> Self {
+        #[cfg(feature = "zen")]
+        if has_expression && rules.is_empty() && schema.is_none() {
+            return Strategy::Expression;
+        }
+        if has_expression {
+            return Strategy::General;
+        }
+        // A root that isn't walkable at runtime (a scalar, an escaped key) falls back.
+        if rules.is_empty() && schema.is_some_and(CompiledSchema::is_walkable) {
+            return Strategy::Walk;
+        }
+        compile_projection(rules, schema).map_or(Strategy::General, Strategy::Project)
+    }
 }
 
 /// A mapping rule reduced to what `project_fast` needs: the single top-level input key to
@@ -81,21 +102,11 @@ pub(super) fn map_sorts_keys() -> bool {
     probe.keys().next().is_some_and(|first| first == "a")
 }
 
-/// Whether a span walk may stand in for parsing the whole payload: a schema-only config
-/// whose root is an object or array schema. A root that is not walkable at runtime (a
-/// scalar, an escaped key) still falls back per message.
-pub(super) fn fast_eligible(rules: &[CompiledRule], schema: Option<&CompiledSchema>) -> bool {
-    if !rules.is_empty() {
-        return false;
-    }
-    schema.is_some_and(CompiledSchema::is_walkable)
-}
-
 /// The mapping-only subset `project_fast` can serve: no schema, and every rule lifts one
 /// top-level field to one output key with no default. The output is then a subset of the
 /// input's top-level fields, which a span walk can assemble without building a `Value` at
 /// all. Deeper source paths, nested output keys and defaults keep the general path.
-pub(super) fn compile_projection(
+fn compile_projection(
     rules: &[CompiledRule],
     schema: Option<&CompiledSchema>,
 ) -> Option<Vec<FastMapRule>> {
@@ -117,6 +128,102 @@ pub(super) fn compile_projection(
             })
         })
         .collect()
+}
+
+/// What `walk_root` remembers of the previous root object.
+#[derive(Default)]
+struct Layout {
+    /// The `Compiled` it was built for, 0 while it holds nothing.
+    owner: u64,
+    /// Each key followed by `"`, which a borrowed (unescaped) key cannot contain.
+    keys: Vec<u8>,
+    /// The schema index of each member, `u32::MAX` when undeclared.
+    index: Vec<u32>,
+    /// The schema indices of the absent properties whose defaults are filled in.
+    defaults: Vec<u32>,
+}
+
+impl Layout {
+    fn repeats(&self, owner: u64, pairs: &[(&str, &RawValue)]) -> bool {
+        if self.owner != owner || self.index.len() != pairs.len() {
+            return false;
+        }
+        let mut rest = self.keys.as_slice();
+        let same = pairs.iter().all(|(key, _)| {
+            let key = key.as_bytes();
+            let matches = rest.get(key.len()) == Some(&b'"') && rest.starts_with(key);
+            if matches {
+                rest = &rest[key.len() + 1..];
+            }
+            matches
+        });
+        same && rest.is_empty()
+    }
+}
+
+thread_local! {
+    /// One per thread, so that parallel lanes and route workers never share it.
+    static LAYOUT: std::cell::Cell<Layout> = const {
+        std::cell::Cell::new(Layout {
+            owner: 0,
+            keys: Vec::new(),
+            index: Vec::new(),
+            defaults: Vec::new(),
+        })
+    };
+}
+
+/// Gives each `Compiled` the id its root layouts are filed under.
+static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A rendered default larger than this is rendered again each time it is written, not kept.
+const CACHED_DEFAULT_LIMIT: usize = 64 * 1024;
+
+/// `"name":` and the property's default as `apply` leaves it; `None` when it fails `apply`.
+fn render_default(name: &str, sub: &CompiledSchema, opts: Opts) -> Option<Vec<u8>> {
+    let mut value = sub.default.clone()?;
+    sub.apply(&mut value, &mut Vec::new(), opts).ok()?;
+    let mut out = serde_json::to_vec(name).ok()?;
+    out.push(b':');
+    serde_json::to_writer(&mut out, &value).ok()?;
+    Some(out)
+}
+
+/// Writes `"name":` and the property's default as `apply` leaves it, rendered on first use.
+/// The error only makes the fast path fall back; the normal path then reports the real one.
+fn write_default(
+    name: &str,
+    sub: &CompiledSchema,
+    opts: Opts,
+    out: &mut Vec<u8>,
+) -> Result<(), TransformError> {
+    let rendered = match sub.rendered_default.get() {
+        Some(cached) => cached.as_deref().map(std::borrow::Cow::Borrowed),
+        None => {
+            let rendered = render_default(name, sub, opts);
+            if rendered
+                .as_ref()
+                .is_none_or(|r| r.len() <= CACHED_DEFAULT_LIMIT)
+            {
+                let cached = (sub.rendered_default)
+                    .get_or_init(|| rendered.map(Vec::into_boxed_slice));
+                cached.as_deref().map(std::borrow::Cow::Borrowed)
+            } else {
+                rendered.map(std::borrow::Cow::Owned)
+            }
+        }
+    };
+    let rendered = rendered.ok_or_else(|| {
+        TransformError::new(name.to_string(), ErrorKind::TypeMismatch, "invalid default")
+    })?;
+    out.extend_from_slice(&rendered);
+    Ok(())
+}
+
+fn property_index(schema: &CompiledSchema, key: &str) -> Option<usize> {
+    (schema.properties)
+        .binary_search_by(|(name, _)| name.as_str().cmp(key))
+        .ok()
 }
 
 /// Key lookups over one object's members without allocating for the common narrow case:
@@ -185,20 +292,10 @@ fn write_decoded_content(
 ) -> Result<(), TransformError> {
     // serde_json does the unescaping, so `😀` and friends are handled exactly as the
     // normal path handles them.
-    let text: std::borrow::Cow<'_, str> = serde_json::from_str(raw).map_err(|e| {
-        TransformError::new(
-            render_path(crumbs),
-            ErrorKind::Parse,
-            format!("field is not valid JSON: {e}"),
-        )
-    })?;
-    let document = serde_json::from_str::<&RawValue>(&text).map_err(|e| {
-        TransformError::new(
-            render_path(crumbs),
-            ErrorKind::Content,
-            format!("contentMediaType is JSON but the string does not parse: {e}"),
-        )
-    })?;
+    let text: std::borrow::Cow<'_, str> = serde_json::from_str(raw)
+        .map_err(|e| TransformError::invalid_json(render_path(crumbs), "field", e))?;
+    let document = serde_json::from_str::<&RawValue>(&text)
+        .map_err(|e| TransformError::invalid_content(render_path(crumbs), e))?;
     out.extend_from_slice(document.get().as_bytes());
     Ok(())
 }
@@ -252,15 +349,14 @@ impl Compiled {
             }
             _ => None,
         };
-        let schema = match &schema_value {
-            Some(v) => Some(CompiledSchema::compile(v)?),
-            None => None,
-        };
-
         let opts = Opts {
             coerce: config.coerce,
             apply_defaults: config.apply_defaults,
             coerce_empty_as_null: config.coerce_empty_as_null,
+        };
+        let schema = match &schema_value {
+            Some(v) => Some(CompiledSchema::compile(v)?),
+            None => None,
         };
         #[cfg(feature = "zen")]
         let expression = config
@@ -284,15 +380,11 @@ impl Compiled {
                 _ => false,
             })
         });
-        let fast_map = compile_projection(&rules, schema.as_ref());
         Ok(Self {
-            fast_eligible: config.expression.is_none()
-                && (fast_eligible(&rules, schema.as_ref()) || fast_map.is_some()),
-            #[cfg(feature = "zen")]
-            expression_only: expression.is_some() && rules.is_empty() && schema.is_none(),
+            strategy: Strategy::new(&rules, schema.as_ref(), config.expression.is_some()),
             take_inputs: paths_are_disjoint(&rules),
-            fast_map,
             sort_keys: map_sorts_keys(),
+            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             rules,
             #[cfg(feature = "zen")]
             expression,
@@ -327,16 +419,7 @@ impl Compiled {
                 Some(found) => found,
                 None => match &rule.default {
                     Some(default) => default.clone(),
-                    None if rule.required => {
-                        return Err(TransformError::new(
-                            rule.from.spec.clone(),
-                            ErrorKind::MissingRequired,
-                            format!(
-                                "required source field is missing (mapped to '{}')",
-                                rule.out.join(".")
-                            ),
-                        ));
-                    }
+                    None if rule.required => return Err(rule.missing_source()),
                     // Optional and absent: leave the output key out entirely.
                     None => continue,
                 },
@@ -366,6 +449,104 @@ impl Compiled {
         let mut out = Vec::with_capacity(payload.len() + payload.len() / 2);
         let result = self.walk(schema, text, &mut Vec::new(), &mut out)?;
         Some(result.map(|()| out))
+    }
+
+    /// Whether only a schema runs, on the fast path that [`Self::transform_csv`] mirrors.
+    pub(super) fn is_schema_only(&self) -> bool {
+        matches!(self.strategy, Strategy::Walk) && self.schema.is_some()
+    }
+
+    /// Writes the records of a CSV block as NDJSON straight from their cells, byte for byte
+    /// as `transform_fast` writes each decoded row. `None` when any record needs more than
+    /// that path's shortcuts; the caller then hands the block on as rows, which report errors.
+    #[cfg(feature = "file")]
+    pub(super) fn transform_csv(
+        &self,
+        header: &crate::codec::csv::CsvHeader,
+        payload: &[u8],
+        spans: &[crate::codec::format::RecordSpan],
+    ) -> Option<Vec<u8>> {
+        enum Cell<'a> {
+            /// Not declared: `walk_members` copies the span.
+            Copy,
+            Pass(&'a CompiledSchema),
+            Content(&'a CompiledSchema),
+            Coerce(&'a CompiledSchema),
+        }
+        let schema = self.schema.as_ref().filter(|schema| {
+            self.is_schema_only()
+                && !self.sort_keys
+                && schema.is_walkable()
+                && matches!(schema.ty, None | Some(Ty::Object))
+        })?;
+        let names = header.column_names();
+        let present = |name: &String| names.contains(name);
+        if !schema.required.iter().all(present)
+            || (self.opts.apply_defaults
+                && (schema.properties.iter())
+                    .any(|(name, sub)| sub.default.is_some() && !present(name)))
+        {
+            return None;
+        }
+        let mut columns = Vec::with_capacity(names.len());
+        for (i, name) in names.iter().enumerate() {
+            // `walk_object` borrows keys, so one that needs escaping takes the general path.
+            if name.bytes().any(|b| b == b'"' || b == b'\\' || b < 0x20) {
+                return None;
+            }
+            let key = format!("{}\"{name}\":", if i == 0 { "{" } else { "," });
+            // The order of `rewrite`: an empty string first, then each shortcut.
+            let cell = match schema
+                .properties
+                .binary_search_by(|(declared, _)| declared.cmp(name))
+            {
+                Err(_) => Cell::Copy,
+                Ok(at) => match &schema.properties[at].1 {
+                    sub if sub.is_passthrough("\"\"") => Cell::Pass(sub),
+                    sub if sub.is_plain_content_decode("\"\"") => Cell::Content(sub),
+                    sub => Cell::Coerce(sub),
+                },
+            };
+            columns.push((key, cell));
+        }
+        let mut out = Vec::with_capacity(payload.len() + payload.len() / 2);
+        let mut scratch = Vec::new();
+        for &(start, end, _) in spans {
+            let record = std::str::from_utf8(&payload[start..end]).ok()?;
+            if !out.is_empty() {
+                out.push(b'\n');
+            }
+            let written = header.for_each_cell(record.as_bytes(), &mut scratch, |i, raw| {
+                let (key, cell) = &columns[i];
+                out.extend_from_slice(key.as_bytes());
+                let raw_str = || std::str::from_utf8(raw).expect("cells of a UTF-8 record");
+                match cell {
+                    Cell::Copy => out.extend_from_slice(raw),
+                    // `apply` reads it as null: kept if nullable, else a default or an error.
+                    Cell::Pass(sub) | Cell::Content(sub) | Cell::Coerce(sub)
+                        if self.opts.coerce_empty_as_null && raw == b"\"\"" =>
+                    {
+                        if !sub.nullable {
+                            return false;
+                        }
+                        out.extend_from_slice(b"null");
+                    }
+                    Cell::Pass(_) => out.extend_from_slice(raw),
+                    Cell::Content(_) => {
+                        return write_decoded_content(raw_str(), &[], &mut out).is_ok();
+                    }
+                    Cell::Coerce(sub) => {
+                        return sub.coerce_scalar_raw(raw_str(), self.opts, &mut out);
+                    }
+                }
+                true
+            });
+            if !written {
+                return None;
+            }
+            out.push(b'}');
+        }
+        Some(out)
     }
 
     /// Writes `raw`, the verbatim JSON span of the member at `crumb`, to `out` as `apply`
@@ -412,13 +593,8 @@ impl Compiled {
                 return result;
             }
         }
-        let mut value: Value = serde_json::from_str(raw).map_err(|e| {
-            TransformError::new(
-                render_path(crumbs),
-                ErrorKind::Parse,
-                format!("field is not valid JSON: {e}"),
-            )
-        })?;
+        let mut value: Value = serde_json::from_str(raw)
+            .map_err(|e| TransformError::invalid_json(render_path(crumbs), "field", e))?;
         schema.apply(&mut value, crumbs, self.opts)?;
         write_value(&value, crumbs, out)
     }
@@ -489,103 +665,144 @@ impl Compiled {
         if self.sort_keys {
             pairs.sort_by(|a, b| a.0.cmp(b.0));
         }
-        let keys = Keys::new(&pairs, self.sort_keys);
-        // A `Value` parse collapses duplicate keys (last wins) where copying spans would
-        // emit both, so those rare objects are parsed instead.
+        if !crumbs.is_empty() {
+            let mut defaults = Vec::new();
+            if let Err(e) = self.plan_members(schema, &pairs, &mut defaults, crumbs)? {
+                return Some(Err(e));
+            }
+            return Some(self.write_members(schema, &pairs, None, &defaults, crumbs, out));
+        }
+        let mut layout = LAYOUT.take();
+        let result = self.walk_root(schema, &pairs, &mut layout, crumbs, out);
+        LAYOUT.set(layout);
+        result
+    }
+
+    /// A root object with the previous one's keys, in the same order, reuses its layout:
+    /// the keys are known to be distinct, their schema indices and the defaults to fill
+    /// are known, and `required` is known to hold. Otherwise the layout is rebuilt.
+    fn walk_root<'a>(
+        &self,
+        schema: &'a CompiledSchema,
+        pairs: &[(&'a str, &'a RawValue)],
+        layout: &mut Layout,
+        crumbs: &mut Vec<Crumb<'a>>,
+        out: &mut Vec<u8>,
+    ) -> Option<Result<(), TransformError>> {
+        if !layout.repeats(self.id, pairs) {
+            layout.owner = 0;
+            layout.defaults.clear();
+            if let Err(e) = self.plan_members(schema, pairs, &mut layout.defaults, crumbs)? {
+                return Some(Err(e));
+            }
+            layout.keys.clear();
+            layout.index.clear();
+            for (key, _) in pairs {
+                layout.keys.extend_from_slice(key.as_bytes());
+                layout.keys.push(b'"');
+                let at = property_index(schema, key);
+                layout.index.push(at.map_or(u32::MAX, |at| at as u32));
+            }
+            layout.owner = self.id;
+        }
+        Some(self.write_members(
+            schema,
+            pairs,
+            Some(&layout.index),
+            &layout.defaults,
+            crumbs,
+            out,
+        ))
+    }
+
+    /// Mirrors `apply` on an object's keys: fills `defaults` with the schema indices of the
+    /// absent properties that get one, then checks `required`. `None` when a key repeats: a
+    /// `Value` parse collapses duplicates (last wins) where copying spans would emit both.
+    fn plan_members<'a>(
+        &self,
+        schema: &'a CompiledSchema,
+        pairs: &[(&'a str, &'a RawValue)],
+        defaults: &mut Vec<u32>,
+        crumbs: &mut Vec<Crumb<'a>>,
+    ) -> Option<Result<(), TransformError>> {
+        let keys = Keys::new(pairs, self.sort_keys);
         if keys.has_duplicates() {
             return None;
         }
-        let present = |name: &str| keys.contains(name);
-
-        let defaults: Vec<(&'a str, &'a CompiledSchema, &'a Value)> = if self.opts.apply_defaults {
-            schema
-                .properties
-                .iter()
-                .filter_map(|(name, sub)| Some((name.as_str(), sub, sub.default.as_ref()?)))
-                .filter(|(name, _, _)| !present(name))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        if self.opts.apply_defaults {
+            defaults.extend(
+                (schema.properties.iter().enumerate())
+                    .filter(|(_, (name, sub))| sub.default.is_some() && !keys.contains(name))
+                    .map(|(at, _)| at as u32),
+            );
+        }
         for name in &schema.required {
-            if !present(name) && !defaults.iter().any(|(filled, _, _)| filled == name) {
+            let filled = || {
+                defaults
+                    .iter()
+                    .any(|&at| schema.properties[at as usize].0 == *name)
+            };
+            if !keys.contains(name) && !filled() {
                 crumbs.push(Crumb::Key(name));
                 let path = render_path(crumbs);
                 crumbs.pop();
-                return Some(Err(TransformError::new(
-                    path,
-                    ErrorKind::MissingRequired,
-                    "required field is missing and no default is defined",
-                )));
+                return Some(Err(TransformError::missing_field(path)));
             }
         }
+        Some(Ok(()))
+    }
 
+    /// Writes the members, each rewritten by its property's schema, with the planned
+    /// `defaults`. `index` holds each member's schema index when the caller knows them.
+    fn write_members<'a>(
+        &self,
+        schema: &'a CompiledSchema,
+        pairs: &[(&'a str, &'a RawValue)],
+        index: Option<&[u32]>,
+        defaults: &[u32],
+        crumbs: &mut Vec<Crumb<'a>>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), TransformError> {
         let mut first = true;
         let mut separate = |out: &mut Vec<u8>| {
             out.push(if first { b'{' } else { b',' });
             first = false;
         };
         // Sorted keys interleave the defaults; insertion order appends them, as `Map` does.
-        let mut defaults = defaults.into_iter().peekable();
-        for (key, raw) in &pairs {
-            while let Some((name, sub, default)) =
-                defaults.next_if(|(name, _, _)| self.sort_keys && name < key)
+        let mut defaults = (defaults.iter())
+            .map(|&at| {
+                let (name, sub) = &schema.properties[at as usize];
+                (name.as_str(), sub)
+            })
+            .peekable();
+        for (position, (key, raw)) in pairs.iter().enumerate() {
+            while let Some((name, sub)) = defaults.next_if(|(name, _)| self.sort_keys && name < key)
             {
                 separate(out);
-                if let Err(e) = self.write_default(name, sub, default, crumbs, out) {
-                    return Some(Err(e));
-                }
+                write_default(name, sub, self.opts, out)?;
             }
             separate(out);
             out.push(b'"');
             out.extend_from_slice(key.as_bytes());
             out.extend_from_slice(b"\":");
-            let sub = schema
-                .properties
-                .binary_search_by(|(name, _)| name.as_str().cmp(key))
-                .ok()
-                .map(|idx| &schema.properties[idx].1);
-            match sub {
-                Some(sub) => {
-                    if let Err(e) = self.rewrite(sub, raw.get(), Crumb::Key(key), crumbs, out) {
-                        return Some(Err(e));
-                    }
-                }
+            let at = match index {
+                Some(index) => Some(index[position] as usize),
+                None => property_index(schema, key),
+            };
+            match at.and_then(|at| schema.properties.get(at)) {
+                Some((_, sub)) => self.rewrite(sub, raw.get(), Crumb::Key(key), crumbs, out)?,
                 None => out.extend_from_slice(raw.get().as_bytes()),
             }
         }
-        for (name, sub, default) in defaults {
+        for (name, sub) in defaults {
             separate(out);
-            if let Err(e) = self.write_default(name, sub, default, crumbs, out) {
-                return Some(Err(e));
-            }
+            write_default(name, sub, self.opts, out)?;
         }
         if first {
             out.push(b'{');
         }
         out.push(b'}');
-        Some(Ok(()))
-    }
-
-    /// Writes `"name":` followed by `default` with the property's schema applied to it,
-    /// as `apply` does to a default it has just filled in.
-    fn write_default<'a>(
-        &self,
-        name: &'a str,
-        sub: &'a CompiledSchema,
-        default: &Value,
-        crumbs: &mut Vec<Crumb<'a>>,
-        out: &mut Vec<u8>,
-    ) -> Result<(), TransformError> {
-        crumbs.push(Crumb::Key(name));
-        let mut value = default.clone();
-        let result = sub.apply(&mut value, crumbs, self.opts).and_then(|()| {
-            write_value(name, crumbs, out)?;
-            out.push(b':');
-            write_value(&value, crumbs, out)
-        });
-        crumbs.pop();
-        result
+        Ok(())
     }
 
     /// Assembles a projection from the input's top-level spans: each picked field's
@@ -621,14 +838,7 @@ impl Compiled {
                 .map(|(_, raw)| raw.get());
             let Some(raw) = picked else {
                 if rule.required {
-                    return Some(Err(TransformError::new(
-                        rule.from.spec.clone(),
-                        ErrorKind::MissingRequired,
-                        format!(
-                            "required source field is missing (mapped to '{}')",
-                            rule.out.join(".")
-                        ),
-                    )));
+                    return Some(Err(rule.missing_source()));
                 }
                 // Optional and absent: leave the output key out entirely.
                 continue;
@@ -662,15 +872,10 @@ impl Compiled {
         let expression = self
             .expression
             .as_ref()
-            .expect("expression_only implies an expression");
+            .expect("Strategy::Expression implies an expression");
 
-        let input: Variable = serde_json::from_slice(&message.payload).map_err(|e| {
-            TransformError::new(
-                "$".to_string(),
-                ErrorKind::Parse,
-                format!("payload is not valid JSON: {e}"),
-            )
-        })?;
+        let input: Variable = serde_json::from_slice(&message.payload)
+            .map_err(|e| TransformError::invalid_json("$".to_string(), "payload", e))?;
         let Some(object) = input.as_object() else {
             return Err(TransformError::new(
                 "$".to_string(),
@@ -705,47 +910,38 @@ impl Compiled {
         value: &Value,
     ) -> Result<(), TransformError> {
         let mut bytes = Vec::with_capacity(message.payload.len() + message.payload.len() / 2);
-        serde_json::to_writer(&mut bytes, value).map_err(|e| {
-            TransformError::new(
-                "$".to_string(),
-                ErrorKind::Parse,
-                format!("transformed value could not be serialized: {e}"),
-            )
-        })?;
+        write_value(value, &[], &mut bytes)?;
         message.payload = Bytes::from(bytes);
         Ok(())
     }
 
-    /// Parses once, reshapes, serialises once.
     pub(super) fn transform(&self, message: &mut CanonicalMessage) -> Result<(), TransformError> {
-        if self.fast_eligible {
-            let fast = match (&self.schema, &self.fast_map) {
-                // With several bad fields only `apply` knows which one it reports first.
-                (Some(schema), _) => self
-                    .transform_fast(schema, &message.payload)
-                    .and_then(Result::ok)
-                    .map(Ok),
-                (None, Some(fast_map)) => self.project_fast(fast_map, &message.payload),
-                (None, None) => None,
-            };
-            if let Some(result) = fast {
+        let fast = match &self.strategy {
+            // With several bad fields only `apply` knows which one it reports first.
+            Strategy::Walk => self
+                .schema
+                .as_ref()
+                .and_then(|schema| self.transform_fast(schema, &message.payload))
+                .and_then(Result::ok)
+                .map(Ok),
+            Strategy::Project(fast_map) => self.project_fast(fast_map, &message.payload),
+            #[cfg(feature = "zen")]
+            Strategy::Expression => return self.transform_expression_only(message),
+            Strategy::General => None,
+        };
+        match fast {
+            Some(result) => {
                 message.payload = Bytes::from(result?);
-                return Ok(());
+                Ok(())
             }
+            None => self.transform_general(message),
         }
+    }
 
-        #[cfg(feature = "zen")]
-        if self.expression_only {
-            return self.transform_expression_only(message);
-        }
-
-        let mut input: Value = serde_json::from_slice(&message.payload).map_err(|e| {
-            TransformError::new(
-                "$".to_string(),
-                ErrorKind::Parse,
-                format!("payload is not valid JSON: {e}"),
-            )
-        })?;
+    /// Parses once, reshapes, serialises once.
+    fn transform_general(&self, message: &mut CanonicalMessage) -> Result<(), TransformError> {
+        let mut input: Value = serde_json::from_slice(&message.payload)
+            .map_err(|e| TransformError::invalid_json("$".to_string(), "payload", e))?;
 
         let mut value = if self.rules.is_empty() {
             input
@@ -822,7 +1018,7 @@ mod tests {
     fn message(payload: &str, metadata: &[(&str, &str)]) -> CanonicalMessage {
         let mut message = CanonicalMessage::new(payload.as_bytes().to_vec(), None);
         for (key, value) in metadata {
-            message.set_metadata((*key).to_string(), (*value).to_string());
+            message.set_metadata(*key, *value);
         }
         message
     }
@@ -869,11 +1065,11 @@ mod tests {
             };
             let fast = Compiled::new(&config).expect("config compiles");
             assert!(
-                fast.expression_only,
+                matches!(fast.strategy, Strategy::Expression),
                 "{expression} should take the fast route"
             );
             let mut general = Compiled::new(&config).expect("config compiles");
-            general.expression_only = false;
+            general.strategy = Strategy::General;
 
             for payload in payloads {
                 let mut left = message(payload, metadata);
@@ -901,7 +1097,7 @@ mod tests {
         };
         let fast = Compiled::new(&config).unwrap();
         let mut general = Compiled::new(&config).unwrap();
-        general.expression_only = false;
+        general.strategy = Strategy::General;
 
         for payload in [r#"[1,2]"#, r#""text""#, r#"7"#, r#"not json"#] {
             let mut left = message(payload, &[]);

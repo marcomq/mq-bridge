@@ -19,13 +19,6 @@ updates:
         update-types:
           - "minor"
           - "patch"
-    # A newer `metrics` silently drops mq-bridge's metrics for embedders whose
-    # recorder still uses the old one; revisit in 2.0.
-    ignore:
-      - dependency-name: "metrics"
-        versions: [">=0.25"]
-      - dependency-name: "metrics-util"
-        versions: [">=0.21"]
 
   # The app workspace has its own Cargo.lock, so the "/" cargo entry above does
   # not reach it. Without this, app dependencies would never be updated.
@@ -42,12 +35,6 @@ updates:
         update-types:
           - "minor"
           - "patch"
-    # Must use the same `metrics` as the engine, or the exporter sees nothing.
-    ignore:
-      - dependency-name: "metrics"
-        versions: [">=0.25"]
-      - dependency-name: "metrics-exporter-prometheus"
-        versions: [">=0.19"]
 
   - package-ecosystem: "npm"
     directory: "/apps/mq-bridge-app"

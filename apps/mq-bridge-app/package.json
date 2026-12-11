@@ -14,7 +14,6 @@
     "buffer": "^6.0.3",
     "codemirror": "^6.0.2",
     "split.js": "^1.6.5",
-    "vanilla-schema-forms": "^0.1.11",
     "yaml": "^2.9.1"
   },
   "scripts": {
@@ -54,7 +53,7 @@
     "jsdom": "^31.0.1",
     "svelte": "^5.60.2",
     "typescript": "^7.0.2",
-    "vite": "^8.4.1",
+    "vite": "^8.4.2",
     "vitest": "^5.1.2"
   }
 }

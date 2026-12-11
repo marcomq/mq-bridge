@@ -1,6 +1,5 @@
 import { appShell, configureAppShell, getAppState, workspaceRuntime, type AppState } from "./app-shell";
 import { browserWindow, currentHash, onHashChange, replaceHash, type AppWindow } from "./browser";
-import { alertDialog, chooseDialog, confirmDialog, promptDialog } from "./dialogs";
 
 export type { AppWindow } from "./browser";
 export type MqbState = AppState;
@@ -106,38 +105,6 @@ export function configureRuntimeBridge(next: Parameters<typeof configureAppShell
 }
 
 export { currentHash, onHashChange, replaceHash };
-
-export const mqbDialogs = {
-  alert(message: string, title?: string) {
-    const dialog = browserWindow().mqbAlert;
-    if (dialog && dialog !== mqbDialogs.alert) return dialog(message, title);
-    return alertDialog(message, title);
-  },
-  confirm(message: string, title?: string) {
-    const dialog = browserWindow().mqbConfirm;
-    if (dialog && dialog !== mqbDialogs.confirm) return dialog(message, title);
-    return confirmDialog(message, title);
-  },
-  prompt(message: string, title?: string, options?: {
-    confirmLabel?: string;
-    cancelLabel?: string;
-    value?: string;
-    placeholder?: string;
-  }) {
-    const dialog = browserWindow().mqbPrompt;
-    if (dialog && dialog !== mqbDialogs.prompt) return dialog(message, title, options);
-    return promptDialog(message, title, options);
-  },
-  choose(message: string, title?: string, options?: {
-    confirmLabel?: string;
-    cancelLabel?: string;
-    choices?: Array<{ value: string; label: string; description?: string }>;
-  }) {
-    const dialog = browserWindow().mqbChoose;
-    if (dialog && dialog !== mqbDialogs.choose) return dialog(message, title, options);
-    return chooseDialog(message, title, options);
-  },
-};
 
 export const mqbRuntime = workspaceRuntime;
 export const mqbApp = appShell;

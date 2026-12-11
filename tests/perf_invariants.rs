@@ -49,6 +49,7 @@ struct Overlap {
     calls: AtomicUsize,
     gate: bool,
     ordered: bool,
+    limit: Option<std::num::NonZeroUsize>,
     entered: tokio::sync::Notify,
 }
 
@@ -79,6 +80,10 @@ impl MessagePublisher for OverlapSink {
 
     fn requires_ordered_publish(&self) -> bool {
         self.0.ordered
+    }
+
+    fn max_concurrent_sends(&self) -> Option<std::num::NonZeroUsize> {
+        self.0.limit
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -228,6 +233,60 @@ async fn concurrency_overlaps_sends_and_one_keeps_them_serial() {
             assert_eq!(max, 1, "concurrency 1 overlapped sends");
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sink_limit_caps_its_sends_but_not_the_handlers_in_front() {
+    let _serial = SERIAL.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let name = "perf_send_limit";
+    let (sink, overlap) = sink_with(
+        name,
+        Overlap {
+            gate: true,
+            limit: std::num::NonZeroUsize::new(2),
+            ..Default::default()
+        },
+    );
+    let handlers = Arc::new((
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        tokio::sync::Notify::new(),
+    ));
+    let counted = Arc::clone(&handlers);
+    // Until three handlers have run at once, each waits (bounded) for the next to enter.
+    let handler = move |msg: CanonicalMessage| {
+        let counted = Arc::clone(&counted);
+        async move {
+            let now = counted.0.fetch_add(1, Ordering::SeqCst) + 1;
+            counted.1.fetch_max(now, Ordering::SeqCst);
+            counted.2.notify_waiters();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let entered = counted.2.notified();
+                tokio::pin!(entered);
+                entered.as_mut().enable();
+                if counted.1.load(Ordering::SeqCst) >= 3
+                    || tokio::time::timeout_at(deadline, entered).await.is_err()
+                {
+                    break;
+                }
+            }
+            counted.0.fetch_sub(1, Ordering::SeqCst);
+            Ok(mq_bridge::Handled::Publish(msg))
+        }
+    };
+
+    let route = Route::new(jsonl_source(&dir, 512), sink)
+        .with_batch_size(8)
+        .with_concurrency(8)
+        .with_handler(handler);
+    drain(route, name).await;
+
+    assert_eq!(overlap.messages.load(Ordering::SeqCst), 512);
+    assert_eq!(overlap.max_in_flight.load(Ordering::SeqCst), 2);
+    let handlers = handlers.1.load(Ordering::SeqCst);
+    assert!(handlers > 2, "handlers ran at most {handlers} at once");
 }
 
 /// Allocations a file route spends per message, fixed setup cost subtracted by running
@@ -409,5 +468,80 @@ async fn every_output_middleware_keeps_the_sink_ordered() {
     assert!(
         lost.is_empty(),
         "these drop requires_ordered_publish: {lost:?}"
+    );
+}
+
+/// Allocations per 1000 rows of a CSV file typed by a `transform` on the sink, written to `sink`
+/// (built from the scenario's directory), and how often the transform took `path` (a probe).
+/// Fixed cost is subtracted by running two lengths.
+#[cfg(feature = "test-utils")]
+async fn csv_allocations_per_row(
+    sink: impl Fn(&std::path::Path) -> serde_json::Value,
+    path: &'static str,
+) -> (usize, u64) {
+    let schema = serde_json::json!({"type": "object", "properties": {
+        "id": {"type": "integer"}, "name": {"type": "string"}, "amount": {"type": "number"}}});
+    let taken = probe_delta(path);
+    let mut counts = Vec::new();
+    for lines in [2048, 6144] {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.csv");
+        let mut csv = String::from("id,name,amount\n");
+        for i in 0..lines {
+            csv.push_str(&format!("{i},row {i},{}.5\n", i % 100));
+        }
+        std::fs::write(&input, csv).unwrap();
+        let source: Endpoint = serde_json::from_value(
+            serde_json::json!({"file": {"path": input.to_str().unwrap(), "format": "csv"}}),
+        )
+        .unwrap();
+        let mut output = sink(dir.path());
+        output["middlewares"] = serde_json::json!([{"transform": {"schema": schema}}]);
+        let output: Endpoint = serde_json::from_value(output).unwrap();
+        let before = ALLOCATIONS.load(Ordering::SeqCst);
+        let name = format!("perf_csv_{path}_{lines}");
+        drain(Route::new(source, output).with_batch_size(1024), &name).await;
+        counts.push(ALLOCATIONS.load(Ordering::SeqCst) - before);
+    }
+    (counts[1].saturating_sub(counts[0]) * 1000 / 4096, taken())
+}
+
+#[cfg(feature = "test-utils")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typed_csv_to_jsonl_stays_on_the_block_path_and_its_budget() {
+    let _serial = SERIAL.lock().await;
+    let sink = |dir: &std::path::Path| {
+        let path = dir.join("out.jsonl");
+        serde_json::json!({"file": {"path": path.to_str().unwrap(), "format": "raw"}})
+    };
+    let (allocations, typed) = csv_allocations_per_row(sink, "transform.csv_block.typed").await;
+    eprintln!("csv -> jsonl: {allocations} allocations per 1000 rows");
+    assert!(
+        typed >= 1,
+        "typed CSV blocks must reach a JSON sink without rows"
+    );
+    // Measured 491 on macOS (2026-12); the row path costs about ten times that.
+    assert!(
+        allocations <= 600,
+        "csv -> jsonl: {allocations} allocations per 1000 rows"
+    );
+}
+
+#[cfg(all(feature = "test-utils", feature = "parquet"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typed_csv_to_parquet_goes_through_arrow_blocks_within_its_budget() {
+    let _serial = SERIAL.lock().await;
+    let sink = |dir: &std::path::Path| {
+        let url = format!("file://{}/", dir.join("out").display());
+        std::fs::create_dir(dir.join("out")).unwrap();
+        serde_json::json!({"object_store": {"url": url, "format": "parquet"}})
+    };
+    let (allocations, arrow) = csv_allocations_per_row(sink, "transform.csv_block.arrow").await;
+    eprintln!("csv -> parquet: {allocations} allocations per 1000 rows");
+    assert!(arrow >= 1, "typed CSV must reach Parquet as Arrow blocks");
+    // Measured 1953 on macOS (2026-12).
+    assert!(
+        allocations <= 2400,
+        "csv -> parquet: {allocations} allocations per 1000 rows"
     );
 }

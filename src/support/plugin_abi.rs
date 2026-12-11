@@ -85,7 +85,16 @@ pub const MQB_PLUGIN_ABI_MAJOR: u32 = 1;
 ///   whole inner endpoint instead of mapping messages ([`MQB_CAP_MIDDLEWARE_WRAP`]), and
 ///   [`MqbPluginVTable::middleware_apply_async`], a `middleware_apply` that writes its
 ///   verdicts into host buffers and completes inline or later ([`MQB_PENDING`]).
-pub const MQB_PLUGIN_ABI_MINOR: u32 = 5;
+/// * **1.6** appended [`MqbPluginVTable::middleware_delivery`], with which a middleware says
+///   that it retries or dead-letters failed sends ([`MQB_MIDDLEWARE_RETRIES`],
+///   [`MQB_MIDDLEWARE_DEAD_LETTERS`]), and [`MqbPluginVTable::publisher_takes_publish_turn`]
+///   and [`MqbPluginVTable::publisher_send_batch_in_turn`], with which a send carries its
+///   batch's place in an ordered sink's sequence ([`MqbPublishTurn`]) to a `parallel` marker,
+///   and [`MqbPluginVTable::consumer_offer_packed`], with which a source asks whether the
+///   sink takes packed messages ([`MqbPackOffer`]), and
+///   [`MqbPluginVTable::publisher_max_concurrent_sends`], with which a publisher says how
+///   many sends it takes at once.
+pub const MQB_PLUGIN_ABI_MINOR: u32 = 6;
 
 /// The route pass drained its input to the end.
 pub const MQB_DISCONNECT_COMPLETED: u32 = 0;
@@ -199,6 +208,21 @@ pub const MQB_DELIVERY_REQUIRES_FULL_REPLAY: u8 = 1 << 2;
 /// [`MqbPluginVTable::factory_delivery`] flag (ABI 1.4): a consumer built from the config
 /// reads the full data set from the start on every run.
 pub const MQB_DELIVERY_REPLAYS_FROM_START: u8 = 1 << 3;
+
+/// [`MqbPluginVTable::middleware_delivery`] flag (ABI 1.6): the middleware retries failed
+/// sends, so the route redelivers a batch that still fails instead of reconnecting.
+pub const MQB_MIDDLEWARE_RETRIES: u8 = 1 << 0;
+/// [`MqbPluginVTable::middleware_delivery`] flag (ABI 1.6): the middleware dead-letters
+/// failed sends, so the route redelivers a message whose dead-lettering failed instead of
+/// dropping it.
+pub const MQB_MIDDLEWARE_DEAD_LETTERS: u8 = 1 << 1;
+
+/// [`MqbPackOffer::accepts`] answer (ABI 1.6): the sink takes packed messages of the format.
+pub const MQB_PACK_ACCEPT: u8 = 0;
+/// [`MqbPackOffer::accepts`] answer (ABI 1.6): the sink could, but its configuration turns it off.
+pub const MQB_PACK_DISABLED: u8 = 1;
+/// [`MqbPackOffer::accepts`] answer (ABI 1.6): the sink takes one message per record.
+pub const MQB_PACK_UNSUPPORTED: u8 = 2;
 
 /// A borrowed, non-owning view of bytes. Lifetime is defined by whichever side
 /// produced it; see the crate-level ownership rules.
@@ -742,7 +766,115 @@ pub struct MqbPluginVTable {
     /// then. May be null, and [`MQB_ERR_UNSUPPORTED`] falls back to `middleware_apply`.
     /// Read it through [`MqbPluginVTable::middleware_apply_async_hook`].
     pub middleware_apply_async: MqbMiddlewareApplyAsync,
+
+    // --- Added in ABI 1.6. Read through `middleware_delivery_hook`.
+    /// Writes the `MQB_MIDDLEWARE_*` flags for a send-side middleware built from
+    /// `config_json`. May be null, which means no flag.
+    pub middleware_delivery: MqbMiddlewareDelivery,
+    /// Non-zero if the publisher waits for its batch's turn itself, at a `parallel` marker
+    /// inside it; the host then lends the turn with each send instead of waiting around it.
+    /// May be null, which means zero. Read through `publish_turn_hooks`.
+    pub publisher_takes_publish_turn: MqbPublisherTakesPublishTurn,
+    /// Publishes like [`publisher_send_batch_async`](Self::publisher_send_batch_async), with
+    /// `turn` lent for the call; the plugin waits on it where its marker sits. May be null;
+    /// set, it never answers [`MQB_ERR_UNSUPPORTED`].
+    pub publisher_send_batch_in_turn: MqbPublisherSendBatchInTurn,
+    /// Called once right after `consumer_create`, before the first receive, with the route's
+    /// sink. A source that can read whole blocks of records may then send packed messages
+    /// (metadata `mqb.pack.format`) in a format the sink accepts. May be null, which means the
+    /// source sends one message per record. Read through `consumer_offer_packed_hook`.
+    pub consumer_offer_packed: MqbConsumerOfferPacked,
+
+    // --- Added in ABI 1.6. Read through `max_concurrent_sends_hook`.
+    /// How many sends the publisher takes at once; the host holds further sends back until
+    /// one completes. May be null, and 0 means no limit.
+    pub publisher_max_concurrent_sends: MqbPublisherMaxConcurrentSends,
 }
+
+/// Signature of [`MqbPluginVTable::publisher_max_concurrent_sends`], a nullable pointer.
+pub type MqbPublisherMaxConcurrentSends =
+    Option<unsafe extern "C" fn(publisher: MqbPublisherHandle) -> usize>;
+
+/// The route's sink, lent for one [`MqbPluginVTable::consumer_offer_packed`] call (ABI 1.6).
+/// Call `accepts` only during that call and on its thread.
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct MqbPackOffer {
+    /// Passed back to `accepts`.
+    pub ctx: *mut c_void,
+    /// Whether the sink takes packed messages of media type `format`, such as
+    /// `application/vnd.apache.arrow.stream`: an `MQB_PACK_*` answer.
+    pub accepts: unsafe extern "C" fn(ctx: *mut c_void, format: MqbSlice) -> u8,
+}
+
+/// Signature of [`MqbPluginVTable::consumer_offer_packed`], a nullable pointer.
+pub type MqbConsumerOfferPacked =
+    Option<unsafe extern "C" fn(consumer: MqbConsumerHandle, offer: *const MqbPackOffer)>;
+
+/// A batch's place in the sequence of an ordered sink, lent for one
+/// [`MqbPluginVTable::publisher_send_batch_in_turn`] call (ABI 1.6). Both functions
+/// may be called from any thread until that call completes, never after.
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct MqbPublishTurn {
+    /// Passed back to both functions.
+    pub ctx: *mut c_void,
+    /// Waits until the batches before this one were sent. [`MQB_OK`]: the turn is here.
+    /// [`MQB_PENDING`]: `completion` is called with [`MQB_OK`] once it is, or with an error
+    /// if it never comes; then the batch must not be sent. Wait again only after that; it
+    /// returns at once.
+    pub wait: unsafe extern "C" fn(ctx: *mut c_void, completion: MqbCompletion) -> MqbStatus,
+    /// Non-zero once an earlier batch stopped the route: this one must not be sent.
+    pub failed: unsafe extern "C" fn(ctx: *mut c_void) -> u8,
+}
+
+/// Signature of [`MqbPluginVTable::publisher_takes_publish_turn`], a nullable pointer.
+pub type MqbPublisherTakesPublishTurn =
+    Option<unsafe extern "C" fn(publisher: MqbPublisherHandle) -> u8>;
+
+/// Signature of [`MqbPluginVTable::publisher_send_batch_in_turn`], a nullable pointer.
+pub type MqbPublisherSendBatchInTurn = Option<
+    unsafe extern "C" fn(
+        publisher: MqbPublisherHandle,
+        messages: *const MqbMessage,
+        len: usize,
+        turn: *const MqbPublishTurn,
+        out_outcomes: *mut u8,
+        out_result: *mut MqbResponsesHandle,
+        out_responses: *mut *const MqbMessage,
+        out_responses_len: *mut usize,
+        err: *mut MqbBuffer,
+        completion: MqbCompletion,
+    ) -> MqbStatus,
+>;
+
+/// The 1.6 publish-turn entries, both set; see [`MqbPluginVTable::publish_turn_hooks`].
+#[derive(Copy, Clone)]
+pub struct MqbPublishTurnHooks {
+    pub takes_publish_turn: unsafe extern "C" fn(MqbPublisherHandle) -> u8,
+    pub send_batch_in_turn: unsafe extern "C" fn(
+        MqbPublisherHandle,
+        *const MqbMessage,
+        usize,
+        *const MqbPublishTurn,
+        *mut u8,
+        *mut MqbResponsesHandle,
+        *mut *const MqbMessage,
+        *mut usize,
+        *mut MqbBuffer,
+        MqbCompletion,
+    ) -> MqbStatus,
+}
+
+/// Signature of [`MqbPluginVTable::middleware_delivery`], a nullable pointer.
+pub type MqbMiddlewareDelivery = Option<
+    unsafe extern "C" fn(
+        factory: MqbFactoryHandle,
+        config_json: MqbSlice,
+        out_flags: *mut u8,
+        err: *mut MqbBuffer,
+    ) -> MqbStatus,
+>;
 
 /// Signature of [`MqbPluginVTable::middleware_apply_async`], a nullable pointer.
 pub type MqbMiddlewareApplyAsync = Option<
@@ -1041,6 +1173,45 @@ impl MqbPluginVTable {
         }
         self.middleware_apply_async
     }
+
+    /// The 1.6 middleware-flags entry, or `None` when the plugin predates it or left it
+    /// null; its middleware then neither retries nor dead-letters for the route.
+    pub fn middleware_delivery_hook(&self) -> MqbMiddlewareDelivery {
+        if self.struct_size < MQB_VTABLE_SIZE_V1_6 {
+            return None;
+        }
+        self.middleware_delivery
+    }
+
+    /// The 1.6 publish-turn entries, or `None` when the plugin predates them or left either
+    /// null; the host then waits for the turn around the whole send.
+    pub fn publish_turn_hooks(&self) -> Option<MqbPublishTurnHooks> {
+        if self.struct_size < MQB_VTABLE_SIZE_V1_6 {
+            return None;
+        }
+        Some(MqbPublishTurnHooks {
+            takes_publish_turn: self.publisher_takes_publish_turn?,
+            send_batch_in_turn: self.publisher_send_batch_in_turn?,
+        })
+    }
+
+    /// The 1.6 packing entry, or `None` when the plugin predates it or left it null; its
+    /// source then sends one message per record.
+    pub fn consumer_offer_packed_hook(&self) -> MqbConsumerOfferPacked {
+        if self.struct_size < MQB_VTABLE_SIZE_V1_6 {
+            return None;
+        }
+        self.consumer_offer_packed
+    }
+
+    /// The 1.6 send-limit entry, or `None` when the plugin predates it or left it null;
+    /// its sends then run without a limit.
+    pub fn max_concurrent_sends_hook(&self) -> MqbPublisherMaxConcurrentSends {
+        if self.struct_size < MQB_VTABLE_SIZE_V1_6 {
+            return None;
+        }
+        self.publisher_max_concurrent_sends
+    }
 }
 
 /// Size of the **1.0** field set: 7 header words (`struct_size`, the packed
@@ -1090,6 +1261,14 @@ pub const MQB_VTABLE_SIZE_V1_4: usize = MQB_VTABLE_SIZE_V1_3 + core::mem::size_o
 /// [`MqbPluginVTable::middleware_apply_async`]. A feature gate like
 /// [`MQB_VTABLE_SIZE_V1_1`].
 pub const MQB_VTABLE_SIZE_V1_5: usize = MQB_VTABLE_SIZE_V1_4 + 3 * core::mem::size_of::<usize>();
+
+/// Size of the **1.6** field set: 1.5 plus [`MqbPluginVTable::middleware_delivery`],
+/// [`MqbPluginVTable::publisher_takes_publish_turn`],
+/// [`MqbPluginVTable::publisher_send_batch_in_turn`],
+/// [`MqbPluginVTable::consumer_offer_packed`] and
+/// [`MqbPluginVTable::publisher_max_concurrent_sends`]. A feature gate like
+/// [`MQB_VTABLE_SIZE_V1_1`].
+pub const MQB_VTABLE_SIZE_V1_6: usize = MQB_VTABLE_SIZE_V1_5 + 5 * core::mem::size_of::<usize>();
 
 /// Why a plugin was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1226,7 +1405,29 @@ mod tests {
             MQB_VTABLE_SIZE_V1_5,
             MQB_VTABLE_SIZE_V1_4 + 3 * size_of::<usize>()
         );
-        assert_eq!(size_of::<MqbPluginVTable>(), MQB_VTABLE_SIZE_V1_5);
+    }
+
+    #[test]
+    fn the_1_6_table_size_matches_the_declared_table() {
+        assert_eq!(
+            MQB_VTABLE_SIZE_V1_6,
+            MQB_VTABLE_SIZE_V1_5 + 5 * size_of::<usize>()
+        );
+        assert_eq!(size_of::<MqbPluginVTable>(), MQB_VTABLE_SIZE_V1_6);
+    }
+
+    #[test]
+    fn a_null_or_pre_1_6_send_limit_is_no_hook() {
+        unsafe extern "C" fn limit(_: MqbPublisherHandle) -> usize {
+            1
+        }
+        let mut table = stub_table();
+        table.struct_size = MQB_VTABLE_SIZE_V1_6;
+        assert!(table.max_concurrent_sends_hook().is_none());
+        table.publisher_max_concurrent_sends = Some(limit);
+        assert!(table.max_concurrent_sends_hook().is_some());
+        table.struct_size = MQB_VTABLE_SIZE_V1_5;
+        assert!(table.max_concurrent_sends_hook().is_none());
     }
 
     #[test]
@@ -1261,6 +1462,37 @@ mod tests {
         assert!(table.middleware_apply_async_hook().is_some());
         table.struct_size = MQB_VTABLE_SIZE_V1_4;
         assert!(table.middleware_apply_async_hook().is_none());
+    }
+
+    #[test]
+    fn a_null_or_pre_1_6_middleware_delivery_is_no_hook() {
+        unsafe extern "C" fn delivery(
+            _: MqbFactoryHandle,
+            _: MqbSlice,
+            _: *mut u8,
+            _: *mut MqbBuffer,
+        ) -> MqbStatus {
+            MQB_OK
+        }
+        let mut table = stub_table();
+        table.struct_size = MQB_VTABLE_SIZE_V1_6;
+        assert!(table.middleware_delivery_hook().is_none());
+        table.middleware_delivery = Some(delivery);
+        assert!(table.middleware_delivery_hook().is_some());
+        table.struct_size = MQB_VTABLE_SIZE_V1_5;
+        assert!(table.middleware_delivery_hook().is_none());
+    }
+
+    #[test]
+    fn a_null_or_pre_1_6_offer_packed_is_no_hook() {
+        unsafe extern "C" fn offer(_: MqbConsumerHandle, _: *const MqbPackOffer) {}
+        let mut table = stub_table();
+        table.struct_size = MQB_VTABLE_SIZE_V1_6;
+        assert!(table.consumer_offer_packed_hook().is_none());
+        table.consumer_offer_packed = Some(offer);
+        assert!(table.consumer_offer_packed_hook().is_some());
+        table.struct_size = MQB_VTABLE_SIZE_V1_5;
+        assert!(table.consumer_offer_packed_hook().is_none());
     }
 
     #[test]
@@ -1680,6 +1912,11 @@ mod tests {
             middleware_wrap_consumer: wrap_consumer,
             middleware_wrap_publisher: wrap_publisher,
             middleware_apply_async: None,
+            middleware_delivery: None,
+            publisher_takes_publish_turn: None,
+            publisher_send_batch_in_turn: None,
+            consumer_offer_packed: None,
+            publisher_max_concurrent_sends: None,
         }
     }
 }

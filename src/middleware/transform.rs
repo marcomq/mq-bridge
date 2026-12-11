@@ -11,7 +11,7 @@
 //!
 //! Building that `Value` is the dominant cost — a seven-field object costs about fifteen
 //! allocations, most of them for fields the schema leaves exactly as they were. So when
-//! the configuration allows it (`fast_eligible`), `transform_fast` walks the payload's
+//! the configuration allows it (`Strategy::Walk`), `transform_fast` walks the payload's
 //! top-level fields as borrowed spans and copies the untouched ones straight to the
 //! output, parsing only the fields that actually need work and handing those to the very
 //! same `apply`. It decides *whether* a field is worth parsing, never *how* it is
@@ -30,21 +30,20 @@
 //! `contentMediaType`/`contentSchema` for embedded JSON. Other keywords are ignored
 //! rather than rejected, so a fuller schema can be pointed at without being rewritten.
 //!
-//! The module is split by stage: [`error`] (failure type), [`path`] (source-path parsing
-//! and the mapping stage), [`coerce`] (JSON types and value coercion), [`schema`] (the
-//! compiled JSON Schema subset), [`compiled`] (the per-config engine that ties the stages
-//! together) and [`endpoint`] (the publisher/consumer attach points).
+//! [`path`] parses source paths and runs the mapping stage, and [`compiled`] ties the stages
+//! together for one config. Types, value coercion and the compiled schema are in
+//! [`crate::support::json_schema`].
 
-mod coerce;
+#[cfg(all(feature = "file", feature = "arrow"))]
+mod arrow;
 mod compiled;
-mod error;
 mod path;
-mod schema;
 
 use crate::CanonicalMessage;
 use crate::models::TransformMiddleware;
+use crate::support::json_schema::error::TransformError;
 use crate::traits::{
-    BoxFuture, ConsumerError, MessageConsumer, MessageDisposition, MessagePublisher,
+    ConsumerError, MessageConsumer, MessageDisposition, MessagePublisher,
     PublisherError, Received, ReceivedBatch, SentBatch,
 };
 use async_trait::async_trait;
@@ -54,36 +53,6 @@ use std::sync::Arc;
 
 /// Metadata key carrying the failure description when `on_error: pass_through`.
 pub const TRANSFORM_ERROR_KEY: &str = "mqb.transform_error";
-
-/// A schema compiled for checking a document against, nothing else.
-///
-/// Compiling and checking are separate so a caller can tell "this schema uses
-/// more of JSON Schema than we understand" from "this document does not match
-/// it" — the first is the schema author's problem, the second the user's.
-pub(crate) struct JsonSchemaCheck(schema::CompiledSchema);
-
-impl JsonSchemaCheck {
-    /// Compiles `schema`, or fails if it needs more than the supported subset:
-    /// `type`, `nullable`, `required`, `enum`, `items`, nested `properties`.
-    pub(crate) fn compile(schema: &serde_json::Value) -> anyhow::Result<Self> {
-        schema::CompiledSchema::compile(schema).map(Self)
-    }
-
-    /// Checks `value` without coercing it or filling defaults, so the document
-    /// is either accepted as it stands or refused naming the path that failed.
-    pub(crate) fn check(&self, value: &serde_json::Value) -> anyhow::Result<()> {
-        let opts = compiled::Opts {
-            coerce: false,
-            apply_defaults: false,
-            coerce_empty_as_null: false,
-        };
-        let mut candidate = value.clone();
-        let mut crumbs = Vec::new();
-        self.0
-            .apply(&mut candidate, &mut crumbs, opts)
-            .map_err(|error| anyhow::anyhow!("{} {}", error.path, error.detail))
-    }
-}
 
 #[cfg(test)]
 mod tests;
@@ -113,25 +82,24 @@ pub(crate) fn bench_apply(
 ///
 /// Boxed on the rejected side so the whole batch's `Vec` is sized by a transformed
 /// message rather than by the far larger error pair.
-type Transformed = Result<CanonicalMessage, Box<(CanonicalMessage, error::TransformError)>>;
+type Transformed = Result<CanonicalMessage, Box<(CanonicalMessage, TransformError)>>;
+
+fn apply_one(compiled: &Compiled, mut message: CanonicalMessage) -> Transformed {
+    match compiled.transform(&mut message) {
+        Ok(()) => Ok(message),
+        Err(error) => match compiled.handle_failure(&mut message, error) {
+            Ok(()) => Ok(message),
+            Err(error) => Err(Box::new((message, error))),
+        },
+    }
+}
 
 /// Transforms a whole batch, spreading the work over cores when it is big enough.
 /// Outcomes come back in input order.
-async fn apply_batch(
-    compiled: &Arc<Compiled>,
-    messages: Vec<CanonicalMessage>,
-) -> Vec<Transformed> {
+async fn apply_batch(compiled: &Arc<Compiled>, messages: Vec<CanonicalMessage>) -> Vec<Transformed> {
     let compiled = Arc::clone(compiled);
-    crate::support::parallel::map_messages(messages, move |mut message| {
-        match compiled.transform(&mut message) {
-            Ok(()) => Ok(message),
-            Err(error) => match compiled.handle_failure(&mut message, error) {
-                Ok(()) => Ok(message),
-                Err(error) => Err(Box::new((message, error))),
-            },
-        }
-    })
-    .await
+    crate::support::parallel::map_messages(messages, move |message| apply_one(&compiled, message))
+        .await
 }
 
 // --- Publisher attach point ---
@@ -139,6 +107,9 @@ async fn apply_batch(
 pub struct TransformPublisher {
     inner: Box<dyn MessagePublisher>,
     compiled: Arc<Compiled>,
+    /// Set by `accepts_packed`: CSV blocks go out as Arrow blocks.
+    #[cfg(all(feature = "file", feature = "arrow"))]
+    arrow: std::sync::atomic::AtomicBool,
 }
 
 impl TransformPublisher {
@@ -149,11 +120,47 @@ impl TransformPublisher {
         Ok(Self {
             inner,
             compiled: Arc::new(Compiled::new(config)?),
+            #[cfg(all(feature = "file", feature = "arrow"))]
+            arrow: Default::default(),
         })
     }
 
-    async fn apply_to_batch(&self, messages: Vec<CanonicalMessage>) -> Vec<Transformed> {
-        apply_batch(&self.compiled, messages).await
+    /// Turns each `text/csv` block into an Arrow or NDJSON block, or into its transformed rows
+    /// (with the block's `message_id`) when a record needs the row path. Blocks run in parallel.
+    #[cfg(feature = "file")]
+    async fn apply_to_blocks(&self, messages: Vec<CanonicalMessage>) -> Vec<Transformed> {
+        use crate::support::pack::{NDJSON, PACK_COUNT_KEY, PACK_FORMAT_KEY};
+        let compiled = Arc::clone(&self.compiled);
+        let chunks = messages.len();
+        #[cfg(feature = "arrow")]
+        let arrow = self.arrow.load(std::sync::atomic::Ordering::Relaxed);
+        let parts = crate::support::parallel::map_messages_in(messages, chunks, move |block| {
+            let Some((header, spans)) = crate::codec::csv::csv_block_parts(&block) else {
+                return vec![apply_one(&compiled, block)];
+            };
+            #[cfg(feature = "arrow")]
+            if arrow {
+                return arrow::transform_block(&compiled, &header, &block, &spans);
+            }
+            if let Some(body) = compiled.transform_csv(&header, &block.payload, &spans) {
+                crate::support::probe::probe!("transform.csv_block.typed");
+                let mut out = CanonicalMessage::new(body, Some(block.message_id));
+                out.set_metadata(PACK_COUNT_KEY, spans.len().to_string());
+                out.set_metadata(PACK_FORMAT_KEY, NDJSON);
+                return vec![Ok(out)];
+            }
+            crate::support::probe::probe!("transform.csv_block.rows");
+            (spans.iter())
+                .filter_map(|&(start, end, _)| {
+                    let mut row =
+                        crate::codec::csv::decode_csv_row(&header, &block.payload[start..end])?;
+                    row.message_id = block.message_id;
+                    Some(apply_one(&compiled, row))
+                })
+                .collect()
+        })
+        .await;
+        parts.into_iter().flatten().collect()
     }
 }
 
@@ -166,10 +173,26 @@ impl MessagePublisher for TransformPublisher {
         if self.compiled.is_noop() {
             return self.inner.send_batch(messages).await;
         }
+        // A row the sink failed comes back from a retry as the Arrow block this sent.
+        #[cfg(all(feature = "file", feature = "arrow"))]
+        if self.arrow.load(std::sync::atomic::Ordering::Relaxed)
+            && (messages.iter())
+                .all(|m| crate::support::pack::is_block(m, crate::support::pack::ARROW_STREAM))
+        {
+            return self.inner.send_batch(messages).await;
+        }
 
         // Split across cores: an ordered sink serializes this whole call, so route
         // concurrency cannot overlap it and the batch itself is what has to parallelise.
-        let outcomes = self.apply_to_batch(messages).await;
+        #[cfg(feature = "file")]
+        let outcomes = match (messages.iter())
+            .any(|m| crate::support::pack::is_block(m, crate::support::pack::CSV))
+        {
+            true => self.apply_to_blocks(messages).await,
+            false => apply_batch(&self.compiled, messages).await,
+        };
+        #[cfg(not(feature = "file"))]
+        let outcomes = apply_batch(&self.compiled, messages).await;
 
         let mut forwarded = Vec::with_capacity(outcomes.len());
         let mut failed: Vec<(CanonicalMessage, PublisherError)> = Vec::new();
@@ -213,19 +236,44 @@ impl MessagePublisher for TransformPublisher {
         let outcomes = if self.compiled.is_noop() {
             requests.iter().cloned().map(|r| Ok(Some(r))).collect()
         } else {
-            self.apply_to_batch(requests.to_vec())
+            apply_batch(&self.compiled, requests.to_vec())
                 .await
                 .into_iter()
                 .map(|outcome| outcome.map(Some).map_err(|rejected| rejected.1.into()))
                 .collect()
         };
-        Some(crate::middleware::lookup::lookup_through(self.inner.as_ref(), outcomes).await)
+        Some(crate::support::lookup_answer::lookup_through(self.inner.as_ref(), outcomes).await)
     }
 
     crate::traits::forward_publisher_meta!(inner);
 
     fn takes_publish_turn(&self) -> bool {
         self.inner.takes_publish_turn()
+    }
+
+    /// A schema-only transform writes `text/csv` blocks as Arrow blocks, or else as NDJSON
+    /// blocks, for a sink that takes those.
+    fn accepts_packed(&self, format: &str) -> crate::traits::PackSupport {
+        use crate::traits::PackSupport::{Disabled, Unsupported};
+        if !cfg!(feature = "file") || format != crate::support::pack::CSV {
+            return Unsupported("transform turns text/csv blocks only".into());
+        }
+        #[cfg(all(feature = "file", feature = "arrow"))]
+        {
+            let arrow = arrow::writes_arrow(&self.compiled)
+                && (self.inner)
+                    .accepts_packed(crate::support::pack::ARROW_STREAM)
+                    .is_accept();
+            self.arrow.store(arrow, std::sync::atomic::Ordering::Relaxed);
+            if arrow {
+                return crate::traits::PackSupport::Accept;
+            }
+        }
+        let inner = self.inner.accepts_packed(crate::support::pack::NDJSON);
+        if !self.compiled.is_schema_only() {
+            return Disabled("transform does more than apply a schema".into()).and(inner);
+        }
+        inner
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -254,21 +302,7 @@ impl TransformConsumer {
 
 #[async_trait]
 impl MessageConsumer for TransformConsumer {
-    fn set_exit_on_empty(&mut self, exit_on_empty: bool) {
-        self.inner.set_exit_on_empty(exit_on_empty);
-    }
-
-    fn commit_requires_order(&self) -> bool {
-        self.inner.commit_requires_order()
-    }
-
-    fn on_connect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
-        self.inner.on_connect_hook()
-    }
-
-    fn on_disconnect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
-        self.inner.on_disconnect_hook()
-    }
+    crate::traits::forward_consumer_meta!(inner);
 
     async fn receive(&mut self) -> Result<Received, ConsumerError> {
         loop {

@@ -1,8 +1,6 @@
 use crate::CanonicalMessage;
 use crate::Sent;
 use crate::SentBatch;
-use crate::endpoints;
-use crate::models;
 use crate::traits;
 use std::collections::HashMap;
 use std::sync::{OnceLock, PoisonError, RwLock};
@@ -13,18 +11,22 @@ pub struct Publisher {
     publisher: std::sync::Arc<dyn traits::MessagePublisher>,
     runtime: Option<tokio::runtime::Handle>,
     label: std::sync::Arc<str>,
+    /// The middlewares of the endpoint it was built from; `None` when built from a bare publisher.
+    middlewares: Option<std::sync::Arc<[crate::models::Middleware]>>,
 }
 
 static PUBLISHER_REGISTRY: OnceLock<RwLock<HashMap<String, Publisher>>> = OnceLock::new();
 
 impl Publisher {
     /// Creates a new publisher for the given endpoint configuration.
-    pub async fn new(endpoint: models::Endpoint) -> anyhow::Result<Self> {
-        let publisher = endpoints::create_publisher_from_route("publisher", &endpoint).await?;
+    pub async fn new(endpoint: crate::models::Endpoint) -> anyhow::Result<Self> {
+        let publisher = crate::models::create_publisher("publisher", &endpoint).await?;
+        let middlewares = crate::route::resolve_output(&endpoint, "publisher")?.middlewares;
         Ok(Self {
             publisher,
             runtime: tokio::runtime::Handle::try_current().ok(),
-            label: crate::route::endpoint_label(&endpoint).into(),
+            label: crate::models::endpoint_label(&endpoint).into(),
+            middlewares: Some(middlewares.into()),
         })
     }
 
@@ -35,8 +37,7 @@ impl Publisher {
     /// mirroring the `from_config` constructor exposed by the language bindings.
     /// The value is the endpoint body keyed by type, e.g. `{"kafka": { ... }}`.
     pub async fn from_config(config: serde_json::Value) -> anyhow::Result<Self> {
-        let endpoint: models::Endpoint = serde_json::from_value(config)?;
-        Self::new(endpoint).await
+        Self::new(crate::models::Endpoint::from_json(config)?).await
     }
 
     /// Sends a message and expects a response message from the endpoint.
@@ -117,6 +118,11 @@ impl Publisher {
             .map_err(|e| anyhow::anyhow!(e))
     }
 
+    /// The middlewares of the endpoint it was built from, `None` for a bare publisher.
+    pub(crate) fn middlewares(&self) -> Option<&[crate::models::Middleware]> {
+        self.middlewares.as_deref()
+    }
+
     pub fn inner(&self) -> std::sync::Arc<dyn traits::MessagePublisher> {
         self.publisher.clone()
     }
@@ -156,9 +162,11 @@ where
 {
     fn from(p: T) -> Self {
         Self {
-            publisher: std::sync::Arc::new(p),
+            // Gated here, once: every route that refs this publisher shares the gate.
+            publisher: crate::support::send_limit::limit(Box::new(p)).into(),
             runtime: tokio::runtime::Handle::try_current().ok(),
             label: "publisher".into(),
+            middlewares: None,
         }
     }
 }
@@ -185,7 +193,11 @@ pub fn unregister_publisher(name: &str) -> Option<Publisher> {
     Publisher::unregister(name)
 }
 
-pub use crate::middleware::apply_middlewares_to_publisher as apply_middlewares;
+#[cfg(feature = "config")]
+mod config;
+#[cfg(feature = "config")]
+pub use config::apply_middlewares;
+pub(crate) mod null;
 
 #[cfg(test)]
 mod tests {
@@ -232,6 +244,24 @@ mod tests {
 
         let retrieved = Publisher::get("static_pub").expect("Failed to get publisher");
         assert!(Arc::ptr_eq(&publisher.publisher, &retrieved.publisher));
+    }
+
+    #[tokio::test]
+    async fn a_ref_to_a_registered_publisher_carries_its_middlewares_and_a_bare_one_is_refused() {
+        use crate::models::{EndpointType, Middleware};
+        let mut endpoint = Endpoint::new_memory("ref_resolve_test", 10);
+        endpoint
+            .middlewares
+            .push(Middleware::Retry(Default::default()));
+        Publisher::new(endpoint)
+            .await
+            .unwrap()
+            .register("ref_resolve_built");
+        Publisher::from(null::NullPublisher).register("ref_resolve_bare");
+        let output = |name: &str| Endpoint::new(EndpointType::Ref(name.into()));
+        let resolved = crate::route::resolve_output(&output("ref_resolve_built"), "r").unwrap();
+        assert!(matches!(resolved.middlewares[..], [Middleware::Retry(_)]));
+        assert!(crate::route::resolve_output(&output("ref_resolve_bare"), "r").is_err());
     }
 
     #[tokio::test]

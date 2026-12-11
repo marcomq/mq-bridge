@@ -8,6 +8,7 @@ raise real signals, so each scenario runs in a fresh subprocess.
 import subprocess
 import sys
 import textwrap
+import time
 
 import pytest
 
@@ -83,3 +84,17 @@ def test_keyboard_interrupt_stops_route_and_reraises(mode: str) -> None:
         """
     )
     assert "INTERRUPTED" in out and "OK" in out
+
+
+def test_the_interpreter_exits_with_a_route_still_running() -> None:
+    """A script that ends without stopping its route must still end, and soon."""
+    started = time.monotonic()
+    out = _run(
+        """
+        route = make_route("left")
+        route.start()
+        print("OK")
+        """
+    )
+    assert "OK" in out
+    assert time.monotonic() - started < 10

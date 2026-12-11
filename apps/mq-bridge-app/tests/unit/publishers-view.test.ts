@@ -1,6 +1,15 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+vi.mock("../../ui/src/lib/dialogs", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../ui/src/lib/dialogs")>()),
+  alertDialog: vi.fn().mockResolvedValue(undefined),
+  confirmDialog: vi.fn().mockResolvedValue(true),
+  promptDialog: vi.fn().mockResolvedValue(null),
+  chooseDialog: vi.fn().mockResolvedValue(null),
+}));
+import { alertDialog, chooseDialog, confirmDialog, promptDialog } from "../../ui/src/lib/dialogs";
+import { formFor } from "../../ui/src/lib/forms/schema-form.svelte";
 import { get } from "svelte/store";
 
 const dialogMocks = vi.hoisted(() => ({ open: vi.fn(), save: vi.fn() }));
@@ -18,6 +27,7 @@ import {
   copyCurrentPublisherAction,
   createConsumerEndpointFromPublisherEndpoint,
   importAsyncApiToPublisherAction,
+  importOpenApiToPublisherAction,
   importMqbToPublisherAction,
   initPublishers,
   restorePublisherStateFromView,
@@ -147,10 +157,10 @@ function installPublisherWindowStubs() {
 describe("initPublishers", () => {
   beforeEach(() => {
     delete (window as any).__mqb_state;
-    (window as any)._mqb_last_publisher_idx = undefined;
-    (window as any)._mqb_last_publisher_tab = undefined;
-    (window as any)._mqb_storage_security = undefined;
-    (window as any)._mqb_storage_cache = undefined;
+    getAppState().last_publisher_idx = undefined;
+    getAppState().last_publisher_tab = undefined;
+    getAppState().storage_security = undefined;
+    getAppState().storage_cache = undefined;
     delete (window as any).__MQB_DESKTOP__;
     dialogMocks.open.mockReset();
     dialogMocks.save.mockReset();
@@ -304,11 +314,7 @@ describe("initPublishers", () => {
 
   test("creates new static publishers on definition and saves scalar endpoint values", async () => {
     const config = { publishers: [], routes: {}, consumers: [] };
-    let formChange: ((updated: unknown) => void) | null = null;
-    window.VanillaSchemaForms.init = vi.fn().mockImplementation((_container, _schema, _data, onChange) => {
-      formChange = onChange;
-      return Promise.resolve({ setData: vi.fn() });
-    });
+    const formChange = (updated: unknown) => formFor(document.getElementById("pub-config-form"))?.onChange?.(updated);
     window.saveConfigSection = vi.fn().mockImplementation(async (_section: string, publishers: any[]) => ({ publishers }));
 
     initPublishers(config, { properties: { publishers: { items: {} } } });
@@ -323,7 +329,7 @@ describe("initPublishers", () => {
     });
     expect(get(publishersPanelState).activeSubtab).toBe("definition");
 
-    formChange?.({
+    formChange({
       name: "static",
       endpoint: { static: "hello world" },
       comment: "",
@@ -353,17 +359,13 @@ describe("initPublishers", () => {
 
   test("keeps middlewares added to a static publisher", async () => {
     const config = { publishers: [], routes: {}, consumers: [] };
-    let formChange: ((updated: unknown) => void) | null = null;
-    window.VanillaSchemaForms.init = vi.fn().mockImplementation((_container, _schema, _data, onChange) => {
-      formChange = onChange;
-      return Promise.resolve({ setData: vi.fn() });
-    });
+    const formChange = (updated: unknown) => formFor(document.getElementById("pub-config-form"))?.onChange?.(updated);
     window.saveConfigSection = vi.fn().mockImplementation(async (_section: string, publishers: any[]) => ({ publishers }));
 
     initPublishers(config, { properties: { publishers: { items: {} } } });
     await addPublisherAction("static");
 
-    formChange?.({
+    formChange({
       name: "static",
       endpoint: { static: "hello world", middlewares: [{ metrics: {} }] },
       comment: "",
@@ -489,7 +491,7 @@ describe("initPublishers", () => {
   });
 
   test("hydrates publisher cache from preloaded temporary encrypted storage", () => {
-    (window as any)._mqb_storage_security = {
+    getAppState().storage_security = {
       encrypted: true,
       persistent: false,
       keySource: "ephemeral-process",
@@ -499,7 +501,7 @@ describe("initPublishers", () => {
       messageKeyHex: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
       kid: "session-1",
     };
-    (window as any)._mqb_storage_cache = {
+    getAppState().storage_cache = {
       publisher_state: {
         orders_http: {
           payload: "{\"cached\":true}",
@@ -579,11 +581,7 @@ describe("initPublishers", () => {
         },
       ],
     };
-    let formChange: ((updated: unknown) => void) | null = null;
-    window.VanillaSchemaForms.init = vi.fn().mockImplementation((_container, _schema, _data, onChange) => {
-      formChange = onChange;
-      return Promise.resolve({ setData: vi.fn() });
-    });
+    const formChange = (updated: unknown) => formFor(document.getElementById("pub-config-form"))?.onChange?.(updated);
     window.saveConfigSection = vi.fn().mockImplementation(async (_section: string, publishers: any[]) => ({ publishers }));
 
     initPublishers(
@@ -596,7 +594,7 @@ describe("initPublishers", () => {
     selectPublisherSubtab("definition");
     await new Promise((resolve) => setTimeout(resolve, 0));
 
-    formChange?.({
+    formChange({
       name: "renamed_http",
       endpoint: { http: { url: "http://localhost:8080", path: "/", method: "POST", custom_headers: {} } },
       comment: "",
@@ -651,16 +649,7 @@ describe("initPublishers", () => {
         },
       ],
     };
-    let formChange: ((updated: unknown) => void) | null = null;
-    window.VanillaSchemaForms.init = vi.fn().mockImplementation((container, schema, _data, onChange) => {
-      expect(schema.required || []).not.toContain("name");
-      const input = document.createElement("input");
-      input.name = "name";
-      input.value = "http";
-      container.appendChild(input);
-      formChange = onChange;
-      return Promise.resolve({ setData: vi.fn() });
-    });
+    const formChange = (updated: unknown) => formFor(document.getElementById("pub-config-form"))?.onChange?.(updated);
     window.saveConfigSection = vi.fn().mockImplementation(async (_section: string, publishers: any[]) => ({ publishers }));
 
     initPublishers(
@@ -681,13 +670,11 @@ describe("initPublishers", () => {
       publisher_id: publisherId,
     });
 
-    formChange?.({
-      name: "http",
+    formChange({
+      name: "",
       endpoint: { http: { url: "http://localhost:8080", path: "/", method: "POST", custom_headers: {} } },
       comment: "",
     });
-    const nameInput = document.querySelector<HTMLInputElement>('#pub-config-form input[name="name"]');
-    if (nameInput) nameInput.value = "";
 
     await saveCurrentPublisherAction(document.getElementById("pub-save"));
 
@@ -720,8 +707,8 @@ describe("initPublishers", () => {
 
     expect(get(publishersPanelState).selectedIndex).toBe(1);
     expect(window.location.hash).toBe("#publishers:1");
-    expect((window as any)._mqb_last_publisher_idx).toBe(1);
-    expect((window as any)._mqb_last_publisher_tab).toBe("definition");
+    expect(getAppState().last_publisher_idx).toBe(1);
+    expect(getAppState().last_publisher_tab).toBe("definition");
     expect(getAppState().last_publisher_idx).toBe(1);
     expect(getAppState().last_publisher_tab).toBe("definition");
   });
@@ -742,7 +729,7 @@ describe("initPublishers", () => {
     selectPublisherSubtab("history");
 
     expect(get(publishersPanelState).activeSubtab).toBe("history");
-    expect((window as any)._mqb_last_publisher_tab).toBe("history");
+    expect(getAppState().last_publisher_tab).toBe("history");
     expect(getAppState().last_publisher_tab).toBe("history");
   });
 
@@ -784,8 +771,8 @@ describe("initPublishers", () => {
 
     expect(get(publishersPanelState).selectedIndex).toBe(1);
     expect(get(publishersPanelState).activeSubtab).toBe("definition");
-    expect((window as any)._mqb_last_publisher_idx).toBe(1);
-    expect((window as any)._mqb_last_publisher_tab).toBe("definition");
+    expect(getAppState().last_publisher_idx).toBe(1);
+    expect(getAppState().last_publisher_tab).toBe("definition");
     expect(getAppState().last_publisher_idx).toBe(1);
     expect(getAppState().last_publisher_tab).toBe("definition");
   });
@@ -809,7 +796,7 @@ describe("initPublishers", () => {
     );
 
     expect(get(publishersPanelState).selectedIndex).toBe(1);
-    expect((window as any)._mqb_last_publisher_idx).toBe(1);
+    expect(getAppState().last_publisher_idx).toBe(1);
   });
 
   test("edits actual custom headers and supports disable/delete", () => {
@@ -1464,17 +1451,18 @@ describe("initPublishers", () => {
     );
 
     await expect(importMqbToPublisherAction(JSON.stringify({ type: "unknown" }))).rejects.toThrow(
-      "Selected file is not a valid mq-bridge export/presets file.",
+      "The file has no publishers.",
     );
   });
 
   test("imports mq-bridge presets as publisher variants", async () => {
+    const config = {
+      publishers: [{ name: "orders_http", endpoint: { http: { url: "https://example.test/orders", custom_headers: {} } } }],
+      routes: {},
+      consumers: [],
+    };
     initPublishers(
-      {
-        publishers: [{ name: "orders_http", endpoint: { http: { url: "https://example.test/orders", custom_headers: {} } } }],
-        routes: {},
-        consumers: [],
-      },
+      config,
       {
         properties: { publishers: { items: {} } },
         $defs: { HttpConfig: { properties: { custom_headers: {} } } },
@@ -1498,7 +1486,37 @@ describe("initPublishers", () => {
       }),
     );
 
-    expect(window.appConfig.publishers.map((row) => row.name)).toContain("orders_http - imported_preset");
+    expect(config.publishers.map((row) => row.name)).toContain("orders_http - imported_preset");
+  });
+
+  test("imports the publishers of a YAML config file under fresh ids and free names", async () => {
+    const config = {
+      publishers: [{ id: "p1", name: "orders_http", endpoint: { http: { url: "https://example.test", path: "/orders" } } }],
+      routes: {},
+      consumers: [],
+    };
+    initPublishers(config, { properties: { publishers: { items: {} } }, $defs: {} });
+
+    await importMqbToPublisherAction(`
+publishers:
+  - id: p1
+    name: orders_http
+    endpoint: { kafka: { url: "kafka:9092", topic: orders } }
+`);
+
+    expect(config.publishers.map((row: any) => row.name)).toEqual(["orders_http", "orders_http_1"]);
+    expect((config.publishers[1] as any).id).not.toBe("p1");
+    expect((config.publishers[1] as any).endpoint.kafka.topic).toBe("orders");
+  });
+
+  test("a declined import confirmation adds nothing", async () => {
+    const config = { publishers: [{ name: "orders_http", endpoint: { http: { url: "https://x", path: "/" } } }], routes: {}, consumers: [] };
+    initPublishers(config, { properties: { publishers: { items: {} } }, $defs: {} });
+    vi.mocked(confirmDialog).mockResolvedValueOnce(false);
+
+    await importOpenApiToPublisherAction(JSON.stringify({ openapi: "3.0.0", paths: { "/a": { get: {} } } }));
+
+    expect(config.publishers).toHaveLength(1);
   });
 
   test("imports AsyncAPI requests as new publishers", async () => {
@@ -1545,7 +1563,7 @@ describe("initPublishers", () => {
       routes: {},
       consumers: [],
     };
-    window.mqbPrompt = vi.fn().mockResolvedValue("saved_variant");
+    vi.mocked(promptDialog).mockResolvedValue("saved_variant");
 
     initPublishers(
       config,
@@ -1570,7 +1588,7 @@ describe("initPublishers", () => {
       routes: {},
       consumers: [],
     };
-    window.mqbPrompt = vi.fn().mockResolvedValue("saved_mongo_variant");
+    vi.mocked(promptDialog).mockResolvedValue("saved_mongo_variant");
 
     initPublishers(
       config,
@@ -1611,7 +1629,7 @@ describe("initPublishers", () => {
     );
     updatePublisherPayload("{invalid");
     beautifyPublisherPayloadAction();
-    expect(window.mqbAlert).toHaveBeenCalled();
+    expect(alertDialog).toHaveBeenCalled();
   });
 
   test("copy publisher creates a consumer", async () => {
@@ -1620,7 +1638,7 @@ describe("initPublishers", () => {
       routes: {},
       consumers: [],
     };
-    window.mqbPrompt = vi.fn();
+    vi.mocked(promptDialog).mockReset();
 
     initPublishers(
       config,
@@ -1631,8 +1649,8 @@ describe("initPublishers", () => {
     );
 
     await copyCurrentPublisherAction();
-    expect(window.mqbPrompt).not.toHaveBeenCalled();
-    expect(window._mqb_saved_sections?.consumers).toEqual([]);
+    expect(promptDialog).not.toHaveBeenCalled();
+    expect(getAppState().saved_sections.consumers).toEqual([]);
     expect(config.consumers).toEqual([
       expect.objectContaining({
         name: "",
@@ -1662,7 +1680,7 @@ describe("initPublishers", () => {
     cloneCurrentPublisherAction();
     await Promise.resolve();
 
-    expect(window.mqbAlert).not.toHaveBeenCalled();
+    expect(alertDialog).not.toHaveBeenCalled();
     expect(config.publishers).toHaveLength(3);
     expect(config.publishers[2]).toMatchObject({
       name: "orders_http",

@@ -6,6 +6,8 @@
 //! Builder methods and handlers on a `Route`.
 
 use super::*;
+use crate::traits::HandlerError;
+use serde::de::DeserializeOwned;
 
 impl Route {
     /// A route that ends in `handler`. A message returned as `Handled::Publish` is discarded.
