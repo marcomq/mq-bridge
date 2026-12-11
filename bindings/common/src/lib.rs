@@ -262,13 +262,18 @@ pub fn parse_publishers_section(value: serde_yaml_ng::Value) -> anyhow::Result<P
 }
 
 /// Strip a `config:` export root if present (e.g. an `mq-bridge-app` export),
-/// returning the inner document. Idempotent. A `config` key next to other keys is
-/// refused: it is either a broken export or a route map with a route named `config`.
+/// returning the inner document. Idempotent. The app's `type: mqb-export` envelope is
+/// unwrapped too; any other `config` key next to other keys is refused: it is either a
+/// broken export or a route map with a route named `config`.
 fn unwrap_config_root(value: serde_yaml_ng::Value) -> anyhow::Result<serde_yaml_ng::Value> {
     if let Some(map) = value.as_mapping() {
         let config_key = serde_yaml_ng::Value::String("config".to_string());
         if let Some(config) = map.get(&config_key) {
-            if map.len() > 1 {
+            let envelope = matches!(
+                map.get("type").and_then(serde_yaml_ng::Value::as_str),
+                Some("mqb-export" | "mqb-config")
+            );
+            if map.len() > 1 && !envelope {
                 let siblings: Vec<&str> = map
                     .keys()
                     .filter(|key| **key != config_key)

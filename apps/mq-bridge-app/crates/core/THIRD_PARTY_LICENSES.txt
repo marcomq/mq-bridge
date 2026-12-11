@@ -4298,10 +4298,12 @@ Copyright/attribution: Copyright (c) 2016 keyring Developers
 windows-reference@0.101.0
 License: MIT OR Apache-2.0
 Source: https://github.com/microsoft/windows-rs
+Copyright/attribution: Copyright (c) Microsoft Corporation.
 
 windows-time@0.101.0
 License: MIT OR Apache-2.0
 Source: https://github.com/microsoft/windows-rs
+Copyright/attribution: Copyright (c) Microsoft Corporation.
 
 windows_aarch64_gnullvm@0.42.2
 License: MIT OR Apache-2.0

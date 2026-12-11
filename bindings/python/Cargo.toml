@@ -19,7 +19,7 @@ bytes = { workspace = true, features = ["serde"] }
 fast-uuid-v7.workspace = true
 mq-bridge = { path = "../..", features = ["schema"] }
 mq-bridge-bindings-common = { path = "../common" }
-pyo3 = { version = "0.29.0", features = ["abi3-py38"] }
+pyo3 = { version = "0.30", features = ["abi3-py39"] }
 rustls = { version = "0.23", optional = true, default-features = false, features = ["std", "tls12", "logging"] }
 schemars = "1.2"
 serde = { workspace = true, features = ["derive"] }
@@ -45,7 +45,7 @@ mimalloc = { version = "0.1", default-features = false, optional = true }
 # when combined with `extension-module` + `auto-initialize`. Keeping it as a
 # dev-dependency feature applies it to test/bench/example builds only.
 [dev-dependencies]
-pyo3 = { version = "0.29.0", features = ["abi3-py38", "auto-initialize"] }
+pyo3 = { version = "0.30", features = ["abi3-py39", "auto-initialize"] }
 
 [features]
 default = ["full"]

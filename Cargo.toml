@@ -198,10 +198,10 @@ rumqttc = { version = "0.25", default-features = false, features = ["use-rustls-
 # IBM MQ. default-features off so the version/provider features are chosen per
 # feature below: `ibm-mq` loads the client at runtime via dlopen (no SDK at
 # build), `ibm-mq-static` links the IBM C client at build (needs the SDK).
-mqi = { version = "0.3", optional = true, default-features = false }
+mqi = { version = "0.4", optional = true, default-features = false }
 # Direct dep only for the dlopen path, so we can name MqmContainer to load the
 # client at runtime. Features are unified from mqi/dlopen2.
-libmqm-sys = { version = "0.10", optional = true, default-features = false }
+libmqm-sys = { version = "0.11", optional = true, default-features = false }
 
 # HTTP
 arc-swap = { version = "1", optional = true }

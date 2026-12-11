@@ -440,15 +440,31 @@ jobs:
           # a release must be built from the tag it claims to be.
           ref: ${{ inputs.tag_name || github.ref }}
 
+      # The action replaces an existing body when generate_release_notes is on,
+      # so generate only when the release is missing or its body is empty.
+      - name: Check for existing release notes
+        id: existing_notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.metadata.outputs.release_tag }}
+        run: |
+          body=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq '.[] | select(.tag_name == env.TAG) | .body // ""')
+          if [ -n "$(printf '%s' "$body" | tr -d '[:space:]')" ]; then
+            echo "generate=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "generate=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Create Release
         id: create_release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: ${{ needs.metadata.outputs.release_tag }}
           name: Release ${{ needs.metadata.outputs.release_tag }}
-          # No hardcoded body: it would overwrite notes written by hand on a
-          # pre-created release. Let GitHub generate notes when there are none.
-          generate_release_notes: true
+          # No body input: with generate_release_notes off, the action keeps
+          # the existing body of a pre-created release.
+          generate_release_notes: ${{ steps.existing_notes.outputs.generate == 'true' }}
           draft: true
           prerelease: ${{ needs.metadata.outputs.is_prerelease == 'true' }}
 
