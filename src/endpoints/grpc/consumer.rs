@@ -11,7 +11,7 @@ use super::{
     GRPC_ACK_CONCURRENCY, GRPC_BATCH_POLL_MS, bridge_to_canonical, configured_client, make_endpoint,
 };
 use crate::models::GrpcConfig;
-use crate::traits::{ConsumerError, MessageConsumer, MessageDisposition};
+use crate::traits::{ConsumerError, MessageConsumer, MessageDisposition, MessagePublisher};
 use anyhow::Result;
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
@@ -19,6 +19,7 @@ use proto::bridge_client::BridgeClient;
 use proto::{BridgeMessage, SubscribeRequest};
 use std::any::Any;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 use tonic::Request;
 use tonic::transport::Channel;
@@ -76,6 +77,13 @@ impl MessageConsumer for GrpcConsumer {
     // tonic stream, where a cancelled `message()` may drop a frame.
     fn receive_is_cancel_safe(&self) -> bool {
         matches!(self.inner, GrpcConsumerInner::Server(_))
+    }
+
+    fn offer_direct(&mut self, output: &Arc<dyn MessagePublisher>) -> bool {
+        match &mut self.inner {
+            GrpcConsumerInner::Server(server) => server.offer_direct(output),
+            _ => false,
+        }
     }
 
     // Client mode sends acknowledgement RPCs and server mode resolves per-message

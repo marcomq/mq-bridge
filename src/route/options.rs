@@ -169,6 +169,16 @@ impl RouteOptions {
             )
         })
     }
+
+    /// Whether nothing but the description is set.
+    pub(crate) fn are_default(&self) -> bool {
+        let description = self.description.clone();
+        *self
+            == Self {
+                description,
+                ..Self::default()
+            }
+    }
 }
 
 impl Default for RouteOptions {

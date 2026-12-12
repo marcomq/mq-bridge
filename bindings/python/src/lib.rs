@@ -2,7 +2,7 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 #[cfg(test)]
@@ -108,8 +108,15 @@ struct PythonWorker {
 
 struct PythonWorkerRequest {
     messages: Vec<CanonicalMessage>,
-    reply_tx: oneshot::Sender<Vec<Result<Handled, HandlerError>>>,
+    reply_tx: oneshot::Sender<Vec<HandlerOutcome>>,
     permit: Option<OwnedSemaphorePermit>,
+}
+
+/// What a handler call produced for one message: its result, or the channel on which the
+/// asyncio loop sends it once the handler's coroutine is done.
+enum HandlerOutcome {
+    Ready(Result<Handled, HandlerError>),
+    Pending(oneshot::Receiver<Result<Handled, HandlerError>>),
 }
 
 impl PythonHandler {
@@ -171,7 +178,7 @@ impl PythonHandler {
             None
         };
 
-        match &self.executor {
+        let outcomes = match &self.executor {
             PythonHandlerExecutor::Worker(worker) => {
                 let (reply_tx, reply_rx) = oneshot::channel();
                 if let Err(err) = worker.tx.send(PythonWorkerRequest {
@@ -192,22 +199,53 @@ impl PythonHandler {
                 }
 
                 match reply_rx.await {
-                    Ok(results) => results,
-                    Err(err) => std::iter::repeat_with(|| {
-                        Err(HandlerError::NonRetryable(anyhow!(
-                            "Python handler worker failed for '{}': {err}",
-                            self.label
-                        )))
-                    })
-                    .take(len)
-                    .collect(),
+                    Ok(outcomes) => outcomes,
+                    Err(err) => {
+                        return std::iter::repeat_with(|| {
+                            Err(HandlerError::NonRetryable(anyhow!(
+                                "Python handler worker failed for '{}': {err}",
+                                self.label
+                            )))
+                        })
+                        .take(len)
+                        .collect();
+                    }
                 }
             }
             PythonHandlerExecutor::Direct(callable) => {
                 let _permit = permit;
                 invoke_python_handler_many(callable.as_ref(), self.mode, &self.label, messages)
             }
+        };
+
+        // Without coroutines there is nothing to wait for; `collect` can reuse the allocation.
+        if !outcomes
+            .iter()
+            .any(|outcome| matches!(outcome, HandlerOutcome::Pending(_)))
+        {
+            return outcomes
+                .into_iter()
+                .filter_map(|outcome| match outcome {
+                    HandlerOutcome::Ready(result) => Some(result),
+                    HandlerOutcome::Pending(_) => None,
+                })
+                .collect();
         }
+
+        // The permit is free by now: a suspended coroutine does not occupy the interpreter.
+        let mut results = Vec::with_capacity(len);
+        for outcome in outcomes {
+            results.push(match outcome {
+                HandlerOutcome::Ready(result) => result,
+                HandlerOutcome::Pending(reply_rx) => reply_rx.await.unwrap_or_else(|_| {
+                    Err(HandlerError::NonRetryable(anyhow!(
+                        "asyncio loop dropped the handler call for '{}'",
+                        self.label
+                    )))
+                }),
+            });
+        }
+        results
     }
 }
 
@@ -1066,7 +1104,7 @@ fn disposition_name(disposition: &MessageDisposition) -> &'static str {
 #[derive(Debug)]
 struct Message {
     payload: Bytes,
-    metadata: HashMap<String, String>,
+    metadata: core::Metadata,
     id: Option<u128>,
 }
 
@@ -1074,17 +1112,15 @@ impl Message {
     fn from_canonical(message: &CanonicalMessage) -> Self {
         Self {
             payload: message.payload.clone(),
-            metadata: message
-                .metadata_iter()
-                .map(|(key, value)| (key.to_owned(), value.to_owned()))
-                .collect(),
+            metadata: message.metadata.clone(),
             id: Some(message.message_id),
         }
     }
 
     fn to_canonical(&self) -> PyResult<CanonicalMessage> {
-        Ok(CanonicalMessage::new_bytes(self.payload.clone(), self.id)
-            .with_metadata(self.metadata.clone()))
+        let mut message = CanonicalMessage::new_bytes(self.payload.clone(), self.id);
+        message.metadata = self.metadata.clone();
+        Ok(message)
     }
 }
 
@@ -1100,7 +1136,7 @@ impl Message {
         let id = id.as_deref().map(parse_message_id).transpose()?;
         Ok(Self {
             payload: Bytes::from(payload),
-            metadata: metadata.unwrap_or_default(),
+            metadata: metadata.unwrap_or_default().into(),
             id,
         })
     }
@@ -1117,7 +1153,7 @@ impl Message {
         let payload = python_to_json_bytes(data)?;
         Ok(Self {
             payload: Bytes::from(payload),
-            metadata: metadata.unwrap_or_default(),
+            metadata: metadata.unwrap_or_default().into(),
             id,
         })
     }
@@ -1128,8 +1164,12 @@ impl Message {
     }
 
     #[getter]
-    fn metadata(&self) -> HashMap<String, String> {
-        self.metadata.clone()
+    fn metadata<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let metadata = PyDict::new(py);
+        for (key, value) in self.metadata.iter() {
+            metadata.set_item(key, value)?;
+        }
+        Ok(metadata)
     }
 
     #[getter]
@@ -1171,6 +1211,62 @@ impl Message {
             self.metadata,
             self.payload.len()
         )
+    }
+}
+
+/// Serves the files of a directory from a handler, with an in-memory cache in Rust.
+#[pyclass(module = "mq_bridge", frozen)]
+struct StaticFiles {
+    #[cfg(feature = "http")]
+    files: core::endpoints::http::StaticFiles,
+}
+
+#[pymethods]
+impl StaticFiles {
+    /// `revalidate_after` is in seconds; `max_cache_bytes=0` turns the cache off.
+    #[new]
+    #[pyo3(signature = (root, *, revalidate_after=None, max_cache_bytes=None))]
+    fn new(
+        root: std::path::PathBuf,
+        revalidate_after: Option<f64>,
+        max_cache_bytes: Option<usize>,
+    ) -> PyResult<Self> {
+        #[cfg(feature = "http")]
+        {
+            let mut files = core::endpoints::http::StaticFiles::new(root);
+            if let Some(seconds) = revalidate_after {
+                let interval = Duration::try_from_secs_f64(seconds).map_err(|err| {
+                    PyValueError::new_err(format!("invalid revalidate_after: {err}"))
+                })?;
+                files = files.with_revalidate_after(interval);
+            }
+            if let Some(bytes) = max_cache_bytes {
+                files = files.with_max_cache_bytes(bytes);
+            }
+            Ok(Self { files })
+        }
+        #[cfg(not(feature = "http"))]
+        {
+            let _ = (root, revalidate_after, max_cache_bytes);
+            Err(PyRuntimeError::new_err(
+                "this mq_bridge build was compiled without HTTP support",
+            ))
+        }
+    }
+
+    /// The reply for the file at `path`, relative to the root, or a 404.
+    #[pyo3(signature = (path, accepts_gzip=false))]
+    fn serve(&self, py: Python<'_>, path: &str, accepts_gzip: bool) -> Message {
+        #[cfg(feature = "http")]
+        {
+            let reply = py.detach(|| self.files.serve_blocking(path, accepts_gzip));
+            Message::from_canonical(&reply)
+        }
+        #[cfg(not(feature = "http"))]
+        {
+            let _ = (py, path, accepts_gzip);
+            unreachable!("StaticFiles cannot be created without HTTP support")
+        }
     }
 }
 
@@ -2880,73 +2976,115 @@ fn invoke_python_handler_many(
     mode: PythonHandlerMode,
     label: &str,
     messages: Vec<CanonicalMessage>,
-) -> Vec<Result<Handled, HandlerError>> {
+) -> Vec<HandlerOutcome> {
     let processed = messages.len() as u64;
-    if matches!(mode, PythonHandlerMode::Batch) {
-        return Python::attach(|py| {
-            ensure_gc_configured(py);
-            let results = invoke_python_batch_handler(py, callable, label, messages);
-            gc_tick(py, processed);
-            results
-        });
-    }
     Python::attach(|py| {
         ensure_gc_configured(py);
-        let results: Vec<Result<Handled, HandlerError>> = messages
-            .into_iter()
-            .map(|message| {
-                let message_id = message.message_id;
-                let arg = match mode {
-                    PythonHandlerMode::Message | PythonHandlerMode::Batch => {
-                        Py::new(py, Message::from_canonical(&message)).map(|msg| msg.into_any())
+        let mut coroutines = Vec::new();
+        let outcomes = if matches!(mode, PythonHandlerMode::Batch) {
+            invoke_python_batch_handler(py, callable, label, messages, &mut coroutines)
+        } else {
+            messages
+                .into_iter()
+                .map(|message| {
+                    let arg = match mode {
+                        PythonHandlerMode::Message | PythonHandlerMode::Batch => {
+                            Py::new(py, Message::from_canonical(&message)).map(|msg| msg.into_any())
+                        }
+                        PythonHandlerMode::Json => {
+                            json_bytes_to_python(py, message.payload.as_ref())
+                        }
+                    };
+                    match arg.and_then(|arg| callable.bind(py).call1((arg,))) {
+                        Ok(result) if is_coroutine(&result) => {
+                            let (reply_tx, reply_rx) = oneshot::channel();
+                            coroutines.push(HandlerCoroutine {
+                                coroutine: result.unbind(),
+                                label: label.to_string(),
+                                reply: CoroutineReply::Message(message, reply_tx),
+                            });
+                            HandlerOutcome::Pending(reply_rx)
+                        }
+                        result => HandlerOutcome::Ready(message_result(label, message, result)),
                     }
-                    PythonHandlerMode::Json => json_bytes_to_python(py, message.payload.as_ref()),
-                };
-
-                match arg {
-                    Ok(arg) => match callable.bind(py).call1((arg,)) {
-                        Ok(result) => python_result_to_handled(&result, message_id, message)
-                            .map_err(|err| {
-                                python_error_to_handler_error(
-                                    py_err_context(label, message_id),
-                                    err,
-                                )
-                            }),
-                        Err(err) => Err(python_error_to_handler_error(
-                            py_err_context(label, message_id),
-                            err,
-                        )),
-                    },
-                    Err(err) => Err(python_error_to_handler_error(
-                        py_err_context(label, message_id),
-                        err,
-                    )),
-                }
-            })
-            .collect();
+                })
+                .collect()
+        };
+        if !coroutines.is_empty() {
+            // On failure the dropped reply channels fail their calls in `invoke_batch`.
+            if let Err(err) = start_coroutines(py, coroutines) {
+                error!(handler = %label, "failed to start async handler calls: {err}");
+            }
+        }
         gc_tick(py, processed);
-        results
+        outcomes
     })
 }
 
-/// Calls a batch handler once with every message and maps its list back, one result per
-/// message. An exception or a list of the wrong length fails every message in the batch.
+/// Calls a batch handler once with every message.
 fn invoke_python_batch_handler(
     py: Python<'_>,
     callable: &Py<PyAny>,
     label: &str,
     messages: Vec<CanonicalMessage>,
+    coroutines: &mut Vec<HandlerCoroutine>,
+) -> Vec<HandlerOutcome> {
+    if messages.is_empty() {
+        return Vec::new();
+    }
+    let returned = (|| {
+        let batch = PyList::empty(py);
+        for message in &messages {
+            batch.append(Py::new(py, Message::from_canonical(message))?)?;
+        }
+        callable.bind(py).call1((batch,))
+    })();
+    match returned {
+        Ok(result) if is_coroutine(&result) => {
+            let (replies, outcomes) = messages
+                .iter()
+                .map(|_| {
+                    let (reply_tx, reply_rx) = oneshot::channel();
+                    (reply_tx, HandlerOutcome::Pending(reply_rx))
+                })
+                .unzip();
+            coroutines.push(HandlerCoroutine {
+                coroutine: result.unbind(),
+                label: label.to_string(),
+                reply: CoroutineReply::Batch(messages, replies),
+            });
+            outcomes
+        }
+        returned => batch_results(label, messages, returned)
+            .into_iter()
+            .map(HandlerOutcome::Ready)
+            .collect(),
+    }
+}
+
+fn message_result(
+    label: &str,
+    message: CanonicalMessage,
+    returned: PyResult<Bound<'_, PyAny>>,
+) -> Result<Handled, HandlerError> {
+    let message_id = message.message_id;
+    returned
+        .and_then(|result| python_result_to_handled(&result, message_id, message))
+        .map_err(|err| python_error_to_handler_error(py_err_context(label, message_id), err))
+}
+
+/// Maps a batch handler's list back, one result per message. An exception or a list of the
+/// wrong length fails every message in the batch.
+fn batch_results(
+    label: &str,
+    messages: Vec<CanonicalMessage>,
+    returned: PyResult<Bound<'_, PyAny>>,
 ) -> Vec<Result<Handled, HandlerError>> {
     let Some(first_id) = messages.first().map(|m| m.message_id) else {
         return Vec::new();
     };
     let expected = messages.len();
-    let outcome = (|| -> PyResult<Vec<Bound<'_, PyAny>>> {
-        let batch = PyList::empty(py);
-        for message in &messages {
-            batch.append(Py::new(py, Message::from_canonical(message))?)?;
-        }
-        let returned = callable.bind(py).call1((batch,))?;
+    let outcome = returned.and_then(|returned| {
         let results = returned.try_iter()?.collect::<PyResult<Vec<_>>>()?;
         if results.len() != expected {
             return Err(PyValueError::new_err(format!(
@@ -2955,17 +3093,12 @@ fn invoke_python_batch_handler(
             )));
         }
         Ok(results)
-    })();
+    });
     match outcome {
         Ok(results) => messages
             .into_iter()
             .zip(results)
-            .map(|(message, result)| {
-                let message_id = message.message_id;
-                python_result_to_handled(&result, message_id, message).map_err(|err| {
-                    python_error_to_handler_error(py_err_context(label, message_id), err)
-                })
-            })
+            .map(|(message, result)| message_result(label, message, Ok(result)))
             .collect(),
         Err(err) => {
             let failure = python_error_to_handler_error(py_err_context(label, first_id), err);
@@ -2981,6 +3114,94 @@ fn invoke_python_batch_handler(
                     })
                 })
                 .collect()
+        }
+    }
+}
+
+static COROUTINE_TYPE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+static GET_HANDLER_LOOP: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+
+thread_local! {
+    /// Set on the thread that runs the asyncio loop for `async def` handlers.
+    static ON_HANDLER_LOOP: Cell<bool> = const { Cell::new(false) };
+}
+
+fn is_coroutine(result: &Bound<'_, PyAny>) -> bool {
+    COROUTINE_TYPE
+        .import(result.py(), "types", "CoroutineType")
+        .is_ok_and(|coroutine| result.get_type().is(coroutine))
+}
+
+/// A coroutine an `async def` handler returned, with the messages its result answers.
+struct HandlerCoroutine {
+    coroutine: Py<PyAny>,
+    label: String,
+    reply: CoroutineReply,
+}
+
+type HandlerReplySender = oneshot::Sender<Result<Handled, HandlerError>>;
+
+enum CoroutineReply {
+    Message(CanonicalMessage, HandlerReplySender),
+    Batch(Vec<CanonicalMessage>, Vec<HandlerReplySender>),
+}
+
+/// Hands the coroutines to the process's handler loop with a single wake-up.
+fn start_coroutines(py: Python<'_>, coroutines: Vec<HandlerCoroutine>) -> PyResult<()> {
+    let event_loop = GET_HANDLER_LOOP
+        .import(py, "mq_bridge._handler_loop", "get_loop")?
+        .call0()?;
+    let starter = CoroutineStarter {
+        event_loop: event_loop.clone().unbind(),
+        coroutines,
+    };
+    event_loop.call_method1("call_soon_threadsafe", (Py::new(py, starter)?,))?;
+    Ok(())
+}
+
+/// Loop callback that turns a batch of coroutines into tasks.
+#[pyclass]
+struct CoroutineStarter {
+    event_loop: Py<PyAny>,
+    coroutines: Vec<HandlerCoroutine>,
+}
+
+#[pymethods]
+impl CoroutineStarter {
+    fn __call__(&mut self, py: Python<'_>) -> PyResult<()> {
+        ON_HANDLER_LOOP.set(true);
+        let create_task = self.event_loop.bind(py).getattr("create_task")?;
+        for call in self.coroutines.drain(..) {
+            let completion = Py::new(py, CoroutineCompletion(Some((call.label, call.reply))))?;
+            create_task
+                .call1((call.coroutine,))?
+                .call_method1("add_done_callback", (completion,))?;
+        }
+        Ok(())
+    }
+}
+
+/// Done-callback of a handler task: sends its result back to the waiting route.
+#[pyclass]
+struct CoroutineCompletion(Option<(String, CoroutineReply)>);
+
+#[pymethods]
+impl CoroutineCompletion {
+    fn __call__(&mut self, task: &Bound<'_, PyAny>) {
+        let Some((label, reply)) = self.0.take() else {
+            return;
+        };
+        let returned = task.call_method0("result");
+        match reply {
+            CoroutineReply::Message(message, reply_tx) => {
+                let _ = reply_tx.send(message_result(&label, message, returned));
+            }
+            CoroutineReply::Batch(messages, replies) => {
+                let results = batch_results(&label, messages, returned);
+                for (reply_tx, result) in replies.into_iter().zip(results) {
+                    let _ = reply_tx.send(result);
+                }
+            }
         }
     }
 }
@@ -3478,12 +3699,13 @@ fn finish_run(run_state: &Arc<Mutex<RouteRunState>>, name: &str) {
     }
 }
 
-/// False on a thread that runs a route's work: a Tokio worker or a Python handler thread.
+/// False on a thread that runs a route's work: a Tokio worker, a Python handler thread or the
+/// asyncio loop of the `async def` handlers.
 fn may_wait_for_stop() -> bool {
     let route_thread = thread::current()
         .name()
         .is_some_and(|name| name.starts_with("mqb-py") || name.starts_with("mq-bridge-py"));
-    tokio::runtime::Handle::try_current().is_err() && !route_thread
+    tokio::runtime::Handle::try_current().is_err() && !route_thread && !ON_HANDLER_LOOP.get()
 }
 
 /// Register a Python endpoint factory under `name`, making `name` usable as an
@@ -3714,6 +3936,7 @@ fn _mq_bridge(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Caller>()?;
     module.add_class::<Consumer>()?;
     module.add_class::<MemoryDrainer>()?;
+    module.add_class::<StaticFiles>()?;
     module.add("__version__", env!("CARGO_PKG_VERSION"))?;
     module.add_function(wrap_pyfunction!(config_schema, module)?)?;
     module.add_function(wrap_pyfunction!(init_logging, module)?)?;
@@ -4314,10 +4537,7 @@ publishers:
                 .unwrap();
 
             assert_eq!(response.payload.as_ref(), b"world");
-            assert_eq!(
-                response.metadata.get("kind").map(String::as_str),
-                Some("reply")
-            );
+            assert_eq!(response.metadata.get("kind"), Some("reply"));
             assert!(response.id.is_some());
         });
     }

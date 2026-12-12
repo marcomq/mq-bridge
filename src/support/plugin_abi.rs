@@ -94,7 +94,9 @@ pub const MQB_PLUGIN_ABI_MAJOR: u32 = 1;
 ///   sink takes packed messages ([`MqbPackOffer`]), and
 ///   [`MqbPluginVTable::publisher_max_concurrent_sends`], with which a publisher says how
 ///   many sends it takes at once.
-pub const MQB_PLUGIN_ABI_MINOR: u32 = 6;
+/// * **1.7** appended [`MqbPluginVTable::publisher_accepts_packed`], with which a sink says
+///   whether it takes packed messages of a format, the other half of `consumer_offer_packed`.
+pub const MQB_PLUGIN_ABI_MINOR: u32 = 7;
 
 /// The route pass drained its input to the end.
 pub const MQB_DISCONNECT_COMPLETED: u32 = 0;
@@ -789,7 +791,17 @@ pub struct MqbPluginVTable {
     /// How many sends the publisher takes at once; the host holds further sends back until
     /// one completes. May be null, and 0 means no limit.
     pub publisher_max_concurrent_sends: MqbPublisherMaxConcurrentSends,
+
+    // --- Added in ABI 1.7. Read through `publisher_accepts_packed_hook`.
+    /// Whether the publisher takes packed messages of `format`, a media type such as
+    /// `application/vnd.apache.arrow.stream`: an `MQB_PACK_*` answer. Asked at
+    /// route start. May be null, which means [`MQB_PACK_UNSUPPORTED`].
+    pub publisher_accepts_packed: MqbPublisherAcceptsPacked,
 }
+
+/// Signature of [`MqbPluginVTable::publisher_accepts_packed`], a nullable pointer.
+pub type MqbPublisherAcceptsPacked =
+    Option<unsafe extern "C" fn(publisher: MqbPublisherHandle, format: MqbSlice) -> u8>;
 
 /// Signature of [`MqbPluginVTable::publisher_max_concurrent_sends`], a nullable pointer.
 pub type MqbPublisherMaxConcurrentSends =
@@ -1212,6 +1224,15 @@ impl MqbPluginVTable {
         }
         self.publisher_max_concurrent_sends
     }
+
+    /// The 1.7 packing entry, or `None` when the plugin predates it or left it null; its
+    /// sink then takes one message per record.
+    pub fn publisher_accepts_packed_hook(&self) -> MqbPublisherAcceptsPacked {
+        if self.struct_size < MQB_VTABLE_SIZE_V1_7 {
+            return None;
+        }
+        self.publisher_accepts_packed
+    }
 }
 
 /// Size of the **1.0** field set: 7 header words (`struct_size`, the packed
@@ -1269,6 +1290,10 @@ pub const MQB_VTABLE_SIZE_V1_5: usize = MQB_VTABLE_SIZE_V1_4 + 3 * core::mem::si
 /// [`MqbPluginVTable::publisher_max_concurrent_sends`]. A feature gate like
 /// [`MQB_VTABLE_SIZE_V1_1`].
 pub const MQB_VTABLE_SIZE_V1_6: usize = MQB_VTABLE_SIZE_V1_5 + 5 * core::mem::size_of::<usize>();
+
+/// Size of the **1.7** field set: 1.6 plus [`MqbPluginVTable::publisher_accepts_packed`].
+/// A feature gate like [`MQB_VTABLE_SIZE_V1_1`].
+pub const MQB_VTABLE_SIZE_V1_7: usize = MQB_VTABLE_SIZE_V1_6 + core::mem::size_of::<usize>();
 
 /// Why a plugin was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1413,7 +1438,29 @@ mod tests {
             MQB_VTABLE_SIZE_V1_6,
             MQB_VTABLE_SIZE_V1_5 + 5 * size_of::<usize>()
         );
-        assert_eq!(size_of::<MqbPluginVTable>(), MQB_VTABLE_SIZE_V1_6);
+    }
+
+    #[test]
+    fn the_1_7_table_size_matches_the_declared_table() {
+        assert_eq!(
+            MQB_VTABLE_SIZE_V1_7,
+            MQB_VTABLE_SIZE_V1_6 + size_of::<usize>()
+        );
+        assert_eq!(size_of::<MqbPluginVTable>(), MQB_VTABLE_SIZE_V1_7);
+    }
+
+    #[test]
+    fn a_null_or_pre_1_7_accepts_packed_is_no_hook() {
+        unsafe extern "C" fn accepts(_: MqbPublisherHandle, _: MqbSlice) -> u8 {
+            MQB_PACK_ACCEPT
+        }
+        let mut table = stub_table();
+        table.struct_size = MQB_VTABLE_SIZE_V1_7;
+        assert!(table.publisher_accepts_packed_hook().is_none());
+        table.publisher_accepts_packed = Some(accepts);
+        assert!(table.publisher_accepts_packed_hook().is_some());
+        table.struct_size = MQB_VTABLE_SIZE_V1_6;
+        assert!(table.publisher_accepts_packed_hook().is_none());
     }
 
     #[test]
@@ -1917,6 +1964,7 @@ mod tests {
             publisher_send_batch_in_turn: None,
             consumer_offer_packed: None,
             publisher_max_concurrent_sends: None,
+            publisher_accepts_packed: None,
         }
     }
 }

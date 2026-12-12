@@ -24,14 +24,14 @@ path = "src/main.rs"
 # `rustls-aws-lc` selects the crypto provider for the TLS (8443) listener;
 # `sqlx` pulls in the library's re-exported sqlx (`mq_bridge::sqlx`) for the
 # async-db and crud profiles, keeping one sqlx version in the graph.
-# Local 2.0 checkout until the release; then back to `git = "https://github.com/marcomq/mq-bridge", tag = "v2.0.0"`.
-mq-bridge = { path = "../../../..", default-features = false, features = ["http", "rustls-aws-lc", "sqlx"] }
+mq-bridge = { git = "https://github.com/marcomq/mq-bridge", tag = "v2.0.0", default-features = false, features = ["http", "rustls-aws-lc", "sqlx"] }
 # Only adds sqlx's `json` feature (for `sqlx::types::Json`) to the library's sqlx.
 sqlx = { version = "0.9", default-features = false, features = ["json"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "fs", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
+mimalloc = { version = "0.1", default-features = false }
 # Zero-copy response bodies.
 bytes = "1"
 # Sharded concurrent map behind the crud profile's cache-aside read path.

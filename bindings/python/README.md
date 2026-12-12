@@ -192,11 +192,12 @@ Every baseline, command and caveat is in the [ETL benchmark harness](https://git
 | `Caller` | call a route like a function and get its answer | same, plus `from_route` |
 | `Consumer` | pull batches on your own schedule and ack them yourself | same |
 | `Message` | payload + metadata, with lazy `json()` / `text()` readers and `with_json()` / `with_payload()` response helpers | `Message(...)`, `Message.from_json(...)` |
+| `StaticFiles` | serve a directory from an HTTP handler, cached in Rust | `StaticFiles(root)` |
 | `RetryableError` / `NonRetryableError` | tell the engine whether a failed message should be retried | raise from a handler |
 
 The three constructors differ only by source: `from_file` (path to YAML/JSON), `from_str` (YAML/JSON string), `from_config` (Python `dict`). The `name` argument is optional: pass it to pick one entry out of a `routes:` / `publishers:` / `consumers:` document, or omit it to treat the whole config as a single bare route or endpoint. `Publisher.send_json()` and `request_json()` serialize the Python value in Rust. `from_yaml` / `from_yaml_str` remain as deprecated aliases for `from_file` / `from_str`.
 
-The Python surface is synchronous and blocking. Tokio, broker I/O, routing and batching all stay in Rust.
+The Python surface is synchronous and blocking, except for `Caller.acall()` and optional `async def` handlers. Tokio, broker I/O, routing and batching all stay in Rust.
 
 ## Running a route
 
@@ -225,6 +226,29 @@ Handlers come in three forms:
 - `with_handler(fn)` gets one `Message` and returns a result (a `Message`, `bytes`, `str`, a JSON value, or `None`).
 - `with_batch_handler(fn)` gets the whole batch and returns one result per message, in order. Use it when the work is cheaper per batch, e.g. one database transaction for all messages.
 - `add_handler(kind, fn)` dispatches on the message's `kind` metadata and passes decoded JSON.
+
+Each of them also takes an `async def` function. Its calls run on one asyncio loop per process, so calls that wait (a timer, a database, another service) overlap instead of blocking each other:
+
+```python
+async def handle(msg):
+    rows = await fetch_rows(msg.json()["id"])
+    return msg.with_json(rows)
+```
+
+All routes share that loop, so create loop-bound objects such as a connection pool inside a handler. Don't block in an `async def` handler; use `await caller.acall()` instead of `call()` there. A batch handler still gets its next batch only when the current one is done. A plain function is the better choice when nothing waits.
+
+To serve files next to your own replies, keep one `StaticFiles` and call it from a plain handler. It caches the files in memory, notices changes on disk within a second, and sends an existing `.gz` file to clients that accept gzip:
+
+```python
+files = StaticFiles("public")
+
+def handle(msg):
+    path = msg.metadata["http_path"]
+    if path.startswith("/static/"):
+        gzip = "gzip" in msg.metadata.get("accept-encoding", "")
+        return files.serve(path[len("/static/"):], gzip)
+    return msg.with_json({"ok": True})
+```
 
 ## Calling a route like a function
 

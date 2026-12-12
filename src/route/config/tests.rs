@@ -6219,3 +6219,81 @@ async fn a_reconnect_resumes_a_file_after_its_committed_rows() {
         );
     }
 }
+
+/// A source of requests outside the crate gets the output of a route that answers them.
+#[tokio::test]
+async fn a_custom_source_is_offered_an_output_that_answers_requests() {
+    type Offered = Arc<std::sync::Mutex<Option<Arc<dyn MessagePublisher>>>>;
+
+    struct Requests(Offered);
+    #[async_trait::async_trait]
+    impl crate::traits::MessageConsumer for Requests {
+        fn offer_direct(&mut self, output: &Arc<dyn MessagePublisher>) -> bool {
+            *self.0.lock().unwrap() = Some(output.clone());
+            true
+        }
+        async fn receive_batch(
+            &mut self,
+            _: usize,
+        ) -> Result<crate::traits::ReceivedBatch, crate::traits::ConsumerError> {
+            std::future::pending().await
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[derive(Debug)]
+    struct Source;
+    static OFFERED: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<String, Offered>>,
+    > = std::sync::LazyLock::new(Default::default);
+    #[async_trait::async_trait]
+    impl crate::traits::CustomEndpointFactory for Source {
+        async fn create_consumer(
+            &self,
+            route: &str,
+            _: &serde_json::Value,
+        ) -> anyhow::Result<Box<dyn crate::traits::MessageConsumer>> {
+            let offered = Offered::default();
+            (OFFERED.lock().unwrap()).insert(route.to_string(), offered.clone());
+            Ok(Box::new(Requests(offered)))
+        }
+    }
+    let _ = crate::extensions::register_endpoint_factory("direct_requests", Arc::new(Source));
+
+    let offered = async |name: &str, route: Route| {
+        let handle = route.run(name).await.unwrap();
+        let output = OFFERED.lock().unwrap()[name].lock().unwrap().take();
+        let answer = match &output {
+            Some(output) => Some(output.send("ask".into()).await.unwrap()),
+            None => None,
+        };
+        handle.stop().await;
+        handle.join().await.unwrap();
+        answer
+    };
+    let input = || {
+        Endpoint::new(EndpointType::Custom {
+            name: "direct_requests".to_string(),
+            config: serde_json::json!({}),
+        })
+    };
+    let shout = |msg: crate::CanonicalMessage| async move {
+        let text = msg.get_payload_str().to_uppercase();
+        Ok(crate::Handled::Publish(text.into()))
+    };
+
+    let answering = Route::new(input(), Endpoint::new_response()).with_handler(shout);
+    match offered("direct_answers", answering.clone()).await {
+        Some(crate::traits::Sent::Response(reply)) => assert_eq!(reply.get_payload_str(), "ASK"),
+        other => panic!("the handler's reply was expected, got {other:?}"),
+    }
+
+    let storing = Route::new(input(), Endpoint::new_memory("direct_sink", 1));
+    assert!(offered("direct_storing", storing).await.is_none());
+
+    let mut tuned = answering;
+    tuned.options.concurrency = 4;
+    assert!(offered("direct_tuned", tuned).await.is_none());
+}

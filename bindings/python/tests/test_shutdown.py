@@ -5,6 +5,7 @@ The shutdown latch is process-global and permanent, and the interrupt tests
 raise real signals, so each scenario runs in a fresh subprocess.
 """
 
+import os
 import subprocess
 import sys
 import textwrap
@@ -98,3 +99,63 @@ def test_the_interpreter_exits_with_a_route_still_running() -> None:
     )
     assert "OK" in out
     assert time.monotonic() - started < 10
+
+
+def test_async_handler_can_stop_its_own_route() -> None:
+    out = _run(
+        """
+        route = make_route("astop")
+        async def handler(msg):
+            route.stop()
+        route.with_handler(handler)
+        route.start()
+        mq_bridge.Publisher.from_config(
+            {"memory": {"topic": "shutdown.astop.in", "capacity": 8}}
+        ).send(b"x")
+        route.join()
+        print("OK")
+        """
+    )
+    assert "OK" in out
+
+
+def test_process_exits_with_a_suspended_async_handler() -> None:
+    out = _run(
+        """
+        import asyncio
+        entered = threading.Event()
+        async def handler(msg):
+            entered.set()
+            await asyncio.sleep(3600)
+        route = make_route("asuspended")
+        route.with_handler(handler)
+        route.start()
+        mq_bridge.Publisher.from_config(
+            {"memory": {"topic": "shutdown.asuspended.in", "capacity": 8}}
+        ).send(b"x")
+        assert entered.wait(10)
+        print("OK")
+        """
+    )
+    assert "OK" in out
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork()")
+def test_async_handler_loop_restarts_after_fork() -> None:
+    out = _run(
+        """
+        import asyncio, os
+        from mq_bridge._handler_loop import get_loop
+        async def answer():
+            return 42
+        def ask():
+            return asyncio.run_coroutine_threadsafe(answer(), get_loop()).result(5)
+        assert ask() == 42
+        pid = os.fork()
+        if pid == 0:
+            os._exit(0 if ask() == 42 else 1)
+        assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 0
+        print("OK")
+        """
+    )
+    assert "OK" in out

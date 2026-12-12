@@ -27,6 +27,10 @@ impl MessagePublisher for ResponsePublisher {
         })
     }
 
+    fn answers_requests(&self) -> bool {
+        true
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }

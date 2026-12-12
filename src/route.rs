@@ -29,7 +29,8 @@
 //!    - a fast path for endpoint pairs that copy without the batch loop
 //!      (`endpoints::try_run_fast_path_route`), otherwise `connect` builds the publisher and
 //!      consumer, and `RouteParts::run` runs the loop without knowing the configuration. It
-//!      hands each batch to `Senders`:
+//!      hands each batch to `Senders`, unless the consumer takes the output itself
+//!      (`MessageConsumer::offer_direct`):
 //!    - `Inline` for `concurrency: 1`: one send at a time in source order, while the next
 //!      batch is read, with no channel in between;
 //!    - `Pool` otherwise: a worker pool, with an `OrderTicket` when the sink must see

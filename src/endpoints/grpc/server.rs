@@ -10,8 +10,10 @@
 use super::dynamic::{find_method, method_shape, reject_unsupported_call_metadata};
 use super::proto;
 use super::{RawProtobufCodec, bridge_to_canonical, canonical_to_bridge, parse_addr};
+use crate::CanonicalMessage;
 use crate::models::GrpcConfig;
-use crate::traits::{ConsumerError, MessageConsumer, MessageDisposition};
+use crate::support::io_runtimes::{IoRuntimes, UserCode};
+use crate::traits::{ConsumerError, MessageConsumer, MessageDisposition, MessagePublisher, Sent};
 use anyhow::Result;
 use async_trait::async_trait;
 use prost::Message as _;
@@ -20,10 +22,12 @@ use proto::{BridgeMessage, SubscribeRequest};
 use std::any::Any;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Duration;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc, oneshot};
-use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
+use futures::StreamExt as _;
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Server as TonicServer;
 use tonic::transport::{Certificate, Identity, ServerTlsConfig};
 use tonic::{Request, Response, Status};
@@ -140,7 +144,7 @@ where
 #[derive(Clone)]
 pub(super) struct DynamicMethodRouter<F> {
     pub(super) fallback: F,
-    pub(super) router: Arc<SharedGrpcRouter>,
+    pub(super) methods: Arc<MethodTable>,
     pub(super) commit_timeout: Option<Duration>,
     pub(super) max_decoding_message_size: Option<usize>,
 }
@@ -170,13 +174,11 @@ where
     }
 
     fn call(&mut self, request: tonic::codegen::http::Request<B>) -> Self::Future {
-        let Some((path, method)) = self.router.served_method(request.uri().path()) else {
+        let Some(served) = self.methods.get(request.uri().path()) else {
             return self.fallback.call(request);
         };
         let service = DynamicUnaryService {
-            router: self.router.clone(),
-            path,
-            method,
+            served,
             commit_timeout: self.commit_timeout,
         };
         let max_decoding = self.max_decoding_message_size;
@@ -191,10 +193,54 @@ where
 /// One call to a descriptor-defined unary method: the request reaches the route as its
 /// proto3 JSON mapping, and the route's reply is encoded back as the output message.
 struct DynamicUnaryService {
-    router: Arc<SharedGrpcRouter>,
-    path: String,
-    method: MethodDescriptor,
+    served: Arc<ServedMethod>,
     commit_timeout: Option<Duration>,
+}
+
+/// The descriptor-defined unary methods of a server, keyed by request path. Each I/O runtime
+/// has its own: reference counts that all threads change for each call limit the server to
+/// what one thread can do.
+#[derive(Default)]
+#[repr(align(128))]
+pub(super) struct MethodTable(RwLock<HashMap<String, Arc<ServedMethod>>>);
+
+impl MethodTable {
+    fn get(&self, path: &str) -> Option<Arc<ServedMethod>> {
+        self.0.read().ok()?.get(path).cloned()
+    }
+}
+
+/// A descriptor-defined method and how its requests reach the route.
+#[repr(align(128))]
+struct ServedMethod {
+    path: String,
+    router: Weak<SharedGrpcRouter>,
+    /// From a descriptor pool of its own, as each use of it counts on the pool.
+    method: MethodDescriptor,
+    /// The route's output once it was offered; requests go through the route's queue until then.
+    direct: Option<Arc<DirectOutput>>,
+}
+
+/// A route's output, and what runs the handler in it.
+struct DirectOutput {
+    publisher: Arc<dyn MessagePublisher>,
+    user_code: Arc<UserCode>,
+}
+
+impl DirectOutput {
+    /// Sends one request to the output; its answer is the disposition.
+    async fn answer(self: &Arc<Self>, message: CanonicalMessage) -> MessageDisposition {
+        let this = self.clone();
+        let sending = async move { this.publisher.send(message).await };
+        match self.user_code.run(sending).await {
+            Ok(Sent::Response(reply)) => MessageDisposition::Reply(reply),
+            Ok(Sent::Ack) => MessageDisposition::Ack,
+            Err(error) => {
+                warn!(%error, "gRPC request failed");
+                MessageDisposition::Nack
+            }
+        }
+    }
 }
 
 impl tonic::server::UnaryService<Vec<u8>> for DynamicUnaryService {
@@ -202,27 +248,36 @@ impl tonic::server::UnaryService<Vec<u8>> for DynamicUnaryService {
     type Future = tonic::codegen::BoxFuture<Response<Vec<u8>>, Status>;
 
     fn call(&mut self, request: Request<Vec<u8>>) -> Self::Future {
-        let router = self.router.clone();
-        let path = self.path.clone();
-        let method = self.method.clone();
+        let served = self.served.clone();
         let commit_timeout = self.commit_timeout;
         Box::pin(async move {
+            let ServedMethod { method, .. } = &*served;
+            let path = served.path.clone();
             let input = DynamicMessage::decode(method.input(), request.get_ref().as_slice())
                 .map_err(|e| Status::invalid_argument(format!("invalid request: {e}")))?;
             let payload = serde_json::to_vec(&input)
                 .map_err(|e| Status::internal(format!("request to JSON failed: {e}")))?;
-            let message = BridgeMessage {
-                payload,
-                id: String::new(),
-                metadata: HashMap::from([("mq_bridge.topic".to_string(), path)]),
+            let disposition = if let Some(output) = &served.direct {
+                let message =
+                    CanonicalMessage::new(payload, None).with_metadata_kv("mq_bridge.topic", path);
+                in_time(commit_timeout, output.answer(message)).await
+            } else {
+                let message = BridgeMessage {
+                    payload,
+                    id: String::new(),
+                    metadata: HashMap::from([("mq_bridge.topic".to_string(), path)]),
+                };
+                let router = (served.router.upgrade())
+                    .ok_or_else(|| Status::unavailable("the server has stopped"))?;
+                let receipt = router
+                    .dispatch(message)
+                    .await
+                    .map_err(|e| Status::unavailable(e.to_string()))?;
+                await_disposition(receipt, commit_timeout).await
             };
-            let receipt = router
-                .dispatch(message)
-                .await
-                .map_err(|e| Status::unavailable(e.to_string()))?;
-            match await_disposition(receipt, commit_timeout).await {
+            match disposition {
                 MessageDisposition::Reply(reply) => {
-                    encode_reply(&method, &reply.payload).map(Response::new)
+                    encode_reply(method, &reply.payload).map(Response::new)
                 }
                 // No reply from the route: answer with the output type's default message.
                 MessageDisposition::Ack => Ok(Response::new(Vec::new())),
@@ -287,27 +342,35 @@ async fn await_disposition(
     receipt: oneshot::Receiver<MessageDisposition>,
     commit_timeout: Option<Duration>,
 ) -> MessageDisposition {
-    match commit_timeout {
-        Some(limit) => match tokio::time::timeout(limit, receipt).await {
-            Ok(disposition) => disposition.unwrap_or(MessageDisposition::Nack),
-            Err(_) => {
-                warn!(
-                    ?limit,
-                    "gRPC publish timed out waiting for the route to commit"
-                );
-                MessageDisposition::Nack
-            }
-        },
-        None => receipt.await.unwrap_or(MessageDisposition::Nack),
-    }
+    let answer = async { receipt.await.unwrap_or(MessageDisposition::Nack) };
+    in_time(commit_timeout, answer).await
+}
+
+/// `answer`, or a NACK once `limit` is over.
+async fn in_time(
+    limit: Option<Duration>,
+    answer: impl Future<Output = MessageDisposition>,
+) -> MessageDisposition {
+    let Some(limit) = limit else {
+        return answer.await;
+    };
+    tokio::time::timeout(limit, answer)
+        .await
+        .unwrap_or_else(|_| {
+            warn!(
+                ?limit,
+                "gRPC publish timed out waiting for the route to commit"
+            );
+            MessageDisposition::Nack
+        })
 }
 
 pub(super) struct SharedGrpcRouter {
     // RwLock (not Mutex): `dispatch` only reads the table, so concurrent publishes
     // no longer serialize against each other on the lock.
     pub(super) routes: RwLock<HashMap<u64, SharedGrpcRoute>>,
-    /// Descriptor-defined unary methods, keyed by request path.
-    methods: RwLock<HashMap<String, MethodDescriptor>>,
+    /// One per I/O runtime, all with the same methods.
+    methods: Vec<Arc<MethodTable>>,
 }
 
 #[derive(Clone)]
@@ -476,6 +539,8 @@ pub(super) struct SharedGrpcServer {
     pub(super) router: Arc<SharedGrpcRouter>,
     pub(super) handle: tokio::task::JoinHandle<()>,
     pub(super) bound_addr: std::net::SocketAddr,
+    /// Serve the connections, so they live as long as the server.
+    pub(super) runtimes: Arc<IoRuntimes>,
 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
@@ -508,18 +573,29 @@ fn normalize_grpc_topic(topic: Option<&str>) -> String {
 }
 
 impl SharedGrpcRouter {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(runtimes: usize) -> Self {
         Self {
             routes: RwLock::new(HashMap::new()),
-            methods: RwLock::new(HashMap::new()),
+            methods: (0..runtimes).map(|_| Arc::default()).collect(),
         }
     }
 
-    fn served_method(&self, path: &str) -> Option<(String, MethodDescriptor)> {
-        let methods = self.methods.read().ok()?;
-        methods
-            .get_key_value(path)
-            .map(|(path, method)| (path.clone(), method.clone()))
+    /// Serves `method` at `path` on each runtime, through the route's queue.
+    fn serve_method(self: &Arc<Self>, path: &str, method: &MethodDescriptor) -> Result<()> {
+        let descriptors = method.parent_pool().encode_to_vec();
+        for table in &self.methods {
+            let pool = DescriptorPool::decode(descriptors.as_slice())?;
+            let served = ServedMethod {
+                path: path.to_string(),
+                router: Arc::downgrade(self),
+                method: find_method(&pool, method.parent_service().full_name(), method.name())?,
+                direct: None,
+            };
+            (table.0.write())
+                .map_err(|_| anyhow::anyhow!("gRPC method registry lock poisoned"))?
+                .insert(path.to_string(), Arc::new(served));
+        }
+        Ok(())
     }
 }
 
@@ -882,12 +958,7 @@ impl ServerModeConsumer {
         let shared_server =
             get_or_create_shared_grpc_server(config, &key, route_id, topic, txs).await?;
         if let (Some(path), Some(method)) = (&served_path, method) {
-            shared_server
-                .router
-                .methods
-                .write()
-                .map_err(|_| anyhow::anyhow!("gRPC method registry lock poisoned"))?
-                .insert(path.clone(), method);
+            (shared_server.router).serve_method(path, &method)?;
         }
 
         Ok(Self {
@@ -908,6 +979,31 @@ impl ServerModeConsumer {
 
     pub(super) fn bound_addr(&self) -> std::net::SocketAddr {
         self.bound_addr
+    }
+}
+
+/// Hands each accepted connection to the next of `runtimes`. Ends when one of them is gone.
+async fn accept_in_turn(listener: TcpListener, runtimes: Vec<mpsc::Sender<std::net::TcpStream>>) {
+    for runtime in runtimes.iter().cycle() {
+        let stream = loop {
+            match listener.accept().await {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nodelay(true);
+                    match stream.into_std() {
+                        Ok(stream) => break stream,
+                        Err(error) => warn!(%error, "gRPC connection could not be moved"),
+                    }
+                }
+                Err(error) => {
+                    warn!(%error, "gRPC accept failed");
+                    // Out of file descriptors, for example: give connections time to end.
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        };
+        if runtime.send(stream).await.is_err() {
+            return;
+        }
     }
 }
 
@@ -940,7 +1036,9 @@ async fn get_or_create_shared_grpc_server(
     }
 
     let addr = parse_addr(&key.listen_addr)?;
-    let router = Arc::new(SharedGrpcRouter::new());
+    let runtimes = IoRuntimes::for_current()?;
+    let handles = runtimes.handles();
+    let router = Arc::new(SharedGrpcRouter::new(handles.len()));
     let mut builder = TonicServer::builder();
     if let Some(v) = config.initial_stream_window_size {
         builder = builder.initial_stream_window_size(v);
@@ -990,52 +1088,64 @@ async fn get_or_create_shared_grpc_server(
         builder = builder.tls_config(tls_config)?;
     }
 
-    let mut service = proto::bridge_server::BridgeServer::new(BridgeService {
-        router: router.clone(),
-        commit_timeout: config
-            .request_timeout_ms
-            .or(config.timeout_ms)
-            .map(Duration::from_millis),
-    });
-    if let Some(max) = config.max_decoding_message_size {
-        service = service.max_decoding_message_size(max);
-    }
+    let commit_timeout = (config.request_timeout_ms.or(config.timeout_ms)).map(Duration::from_millis);
+    // Built for each runtime: every request clones its services, see `MethodTable`.
+    let bridge_service = || {
+        let service = proto::bridge_server::BridgeServer::new(BridgeService {
+            router: router.clone(),
+            commit_timeout,
+        });
+        match config.max_decoding_message_size {
+            Some(max) => service.max_decoding_message_size(max),
+            None => service,
+        }
+    };
 
     // Bind the TCP listener first so we know the server port is bound and
     // listening before returning. This avoids races where the consumer
     // tries to connect before the server is ready.
     info!(addr = %addr, "Binding gRPC embedded server listener");
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let listener = TcpListener::bind(addr).await?;
     let local = listener.local_addr()?;
     info!(server_addr = %local, "gRPC embedded server listener bound");
-    let incoming = TcpListenerStream::new(listener);
 
     // Both reflection versions: v1 for current tooling, v1alpha for older grpcurl/evans.
     let configure_reflection = || {
         tonic_reflection::server::Builder::configure()
             .register_encoded_file_descriptor_set(proto::FILE_DESCRIPTOR_SET)
     };
-    let services = DynamicMethodRouter {
-        fallback: PrefixRouter {
+    let mut serving = tokio::task::JoinSet::new();
+    let mut accepted = Vec::new();
+    for (runtime, methods) in handles.iter().zip(&router.methods) {
+        let services = DynamicMethodRouter {
             fallback: PrefixRouter {
-                fallback: service,
-                prefix: REFLECTION_V1_PREFIX,
-                matched: configure_reflection().build_v1()?,
+                fallback: PrefixRouter {
+                    fallback: bridge_service(),
+                    prefix: REFLECTION_V1_PREFIX,
+                    matched: configure_reflection().build_v1()?,
+                },
+                prefix: REFLECTION_V1ALPHA_PREFIX,
+                matched: configure_reflection().build_v1alpha()?,
             },
-            prefix: REFLECTION_V1ALPHA_PREFIX,
-            matched: configure_reflection().build_v1alpha()?,
-        },
-        router: router.clone(),
-        commit_timeout: config
-            .request_timeout_ms
-            .or(config.timeout_ms)
-            .map(Duration::from_millis),
-        max_decoding_message_size: config.max_decoding_message_size,
-    };
+            methods: methods.clone(),
+            commit_timeout,
+            max_decoding_message_size: config.max_decoding_message_size,
+        };
+        let (tx, rx) = mpsc::channel::<std::net::TcpStream>(64);
+        let incoming = ReceiverStream::new(rx).map(TcpStream::from_std);
+        let server = builder.clone();
+        serving.spawn_on(server.serve_with_incoming(services, incoming), runtime);
+        accepted.push(tx);
+    }
     let handle = tokio::spawn(async move {
         info!(server_addr = %local, "gRPC embedded server starting to serve");
-        if let Err(e) = builder.serve_with_incoming(services, incoming).await {
-            error!(server_addr = %local, "gRPC server error: {:?}", e);
+        tokio::select! {
+            _ = accept_in_turn(listener, accepted) => {}
+            ended = serving.join_next() => {
+                if let Some(Ok(Err(e))) = ended {
+                    error!(server_addr = %local, "gRPC server error: {:?}", e);
+                }
+            }
         }
         info!(server_addr = %local, "gRPC embedded server stopped");
     });
@@ -1044,6 +1154,7 @@ async fn get_or_create_shared_grpc_server(
         router,
         handle,
         bound_addr: local,
+        runtimes,
     });
 
     let mut registry = grpc_server_registry()
@@ -1076,10 +1187,12 @@ impl Drop for ServerModeConsumer {
         let Ok(mut registry) = grpc_server_registry().lock() else {
             return;
         };
-        if let (Some(path), Ok(mut methods)) =
-            (&self.served_path, self.shared_server.router.methods.write())
-        {
-            methods.remove(path);
+        if let Some(path) = &self.served_path {
+            for table in &self.shared_server.router.methods {
+                if let Ok(mut methods) = table.0.write() {
+                    methods.remove(path);
+                }
+            }
         }
         let should_shutdown = self.shared_server.router.unregister_route(self.route_id);
         if !should_shutdown {
@@ -1093,6 +1206,47 @@ impl Drop for ServerModeConsumer {
 
 #[async_trait]
 impl MessageConsumer for ServerModeConsumer {
+    fn offer_direct(&mut self, output: &Arc<dyn MessagePublisher>) -> bool {
+        let Some(path) = &self.served_path else {
+            return false;
+        };
+        let SharedGrpcServer {
+            router, runtimes, ..
+        } = &*self.shared_server;
+        let direct = || {
+            Arc::new(DirectOutput {
+                publisher: output.clone(),
+                user_code: Arc::new(runtimes.user_code()),
+            })
+        };
+        for table in &router.methods {
+            let Ok(mut methods) = table.0.write() else {
+                return false;
+            };
+            let Some(served) = methods.get_mut(path) else {
+                return false;
+            };
+            *served = Arc::new(ServedMethod {
+                path: path.clone(),
+                router: served.router.clone(),
+                method: served.method.clone(),
+                direct: Some(direct()),
+            });
+        }
+        let direct = direct();
+        // Requests that came before the offer, and `Publish` calls to the method's topic.
+        for mut queued in std::mem::take(&mut self.rxs) {
+            let output = direct.clone();
+            tokio::spawn(async move {
+                while let Some(delivery) = queued.recv().await {
+                    let answer = output.answer(bridge_to_canonical(delivery.message)).await;
+                    let _ = delivery.completion.send(answer);
+                }
+            });
+        }
+        true
+    }
+
     fn set_exit_on_empty(&mut self, exit_on_empty: bool) {
         self.exit_on_empty = exit_on_empty;
     }

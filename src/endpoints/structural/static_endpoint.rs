@@ -118,6 +118,10 @@ impl MessagePublisher for StaticEndpointPublisher {
         Ok(()) // Nothing to flush for a static response
     }
 
+    fn answers_requests(&self) -> bool {
+        true
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
