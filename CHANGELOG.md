@@ -32,13 +32,18 @@ All notable changes to `mq-bridge`. Newest first.
 - **`grpc`: a served unary method calls the route's output directly** when the route has default
   options and no middleware. Its requests now run at the same time instead of one after the other,
   a failed one returns `INTERNAL` without affecting the others, and a handler stops when its client
-  cancels the call. Set `concurrency` or `batch_size` to keep the read loop. The listener also
+  cancels the call. A `Subscribe` stream on the method's topic no longer sees these calls, only
+  those made with `Publish`. Set `concurrency` or `batch_size` to keep the read loop. The listener also
   sets `TCP_NODELAY`.
 - **`grpc` servers, and direct `websocket` routes on Linux, serve each connection on one thread.**
   They start one single-threaded runtime per tokio worker (threads named `mqb-io`). A gRPC
-  connection with 100 calls in flight needs about an eighth of the CPU time per call (local test).
-  Handlers see the application's runtime as the current one, and slow or blocking ones are moved to
-  it after the first slow calls. A handler may therefore change threads between calls.
+  connection with 100 calls in flight needs about a quarter of the CPU time per call (local test).
+  Handlers that wait, spawn tasks or compute for long run on the application's runtime; only those
+  that answer at once stay on the connection's thread.
+- **`grpc`: served unary methods scale with the number of threads.** All threads shared one
+  protobuf descriptor and one method table, whose reference counts capped a server at about 0.5M
+  calls/s however many cores it had. Each I/O thread now has its own (0.5M to 2.8M calls/s on 8
+  threads, measured without the network).
 - **Python: a `Message` no longer copies its metadata entry by entry.** Passing a message to a
   handler and taking its reply each copy one buffer; `Message.metadata` builds the dict when read.
 

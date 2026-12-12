@@ -466,7 +466,9 @@ pub trait MessageConsumer: Send + Sync {
     /// Offers a source of requests the route's `output`, to answer them without the read loop:
     /// one that takes it returns `true`, passes each request to `output` from the task of its
     /// connection and replies with the result. The route then doesn't call
-    /// [`receive_batch`](Self::receive_batch) and drops the consumer when it stops.
+    /// [`receive_batch`](Self::receive_batch). When it stops, it awaits
+    /// [`on_disconnect_hook`](Self::on_disconnect_hook), where the source waits for the requests
+    /// it still answers, then drops the consumer and closes the output.
     ///
     /// Called at most once, before the route reports itself as ready, on the route's runtime.
     /// Only an output that [answers requests](MessagePublisher::answers_requests) is offered.

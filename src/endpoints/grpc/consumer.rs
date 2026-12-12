@@ -11,7 +11,9 @@ use super::{
     GRPC_ACK_CONCURRENCY, GRPC_BATCH_POLL_MS, bridge_to_canonical, configured_client, make_endpoint,
 };
 use crate::models::GrpcConfig;
-use crate::traits::{ConsumerError, MessageConsumer, MessageDisposition, MessagePublisher};
+use crate::traits::{
+    BoxFuture, ConsumerError, MessageConsumer, MessageDisposition, MessagePublisher,
+};
 use anyhow::Result;
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
@@ -83,6 +85,13 @@ impl MessageConsumer for GrpcConsumer {
         match &mut self.inner {
             GrpcConsumerInner::Server(server) => server.offer_direct(output),
             _ => false,
+        }
+    }
+
+    fn on_disconnect_hook(&self) -> Option<BoxFuture<'_, Result<()>>> {
+        match &self.inner {
+            GrpcConsumerInner::Server(server) => server.on_disconnect_hook(),
+            _ => None,
         }
     }
 

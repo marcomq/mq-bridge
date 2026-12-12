@@ -13,9 +13,13 @@ use super::{RawProtobufCodec, bridge_to_canonical, canonical_to_bridge, parse_ad
 use crate::CanonicalMessage;
 use crate::models::GrpcConfig;
 use crate::support::io_runtimes::{IoRuntimes, UserCode};
-use crate::traits::{ConsumerError, MessageConsumer, MessageDisposition, MessagePublisher, Sent};
+use crate::traits::{
+    BoxFuture, ConsumerError, MessageConsumer, MessageDisposition, MessagePublisher,
+    PublisherError, Sent,
+};
 use anyhow::Result;
 use async_trait::async_trait;
+use futures::{FutureExt as _, StreamExt as _};
 use prost::Message as _;
 use prost_reflect::{DescriptorPool, DynamicMessage, MethodDescriptor};
 use proto::{BridgeMessage, SubscribeRequest};
@@ -25,8 +29,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, mpsc, oneshot};
-use futures::StreamExt as _;
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Server as TonicServer;
 use tonic::transport::{Certificate, Identity, ServerTlsConfig};
@@ -36,6 +39,10 @@ use tracing::{error, info, trace, warn};
 /// `publish_batch` messages that may be dispatched but not yet answered. Bounds how far
 /// the dispatch task can run ahead of the commits it is waiting on.
 const PUBLISH_BATCH_INFLIGHT: usize = 1024;
+/// Queued requests that a directly called output answers at the same time.
+const QUEUED_CONCURRENCY: usize = 1024;
+/// How long the connections outlive the last route of their server.
+const LAST_REPLIES_TIME: Duration = Duration::from_secs(1);
 /// Unacknowledged messages retained per subscriber, and subscribers retained per route.
 pub(super) const MAX_PENDING_PER_CONSUMER: usize = 1024;
 pub(super) const MAX_PENDING_CONSUMERS: usize = 64;
@@ -86,6 +93,8 @@ pub(super) struct ServerModeConsumer {
     pub(super) exit_on_empty: bool,
     /// Path of the descriptor-defined method this route serves, if any.
     pub(super) served_path: Option<String>,
+    /// Set once the route's output answers requests directly; tells it to stop.
+    pub(super) direct: Option<watch::Sender<bool>>,
 }
 
 pub(super) const REFLECTION_V1_PREFIX: &str = "/grpc.reflection.v1.ServerReflection/";
@@ -225,6 +234,8 @@ struct ServedMethod {
 struct DirectOutput {
     publisher: Arc<dyn MessagePublisher>,
     user_code: Arc<UserCode>,
+    /// Dropped with the last call, which a stopping route waits for.
+    _running: watch::Receiver<bool>,
 }
 
 impl DirectOutput {
@@ -232,15 +243,49 @@ impl DirectOutput {
     async fn answer(self: &Arc<Self>, message: CanonicalMessage) -> MessageDisposition {
         let this = self.clone();
         let sending = async move { this.publisher.send(message).await };
-        match self.user_code.run(sending).await {
-            Ok(Sent::Response(reply)) => MessageDisposition::Reply(reply),
-            Ok(Sent::Ack) => MessageDisposition::Ack,
-            Err(error) => {
-                warn!(%error, "gRPC request failed");
-                MessageDisposition::Nack
-            }
+        disposition_of(self.user_code.run(sending).await)
+    }
+}
+
+fn disposition_of(sent: Result<Sent, PublisherError>) -> MessageDisposition {
+    match sent {
+        Ok(Sent::Response(reply)) => MessageDisposition::Reply(reply),
+        Ok(Sent::Ack) => MessageDisposition::Ack,
+        Err(error) => {
+            warn!(%error, "gRPC request failed");
+            MessageDisposition::Nack
         }
     }
+}
+
+/// Answers the requests in the route's queues on the current runtime, until `stop` changes and
+/// the running ones are done. One that panics fails alone.
+async fn answer_queued(
+    publisher: Arc<dyn MessagePublisher>,
+    queues: Vec<mpsc::Receiver<InboundDelivery>>,
+    stop: watch::Receiver<bool>,
+) {
+    let mut stopped = stop.clone();
+    let publisher = &publisher;
+    futures::stream::select_all(queues.into_iter().map(ReceiverStream::new))
+        .take_until(async move { stopped.changed().await.is_ok() })
+        .for_each_concurrent(QUEUED_CONCURRENCY, |delivery| async move {
+            let mut completion = delivery.completion;
+            let sending = publisher.send(bridge_to_canonical(delivery.message));
+            tokio::select! {
+                sent = std::panic::AssertUnwindSafe(sending).catch_unwind() => match sent {
+                    Ok(sent) => {
+                        let _ = completion.send(disposition_of(sent));
+                    }
+                    Err(_) => error!("gRPC request failed: its handler panicked"),
+                },
+                // The caller is gone or timed out.
+                _ = completion.closed() => {}
+            }
+        })
+        .await;
+    // Held until here: the route waits for it.
+    drop(stop);
 }
 
 impl tonic::server::UnaryService<Vec<u8>> for DynamicUnaryService {
@@ -969,6 +1014,29 @@ impl ServerModeConsumer {
             drain_start: 0,
             exit_on_empty: false,
             served_path,
+            direct: None,
+        })
+    }
+
+    /// Sets on each runtime how requests for the served method reach the route.
+    fn set_direct(&self, direct: impl Fn() -> Option<Arc<DirectOutput>>) -> bool {
+        let Some(path) = &self.served_path else {
+            return false;
+        };
+        self.shared_server.router.methods.iter().all(|table| {
+            let Ok(mut methods) = table.0.write() else {
+                return false;
+            };
+            let Some(served) = methods.get_mut(path) else {
+                return false;
+            };
+            *served = Arc::new(ServedMethod {
+                path: path.clone(),
+                router: served.router.clone(),
+                method: served.method.clone(),
+                direct: direct(),
+            });
+            true
         })
     }
 
@@ -1088,7 +1156,8 @@ async fn get_or_create_shared_grpc_server(
         builder = builder.tls_config(tls_config)?;
     }
 
-    let commit_timeout = (config.request_timeout_ms.or(config.timeout_ms)).map(Duration::from_millis);
+    let commit_timeout =
+        (config.request_timeout_ms.or(config.timeout_ms)).map(Duration::from_millis);
     // Built for each runtime: every request clones its services, see `MethodTable`.
     let bridge_service = || {
         let service = proto::bridge_server::BridgeServer::new(BridgeService {
@@ -1201,50 +1270,47 @@ impl Drop for ServerModeConsumer {
 
         registry.retain(|_, server| !Arc::ptr_eq(server, &self.shared_server));
         self.shared_server.handle.abort();
+        // The connections end with their runtimes, so leave them time to write the last replies.
+        if let Ok(current) = tokio::runtime::Handle::try_current() {
+            let runtimes = self.shared_server.runtimes.clone();
+            current.spawn(async move {
+                tokio::time::sleep(LAST_REPLIES_TIME).await;
+                drop(runtimes);
+            });
+        }
     }
 }
 
 #[async_trait]
 impl MessageConsumer for ServerModeConsumer {
     fn offer_direct(&mut self, output: &Arc<dyn MessagePublisher>) -> bool {
-        let Some(path) = &self.served_path else {
-            return false;
-        };
-        let SharedGrpcServer {
-            router, runtimes, ..
-        } = &*self.shared_server;
-        let direct = || {
-            Arc::new(DirectOutput {
+        let (stop, running) = watch::channel(false);
+        let offered = self.set_direct(|| {
+            Some(Arc::new(DirectOutput {
                 publisher: output.clone(),
-                user_code: Arc::new(runtimes.user_code()),
-            })
-        };
-        for table in &router.methods {
-            let Ok(mut methods) = table.0.write() else {
-                return false;
-            };
-            let Some(served) = methods.get_mut(path) else {
-                return false;
-            };
-            *served = Arc::new(ServedMethod {
-                path: path.clone(),
-                router: served.router.clone(),
-                method: served.method.clone(),
-                direct: Some(direct()),
-            });
+                user_code: Arc::new(self.shared_server.runtimes.user_code()),
+                _running: running.clone(),
+            }))
+        });
+        if !offered {
+            return false;
         }
-        let direct = direct();
         // Requests that came before the offer, and `Publish` calls to the method's topic.
-        for mut queued in std::mem::take(&mut self.rxs) {
-            let output = direct.clone();
-            tokio::spawn(async move {
-                while let Some(delivery) = queued.recv().await {
-                    let answer = output.answer(bridge_to_canonical(delivery.message)).await;
-                    let _ = delivery.completion.send(answer);
-                }
-            });
-        }
+        let queues = std::mem::take(&mut self.rxs);
+        tokio::spawn(answer_queued(output.clone(), queues, running));
+        self.direct = Some(stop);
         true
+    }
+
+    /// Waits for the requests that the output still answers; later ones are refused.
+    fn on_disconnect_hook(&self) -> Option<BoxFuture<'_, Result<()>>> {
+        let stop = self.direct.as_ref()?;
+        Some(Box::pin(async move {
+            self.set_direct(|| None);
+            let _ = stop.send(true);
+            stop.closed().await;
+            Ok(())
+        }))
     }
 
     fn set_exit_on_empty(&mut self, exit_on_empty: bool) {

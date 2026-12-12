@@ -758,7 +758,9 @@ mod dynamic {
             let request: serde_json::Value = serde_json::from_slice(&msg.payload).unwrap();
             match request["sequence"].as_str() {
                 Some("1") => std::future::pending().await,
-                Some("2") => Err(crate::HandlerError::Retryable(anyhow::anyhow!("not this one"))),
+                Some("2") => Err(crate::HandlerError::Retryable(anyhow::anyhow!(
+                    "not this one"
+                ))),
                 _ => Ok(Handled::Publish(msg)),
             }
         });
@@ -772,7 +774,7 @@ mod dynamic {
             let payload = format!(r#"{{"sequence":"{sequence}"}}"#);
             publisher.send_batch(vec![CanonicalMessage::new(payload.into_bytes(), None)])
         };
-        let mut waiting = std::pin::pin!(request(1));
+        let mut waiting = Box::pin(request(1));
         assert!(futures::poll!(&mut waiting).is_pending());
         tokio::select! {
             _ = &mut waiting => panic!("its handler never answers"),
@@ -789,8 +791,117 @@ mod dynamic {
             } => {}
             _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("held up"),
         }
+        // Its handler is cancelled, so the route can stop.
+        drop(waiting);
         handle.stop().await;
         handle.join().await.unwrap();
+    }
+
+    /// Stopping waits for the call that runs, whether the route reads in a loop or not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stopping_route_answers_the_running_call() {
+        use crate::models::{Endpoint, EndpointType, Route};
+        use crate::outcomes::Handled;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for concurrency in [1, 2] {
+            let mut config = served_config("Unary");
+            config.url = format!("127.0.0.1:{}", crate::test_utils::get_free_port());
+            let address = config.url.parse().unwrap();
+            let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+            let done = std::sync::Arc::new(AtomicBool::new(false));
+            let handler_done = done.clone();
+            let mut route = Route::new(
+                Endpoint::new(EndpointType::Grpc(config)),
+                Endpoint::new_response(),
+            )
+            .with_handler(move |msg: CanonicalMessage| {
+                let (started, done) = (started.clone(), handler_done.clone());
+                async move {
+                    started.send(()).unwrap();
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    done.store(true, Ordering::SeqCst);
+                    Ok(Handled::Publish(msg))
+                }
+            });
+            route.options.concurrency = concurrency;
+            let name = format!("grpc-stop-{concurrency}");
+            let handle = route.run(&name).await.unwrap();
+
+            let client_config =
+                dynamic_config(address, "Unary").with_request(serde_json::Value::Null);
+            let publisher = DynamicPublisher::new(&client_config, &client_config.url)
+                .await
+                .unwrap();
+            let request = CanonicalMessage::new(br#"{"sequence":"1"}"#.to_vec(), None);
+            let call = tokio::spawn(async move { publisher.send_batch(vec![request]).await });
+            starts.recv().await.unwrap();
+            handle.stop().await;
+            handle.join().await.unwrap();
+            assert!(done.load(Ordering::SeqCst), "concurrency {concurrency}");
+            let answered = call.await.unwrap().unwrap();
+            assert!(
+                matches!(answered, SentBatch::Partial { responses: Some(r), .. } if r.len() == 1)
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_panicking_or_waiting_publish_holds_up_no_other() {
+        use super::super::proto::{BridgeMessage, bridge_client::BridgeClient};
+        use crate::models::{Endpoint, EndpointType, Route};
+        use crate::outcomes::Handled;
+        let mut config = served_config("Unary");
+        config.url = format!("127.0.0.1:{}", crate::test_utils::get_free_port());
+        let url = format!("http://{}", config.url);
+        let route = Route::new(
+            Endpoint::new(EndpointType::Grpc(config)),
+            Endpoint::new_response(),
+        )
+        .with_handler(|msg: CanonicalMessage| async move {
+            match &msg.payload[..] {
+                b"panic" => panic!("expected by the test"),
+                b"wait" => std::future::pending().await,
+                _ => Ok(Handled::Publish(msg)),
+            }
+        });
+        let handle = route.run("grpc-direct-publish").await.unwrap();
+
+        let client = BridgeClient::connect(url).await.unwrap();
+        let publish = |payload: &str| {
+            let mut client = client.clone();
+            let topic = "/mqbridge.test.v1.DynamicFixture/Unary".to_string();
+            let message = BridgeMessage {
+                payload: payload.as_bytes().to_vec(),
+                id: String::new(),
+                metadata: HashMap::from([("mq_bridge.topic".to_string(), topic)]),
+            };
+            async move {
+                let published =
+                    tokio::time::timeout(Duration::from_secs(5), client.publish(message));
+                let response = published.await.expect("held up");
+                let result = response.map(|response| response.into_inner().result);
+                matches!(
+                    result,
+                    Ok(Some(super::super::proto::publish_response::Result::Reply(
+                        _
+                    )))
+                )
+            }
+        };
+        let waiting = tokio::spawn(publish("wait"));
+        // More than there are queues, so that each one gets some of both.
+        for _ in 0..20 {
+            assert!(!publish("panic").await);
+        }
+        for _ in 0..20 {
+            assert!(publish("fine").await);
+        }
+        waiting.abort();
+        handle.stop().await;
+        let joined = tokio::time::timeout(Duration::from_secs(5), handle.join()).await;
+        joined
+            .expect("a call without a caller is cancelled")
+            .unwrap();
     }
 
     #[tokio::test]
@@ -1365,6 +1476,7 @@ mod server {
             drain_start: 0,
             exit_on_empty: false,
             served_path: None,
+            direct: None,
         };
         let (completion, receipt) = oneshot::channel();
         tx.send(InboundDelivery {
