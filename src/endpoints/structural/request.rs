@@ -719,3 +719,88 @@ mod tests {
         assert!(matches!(err, PublisherError::Retryable(_)));
     }
 }
+
+#[cfg(all(test, feature = "sqlite"))]
+mod tmp_buffer_check {
+    use super::*;
+    use crate::middleware::buffer::BufferPublisher;
+    use crate::models::{BufferMiddleware, SqlxConfig};
+    use std::sync::Mutex;
+
+    struct Counting(crate::endpoints::sqlx::SqlxPublisher, Arc<Mutex<Vec<usize>>>);
+
+    #[async_trait]
+    impl MessagePublisher for Counting {
+        async fn send(&self, m: CanonicalMessage) -> Result<Sent, PublisherError> {
+            self.1.lock().unwrap().push(1);
+            self.0.send(m).await
+        }
+        async fn send_batch(&self, m: Vec<CanonicalMessage>) -> Result<SentBatch, PublisherError> {
+            self.1.lock().unwrap().push(m.len());
+            self.0.send_batch(m).await
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    #[tokio::test]
+    async fn tmp_request_buffer_sqlite() {
+        use sqlx::Connection;
+        sqlx::any::install_default_drivers();
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}?mode=rwc", dir.path().join("t.db").display());
+        let mut c = sqlx::AnyConnection::connect(&url).await.unwrap();
+        sqlx::query("CREATE TABLE users (id INTEGER, name TEXT)").execute(&mut c).await.unwrap();
+        for i in 0..200 {
+            sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO users VALUES ({i}, 'n{i}')")))
+                .execute(&mut c).await.unwrap();
+        }
+        for buffered in [false, true] {
+            let config = SqlxConfig {
+                url: url.clone(),
+                table: "users".into(),
+                lookup_query: Some("SELECT id, name FROM users WHERE id IN (%{payload:id})".into()),
+                ..Default::default()
+            };
+            let sizes = Arc::new(Mutex::new(Vec::new()));
+            let sql = Counting(
+                crate::endpoints::sqlx::SqlxPublisher::new(&config).await.unwrap(),
+                sizes.clone(),
+            );
+            let to: Arc<dyn MessagePublisher> = if buffered {
+                let cfg = BufferMiddleware { max_messages: 500, max_delay_ms: 0 };
+                Arc::new(BufferPublisher::new(Box::new(sql), &cfg).unwrap())
+            } else {
+                Arc::new(sql)
+            };
+            let publisher = RequestForwardPublisher::new(
+                to,
+                Arc::new(crate::endpoints::structural::response::ResponsePublisher),
+            );
+            // ids 200..256 have no row
+            let batch: Vec<CanonicalMessage> =
+                (0..256).map(|i| format!(r#"{{"id":{i}}}"#).into()).collect();
+            let ids: Vec<u128> = batch.iter().map(|m| m.message_id).collect();
+            let SentBatch::Partial { responses: Some(r), failed } =
+                publisher.send_batch(batch).await.unwrap()
+            else {
+                panic!("no responses")
+            };
+            assert!(failed.is_empty(), "{failed:?}");
+            assert_eq!(r.len(), 256);
+            for (i, m) in r.iter().enumerate() {
+                assert_eq!(m.message_id, ids[i]);
+                let p = m.get_payload_str();
+                if i < 200 {
+                    let v: serde_json::Value = serde_json::from_str(&p).unwrap();
+                    assert_eq!(v["name"], format!("n{i}"));
+                } else {
+                    assert_eq!(p, "", "missing key");
+                }
+            }
+            println!("buffered={buffered} missing_meta={:?} calls={} sizes={:?}",
+                r[255].metadata, sizes.lock().unwrap().len(), sizes.lock().unwrap());
+        }
+    }
+}

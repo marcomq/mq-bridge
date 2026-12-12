@@ -1171,7 +1171,8 @@ whether they were found. On an input, the handler already sees the enriched mess
   or `http_query` on an `http` endpoint. Those three keys are not inherited from the message.
 - The response is parsed as JSON; a non-JSON response is written as a string. An empty
   response, or HTTP status 404, writes `null`. The metadata `lookup.found` is `true` or
-  `false`, for a following [`switch`](#switch).
+  `false`, for a following [`switch`](#switch). An array is written as an array; an empty one
+  is written as `[]` and counts as not found.
 - An `http` source always hands its status to the lookup: 404 is "not found", 401, 403, 408,
   429 and 500 to 504 are retryable, any other 4xx fails the message. `pass_through_status`
   need not be set; set it on the endpoint when the `http` source sits behind a `ref`.
@@ -1184,10 +1185,12 @@ whether they were found. On an input, the handler already sees the enriched mess
   `insert_query` and answers with the first row as a JSON object. Neither adds a write of its own
   (a `lookup_query` that writes, e.g. `INSERT … RETURNING`, runs as given and is logged at startup);
   they also set `mongodb.found` / `sqlx.found`.
+- `lookup_result: all` on `mongodb`, `sqlx` or `clickhouse` answers with an array of every
+  record instead of the first one, see [All records](#all-records-lookup_result-all).
 - `clickhouse.lookup_query` takes the same tokens and sends each as a typed query
   parameter (`Int64`, `UInt64`, `Float64`, `Bool`, `String`; a missing field is `NULL`), so
   compare against a matching column or wrap it, e.g. `toDate(%{payload:day})`. Add `LIMIT 1`
-  and no `FORMAT` clause. It sets `clickhouse.found`; a query error (HTTP 4xx other than 408
+  (not with `lookup_result: all`) and no `FORMAT` clause. It sets `clickhouse.found`; a query error (HTTP 4xx other than 408
   / 429) is non-retryable.
 - On Postgres, cast placeholders to the column type (`WHERE id = %{payload:author_id}::int`):
   tokens are bound untyped, and a field missing from the payload (e.g. on a CDC delete) is
@@ -1214,7 +1217,8 @@ query answers the whole batch instead of one query per message:
   one cached statement for every batch size.
 - Rows are matched back to messages by the column left of `IN` (`c.id` matches the result
   column `id`), so select that column under that name. A message whose key is missing or
-  matches no row gets `null`; if several rows match, the first wins.
+  matches no row gets `null`; if several rows match, the first wins, unless `lookup_result`
+  is `all`.
 - A batched query takes no other token and no plain `LIMIT` (it would cap the whole batch;
   ClickHouse's `LIMIT 1 BY id` is fine). An error fails every message of the batch.
 - MongoDB: `find: '{"_id": {"$in": ["%{payload:customer_id}"]}}'` matches documents by the
@@ -1235,6 +1239,7 @@ query answers the whole batch instead of one query per message:
         find: '{"_id": "%{payload:customer_id}"}'
     into: customer
 ```
+
 **MongoDB aggregations.** `mongodb.aggregate_query` is an Extended-JSON aggregation pipeline
 template, the MongoDB counterpart of a SQL `lookup_query` with `GROUP BY`, joins and
 windows. It answers with the first result document and sets `mongodb.found`. Here, the
@@ -1264,7 +1269,8 @@ share of a customer's orders over the last 90 days that came back:
   batch, with the same rules as a batched `find` (no other token, at most 1000 keys per
   call). Results are matched to messages by the `$in` field, or by `_id` when the result has
   no such field, which is the case after a `$group` on it. A key with no result gets `null`;
-  if a key has several results, the first wins, so `$sort` first to pick e.g. the latest.
+  if a key has several results, the first wins, so `$sort` first to pick e.g. the latest, or
+  set `lookup_result: all` for all of them.
 - **A batched pipeline sees the documents of all keys at once.** Every stage must keep the
   keys apart, or keys get mixed or capped. These are refused at startup in batch form:
   `$limit`, `$skip`, `$sample`, `$count`, `$facet`, `$bucket`, `$bucketAuto` and
@@ -1310,6 +1316,35 @@ the others keep their answers.
   so the source redelivers it, and reconnects the route. A non-retryable error (non-JSON
   payload, HTTP 4xx, a query error) is logged and acks and drops only its message; the rest
   of the batch goes on. A misconfigured `from` therefore drops every message.
+
+#### All records (`lookup_result: all`)
+
+By default a database lookup answers with the first record (`lookup_result: first`). With
+`all` it answers with an array of every record, here all open orders of a customer:
+
+```yaml middleware
+- lookup:
+    from:
+      sqlx:
+        url: "postgres://localhost/crm"
+        table: "orders"
+        lookup_query: >-
+          SELECT id, customer_id, status FROM orders
+          WHERE customer_id IN (%{payload:customer_id}::bigint) AND status = 'open' ORDER BY id
+        lookup_result: all
+    into: open_orders
+```
+
+- `sqlx`, `clickhouse` (with `lookup_query`) and `mongodb` (with `find` or `aggregate_query`)
+  have the field. It works per message and batched: a batched query groups the records by key
+  and keeps the order the query returns them in.
+- Without a match the array is empty, and `lookup.found` and `sqlx.found` (`mongodb.found`,
+  `clickhouse.found`) are `false`.
+- There is no limit on the number of records, and they are all held in memory. Per message,
+  add a `LIMIT`. A batched query refuses a plain `LIMIT`; number the rows per key with
+  `ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY id)` and filter on that, or use
+  `LIMIT 10 BY customer_id` in ClickHouse.
+- The array stays in one message. To write its elements as separate messages, use a handler.
 
 #### Replacing the payload (`into: $`)
 

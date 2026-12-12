@@ -249,6 +249,11 @@ export interface CookieJarMiddleware {
   max_cookies?: number;
 }
 
+export interface MetadataMiddleware {
+  set?: Record<string, string>;
+  remove?: string[];
+}
+
 export interface TransformMiddleware {
   mapping?: Record<string, MappingRule>;
   expression?: string | null;
@@ -520,6 +525,7 @@ export interface MongoDbConfig {
   report_outcome?: boolean;
   find?: string | null;
   aggregate_query?: string | null;
+  lookup_result?: LookupResult;
   load_mode?: "replace" | null;
   cursor_id?: string | null;
   meta_collection?: string | null;
@@ -529,6 +535,8 @@ export interface MongoDbConfig {
 export type MongoConsume = "delete" | "snapshot" | "capture_new" | "capture_all";
 
 export type MongoDbFormat = "normal" | "json" | "text" | "raw" | "envelope" | "envelope_json" | "envelope_text" | "payload";
+
+export type LookupResult = "first" | "all";
 
 export interface MqttConfig {
   url: string;
@@ -695,6 +703,7 @@ export interface SqlxConfig {
   table: string;
   insert_query?: string | null;
   lookup_query?: string | null;
+  lookup_result?: LookupResult;
   select_query?: string | null;
   delete_after_read?: boolean;
   cursor_column?: string | null;
@@ -741,6 +750,7 @@ export interface ClickHouseConfig {
   async_insert?: boolean;
   wait_for_async_insert?: boolean | null;
   lookup_query?: string | null;
+  lookup_result?: LookupResult;
   cursor_column?: string | null;
   cursor_id?: string | null;
   checkpoint_store?: string | null;

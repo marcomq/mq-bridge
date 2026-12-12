@@ -1979,6 +1979,109 @@ async fn an_in_lookup_query_answers_a_batch_in_one_query() {
     assert_eq!(single.get_metadata("sqlx.found"), Some("true"));
 }
 
+#[tokio::test]
+async fn lookup_result_all_answers_with_every_row() {
+    let (_dir, url) = setup_db_file().await;
+    let pool = AnyPool::connect(&url).await.unwrap();
+    for sql in [
+        "CREATE TABLE orders (id INTEGER, customer TEXT)",
+        "INSERT INTO orders VALUES (1, 'a'), (2, 'b'), (3, 'a')",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    let a = r#"[{"customer":"a","id":1},{"customer":"a","id":3}]"#;
+    let b = r#"[{"customer":"b","id":2}]"#;
+    for condition in ["= %{payload:c}", "IN (%{payload:c})"] {
+        let config = SqlxConfig::new(url.clone(), "orders")
+            .with_lookup_query(format!(
+                "SELECT customer, id FROM orders WHERE customer {condition} ORDER BY id"
+            ))
+            .with_lookup_result(LookupResult::All);
+        let publisher = SqlxPublisher::new(&config).await.unwrap();
+        let ask = |c: &str| CanonicalMessage::from_json(serde_json::json!({ "c": c })).unwrap();
+
+        let batch = vec![ask("a"), ask("none"), ask("b"), ask("a")];
+        let sent = publisher.send_batch(batch).await.unwrap();
+        let SentBatch::Partial { responses, failed } = sent else {
+            panic!("a lookup answers with responses");
+        };
+        assert!(failed.is_empty());
+        let answers: Vec<_> = (responses.iter().flatten())
+            .map(|r| (r.get_payload_str(), r.get_metadata("sqlx.found").unwrap()))
+            .collect();
+        assert_eq!(
+            answers,
+            [
+                (a.into(), "true"),
+                ("[]".into(), "false"),
+                (b.into(), "true"),
+                (a.into(), "true")
+            ],
+            "{condition}"
+        );
+        let Sent::Response(single) = publisher.send(ask("a")).await.unwrap() else {
+            panic!("a lookup answers with a response");
+        };
+        assert_eq!(single.get_payload_str(), a, "{condition}");
+    }
+
+    let config = SqlxConfig::new(url, "orders").with_lookup_result(LookupResult::All);
+    let error = SqlxPublisher::new(&config).await.err().unwrap();
+    assert!(error.to_string().contains("lookup_query"), "{error}");
+}
+
+#[tokio::test]
+async fn lookup_result_all_collects_the_rows_a_writing_lookup_returns() {
+    let (_dir, url) = setup_db_file().await;
+    let pool = AnyPool::connect(&url).await.unwrap();
+    for sql in [
+        "CREATE TABLE orders (id INTEGER, customer TEXT)",
+        "INSERT INTO orders VALUES (1, 'a'), (2, 'b'), (3, 'a')",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    let config = SqlxConfig::new(url, "orders")
+        .with_lookup_query("DELETE FROM orders WHERE customer = %{payload:c} RETURNING id")
+        .with_lookup_result(LookupResult::All);
+    let publisher = SqlxPublisher::new(&config).await.unwrap();
+    let ask = |c: &str| CanonicalMessage::from_json(serde_json::json!({ "c": c })).unwrap();
+    let answers = publisher.lookup_batch(&[ask("a"), ask("a"), ask("b")]).await;
+    assert_eq!(
+        answers.unwrap().unwrap(),
+        [
+            Some(serde_json::json!([{"id": 1}, {"id": 3}])),
+            Some(serde_json::json!([])),
+            Some(serde_json::json!([{"id": 2}]))
+        ]
+    );
+}
+
+#[tokio::test]
+async fn send_batch_answers_an_in_lookup_with_one_query() {
+    let (_dir, url) = setup_db_file().await;
+    let pool = AnyPool::connect(&url).await.unwrap();
+    for sql in [
+        "CREATE TABLE users (id INTEGER)",
+        "INSERT INTO users VALUES (1), (2)",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    // `random()` differs between two queries, so equal answers came from the same one.
+    let config = SqlxConfig::new(url, "users")
+        .with_lookup_query("SELECT id, random() AS r FROM users WHERE id IN (%{payload:id})");
+    let publisher = SqlxPublisher::new(&config).await.unwrap();
+    let ask = |id: i64| CanonicalMessage::from_json(serde_json::json!({ "id": id })).unwrap();
+    let sent = publisher.send_batch(vec![ask(1), ask(9), ask(1)]).await;
+    let SentBatch::Partial { responses, failed } = sent.unwrap() else {
+        panic!("a lookup answers with responses");
+    };
+    let responses = responses.unwrap();
+    assert!(failed.is_empty() && responses.len() == 3);
+    assert_eq!(responses[0].payload, responses[2].payload);
+    assert!(responses[1].payload.is_empty());
+    assert_eq!(responses[1].get_metadata("sqlx.found"), Some("false"));
+}
+
 #[test]
 fn lookup_writes_detects_modifying_statements() {
     assert!(lookup_writes(
@@ -2152,6 +2255,20 @@ async fn writing_lookup_postgres_runs_a_batch_as_one_function_call() {
     let counts: Vec<i64> = answers.iter().map(count).collect();
     assert_eq!(counts, vec![5, 1, 2, 3]);
     assert_eq!(answers[0].as_ref().unwrap()["k"], "b");
+
+    // Every returned row, from the batch function and from a batched read.
+    let touch = "UPDATE counters_pg SET c = c WHERE c >= ${payload:n} RETURNING k";
+    let read = "SELECT k, c FROM counters_pg WHERE k IN (${payload:k})";
+    for (query, expected) in [(touch, [2, 0]), (read, [1, 0])] {
+        let all = config(query).with_lookup_result(LookupResult::All);
+        let all = SqlxPublisher::new(&all).await.unwrap();
+        let batch = [counter_msg("a", 1), counter_msg("none", 50)];
+        let answers = all.lookup_batch(&batch).await.unwrap().unwrap();
+        let rows: Vec<usize> = (answers.iter().flatten())
+            .map(|a| a.as_array().unwrap().len())
+            .collect();
+        assert_eq!(rows, expected, "{query}");
+    }
 
     // The CHECK rolls the call back; the redo answers only the rejected message not found.
     let rejected = [

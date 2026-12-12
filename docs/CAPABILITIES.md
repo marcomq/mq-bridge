@@ -126,7 +126,7 @@ ends when its source is empty if the route has `exit_on_empty`, so there is no c
 |---|---|---|---|
 | `amqp` | no | no |  |
 | `aws` | no | no |  |
-| `clickhouse` | with `lookup_query` | no | The reply is the first row; `clickhouse.found` says whether there was one. |
+| `clickhouse` | with `lookup_query` | no | The reply is the first row, or all with `lookup_result: all`; `clickhouse.found` says whether there was one. |
 | `custom` | depends | depends | Decided by the registered factory. |
 | `dir_spool` | no | yes |  |
 | `elasticsearch` | no | with `operation` |  |
@@ -155,7 +155,7 @@ ends when its source is empty if the route has `exit_on_empty`, so there is no c
 | `request` | depends | depends | Passes up what its `forward_to` returns. Ordered when `to` or `forward_to` is. |
 | `response` | yes | no | The message itself, as the reply to the route's caller. |
 | `sled` | no | no |  |
-| `sqlx` | with `lookup_query` | no | The reply is the first row; `sqlx.found` says whether there was one. |
+| `sqlx` | with `lookup_query` | no | The reply is the first row, or all with `lookup_result: all`; `sqlx.found` says whether there was one. |
 | `static` | yes | no | The reply is the configured body. |
 | `stream_buffer` | no | no |  |
 | `switch` | depends | depends | Replies when the chosen destination does. Ordered when one of them is. |

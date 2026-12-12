@@ -19,7 +19,7 @@
 use super::poll::PollBackoff;
 use crate::CanonicalMessage;
 use crate::checkpoint::{self, CheckpointBackend, CheckpointStore, VersionedCheckpoint};
-use crate::models::{ClickHouseConfig, Compression};
+use crate::models::{ClickHouseConfig, Compression, LookupResult};
 use crate::support::cursor_batch::{CursorPosition, Unsettled};
 use crate::support::interpolation::{Piece, pick_fields, pieces};
 use crate::support::lookup_batch::{self, ListQuery};
@@ -479,6 +479,16 @@ pub struct ClickHousePublisher {
     wait_for_async_insert: bool,
     /// Set by `lookup_query`: a read-only lookup publisher.
     lookup: Option<LookupQuery>,
+    lookup_result: LookupResult,
+}
+
+/// The rows of a `JSONEachRow` answer.
+fn json_rows(body: &str) -> impl Iterator<Item = Result<serde_json::Value, PublisherError>> + '_ {
+    body.lines().filter(|l| !l.trim().is_empty()).map(|line| {
+        serde_json::from_str(line).map_err(|e| {
+            PublisherError::NonRetryable(anyhow!("ClickHouse returned a non-JSON row: {e}"))
+        })
+    })
 }
 
 /// Metadata key telling whether a `lookup_query` returned a row.
@@ -499,6 +509,9 @@ impl ClickHousePublisher {
                 }
             }
         }
+        if config.lookup_result != LookupResult::First && config.lookup_query.is_none() {
+            bail!("`lookup_result` needs a `lookup_query`");
+        }
         let client = ChClient::from_config(config)?;
         client
             .run("SELECT 1", &[], false)
@@ -516,10 +529,12 @@ impl ClickHousePublisher {
                 .as_deref()
                 .map(LookupQuery::parse)
                 .transpose()?,
+            lookup_result: config.lookup_result,
         })
     }
 
-    /// Runs `lookup_query` and answers with its first row, or an empty payload.
+    /// Runs `lookup_query` and answers with its first row (an empty payload without one), or
+    /// with all of them.
     async fn lookup_one(&self, message: &CanonicalMessage) -> Result<Sent, PublisherError> {
         let Some(query) = &self.lookup else {
             return Err(PublisherError::NonRetryable(anyhow!(
@@ -527,15 +542,23 @@ impl ClickHousePublisher {
             )));
         };
         let row = match &query.list {
-            Some(list) => self
-                .lookup_list(list, std::slice::from_ref(message))
-                .await?
-                .pop()
-                .flatten()
-                .map(|v| v.to_string().into_bytes()),
+            Some(list) => {
+                let answer = self
+                    .lookup_list(list, std::slice::from_ref(message))
+                    .await?
+                    .pop()
+                    .flatten();
+                return lookup_batch::response(answer.as_ref(), message.message_id, FOUND_KEY)
+                    .map(Sent::Response);
+            }
             None => {
                 let (sql, params) = query.render(message);
                 let body = self.select(&sql, &params).await?;
+                if self.lookup_result == LookupResult::All {
+                    let rows = json_rows(&body).collect::<Result<Vec<_>, _>>()?.into();
+                    return lookup_batch::response(Some(&rows), message.message_id, FOUND_KEY)
+                        .map(Sent::Response);
+                }
                 body.lines()
                     .find(|l| !l.trim().is_empty())
                     .map(|r| r.as_bytes().to_vec())
@@ -573,13 +596,12 @@ impl ClickHousePublisher {
                 format!("{{p{i}:{ty}}}")
             });
             let body = self.select(&sql, &params).await?;
-            for line in body.lines().filter(|l| !l.trim().is_empty()) {
-                records.push(serde_json::from_str(line).map_err(|e| {
-                    PublisherError::NonRetryable(anyhow!("ClickHouse returned a non-JSON row: {e}"))
-                })?);
+            for row in json_rows(&body) {
+                records.push(row?);
             }
         }
-        lookup_batch::answer(&keys, records, &list.key).map_err(PublisherError::NonRetryable)
+        lookup_batch::answer(&keys, records, &list.key, self.lookup_result)
+            .map_err(PublisherError::NonRetryable)
     }
 
     fn insert_settings(&self) -> &'static [(&'static str, &'static str)] {
@@ -662,6 +684,10 @@ impl ClickHousePublisher {
             ("default_format", "JSONEachRow"),
             ("output_format_json_quote_64bit_integers", "0"),
         ];
+        // Otherwise an error after the first rows arrives as another row, under HTTP 200.
+        if self.lookup_result == LookupResult::All {
+            extra.push(("wait_end_of_query", "1"));
+        }
         extra.extend(params.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         self.client.run(sql, &extra, false).await.map_err(|e| {
             match e.downcast_ref::<ChHttpError>() {
@@ -684,6 +710,12 @@ impl MessagePublisher for ClickHousePublisher {
     ) -> Result<SentBatch, PublisherError> {
         if messages.is_empty() {
             return Ok(SentBatch::Ack);
+        }
+        if let Some(list) = self.lookup.as_ref().and_then(|q| q.list.as_ref()) {
+            let answers = self.lookup_list(list, &messages).await;
+            if let Some(sent) = lookup_batch::sent_batch(&messages, answers, FOUND_KEY) {
+                return sent;
+            }
         }
         if self.lookup.is_some() {
             return crate::traits::send_batch_helper(self, messages, |p, m| {

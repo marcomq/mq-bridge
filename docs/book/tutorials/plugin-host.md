@@ -73,6 +73,40 @@ async fn main() -> mq_bridge::anyhow::Result<()> {
   the route keeps running until `stop()` on the handle `run` returns.
 - `"format": "json"` stores each payload as a document instead of bytes.
 
+## Query without a route
+
+`Publisher::request` sends one message to an endpoint and returns the answer, so the program
+can query a database without a route:
+
+```rust,ignore
+use mq_bridge::Publisher;
+
+let orders = Publisher::new(Endpoint::from_json(json!({
+    "sqlx": { "url": "postgres://localhost/crm", "table": "orders",
+              "lookup_query": "SELECT id, customer_id FROM orders WHERE customer_id IN (%{payload:customer_id}::int)",
+              "lookup_result": "all" }
+}))?).await?;
+
+let ask = |id: i32| CanonicalMessage::from_json(json!({ "customer_id": id }));
+let answer = orders.request(ask(7)?).await?;
+let rows: Vec<serde_json::Value> = serde_json::from_slice(&answer.payload)?;
+
+// One answer per message, in order.
+let answers = orders.request_batch(vec![ask(7)?, ask(8)?]).await?;
+```
+
+- `lookup_result: all` answers with an array of every row. Without it the answer is the first
+  row as an object, or an empty payload when there is none.
+- Values come from the message through `%{payload:…}` and are bound as parameters. With the
+  token inside `IN (…)`, `request_batch` runs one query for all messages.
+- `lookup_query` takes any statement, so `CREATE INDEX` works too. It is
+  prepared, so it must be a single statement.
+- `clickhouse` has the same fields. `mongodb` takes a filter in `find` or a pipeline in
+  `aggregate_query`, also with `lookup_result`.
+- `http` answers `request` with the response body.
+
+`Caller`, which collects concurrent single calls into batches, needs the feature `config`.
+
 ## Run it
 
 Start Kafka and MongoDB, for example with the Compose files in

@@ -25,6 +25,7 @@ Query parameters recognised as config fields for this connector. The object-type
 | `key` | string | no | — | (Publisher only, with `columns`) Key column(s), comma-separated: a row with the same key is updated, not inserted again. |
 | `load_mode` | `atomic_append` \| `replace` | no | — | (Publisher only, drain routes) `atomic_append` or `replace`: commit the whole drain at its end; readers see the old rows until then. |
 | `lookup_query` | string | no | — | (Publisher only) SELECT for `lookup`, answering with the first row. Write `WHERE id IN (%{payload:id})` to answer a whole batch in one query, matching rows by `id`. |
+| `lookup_result` | `first` \| `all` | no | — | (Publisher only, with `lookup_query`) `first` (default): a lookup answers with the first row. `all`: with an array of every row, `[]` when there is none; a batched query groups them by key. |
 | `max_connections` | integer | no | — | Maximum number of connections in the pool. Defaults to 10. |
 | `max_lifetime_ms` | integer | no | — | Maximum lifetime of a connection in milliseconds. Defaults to 1800000ms (30 minutes). |
 | `max_polling_interval_ms` | integer | no | — | (Consumer only) If set, the poll interval backs off exponentially from `polling_interval_ms` up to this value while drained, resetting on new rows. Unset = constant interval. |

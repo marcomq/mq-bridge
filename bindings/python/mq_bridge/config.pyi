@@ -80,6 +80,7 @@ class ClickHouseConfig(TypedDict, total=False):
     cursor_id: Optional[str]
     database: Optional[str]
     lookup_query: Optional[str]
+    lookup_result: LookupResult
     max_polling_interval_ms: Optional[int]
     password: Optional[str]
     polling_interval_ms: Optional[int]
@@ -712,6 +713,7 @@ class MongoDbConfig(TypedDict, total=False):
     format: MongoDbFormat
     id_field: Optional[str]
     load_mode: Optional[Literal["replace"]]
+    lookup_result: LookupResult
     meta_collection: Optional[str]
     password: Optional[str]
     polling_interval_ms: Optional[int]
@@ -971,6 +973,7 @@ class SqlxConfig(TypedDict, total=False):
     key: Optional[str]
     load_mode: Optional[SqlLoadMode]
     lookup_query: Optional[str]
+    lookup_result: LookupResult
     max_connections: Optional[int]
     max_lifetime_ms: Optional[int]
     max_polling_interval_ms: Optional[int]
@@ -1120,6 +1123,7 @@ InputErrorPolicy = Literal["fail", "drop"]
 LlmAnswer = Literal["text", "full"]
 LlmHostedProvider = Literal["openai", "anthropic"]
 LlmProvider = Literal["openai", "anthropic", "openai_chat"]
+LookupResult = Literal["first", "all"]
 MappingRule = Union[str, DetailedMappingRule]
 MongoConsume = Literal["delete", "snapshot", "capture_new", "capture_all"]
 MongoDbFormat = Literal["normal", "json", "text", "raw", "envelope", "envelope_json", "envelope_text", "payload"]

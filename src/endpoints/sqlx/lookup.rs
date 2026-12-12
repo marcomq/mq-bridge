@@ -31,6 +31,7 @@ pub(super) enum SqlLookup {
     List {
         query: ListQuery,
         source: ColumnSource,
+        writes: bool,
     },
 }
 
@@ -44,7 +45,11 @@ impl SqlLookup {
         let source = sources
             .pop()
             .ok_or_else(|| anyhow!("lookup_query: `IN (…)` holds no %{{…}} token"))?;
-        Ok(Self::List { query, source })
+        Ok(Self::List {
+            query,
+            source,
+            writes: lookup_writes(sql),
+        })
     }
 }
 
@@ -82,6 +87,25 @@ pub(super) fn row_json(row: &sqlx::any::AnyRow) -> Result<serde_json::Value, Pub
     let mut buf = Vec::new();
     JsonRowSchema::from_row(row).encode_row(row, &mut buf);
     serde_json::from_slice(&buf).map_err(|e| PublisherError::NonRetryable(e.into()))
+}
+
+/// What a `lookup_query` returned for one message, as `lookup_result` asks for it.
+pub(super) enum Fetched {
+    First(Option<sqlx::any::AnyRow>),
+    All(Vec<sqlx::any::AnyRow>),
+}
+
+impl Fetched {
+    pub(super) fn json(&self) -> Result<Option<serde_json::Value>, PublisherError> {
+        match self {
+            Self::First(row) => row.as_ref().map(row_json).transpose(),
+            Self::All(rows) => {
+                let mut records = Vec::with_capacity(rows.len());
+                push_json_rows(rows, &mut records)?;
+                Ok(Some(records.into()))
+            }
+        }
+    }
 }
 
 /// A batch's bind values as one `jsonb` array, plus each token's PostgreSQL type (`null`
@@ -226,57 +250,63 @@ impl SqlxPublisher {
             .filter(|pg| !pg.disabled.load(Ordering::Relaxed))
     }
 
-    /// Runs `lookup_query` and answers with its first row, or an empty payload.
+    /// Runs a bound `lookup_query` for one message.
+    async fn fetch_lookup<'q, 'c, E>(
+        &self,
+        query: sqlx::query::Query<'q, sqlx::Any, sqlx::any::AnyArguments>,
+        executor: E,
+    ) -> Result<Fetched, sqlx::Error>
+    where
+        E: sqlx::Executor<'c, Database = sqlx::Any>,
+    {
+        Ok(match self.lookup_result {
+            LookupResult::First => Fetched::First(query.fetch_optional(executor).await?),
+            LookupResult::All => Fetched::All(query.fetch_all(executor).await?),
+        })
+    }
+
+    /// Runs `lookup_query` and answers with its first row (an empty payload without one), or
+    /// with all of them.
     pub(super) async fn lookup_one(
         &self,
         message: &CanonicalMessage,
     ) -> Result<Sent, PublisherError> {
-        let mut payload = Vec::new();
-        let found = match (&self.lookup, self.pg_batch_active()) {
+        let one = [message];
+        let answer = match (&self.lookup, self.pg_batch_active()) {
             (Some(SqlLookup::Single(sql, sources)), Some(pg)) => {
-                let rows = self.pg_batch_rows(pg, sql, sources, &[message]).await?;
-                let answer = match rows {
-                    Some(mut rows) => rows.pop().flatten(),
-                    None => self
-                        .lookup_one_by_one(sql, sources, &[message])
-                        .await?
-                        .pop()
-                        .flatten(),
+                let rows = self.pg_batch_rows(pg, sql, sources, &one).await?;
+                let mut rows = match rows {
+                    Some(rows) => rows,
+                    None => self.lookup_one_by_one(sql, sources, &one).await?,
                 };
-                if let Some(row) = &answer {
-                    payload = serde_json::to_vec(row)
-                        .map_err(|e| PublisherError::NonRetryable(e.into()))?;
-                }
-                answer.is_some()
+                rows.pop().flatten()
             }
             (Some(SqlLookup::Single(sql, sources)), None) => {
                 let query = bind_message_sources(sqlx::query(audited_sql(sql)), message, sources)?;
-                let row = query
-                    .fetch_optional(&self.pool)
-                    .await
-                    .map_err(lookup_error)?;
-                if let Some(row) = &row {
-                    JsonRowSchema::from_row(row).encode_row(row, &mut payload);
+                let rows = self.fetch_lookup(query, &self.pool).await;
+                match rows.map_err(lookup_error)? {
+                    // The row goes into the payload as it is, without a JSON value in between.
+                    Fetched::First(row) => {
+                        let mut payload = Vec::new();
+                        if let Some(row) = &row {
+                            JsonRowSchema::from_row(row).encode_row(row, &mut payload);
+                        }
+                        let mut response =
+                            CanonicalMessage::new(payload, Some(message.message_id));
+                        response.set_metadata(FOUND_KEY, row.is_some().to_string());
+                        return Ok(Sent::Response(response));
+                    }
+                    rows => rows.json()?,
                 }
-                row.is_some()
             }
-            (Some(SqlLookup::List { query, source }), _) => {
-                let answer = self
-                    .lookup_list(query, source, std::slice::from_ref(message))
-                    .await?
-                    .pop()
-                    .flatten();
-                if let Some(row) = &answer {
-                    payload = serde_json::to_vec(row)
-                        .map_err(|e| PublisherError::NonRetryable(e.into()))?;
-                }
-                answer.is_some()
-            }
+            (Some(SqlLookup::List { query, source, .. }), _) => self
+                .lookup_list(query, source, std::slice::from_ref(message))
+                .await?
+                .pop()
+                .flatten(),
             (None, _) => unreachable!("lookup_one runs only for a lookup publisher"),
         };
-        let mut response = CanonicalMessage::new(payload, Some(message.message_id));
-        response.set_metadata(FOUND_KEY, found.to_string());
-        Ok(Sent::Response(response))
+        lookup_batch::response(answer.as_ref(), message.message_id, FOUND_KEY).map(Sent::Response)
     }
 
     /// Runs a writing lookup batch in order in one transaction that cannot deadlock: PostgreSQL's
@@ -331,13 +361,13 @@ impl SqlxPublisher {
                 // Not cached: a statement prepared for one message's bind types fails the next.
                 let query = sqlx::query(audited_sql(sql)).persistent(false);
                 let row = match bind_message_sources(query, message, sources) {
-                    Ok(query) => match query.fetch_optional(&mut *step).await {
+                    Ok(query) => match self.fetch_lookup(query, &mut *step).await {
                         Err(e) if is_permanent_decode_error(&e) => return Err(lookup_error(e)),
                         other => other.map_err(lookup_error),
                     },
                     Err(e) => Err(e),
                 };
-                match row.and_then(|row| row.as_ref().map(row_json).transpose()) {
+                match row.and_then(|rows| rows.json()) {
                     Ok(answer) => {
                         step.commit().await.map_err(retryable)?;
                         answers.push(answer);
@@ -345,7 +375,7 @@ impl SqlxPublisher {
                     Err(PublisherError::NonRetryable(e)) => {
                         step.rollback().await.map_err(retryable)?;
                         warn!(error = %e, "SQLx lookup rejected; answering not found");
-                        answers.push(None);
+                        answers.push(lookup_batch::nothing(self.lookup_result));
                     }
                     Err(e) => return Err(e),
                 }
@@ -381,10 +411,13 @@ impl SqlxPublisher {
         for message in messages {
             let answer =
                 match bind_message_sources(sqlx::query(audited_sql(sql)), message, sources) {
-                    Ok(query) => query.fetch_optional(&mut *tx).await.map_err(lookup_error),
+                    Ok(query) => self
+                        .fetch_lookup(query, &mut *tx)
+                        .await
+                        .map_err(lookup_error),
                     Err(e) => Err(e),
                 }
-                .and_then(|row| row.as_ref().map(row_json).transpose());
+                .and_then(|rows| rows.json());
             match answer {
                 Ok(answer) => answers.push(answer),
                 Err(e) => {
@@ -412,18 +445,18 @@ impl SqlxPublisher {
         for message in messages {
             let query = bind_message_sources(sqlx::query(audited_sql(sql)), message, sources);
             let row = match query {
-                Ok(query) => match query.fetch_optional(&self.pool).await {
+                Ok(query) => match self.fetch_lookup(query, &self.pool).await {
                     Err(e) if is_permanent_decode_error(&e) => return Err(lookup_error(e)),
                     other => other.map_err(lookup_error),
                 },
                 Err(e) => Err(e),
             };
             answers.push(
-                match row.and_then(|row| row.as_ref().map(row_json).transpose()) {
+                match row.and_then(|rows| rows.json()) {
                     Ok(answer) => answer,
                     Err(PublisherError::NonRetryable(e)) => {
                         warn!(error = %e, "SQLx lookup rejected; answering not found");
-                        None
+                        lookup_batch::nothing(self.lookup_result)
                     }
                     Err(e) => return Err(e),
                 },
@@ -559,7 +592,7 @@ impl SqlxPublisher {
             rows => rows,
         }
         .map_err(PgBatchError::Query)?;
-        let mut answers = vec![None; group.len()];
+        let mut answers = vec![lookup_batch::nothing(self.lookup_result); group.len()];
         for row in rows {
             let idx: i32 = row.try_get(0).map_err(PgBatchError::Query)?;
             let json: String = row.try_get(1).map_err(PgBatchError::Query)?;
@@ -572,11 +605,16 @@ impl SqlxPublisher {
                         group.len()
                     )))
                 })?;
-            if slot.is_none() {
-                *slot =
-                    Some(serde_json::from_str(&json).map_err(|e| {
-                        PgBatchError::Decode(PublisherError::NonRetryable(e.into()))
-                    })?);
+            let parse = || {
+                serde_json::from_str(&json)
+                    .map_err(|e| PgBatchError::Decode(PublisherError::NonRetryable(e.into())))
+            };
+            match slot {
+                None => *slot = Some(parse()?),
+                Some(serde_json::Value::Array(rows)) if self.lookup_result == LookupResult::All => {
+                    rows.push(parse()?)
+                }
+                Some(_) => {}
             }
         }
         Ok(Some(answers))
@@ -636,7 +674,8 @@ impl SqlxPublisher {
             let rows = select.fetch_all(&self.pool).await.map_err(lookup_error)?;
             push_json_rows(&rows, &mut records)?;
         }
-        lookup_batch::answer(&keys, records, &query.key).map_err(PublisherError::NonRetryable)
+        lookup_batch::answer(&keys, records, &query.key, self.lookup_result)
+            .map_err(PublisherError::NonRetryable)
     }
 
     /// On Postgres, `IN (…)` as `= ANY($1::type[])`: one cached statement and one round trip

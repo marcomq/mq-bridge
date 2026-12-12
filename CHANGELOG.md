@@ -26,6 +26,10 @@ All notable changes to `mq-bridge`. Newest first.
   options whose output answers on its own (`response`, `static`, with or without a handler) offers
   that output to its source, which may then call it from each connection. Custom endpoints can
   implement both; the defaults keep the read loop. Plugins don't see the offer yet.
+- **`lookup_result: all` answers a database lookup with every record,** as an array, instead of
+  the first one. `sqlx`, `clickhouse` and `mongodb` have it, per message and with a batched
+  `IN (…)` / `$in` query, which groups the records by key. It also applies to
+  `Publisher::request`, so a light host with the full plugin can run queries without a route.
 
 ### Changed
 
@@ -50,6 +54,11 @@ All notable changes to `mq-bridge`. Newest first.
   threads, measured without the network).
 - **Python: a `Message` no longer copies its metadata entry by entry.** Passing a message to a
   handler and taking its reply each copy one buffer; `Message.metadata` builds the dict when read.
+- **`Publisher::request_batch` and lookups through a plugin run one query per batch** when the
+  `sqlx`, `clickhouse` or `mongodb` query has its token inside `IN (…)` / `$in`. They ran one
+  query per message before.
+- **`lookup`: an empty array counts as not found.** `lookup.found` is `false` for `[]` from any
+  source, for example `http`; the `[]` is still written into the payload. It was `true` before.
 
 ## 2.0.0 (2026-12-11)
 

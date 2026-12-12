@@ -593,6 +593,29 @@ async fn mongo_find_answers_with_the_first_match() {
     assert_eq!(answers[0].as_ref().unwrap()["name"], "Ada");
     assert_eq!(answers[1], None);
     assert_eq!(answers[0], answers[2]);
+
+    // `lookup_result: all` keeps both documents, per message and grouped by key.
+    for filter in [
+        r#"{"name": "${payload:name}"}"#,
+        r#"{"name": {"$in": ["${payload:name}"]}}"#,
+    ] {
+        let all = config(Some(filter)).with_lookup_result(crate::models::LookupResult::All);
+        let finder = MongoDbPublisher::new(&all).await.unwrap();
+        let sent = finder
+            .send_batch(vec![by_name("Ada"), by_name("Grace")])
+            .await
+            .unwrap();
+        let SentBatch::Partial { responses, .. } = sent else {
+            panic!("find must answer with responses");
+        };
+        let counts: Vec<usize> = (responses.iter().flatten())
+            .map(|r| {
+                let docs: Vec<serde_json::Value> = serde_json::from_slice(&r.payload).unwrap();
+                docs.len()
+            })
+            .collect();
+        assert_eq!(counts, [2, 0], "{filter}");
+    }
 }
 
 #[test]
@@ -740,6 +763,26 @@ async fn mongo_aggregate_query_answers_per_message_and_per_batch() {
     assert_eq!(answers[0].as_ref().unwrap()["orders"].as_f64(), Some(1.0));
     assert_eq!(answers[1], None);
     assert_eq!(answers[2].as_ref().unwrap()["returned"].as_f64(), Some(1.0));
+
+    for key in [r#""${payload:customer}""#, r#"{"$in": ["${payload:customer}"]}"#] {
+        let pipeline = format!(r#"[{{"$match": {{"customer": {key}}}}}]"#);
+        let all = config(Some(&pipeline)).with_lookup_result(crate::models::LookupResult::All);
+        let publisher = MongoDbPublisher::new(&all).await.unwrap();
+        let sent = publisher
+            .send_batch(vec![ask("b"), ask("nobody"), ask("a")])
+            .await
+            .unwrap();
+        let SentBatch::Partial { responses, .. } = sent else {
+            panic!("aggregate_query must answer with responses");
+        };
+        let counts: Vec<usize> = (responses.iter().flatten())
+            .map(|r| {
+                let docs: Vec<serde_json::Value> = serde_json::from_slice(&r.payload).unwrap();
+                docs.len()
+            })
+            .collect();
+        assert_eq!(counts, [1, 0, 3], "{key}");
+    }
 }
 
 #[tokio::test]

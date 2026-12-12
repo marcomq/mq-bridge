@@ -109,6 +109,7 @@ InputErrorPolicy = str
 LlmAnswer = str
 LlmHostedProvider = str
 LlmProvider = str
+LookupResult = str
 MappingRule = str
 MongoConsume = str
 MongoDbFormat = str
@@ -210,6 +211,7 @@ __all__ = [
     "LlmTool",
     "LookupEntry",
     "LookupMiddleware",
+    "LookupResult",
     "MappingRule",
     "MeilisearchConfig",
     "MemoryConfig",

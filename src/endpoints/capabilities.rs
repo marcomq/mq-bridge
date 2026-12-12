@@ -123,7 +123,7 @@ const CAPABILITIES: &[EndpointCapabilities] = &[
     EndpointCapabilities {
         replies: With("lookup_query"),
         input_note: "A cursor source; needs `cursor_column`.",
-        output_note: "The reply is the first row; `clickhouse.found` says whether there was one.",
+        output_note: "The reply is the first row, or all with `lookup_result: all`; `clickhouse.found` says whether there was one.",
         security_note: "User and password.",
         ..row("clickhouse", TlsBlock)
     },
@@ -327,7 +327,7 @@ const CAPABILITIES: &[EndpointCapabilities] = &[
         ordered_commit: Depends,
         replies: With("lookup_query"),
         input_note: "A queue table commits in any order; a `cursor_column` or `publication` source in order.",
-        output_note: "The reply is the first row; `sqlx.found` says whether there was one.",
+        output_note: "The reply is the first row, or all with `lookup_result: all`; `sqlx.found` says whether there was one.",
         security_note: "TLS can also be set in the URL (`sslmode=`, `ssl-mode=`). On MySQL an `ssl-mode` in the URL wins over the `tls` block only when it enforces TLS (`REQUIRED` or stricter).",
         ..row("sqlx", TlsBlock)
     },

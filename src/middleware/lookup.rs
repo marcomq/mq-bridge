@@ -295,8 +295,9 @@ impl Lookup {
         let mut all_found = results.len() == self.entries.len();
         let mut values = Vec::with_capacity(results.len());
         for (entry, found) in results {
-            all_found &= found.is_some();
-            msg.set_metadata(&entry.found_key, found.is_some().to_string());
+            let has_record = holds_record(found.as_deref());
+            all_found &= has_record;
+            msg.set_metadata(&entry.found_key, has_record.to_string());
             let json = found.map_or_else(|| b"null".to_vec(), |found| found.to_vec());
             values.push((entry.into.as_slice(), json));
         }
@@ -311,6 +312,14 @@ impl Lookup {
     }
 }
 
+/// Whether a JSON answer holds a record: an empty array is written, but found nothing.
+fn holds_record(answer: Option<&[u8]>) -> bool {
+    answer.is_some_and(|json| {
+        let mut bytes = json.iter().filter(|b| !b.is_ascii_whitespace());
+        bytes.next() != Some(&b'[') || bytes.next() != Some(&b']')
+    })
+}
+
 /// `into: $`: the answer becomes the payload as is, or `null` when nothing was found.
 fn replace(
     (mut msg, answer): (CanonicalMessage, Result<Option<Bytes>, PublisherError>),
@@ -320,7 +329,7 @@ fn replace(
         Err(_) if is_skipped(&answer) => return Ok(msg),
         Err(e) => return Err((msg, e)),
     };
-    msg.set_metadata(FOUND, found.is_some().to_string());
+    msg.set_metadata(FOUND, holds_record(found.as_deref()).to_string());
     msg.payload = found.unwrap_or_else(|| Bytes::from_static(b"null"));
     Ok(msg)
 }
@@ -590,6 +599,32 @@ into: customer.profile
             let sent = channel.drain_messages();
             assert_eq!(payload(&sent[0]), json!({"id": 1, "user": null}), "{from}");
             assert_eq!(sent[0].get_metadata(FOUND), Some("false"));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_array_is_written_as_is_and_an_empty_one_is_not_found() {
+        for (body, found) in [
+            (r#"[{"n":1},{"n":2}]"#, "true"),
+            ("[[]]", "true"),
+            ("[]", "false"),
+            (" [ ] ", "false"),
+        ] {
+            let array: Value = serde_json::from_str(body).unwrap();
+            for (into, expected) in [
+                ("orders", json!({"id": 1, "orders": array})),
+                ("$", array.clone()),
+            ] {
+                let (publisher, channel) = lookup(
+                    "lookup_array",
+                    &format!("from: {{ static: {{ body: '{body}', raw: true }} }}\ninto: {into}"),
+                )
+                .await;
+                publisher.send(msg(json!({"id": 1}))).await.unwrap();
+                let sent = channel.drain_messages();
+                assert_eq!(payload(&sent[0]), expected);
+                assert_eq!(sent[0].get_metadata(FOUND), Some(found), "{body} {into}");
+            }
         }
     }
 

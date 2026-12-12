@@ -919,6 +919,24 @@ impl SqlTimestamps {
     }
 }
 
+/// What a database lookup answers with.
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum LookupResult {
+    /// The first record.
+    #[default]
+    First,
+    /// An array of every record, `[]` when there is none.
+    All,
+}
+
+impl LookupResult {
+    fn is_first(&self) -> bool {
+        *self == Self::First
+    }
+}
+
 /// How a SQL sink maps a record to the columns of its table.
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -1864,6 +1882,10 @@ pub struct MongoDbConfig {
     /// (Publisher only) Extended-JSON aggregation pipeline template for `lookup`; answers with the first result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aggregate_query: Option<String>,
+    /// (Publisher only, with `find` or `aggregate_query`) `first` (default): a lookup answers with the first document.
+    /// `all`: with an array of every document, `[]` when there is none; a batched query groups them by key.
+    #[serde(default, skip_serializing_if = "LookupResult::is_first")]
+    pub lookup_result: LookupResult,
     /// Internal: Extended-JSON update (document or pipeline) upserted on the `find` match;
     /// the lookup then answers with the updated document. Opt-in write for keyed counters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2681,6 +2703,10 @@ pub struct SqlxConfig {
     /// (%{payload:id})` to answer a whole batch in one query, matching rows by `id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lookup_query: Option<String>,
+    /// (Publisher only, with `lookup_query`) `first` (default): a lookup answers with the first row.
+    /// `all`: with an array of every row, `[]` when there is none; a batched query groups them by key.
+    #[serde(default, skip_serializing_if = "LookupResult::is_first")]
+    pub lookup_result: LookupResult,
     /// (Consumer only) Optional. A custom SQL SELECT query to fetch messages. This is only supported for PostgreSQL and Microsoft SQL Server.
     /// The query must include a placeholder for the batch size (`$1` for PostgreSQL, `@p1` for SQL Server).
     /// The bridge will bind the route's `batch_size` to this placeholder.
@@ -2821,6 +2847,10 @@ pub struct ClickHouseConfig {
     /// (%{payload:id})` to answer a whole batch in one query, matching rows by `id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lookup_query: Option<String>,
+    /// (Publisher only, with `lookup_query`) `first` (default): a lookup answers with the first row.
+    /// `all`: with an array of every row, `[]` when there is none; a batched query groups them by key.
+    #[serde(default, skip_serializing_if = "LookupResult::is_first")]
+    pub lookup_result: LookupResult,
     /// (Consumer only) Read an existing table **non-destructively** and resumably, paging by this
     /// monotonic column (`SELECT … WHERE {cursor_column} > {last} ORDER BY {cursor_column} ASC LIMIT n`)
     /// and persisting the last read value under `cursor_id`.

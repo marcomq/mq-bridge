@@ -8,10 +8,16 @@
 //! is repeated once per distinct key, and each returned record goes back to the requests whose
 //! key it carries.
 
+use crate::CanonicalMessage;
+use crate::models::LookupResult;
+use crate::outcomes::SentBatch;
 use crate::support::interpolation::{Piece, pieces, unescaped};
+use crate::support::lookup_answer::duplicate;
+use crate::traits::PublisherError;
 use anyhow::{anyhow, bail};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 /// Most distinct keys sent in one query; larger batches are split.
 pub(crate) const MAX_KEYS_PER_QUERY: usize = 1000;
@@ -339,27 +345,133 @@ pub(crate) fn distinct(keys: &[Option<String>]) -> Vec<usize> {
         .collect()
 }
 
-/// One answer per request: the record whose `key` field equals the request's key. The first
-/// record for a key wins. Keys match as exact strings (see [`key_of`]): the selected column must
-/// render like the payload key, or its row counts as not found (e.g. `7.0` or a `::text` cast
-/// of a padded value never matches `7`).
+/// The answers of one batched query, by key.
+pub(crate) struct Answers {
+    result: LookupResult,
+    /// `first`: the key's record. `all`: an array of its records. With the number of requests
+    /// still to answer, counted by `for_keys`.
+    by_key: HashMap<String, (Value, usize)>,
+}
+
+impl Answers {
+    pub fn new(result: LookupResult) -> Self {
+        Self {
+            result,
+            by_key: HashMap::new(),
+        }
+    }
+
+    /// Keeps `record` for `key`; with `first`, only when it is the key's first one. Returns
+    /// whether the key is new.
+    pub fn insert(&mut self, key: String, record: Value) -> bool {
+        match (self.by_key.entry(key), self.result) {
+            (Entry::Vacant(slot), LookupResult::First) => {
+                slot.insert((record, 0));
+                true
+            }
+            (Entry::Vacant(slot), LookupResult::All) => {
+                slot.insert((Value::Array(vec![record]), 0));
+                true
+            }
+            (Entry::Occupied(mut slot), LookupResult::All) => {
+                if let (Value::Array(records), _) = slot.get_mut() {
+                    records.push(record);
+                }
+                false
+            }
+            (Entry::Occupied(_), LookupResult::First) => false,
+        }
+    }
+
+    /// One answer per request, in order. Only requests that share a key copy its answer.
+    pub fn for_keys(mut self, keys: &[Option<String>]) -> Vec<Option<Value>> {
+        for key in keys.iter().flatten() {
+            if let Some((_, uses)) = self.by_key.get_mut(key) {
+                *uses += 1;
+            }
+        }
+        keys.iter()
+            .map(|k| {
+                let found = k.as_ref().and_then(|k| self.by_key.get_mut(k));
+                let found = found.map(|(value, uses)| {
+                    *uses -= 1;
+                    match *uses {
+                        0 => value.take(),
+                        _ => value.clone(),
+                    }
+                });
+                found.or_else(|| nothing(self.result))
+            })
+            .collect()
+    }
+}
+
+/// The answer to a request that matched no record.
+pub(crate) fn nothing(result: LookupResult) -> Option<Value> {
+    (result == LookupResult::All).then(|| Value::Array(Vec::new()))
+}
+
+/// One answer per request, from the records whose `key` field equals the request's key: the
+/// first one, or all of them. Keys match as exact strings (see [`key_of`]): the selected column
+/// must render like the payload key, or its row counts as not found (e.g. `7.0` or a `::text`
+/// cast of a padded value never matches `7`).
 pub(crate) fn answer(
     keys: &[Option<String>],
     records: Vec<Value>,
     key: &str,
+    result: LookupResult,
 ) -> anyhow::Result<Vec<Option<Value>>> {
-    let mut by_key: HashMap<String, Value> = HashMap::with_capacity(records.len());
+    let mut answers = Answers::new(result);
     for record in records {
         let k = field(&record, key)
             .ok_or_else(|| anyhow!("lookup: a returned record has no `{key}`; select it, it is how records are matched to messages"))?;
         if let Some(k) = key_of(k) {
-            by_key.entry(k).or_insert(record);
+            answers.insert(k, record);
         }
     }
-    Ok(keys
+    Ok(answers.for_keys(keys))
+}
+
+/// The response that carries `answer`; the metadata `found_key` tells whether it holds a record.
+pub(crate) fn response(
+    answer: Option<&Value>,
+    message_id: u128,
+    found_key: &str,
+) -> Result<CanonicalMessage, PublisherError> {
+    let payload = answer
+        .map(serde_json::to_vec)
+        .transpose()
+        .map_err(|e| PublisherError::NonRetryable(e.into()))?;
+    let found = answer.is_some_and(|a| a.as_array().is_none_or(|records| !records.is_empty()));
+    let mut response = CanonicalMessage::new(payload.unwrap_or_default(), Some(message_id));
+    response.set_metadata(found_key, found.to_string());
+    Ok(response)
+}
+
+/// A `send_batch` answered by one batched query. `None` when a message may be at fault: the
+/// caller then asks for each one alone, so only the bad one fails.
+pub(crate) fn sent_batch(
+    messages: &[CanonicalMessage],
+    answers: Result<Vec<Option<Value>>, PublisherError>,
+    found_key: &str,
+) -> Option<Result<SentBatch, PublisherError>> {
+    let answers = match answers {
+        Ok(answers) => answers,
+        Err(PublisherError::NonRetryable(_)) if messages.len() > 1 => return None,
+        Err(e) => {
+            let failed = messages.iter().map(|m| (m.clone(), duplicate(&e)));
+            return Some(Ok(SentBatch::from_failures(failed.collect())));
+        }
+    };
+    let responses = messages
         .iter()
-        .map(|k| k.as_ref().and_then(|k| by_key.get(k).cloned()))
-        .collect())
+        .zip(&answers)
+        .map(|(m, answer)| response(answer.as_ref(), m.message_id, found_key))
+        .collect::<Result<Vec<_>, _>>();
+    Some(responses.map(|responses| SentBatch::Partial {
+        responses: Some(responses),
+        failed: Vec::new(),
+    }))
 }
 
 #[cfg(test)]
@@ -493,7 +605,18 @@ mod tests {
             json!({"id": 7, "n": "b"}),
             json!({"id": "y"}),
         ];
-        let answers = answer(&keys, records, "id").unwrap();
+        let all = answer(&keys, records.clone(), "id", LookupResult::All).unwrap();
+        let both = json!([{"id": 7, "n": "a"}, {"id": 7, "n": "b"}]);
+        assert_eq!(
+            all,
+            vec![
+                Some(both.clone()),
+                Some(json!([])),
+                Some(json!([])),
+                Some(both)
+            ]
+        );
+        let answers = answer(&keys, records, "id", LookupResult::First).unwrap();
         assert_eq!(
             answers,
             vec![
@@ -504,6 +627,6 @@ mod tests {
             ]
         );
         assert_eq!(distinct(&keys), vec![0, 2]);
-        assert!(answer(&keys, vec![json!({"n": 1})], "id").is_err());
+        assert!(answer(&keys, vec![json!({"n": 1})], "id", LookupResult::First).is_err());
     }
 }
