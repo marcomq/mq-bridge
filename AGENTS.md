@@ -55,6 +55,16 @@ Routes are defined via YAML files, JSON files, or environment variables (prefix:
 4. **Tests**: Add integration tests in `tests/integration/`, update Docker Compose if needed; a broker source also gets a contract test in `tests/integration/contract.rs`
 5. **Documentation**: Update README.md and add doc comments; when middleware or endpoint behaviour changes, also check the book's hand-written pages in `docs/book/cookbook` and `operations`
 
+## Performance Is Not Traded Silently
+
+Never add a change that makes a hot path slower (anything that runs per message, request or batch) without the maintainer's explicit approval for that change. This includes bug fixes, review findings, status and metrics. Before asking:
+
+1. Estimage or measure the cost, under contention from several threads too. Locks, shared atomics or reference counts, allocations and clock reads per message are the usual suspects.
+2. Compare alternatives, including one that costs the hot path nothing: an approximate or delayed result, work moved to the reader or the slow path, or not doing it at all.
+3. Report the numbers with a recommendation if the drop may be 5% or more, and wait for the approval.
+
+Diagnostics may be imprecise or late; throughput and latency come first.
+
 ## Dependencies
 
 Dependencies and the feature that gates each optional one are in `Cargo.toml`, with comments explaining the non-obvious choices. The default features are `config` (configurations, endpoints and middlewares; every feature that adds to them turns it on), `file` and `dir-spool`. Without `config`, only the core is left: `Route`, `Endpoint`, `EndpointType` and `Middleware` (in `models.rs`) are core, but there an endpoint or middleware is only `custom` (a name and its JSON, served by a registered factory or a plugin), `ref` or `null`. The typed variants are `#[cfg(feature = "config")]` in those enums, the only feature gates inside a core type. No core file may use `endpoints`, `middleware` or the config structs (`models/configs.rs`). Put such code in a file that is off without `config`, such as `route/config/` or `publisher/config.rs`; where the core needs a typed step, a module pair supplies it (`route/config/connect.rs` and `route/untyped.rs`, `endpoints.rs` and `models/untyped.rs`). `scripts/ci/core-manifest.txt` lists the files and crates of the core, and CI fails if they change: if that's intended, run `scripts/ci/core_manifest.py --update`. An endpoint whose feature is off is served by a registered factory of the same name if there is one (see `plugins/full`).

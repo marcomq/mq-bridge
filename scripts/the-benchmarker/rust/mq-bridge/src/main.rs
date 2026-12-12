@@ -177,13 +177,19 @@ fn deserialization(msg: &CanonicalMessage) -> Reply {
     })
 }
 
+/// Whether `boundary` follows RFC 2046: up to 70 of these characters, the last not a space.
+fn is_boundary(boundary: &str) -> bool {
+    let allowed = |b: u8| b.is_ascii_alphanumeric() || b"'()+_,-./:=? ".contains(&b);
+    (1..=70).contains(&boundary.len()) && boundary.bytes().all(allowed) && !boundary.ends_with(' ')
+}
+
 async fn upload(msg: &CanonicalMessage) -> Reply {
     if media_type(msg) != "multipart/form-data" {
         return Err(UNSUPPORTED_MEDIA_TYPE);
     }
     let content_type = msg.get_metadata("content-type").unwrap_or("");
     let boundary = multer::parse_boundary(content_type).map_err(|_| BAD_REQUEST)?;
-    if boundary.is_empty() {
+    if !is_boundary(&boundary) {
         return Err(BAD_REQUEST);
     }
     let body = Ok::<_, std::convert::Infallible>(msg.payload.clone());

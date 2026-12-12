@@ -35,7 +35,7 @@ use pyo3::exceptions::{PyAttributeError, PyException, PyRuntimeError, PyTypeErro
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{
-    PyAny, PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyModule, PyString,
+    PyAny, PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyModule, PySet, PyString,
     PyTuple, PyType,
 };
 use serde::de::{DeserializeSeed, Error as DeError, MapAccess, SeqAccess, Visitor};
@@ -3120,6 +3120,14 @@ fn batch_results(
 
 static COROUTINE_TYPE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static GET_HANDLER_LOOP: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+/// The handler tasks that run: asyncio itself only keeps weak references to its tasks.
+static HANDLER_TASKS: PyOnceLock<Py<PySet>> = PyOnceLock::new();
+
+fn handler_tasks(py: Python<'_>) -> PyResult<&Bound<'_, PySet>> {
+    Ok(HANDLER_TASKS
+        .get_or_try_init(py, || PySet::empty(py).map(Bound::unbind))?
+        .bind(py))
+}
 
 thread_local! {
     /// Set on the thread that runs the asyncio loop for `async def` handlers.
@@ -3171,11 +3179,12 @@ impl CoroutineStarter {
     fn __call__(&mut self, py: Python<'_>) -> PyResult<()> {
         ON_HANDLER_LOOP.set(true);
         let create_task = self.event_loop.bind(py).getattr("create_task")?;
+        let running = handler_tasks(py)?;
         for call in self.coroutines.drain(..) {
             let completion = Py::new(py, CoroutineCompletion(Some((call.label, call.reply))))?;
-            create_task
-                .call1((call.coroutine,))?
-                .call_method1("add_done_callback", (completion,))?;
+            let task = create_task.call1((call.coroutine,))?;
+            running.add(&task)?;
+            task.call_method1("add_done_callback", (completion,))?;
         }
         Ok(())
     }
@@ -3188,6 +3197,7 @@ struct CoroutineCompletion(Option<(String, CoroutineReply)>);
 #[pymethods]
 impl CoroutineCompletion {
     fn __call__(&mut self, task: &Bound<'_, PyAny>) {
+        let _ = handler_tasks(task.py()).and_then(|running| running.discard(task));
         let Some((label, reply)) = self.0.take() else {
             return;
         };

@@ -79,7 +79,23 @@ pub(crate) struct PendingSends {
     pub(super) slots: Box<[AtomicU64]>,
     /// Set once the sink accepted a batch at least in part: the drain rule's sign of progress.
     pub(super) delivered: std::sync::atomic::AtomicBool,
+    /// The sends a source of requests waits for, counted per thread so that threads don't share
+    /// a cache line.
+    direct: [DirectSends; 16],
 }
+
+/// The time one counter of [`DirectSends`] covers: a stalled send shows up to this much late.
+const DIRECT_WINDOW_SECS: u64 = 15;
+
+/// Pending sends by the window they started in: the window's number in the upper half, their
+/// count in the lower one. A window with a stalled send keeps its number when its turn comes
+/// again, so that send stays visible.
+#[derive(Debug, Default)]
+#[repr(align(128))]
+struct DirectSends([AtomicU64; 8]);
+
+/// Takes its send off the counter on drop.
+pub(super) struct DirectSendGuard<'a>(&'a AtomicU64);
 
 /// A slot whose send waits in a queue: not counted as pending.
 const PAUSED: u64 = u64::MAX;
@@ -164,6 +180,30 @@ impl PendingSends {
             epoch: std::time::Instant::now(),
             slots: (0..workers.max(1)).map(|_| AtomicU64::new(0)).collect(),
             delivered: std::sync::atomic::AtomicBool::new(false),
+            direct: Default::default(),
+        }
+    }
+
+    /// Marks one more send as pending until the returned guard drops, whatever the others do.
+    pub(super) fn begin_direct(&self) -> DirectSendGuard<'_> {
+        static THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        thread_local! {
+            static THREAD: usize = THREADS.fetch_add(1, Ordering::Relaxed);
+        }
+        let shard = &self.direct[THREAD.with(|index| index % self.direct.len())];
+        let window = self.epoch.elapsed().as_secs() / DIRECT_WINDOW_SECS;
+        let counter = &shard.0[window as usize % shard.0.len()];
+        let mut sends = counter.load(Ordering::Relaxed);
+        loop {
+            let next = match sends as u32 {
+                0 => window << 32 | 1,
+                _ => sends + 1,
+            };
+            let (set, fail) = (Ordering::Relaxed, Ordering::Relaxed);
+            match counter.compare_exchange_weak(sends, next, set, fail) {
+                Ok(_) => return DirectSendGuard(counter),
+                Err(current) => sends = current,
+            }
         }
     }
 
@@ -196,16 +236,28 @@ impl PendingSends {
         }
     }
 
-    /// Age of the oldest send still pending.
+    /// Age of the oldest send still pending. A direct one may be up to [`DIRECT_WINDOW_SECS`]
+    /// older. Once a stalled one ends, newer ones on its counter show its age until they end.
     pub(crate) fn oldest(&self) -> Option<std::time::Duration> {
-        let started = self
-            .slots
-            .iter()
+        let now = self.epoch.elapsed();
+        let slot = (self.slots.iter())
             .map(|slot| slot.load(Ordering::Relaxed))
             .filter(|&started| started != 0 && started != PAUSED)
-            .min()?;
-        let now = self.epoch.elapsed().as_nanos() as u64 + 1;
-        Some(std::time::Duration::from_nanos(now.saturating_sub(started)))
+            .min()
+            .map(std::time::Duration::from_nanos);
+        let direct = (self.direct.iter().flat_map(|sends| &sends.0))
+            .map(|counter| counter.load(Ordering::Relaxed))
+            .filter(|&sends| sends as u32 != 0)
+            .min()
+            .map(|sends| std::time::Duration::from_secs(((sends >> 32) + 1) * DIRECT_WINDOW_SECS));
+        let started = slot.into_iter().chain(direct).min()?;
+        Some(now.saturating_sub(started))
+    }
+}
+
+impl Drop for DirectSendGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -360,5 +412,34 @@ impl From<(JoinHandle<()>, Sender<()>)> for RouteHandle {
             sends: None,
             drops: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stalled_direct_send_stays_visible_among_newer_ones() {
+        let at = |secs: u64| std::time::Instant::now() - std::time::Duration::from_secs(secs);
+        let mut sends = PendingSends::new(1);
+        // One send per shard from the first window, whichever shard this thread uses.
+        for shard in &sends.direct {
+            shard.0[0].store(1, Ordering::Relaxed);
+        }
+        // Its counter's turn came again, and a newer send joins it.
+        sends.epoch = at(8 * DIRECT_WINDOW_SECS + 1);
+        let newer: Vec<_> = (0..3).map(|_| sends.begin_direct()).collect();
+        let stalled_for = (7 * DIRECT_WINDOW_SECS) as u128 * 1000;
+        assert!(sends.oldest().unwrap().as_millis() >= stalled_for);
+        drop(newer);
+        assert!(sends.oldest().unwrap().as_millis() >= stalled_for);
+
+        for shard in &sends.direct {
+            shard.0[0].fetch_sub(1, Ordering::Relaxed);
+        }
+        assert!(sends.oldest().is_none());
+        let _fresh = sends.begin_direct();
+        assert_eq!(sends.oldest(), Some(std::time::Duration::ZERO));
     }
 }

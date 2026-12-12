@@ -45,9 +45,14 @@ impl IoRuntimes {
                 .enable_all()
                 .build()
         };
-        let runtimes = Arc::new(Self {
-            owned: (0..count).map(|_| build()).collect::<Result<_, _>>()?,
-        });
+        let mut runtimes = Self {
+            owned: Vec::with_capacity(count),
+        };
+        // One by one, so that after a failure `Drop` shuts down those already built.
+        for _ in 0..count {
+            runtimes.owned.push(build()?);
+        }
+        let runtimes = Arc::new(runtimes);
         *shared = Arc::downgrade(&runtimes);
         Ok(runtimes)
     }

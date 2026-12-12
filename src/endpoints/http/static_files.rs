@@ -118,7 +118,8 @@ impl StaticFiles {
     /// Replies with the file at `path`, relative to the root, or with a 404.
     ///
     /// With `accepts_gzip`, an existing `<path>.gz` is sent instead. `path` is used as it is,
-    /// without percent-decoding. Absolute paths and paths with `..` get a 404.
+    /// without percent-decoding. Absolute paths and paths with `..` get a 404. Symbolic links
+    /// are followed, also out of the root.
     pub async fn serve(&self, path: &str, accepts_gzip: bool) -> CanonicalMessage {
         let check = match self.lookup(path, accepts_gzip) {
             Lookup::Reply(reply) => return reply,
@@ -281,11 +282,10 @@ impl FileVersion {
 
 fn reply(path: &str, body: Bytes, gzip: bool) -> CanonicalMessage {
     let message = CanonicalMessage::new_bytes(body, None)
-        .with_metadata_kv("content-type", guess_content_type(path));
+        .with_metadata_kv("content-type", guess_content_type(path))
+        .with_metadata_kv("vary", "accept-encoding");
     if gzip {
-        message
-            .with_metadata_kv("content-encoding", "gzip")
-            .with_metadata_kv("vary", "accept-encoding")
+        message.with_metadata_kv("content-encoding", "gzip")
     } else {
         message
     }
@@ -326,6 +326,9 @@ mod tests {
         let plain = files.serve("app.js", false).await;
         assert_eq!(&plain.payload[..], b"plain");
         assert_eq!(plain.get_metadata("content-encoding"), None);
+        for reply in [&gzip, &plain] {
+            assert_eq!(reply.get_metadata("vary"), Some("accept-encoding"));
+        }
 
         let image = files.serve("logo.webp", true).await;
         assert_eq!(&image.payload[..], b"image");

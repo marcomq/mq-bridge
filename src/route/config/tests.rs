@@ -6296,4 +6296,25 @@ async fn a_custom_source_is_offered_an_output_that_answers_requests() {
     let mut tuned = answering;
     tuned.options.concurrency = 4;
     assert!(offered("direct_tuned", tuned).await.is_none());
+
+    // Each request that waits counts on its own as a pending send.
+    let hanging = Route::new(input(), Endpoint::new_response())
+        .with_handler(|_: crate::CanonicalMessage| std::future::pending());
+    let handle = hanging.run("direct_hanging").await.unwrap();
+    let output = OFFERED.lock().unwrap()["direct_hanging"]
+        .lock()
+        .unwrap()
+        .take();
+    let output = output.unwrap();
+    let healthy = || handle.status_with_stall_threshold(Duration::ZERO).healthy;
+    let (mut first, mut second) = (output.send("a".into()), output.send("b".into()));
+    assert!(healthy());
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(futures::poll!(&mut second).is_pending());
+    drop(second);
+    assert!(!healthy(), "the first one still waits");
+    drop(first);
+    assert!(healthy());
+    handle.stop().await;
+    handle.join().await.unwrap();
 }

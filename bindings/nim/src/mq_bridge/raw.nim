@@ -28,7 +28,7 @@ const
 
   MQB_API_VERSION* = 1'u32
   MQB_PLUGIN_ABI_MAJOR* = 1'u32
-  MQB_PLUGIN_ABI_MINOR* = 6'u32
+  MQB_PLUGIN_ABI_MINOR* = 7'u32
 
   MQB_OK* = 0'i32
   MQB_ERR_RETRYABLE* = 1'i32
@@ -78,6 +78,7 @@ const
   MQB_VTABLE_SIZE_V1_4* = 43 * sizeof(uint)
   MQB_VTABLE_SIZE_V1_5* = 46 * sizeof(uint)
   MQB_VTABLE_SIZE_V1_6* = 51 * sizeof(uint)
+  MQB_VTABLE_SIZE_V1_7* = 52 * sizeof(uint)
   MQB_HOST_VTABLE_SIZE_V1_2* = 5 * sizeof(uint)
 
 type
@@ -231,6 +232,7 @@ type
                                      completion: MqbCompletion): MqbStatus {.cdecl, gcsafe, raises: [].}
     consumerOfferPacked*: proc (consumer: Handle, offer: ptr MqbPackOffer) {.cdecl, gcsafe, raises: [].}
     publisherMaxConcurrentSends*: proc (publisher: Handle): csize_t {.cdecl, gcsafe, raises: [].}
+    publisherAcceptsPacked*: proc (publisher: Handle, format: MqbSlice): uint8 {.cdecl, gcsafe, raises: [].}
 
   mqb_batch_t* {.incompleteStruct.} = object
   mqb_caller_t* {.incompleteStruct.} = object
@@ -249,7 +251,7 @@ type
 static:
   doAssert sizeof(MqbMessage) == 16 + 4 * sizeof(uint)
   doAssert sizeof(MqbHostVTable) == MQB_HOST_VTABLE_SIZE_V1_2
-  doAssert sizeof(MqbPluginVTable) == MQB_VTABLE_SIZE_V1_6
+  doAssert sizeof(MqbPluginVTable) == MQB_VTABLE_SIZE_V1_7
 
 {.push dynlib: mqbLib, cdecl, gcsafe, raises: [].}
 

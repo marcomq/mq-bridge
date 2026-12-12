@@ -938,9 +938,9 @@ async fn answer_frames(
             Poll::Ready(handled) => handled,
             // The handler waits, so the replies before it must not.
             Poll::Pending => {
-                let (handled, released) = tokio::join!(handling, release_replies(ws_stream));
-                released?;
-                handled
+                // A client that is gone cancels it.
+                let handling = async { Ok(handling.await) };
+                tokio::try_join!(handling, release_replies(ws_stream))?.0
             }
         };
         match handled {
@@ -1585,6 +1585,48 @@ mod tests {
         let closed = tokio::time::timeout(std::time::Duration::from_secs(5), client.next()).await;
         assert!(!matches!(closed.unwrap(), Some(Ok(_))));
         TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    }
+
+    /// On one thread, so that both frames are there before the route reads.
+    #[tokio::test]
+    async fn a_failed_write_cancels_the_waiting_handler() {
+        use crate::{Route, models::Endpoint, models::EndpointType};
+        let port = crate::test_utils::get_free_port();
+        let client = Arc::new(std::sync::Mutex::new(None::<ClientWebSocketStream>));
+        let (alive, cancelled) = tokio::sync::oneshot::channel::<()>();
+        let alive = Arc::new(std::sync::Mutex::new(Some(alive)));
+        let handler_client = client.clone();
+        let handler = move |message: CanonicalMessage| {
+            let (client, alive) = (handler_client.clone(), alive.clone());
+            async move {
+                if message.get_payload_str() == "answer" {
+                    return Ok(Handled::Publish(message));
+                }
+                let _alive = alive.lock().unwrap().take();
+                // Closed with a reset, so that writing the held reply fails.
+                drop(client.lock().unwrap().take());
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                std::future::pending().await
+            }
+        };
+        let input = EndpointType::WebSocket(WebSocketConfig::new(format!("127.0.0.1:{port}")));
+        let route = Route::new(Endpoint::new(input), Endpoint::new_response());
+        let handle = (route.with_handler(handler).run("ws-failed-write").await).unwrap();
+
+        let mut stream = raw_client(&format!("ws://127.0.0.1:{port}")).await;
+        let tokio_websockets::MaybeTlsStream::Plain(tcp) = stream.get_ref() else {
+            panic!("a plain connection");
+        };
+        tcp.set_zero_linger().unwrap();
+        stream.feed(Message::text("answer")).await.unwrap();
+        stream.feed(Message::text("wait")).await.unwrap();
+        stream.flush().await.unwrap();
+        *client.lock().unwrap() = Some(stream);
+
+        let cancelled = tokio::time::timeout(std::time::Duration::from_secs(5), cancelled).await;
+        assert!(cancelled.expect("the handler is still running").is_err());
+        handle.stop().await;
+        handle.join().await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

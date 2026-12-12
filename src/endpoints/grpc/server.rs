@@ -234,6 +234,8 @@ struct ServedMethod {
 struct DirectOutput {
     publisher: Arc<dyn MessagePublisher>,
     user_code: Arc<UserCode>,
+    /// For the `Subscribe` streams of the method's topic.
+    route: SharedGrpcRoute,
     /// Dropped with the last call, which a stopping route waits for.
     _running: watch::Receiver<bool>,
 }
@@ -305,6 +307,11 @@ impl tonic::server::UnaryService<Vec<u8>> for DynamicUnaryService {
             let disposition = if let Some(output) = &served.direct {
                 let message =
                     CanonicalMessage::new(payload, None).with_metadata_kv("mq_bridge.topic", path);
+                if output.route.subscribers.load(Ordering::Relaxed) > 0 {
+                    let copy = canonical_to_bridge(message.clone(), Some(&served.path));
+                    (output.route.broadcast(&copy))
+                        .map_err(|e| Status::unavailable(e.to_string()))?;
+                }
                 in_time(commit_timeout, output.answer(message)).await
             } else {
                 let message = BridgeMessage {
@@ -430,6 +437,34 @@ pub(super) struct SharedGrpcRoute {
     /// `consumer_id`s with a live subscribe stream, so a duplicate is rejected rather than
     /// silently sharing the first one's retention set.
     pub(super) active_subscribers: Arc<Mutex<HashSet<String>>>,
+    /// How many there are, to be read without a lock for each request.
+    pub(super) subscribers: Arc<AtomicUsize>,
+}
+
+impl SharedGrpcRoute {
+    /// Retains `msg` for the active subscribers and sends it to their streams.
+    fn broadcast(&self, msg: &BridgeMessage) -> Result<()> {
+        {
+            let active = self
+                .active_subscribers
+                .lock()
+                .map_err(|_| anyhow::anyhow!("gRPC active subscriber lock poisoned"))?;
+            if !active.is_empty() {
+                let mut pending = self
+                    .subscriber_pending
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("gRPC subscriber retention lock poisoned"))?;
+                for consumer_id in active.iter() {
+                    pending.entry(consumer_id).retain(msg);
+                }
+            }
+        }
+        // Only clone for the broadcast stream when someone is actually subscribed.
+        if self.broadcast_tx.receiver_count() > 0 {
+            let _ = self.broadcast_tx.send(msg.clone());
+        }
+        Ok(())
+    }
 }
 
 pub(super) struct InboundDelivery {
@@ -547,6 +582,7 @@ impl SubscriberPending {
 struct SubscriptionClaim {
     consumer_id: String,
     active: Arc<Mutex<HashSet<String>>>,
+    subscribers: Arc<AtomicUsize>,
     /// Set for a server-generated id, whose retention is worthless once the stream ends
     /// because no client can ever reconnect under it.
     drop_pending: Option<Arc<Mutex<SubscriberPending>>>,
@@ -559,9 +595,11 @@ impl SubscriptionClaim {
             return None;
         }
         drop(active);
+        route.subscribers.fetch_add(1, Ordering::Relaxed);
         Some(Self {
             consumer_id,
             active: route.active_subscribers.clone(),
+            subscribers: route.subscribers.clone(),
             drop_pending: ephemeral.then(|| route.subscriber_pending.clone()),
         })
     }
@@ -569,6 +607,7 @@ impl SubscriptionClaim {
 
 impl Drop for SubscriptionClaim {
     fn drop(&mut self) {
+        self.subscribers.fetch_sub(1, Ordering::Relaxed);
         if let Ok(mut active) = self.active.lock() {
             active.remove(&self.consumer_id);
         }
@@ -675,6 +714,7 @@ impl SharedGrpcRouter {
                 broadcast_tx,
                 subscriber_pending: Arc::new(Mutex::new(SubscriberPending::default())),
                 active_subscribers: Arc::new(Mutex::new(HashSet::new())),
+                subscribers: Arc::default(),
             },
         );
         Ok(())
@@ -706,25 +746,7 @@ impl SharedGrpcRouter {
         let route = self
             .route_for_topic(&topic)
             .ok_or_else(|| anyhow::anyhow!("No route for topic '{}'", topic))?;
-        {
-            let active = route
-                .active_subscribers
-                .lock()
-                .map_err(|_| anyhow::anyhow!("gRPC active subscriber lock poisoned"))?;
-            if !active.is_empty() {
-                let mut pending = route
-                    .subscriber_pending
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("gRPC subscriber retention lock poisoned"))?;
-                for consumer_id in active.iter() {
-                    pending.entry(consumer_id).retain(&msg);
-                }
-            }
-        }
-        // Only clone for the broadcast stream when someone is actually subscribed.
-        if route.broadcast_tx.receiver_count() > 0 {
-            let _ = route.broadcast_tx.send(msg.clone());
-        }
+        route.broadcast(&msg)?;
         let shard = route.cursor.fetch_add(1, Ordering::Relaxed) % route.txs.len();
         let (completion, receipt) = oneshot::channel();
         route.txs[shard]
@@ -1050,9 +1072,29 @@ impl ServerModeConsumer {
     }
 }
 
-/// Hands each accepted connection to the next of `runtimes`. Ends when one of them is gone.
+/// Gives `item` to the first of `queues` with room, from the `turn`-th on. Waits only when all
+/// are full. Returns `false` when one of them is closed.
+pub(super) async fn hand_over<T>(mut item: T, queues: &[mpsc::Sender<T>], turn: usize) -> bool {
+    for queue in queues.iter().cycle().skip(turn).take(queues.len()) {
+        match queue.try_send(item) {
+            Ok(()) => return true,
+            Err(mpsc::error::TrySendError::Full(returned)) => item = returned,
+            Err(mpsc::error::TrySendError::Closed(_)) => return false,
+        }
+    }
+    let room = queues.iter().map(|queue| Box::pin(queue.reserve()));
+    match futures::future::select_all(room).await.0 {
+        Ok(permit) => {
+            permit.send(item);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Spreads the accepted connections over `runtimes` in turn. Ends when one of them is gone.
 async fn accept_in_turn(listener: TcpListener, runtimes: Vec<mpsc::Sender<std::net::TcpStream>>) {
-    for runtime in runtimes.iter().cycle() {
+    for turn in (0..runtimes.len()).cycle() {
         let stream = loop {
             match listener.accept().await {
                 Ok((stream, _)) => {
@@ -1069,7 +1111,7 @@ async fn accept_in_turn(listener: TcpListener, runtimes: Vec<mpsc::Sender<std::n
                 }
             }
         };
-        if runtime.send(stream).await.is_err() {
+        if !hand_over(stream, &runtimes, turn).await {
             return;
         }
     }
@@ -1284,11 +1326,19 @@ impl Drop for ServerModeConsumer {
 #[async_trait]
 impl MessageConsumer for ServerModeConsumer {
     fn offer_direct(&mut self, output: &Arc<dyn MessagePublisher>) -> bool {
+        let route = match self.shared_server.router.routes.read() {
+            Ok(routes) => routes.get(&self.route_id).cloned(),
+            Err(_) => None,
+        };
+        let Some(route) = route else {
+            return false;
+        };
         let (stop, running) = watch::channel(false);
         let offered = self.set_direct(|| {
             Some(Arc::new(DirectOutput {
                 publisher: output.clone(),
                 user_code: Arc::new(self.shared_server.runtimes.user_code()),
+                route: route.clone(),
                 _running: running.clone(),
             }))
         });

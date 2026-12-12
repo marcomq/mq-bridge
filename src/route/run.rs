@@ -26,7 +26,7 @@
 
 use super::reconnect::DRAIN_MAX_RECONNECT_ATTEMPTS;
 use super::*;
-use crate::traits::PackSupport;
+use crate::traits::{PackSupport, Sent};
 use std::ops::ControlFlow;
 
 /// How a run stopped reading without an error.
@@ -68,9 +68,7 @@ impl RouteParts {
             .set_redelivery_needed(self.policy.nacks_and_goes_on());
         negotiate_packing(name, self.consumer.as_mut(), &self.publisher);
         self.connect(name).await?;
-        if options.are_default()
-            && self.publisher.answers_requests()
-            && self.consumer.offer_direct(&self.publisher)
+        if options.are_default() && self.publisher.answers_requests() && self.offer_direct(&signals)
         {
             return self.serve_direct(name, signals).await;
         }
@@ -142,6 +140,20 @@ impl RouteParts {
         end.map(|end| end == RunEnd::Stopped)
     }
 
+    /// Offers the output to the consumer, with its sends tracked for [`RouteHandle::status`].
+    fn offer_direct(&mut self, signals: &RunSignals) -> bool {
+        match &signals.sends {
+            Some(sends) => {
+                let output: Arc<dyn MessagePublisher> = Arc::new(TrackedOutput {
+                    inner: self.publisher.clone(),
+                    sends: sends.clone(),
+                });
+                self.consumer.offer_direct(&output)
+            }
+            None => self.consumer.offer_direct(&self.publisher),
+        }
+    }
+
     /// Waits for the stop signal while the consumer answers its requests itself.
     async fn serve_direct(self, name: &str, signals: RunSignals) -> anyhow::Result<bool> {
         info!(
@@ -174,6 +186,73 @@ impl RouteParts {
             return Err(err);
         }
         Ok(())
+    }
+}
+
+/// The output as a source of requests gets it: each send that has to wait counts as pending.
+struct TrackedOutput {
+    inner: Arc<dyn MessagePublisher>,
+    sends: Arc<PendingSends>,
+}
+
+impl TrackedOutput {
+    /// A send that is done at once is never recorded.
+    async fn track<F: Future + Unpin>(&self, mut send: F) -> F::Output {
+        if let std::task::Poll::Ready(sent) = futures::poll!(&mut send) {
+            return sent;
+        }
+        let _pending = self.sends.begin_direct();
+        send.await
+    }
+}
+
+#[async_trait::async_trait]
+impl MessagePublisher for TrackedOutput {
+    async fn send(&self, message: crate::CanonicalMessage) -> Result<Sent, PublisherError> {
+        self.track(self.inner.send(message)).await
+    }
+
+    async fn send_batch(
+        &self,
+        messages: Vec<crate::CanonicalMessage>,
+    ) -> Result<SentBatch, PublisherError> {
+        self.track(self.inner.send_batch(messages)).await
+    }
+
+    async fn lookup_batch(
+        &self,
+        requests: &[crate::CanonicalMessage],
+    ) -> Option<Result<Vec<Option<serde_json::Value>>, PublisherError>> {
+        self.inner.lookup_batch(requests).await
+    }
+
+    async fn lookup_each(
+        &self,
+        requests: &[crate::CanonicalMessage],
+    ) -> Option<Vec<Result<Option<serde_json::Value>, PublisherError>>> {
+        self.inner.lookup_each(requests).await
+    }
+
+    crate::traits::forward_publisher_meta!(inner);
+
+    fn max_concurrent_sends(&self) -> Option<std::num::NonZeroUsize> {
+        self.inner.max_concurrent_sends()
+    }
+
+    fn accepts_packed(&self, format: &str) -> PackSupport {
+        self.inner.accepts_packed(format)
+    }
+
+    fn takes_publish_turn(&self) -> bool {
+        self.inner.takes_publish_turn()
+    }
+
+    fn answers_requests(&self) -> bool {
+        self.inner.answers_requests()
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self.inner.as_any()
     }
 }
 

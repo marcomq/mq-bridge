@@ -10,6 +10,7 @@ import json
 import threading
 import time
 import uuid
+import weakref
 from pathlib import Path
 
 import pytest
@@ -465,6 +466,25 @@ def test_async_batch_handler_maps_results_and_fails_the_whole_batch() -> None:
         ]
         with pytest.raises(RuntimeError, match="negative input"):
             caller.call(n=-1)
+
+
+def test_a_waiting_async_handler_is_not_garbage_collected() -> None:
+    async def handler(msg):
+        loop = asyncio.get_running_loop()
+        answer = loop.create_future()
+        # Nothing but the handler's own task refers to the future it waits for.
+        waiting = weakref.ref(answer)
+
+        def finish():
+            gc.collect()
+            if (future := waiting()) is not None:
+                future.set_result(True)
+
+        loop.call_later(0.05, finish)
+        return msg.with_json({"ok": await answer})
+
+    with Caller.from_route(_answering_route("agc").with_handler(handler)) as caller:
+        assert caller.call(n=1) == {"ok": True}
 
 
 def test_async_handlers_survive_system_exit_in_one_of_them() -> None:

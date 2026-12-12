@@ -32,7 +32,7 @@ from urllib.parse import parse_qsl, unquote
 
 from mq_bridge import Message, Route
 from python_multipart import MultipartParser
-from python_multipart.exceptions import MultipartParseError
+from python_multipart.exceptions import FormParserError
 from python_multipart.multipart import parse_options_header
 
 LISTEN = os.environ.get("MQB_LISTEN", "0.0.0.0:3000")
@@ -174,7 +174,7 @@ def upload(message: Message, content_type: str) -> Message:
         raise HttpError(400)
     try:
         form = UploadForm(boundary, message.payload)
-    except MultipartParseError:
+    except FormParserError:
         raise HttpError(400) from None
     if not form.complete or len(form.files) != 1:
         raise HttpError(400)

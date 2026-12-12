@@ -1238,9 +1238,9 @@ jobs:
           package=marcomq/mq-bridge-app
           current="$CURRENT"
           info="$(curl -sSf --retry 3 "https://api.anaconda.org/package/${package}")"
-          platforms="$(jq --arg v "$current" '[.files[] | select(.version == $v) | .attrs.subdir] | unique | length' <<<"$info")"
+          platforms="$(jq --arg v "$current" '[.files[] | select(.version == $v and any(.labels[]?; . == "main")) | .attrs.subdir] | unique | length' <<<"$info")"
           if [ "$platforms" -lt 3 ]; then
-            echo "::warning::${current} has ${platforms} of 3 platforms; keeping older versions"
+            echo "::warning::${current} has ${platforms} of 3 platforms under the main label; keeping older versions"
             exit 0
           fi
           for version in $(jq -r '.versions[]' <<<"$info"); do
@@ -1290,9 +1290,9 @@ jobs:
           package=marcomq/mq-bridge-full
           current="$CURRENT"
           info="$(curl -sSf --retry 3 "https://api.anaconda.org/package/${package}")"
-          platforms="$(jq --arg v "$current" '[.files[] | select(.version == $v) | .attrs.subdir] | unique | length' <<<"$info")"
+          platforms="$(jq --arg v "$current" '[.files[] | select(.version == $v and any(.labels[]?; . == "main")) | .attrs.subdir] | unique | length' <<<"$info")"
           if [ "$platforms" -lt 4 ]; then
-            echo "::warning::${current} has ${platforms} of 4 platforms; keeping older versions"
+            echo "::warning::${current} has ${platforms} of 4 platforms under the main label; keeping older versions"
             exit 0
           fi
           for version in $(jq -r '.versions[]' <<<"$info"); do
