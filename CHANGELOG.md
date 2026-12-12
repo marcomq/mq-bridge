@@ -17,9 +17,28 @@ All notable changes to `mq-bridge`. Newest first.
   existing `.gz` file to clients that accept gzip. Python has it as `mq_bridge.StaticFiles`.
 - **Python: handlers can be `async def`.** This works for `with_handler`, `with_batch_handler` and
   `add_handler`. The calls run on one asyncio loop per process, so calls that wait overlap.
+- **A source can answer requests without the route's read loop.** New provided trait methods
+  `MessageConsumer::offer_direct` and `MessagePublisher::answers_requests`: a route with default
+  options whose output answers on its own (`response`, `static`, with or without a handler) offers
+  that output to its source, which may then call it from each connection. Custom endpoints can
+  implement both; the defaults keep the read loop. Plugins don't see the offer yet.
 
 ### Changed
 
+- **`websocket`: a direct route answers all frames of one read with one write.** Clients that send
+  several messages without waiting get about 4 to 6 times the throughput (16 in flight, 64
+  connections, local test). A reply is not held back while a handler waits, nor for longer than
+  1 ms plus the running handler call.
+- **`grpc`: a served unary method calls the route's output directly** when the route has default
+  options and no middleware. Its requests now run at the same time instead of one after the other,
+  a failed one returns `INTERNAL` without affecting the others, and a handler stops when its client
+  cancels the call. Set `concurrency` or `batch_size` to keep the read loop. The listener also
+  sets `TCP_NODELAY`.
+- **`grpc` servers, and direct `websocket` routes on Linux, serve each connection on one thread.**
+  They start one single-threaded runtime per tokio worker (threads named `mqb-io`). A gRPC
+  connection with 100 calls in flight needs about an eighth of the CPU time per call (local test).
+  Handlers see the application's runtime as the current one, and slow or blocking ones are moved to
+  it after the first slow calls. A handler may therefore change threads between calls.
 - **Python: a `Message` no longer copies its metadata entry by entry.** Passing a message to a
   handler and taking its reply each copy one buffer; `Message.metadata` builds the dict when read.
 

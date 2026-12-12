@@ -275,13 +275,38 @@ jobs:
       - name: crates.io trusted publishing
         uses: rust-lang/crates-io-auth-action@v1
 
+  preflight-anaconda:
+    name: Preflight / Anaconda.org
+    needs: metadata
+    if: ${{ !inputs.skip_preflight && !inputs.publish_only }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Anaconda.org token
+        env:
+          ANACONDA_API_TOKEN: ${{ secrets.ANACONDA_API_TOKEN }}
+        run: |
+          if [ -z "$ANACONDA_API_TOKEN" ]; then
+            echo "::warning::ANACONDA_API_TOKEN is not configured; conda packages will not be published"
+            exit 0
+          fi
+          status="$(curl -sS --retry 3 -o /dev/null -w '%{http_code}' \
+            -H "Authorization: token ${ANACONDA_API_TOKEN}" \
+            https://api.anaconda.org/authentication || true)"
+          case "$status" in
+            200) echo "Anaconda token is valid" ;;
+            401) echo "::error::ANACONDA_API_TOKEN is expired or revoked"; exit 1 ;;
+            *) echo "::warning::could not check ANACONDA_API_TOKEN (HTTP ${status})" ;;
+          esac
+
   # A single gate the expensive jobs can hang off. The legs are individually
   # skippable (skip_npm, publish_only, skip_preflight), and a skipped `needs`
   # would skip every dependent, so this collapses them into one always-running
   # job that is green when nothing was actually refused.
   preflight:
     name: Preflight
-    needs: [preflight-npm, preflight-pypi, preflight-crates-io, preflight-homebrew]
+    needs: [preflight-npm, preflight-pypi, preflight-crates-io, preflight-homebrew, preflight-anaconda]
     # `!cancelled()`, not `always()`: a cancelled run would otherwise stack a red
     # "a preflight check failed" on top of the cancellation it is just observing.
     if: ${{ !cancelled() }}
@@ -293,10 +318,11 @@ jobs:
           PYPI: ${{ needs.preflight-pypi.result }}
           CRATES: ${{ needs.preflight-crates-io.result }}
           HOMEBREW: ${{ needs.preflight-homebrew.result }}
+          ANACONDA: ${{ needs.preflight-anaconda.result }}
         run: |
           set -euo pipefail
           status=0
-          for leg in "npm:$NPM" "pypi:$PYPI" "crates-io:$CRATES" "homebrew:$HOMEBREW"; do
+          for leg in "npm:$NPM" "pypi:$PYPI" "crates-io:$CRATES" "homebrew:$HOMEBREW" "anaconda:$ANACONDA"; do
             echo "${leg%%:*}: ${leg#*:}"
             case "${leg#*:}" in
               success|skipped) ;;
@@ -752,7 +778,7 @@ jobs:
         uses: prefix-dev/rattler-build-action@1ca5f45832f419a46d1326ccc5861d7e14d67c44 # v0.2.39
         with:
           recipe-path: plugins/full/packaging/conda/recipe.yaml
-          build-args: --target-platform=${{ matrix.conda }} -c conda-forge
+          build-args: --target-platform=${{ matrix.conda }} -c conda-forge --no-include-recipe
           artifact-name: mq-bridge-full-conda-${{ matrix.conda }}
 
   build-linux-amd64:
@@ -1172,7 +1198,7 @@ jobs:
   # public. It only downloads and uploads prebuilt artifacts, so it costs ~1 min.
   publish-conda:
     name: Publish Conda Packages
-    needs: [build-conda-packages, publish-release]
+    needs: [metadata, build-conda-packages, publish-release]
     if: >-
       ${{ !cancelled()
           && needs.build-conda-packages.result == 'success'
@@ -1197,12 +1223,37 @@ jobs:
           fi
           pipx install --include-deps anaconda-client
           find conda-packages -type f -name '*.conda' -print0 \
-            | xargs -0 anaconda upload --user marcomq --label main
+            | xargs -0 anaconda upload --skip-existing --user marcomq --label main
+
+      # Anaconda's storage quota covers the whole account, so only the newest
+      # version stays. Needs a token that may also delete packages.
+      - name: Remove older versions from Anaconda.org
+        if: needs.metadata.outputs.is_prerelease == 'false'
+        env:
+          ANACONDA_API_TOKEN: ${{ secrets.ANACONDA_API_TOKEN }}
+          CURRENT: ${{ needs.metadata.outputs.cargo_version }}
+        run: |
+          set -euo pipefail
+          [ -n "$ANACONDA_API_TOKEN" ] || exit 0
+          package=marcomq/mq-bridge-app
+          current="$CURRENT"
+          info="$(curl -sSf --retry 3 "https://api.anaconda.org/package/${package}")"
+          platforms="$(jq --arg v "$current" '[.files[] | select(.version == $v) | .attrs.subdir] | unique | length' <<<"$info")"
+          if [ "$platforms" -lt 3 ]; then
+            echo "::warning::${current} has ${platforms} of 3 platforms; keeping older versions"
+            exit 0
+          fi
+          for version in $(jq -r '.versions[]' <<<"$info"); do
+            newest="$(printf '%s\n' "$version" "$current" | sort -V | tail -n 1)"
+            if [ "$version" != "$current" ] && [ "$newest" = "$current" ]; then
+              anaconda remove --force "${package}/${version}"
+            fi
+          done
 
   # Separate from publish-conda so a failed plugin package never holds back the app.
   publish-full-plugin-conda:
     name: Publish Full Plugin Conda Packages
-    needs: [publish-release]
+    needs: [metadata, publish-release]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1224,7 +1275,32 @@ jobs:
           pipx install --include-deps anaconda-client
           mkdir -p conda-packages
           find conda-packages -type f -name '*.conda' -print0 \
-            | xargs -0 -r anaconda upload --user marcomq --label main
+            | xargs -0 -r anaconda upload --skip-existing --user marcomq --label main
+
+      # Anaconda's storage quota covers the whole account, so only the newest
+      # version stays. Needs a token that may also delete packages.
+      - name: Remove older versions from Anaconda.org
+        if: needs.metadata.outputs.is_prerelease == 'false'
+        env:
+          ANACONDA_API_TOKEN: ${{ secrets.ANACONDA_API_TOKEN }}
+          CURRENT: ${{ needs.metadata.outputs.cargo_version }}
+        run: |
+          set -euo pipefail
+          [ -n "$ANACONDA_API_TOKEN" ] || exit 0
+          package=marcomq/mq-bridge-full
+          current="$CURRENT"
+          info="$(curl -sSf --retry 3 "https://api.anaconda.org/package/${package}")"
+          platforms="$(jq --arg v "$current" '[.files[] | select(.version == $v) | .attrs.subdir] | unique | length' <<<"$info")"
+          if [ "$platforms" -lt 4 ]; then
+            echo "::warning::${current} has ${platforms} of 4 platforms; keeping older versions"
+            exit 0
+          fi
+          for version in $(jq -r '.versions[]' <<<"$info"); do
+            newest="$(printf '%s\n' "$version" "$current" | sort -V | tail -n 1)"
+            if [ "$version" != "$current" ] && [ "$newest" = "$current" ]; then
+              anaconda remove --force "${package}/${version}"
+            fi
+          done
 
   publish-node:
     name: Publish Node Packages

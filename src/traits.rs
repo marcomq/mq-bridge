@@ -463,6 +463,18 @@ pub trait MessageConsumer: Send + Sync {
         true
     }
 
+    /// Offers a source of requests the route's `output`, to answer them without the read loop:
+    /// one that takes it returns `true`, passes each request to `output` from the task of its
+    /// connection and replies with the result. The route then doesn't call
+    /// [`receive_batch`](Self::receive_batch) and drops the consumer when it stops.
+    ///
+    /// Called at most once, before the route reports itself as ready, on the route's runtime.
+    /// Only an output that [answers requests](MessagePublisher::answers_requests) is offered.
+    /// Requests then run at the same time, and a failed one fails alone. Defaults to `false`.
+    fn offer_direct(&mut self, _output: &Arc<dyn MessagePublisher>) -> bool {
+        false
+    }
+
     /// Whether an unfinished [`receive_batch`](Self::receive_batch) can be dropped and called
     /// again without losing or repeating a message.
     ///
@@ -688,6 +700,14 @@ pub trait MessagePublisher: Send + Sync + 'static {
         PackSupport::unsupported_by::<Self>()
     }
 
+    /// Whether each message can be answered on its own, at any time, with what `send` returns,
+    /// as `response` does. The route then offers it to a source of requests, see
+    /// [`MessageConsumer::offer_direct`]. Defaults to `false`; a wrapper that keeps state
+    /// between messages or gains from batches leaves it that way.
+    fn answers_requests(&self) -> bool {
+        false
+    }
+
     /// `Some(interval)` when this publisher's acks only become durable with its next
     /// [`flush`](Self::flush): it buffers or syncs in the background.
     ///
@@ -761,6 +781,10 @@ impl<T: MessagePublisher + ?Sized> MessagePublisher for Arc<T> {
         (**self).takes_publish_turn()
     }
 
+    fn answers_requests(&self) -> bool {
+        (**self).answers_requests()
+    }
+
     fn deferred_commit_interval(&self) -> Option<std::time::Duration> {
         (**self).deferred_commit_interval()
     }
@@ -827,6 +851,10 @@ impl<T: MessagePublisher + ?Sized> MessagePublisher for Box<T> {
 
     fn takes_publish_turn(&self) -> bool {
         (**self).takes_publish_turn()
+    }
+
+    fn answers_requests(&self) -> bool {
+        (**self).answers_requests()
     }
 
     fn deferred_commit_interval(&self) -> Option<std::time::Duration> {

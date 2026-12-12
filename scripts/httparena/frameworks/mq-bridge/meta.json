@@ -14,11 +14,8 @@
   "repo": "https://github.com/marcomq/mq-bridge",
   "enabled": true,
   "tests": [
-    "baseline",
-    "async",
-    "latency-1m",
-    "latency-10k",
-    "latency-500k-8cpu",
+    "baseline", "async", "latency-1m", "latency-10k",
+    "connections-1m", "connections-1m-tls", "uneven-con",
     "pipelined",
     "limited-conn",
     "json-comp",
@@ -30,9 +27,7 @@
     "baseline-h2",
     "static-h2",
     "baseline-h2c",
-    "json-h2c",
-    "unary-grpc",
-    "unary-grpc-tls"
+    "json-h2c"
   ],
   "maintainers": []
 }

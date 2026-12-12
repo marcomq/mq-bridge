@@ -10,10 +10,10 @@ via `meta.json`.
 
 | Directory                | Language | Port  | Profiles |
 |--------------------------|----------|-------|----------|
-| `frameworks/mq-bridge/`            | Rust   | 8080-8082 + 8443 | baseline, async, latency-1m, latency-10k, latency-500k-8cpu, pipelined, limited-conn, json-comp, json-tls, 8gbit, static-tls, async-db, fortunes, baseline-h2, static-h2, baseline-h2c, json-h2c, unary-grpc, unary-grpc-tls |
+| `frameworks/mq-bridge/`            | Rust   | 8080-8082 + 8443 | baseline, async, latency-1m, latency-10k, pipelined, limited-conn, json-comp, json-tls, 8gbit, static-tls, async-db, fortunes, baseline-h2, static-h2, baseline-h2c, json-h2c |
 | `frameworks/mq-bridge-h2c/`        | Rust   | 8082 | baseline-h2c, json-h2c |
 | `frameworks/mq-bridge-websocket/`  | Rust   | 8080 | echo-ws |
-| `frameworks/mq-bridge-py/`         | Python | 8080-8082 + 8443 | baseline, latency-1m, latency-10k, latency-500k-8cpu, pipelined, limited-conn, json-comp, 8gbit, async-db, fortunes, json-tls, baseline-h2, static-tls, static-h2, baseline-h2c, json-h2c, async |
+| `frameworks/mq-bridge-py/`         | Python | 8080-8082 + 8443 | baseline, latency-1m, latency-10k, pipelined, limited-conn, json-comp, 8gbit, fortunes, json-tls, baseline-h2, static-tls, static-h2, baseline-h2c, json-h2c, async |
 
 ## Endpoint contract (implemented)
 
@@ -29,11 +29,10 @@ A single catch-all `http -> response` route dispatches on `http_method` /
 | `GET  /json/{count}?m=`        | processed dataset JSON, `total = price*quantity*m`   | json / json-comp    | Rust, Python |
 | `POST /echo`+body              | the request body, unchanged                          | 8gbit / in-out      | Rust, Python |
 | `GET  /delay/{ms}`             | `ms`, after waiting `ms` ms                          | async               | Rust, Python |
-| `GET  /async-db?min=&max=&limit=` | Postgres `items` rows as JSON                     | async-db            | Rust, Python |
+| `GET  /async-db?min=&max=&limit=` | Postgres `items` rows as JSON                     | async-db            | Rust only |
 | `GET  /fortunes`               | rendered HTML table                                  | fortunes            | Rust, Python |
-| `GET/POST/PUT /crud/items[/{id}]` | paginated list, cached item, upsert, update       | crud                | Rust, Python |
+| `GET/POST/PUT /crud/items[/{id}]` | paginated list, cached item, upsert, update       | crud                | Rust only |
 | `GET  /static/{file}`          | file from `/data/static` (path-traversal-safe)       | static              | Rust, Python |
-| `POST /benchmark.BenchmarkService/GetSum` | gRPC `SumReply{result=a+b}`, `grpc-status` trailer | unary-grpc, unary-grpc-tls | Rust only |
 
 Harness inputs: dataset from `/data/dataset.json` (`DATASET_PATH`), static assets
 from `/data/static` (`STATIC_DIR`), Postgres from `DATABASE_URL`. A missing DB is
@@ -65,13 +64,8 @@ profiles still run.
 - **async-db without the sqlx *endpoint*.** mq-bridge's `sqlx` endpoint models a
   table as a message queue (publisher `INSERT`, consumer polling `SELECT`), which
   has no per-request parameter or request↔reply correlation. So the handler owns
-  a pool directly: `sqlx::PgPool` (Rust) / `psycopg_pool` (Python), running
+  a pool directly (`sqlx::PgPool`, Rust entry), running
   `SELECT ... FROM items WHERE price BETWEEN $1 AND $2 LIMIT $3`.
-- **unary-grpc on the HTTP listener (Rust entry).** gRPC is HTTP/2, so the same route serves
-  `POST /benchmark.BenchmarkService/GetSum` on 8080 (h2c) and 8443 (h2 over TLS).
-  The handler decodes the length-prefixed `SumRequest` frame and replies with
-  `content-type: application/grpc`; reply metadata `http_trailer.grpc-status`
-  is sent as an HTTP/2 trailer (needs mq-bridge >= 0.4.17).
 - **Off-GIL (Python).** All HTTP framing and the inline response stay in Rust;
   the Python handler runs only the per-request dispatch and JSON assembly.
 
@@ -80,8 +74,7 @@ profiles still run.
 These profiles are intentionally **not** included, because the library cannot
 serve them faithfully without further work:
 
-- **Streaming gRPC (`stream-grpc` etc.).** Not implemented in these entries;
-  only the unary `GetSum` is served.
+- **gRPC (`unary-grpc` etc.).** Not implemented in these entries.
 - **HTTP/3 / QUIC.** No `quinn`/`h3` transport in the library; HTTP/3 would need a
   new UDP/QUIC listener, not a config change.
 
@@ -103,11 +96,15 @@ scripts/httparena/frameworks/
 
 ## Submitting upstream
 
-1. Pin the version: each Rust `Cargo.toml` and the Python `Dockerfile` reference
-   this repo (Rust `v0.4.17` for the trailer support, Python `0.4.16`) — bump to
-   the release you want to benchmark.
-2. Fork `MDA2AV/HttpArena` and copy each `scripts/httparena/frameworks/<name>/`
+1. Pin the version: each Rust `Cargo.toml` pins tag `v2.0.0` of this repo and
+   the Python `Dockerfile` pins `MQB_VERSION=2.0.0` (PyPI package `mq-bridge`) —
+   bump to the release you want to benchmark.
+2. HttpArena is the source of truth once an entry is merged there: maintainers
+   edit `meta.json` (e.g. retiring profiles), and entries get reworked in PRs on
+   that repo. Copy the arena's `frameworks/<name>/` back here before changing an
+   entry, or the two copies drift and later changes do not apply.
+3. Fork `MDA2AV/HttpArena` and copy each `scripts/httparena/frameworks/<name>/`
    into the fork's `frameworks/<name>/`.
-3. On the PR, validate and benchmark per framework:
+4. On the PR, validate and benchmark per framework:
    `/validate -f mq-bridge`, `/benchmark -f mq-bridge` (repeat for `-h2c`,
    `-websocket`, `-py`).

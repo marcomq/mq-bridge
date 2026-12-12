@@ -293,6 +293,10 @@ impl MessagePublisher for CommandPublisher {
         self.inner.takes_publish_turn()
     }
 
+    fn answers_requests(&self) -> bool {
+        self.inner.answers_requests() && !self.handler.prefers_batches()
+    }
+
     /// The handler is asked only once the sink accepts: an `Accept` from it means blocks come.
     fn accepts_packed(&self, format: &str) -> crate::traits::PackSupport {
         match self.inner.accepts_packed(format) {

@@ -1385,9 +1385,7 @@ fn websocket_direct_route_support(route: &crate::models::Route) -> WebSocketDire
 
 #[cfg(feature = "websocket")]
 fn websocket_direct_route_options_allowed(options: &crate::models::RouteOptions) -> bool {
-    let mut defaults = crate::models::RouteOptions::default();
-    defaults.description.clone_from(&options.description);
-    options == &defaults
+    options.are_default()
 }
 
 #[cfg(feature = "http")]

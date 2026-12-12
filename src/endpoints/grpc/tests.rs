@@ -743,6 +743,56 @@ mod dynamic {
         handle.stop().await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn a_waiting_or_failing_request_holds_up_no_other() {
+        use crate::models::{Endpoint, EndpointType, Route};
+        use crate::outcomes::Handled;
+        let mut config = served_config("Unary");
+        config.url = format!("127.0.0.1:{}", crate::test_utils::get_free_port());
+        let address = config.url.parse().unwrap();
+        let route = Route::new(
+            Endpoint::new(EndpointType::Grpc(config)),
+            Endpoint::new_response(),
+        )
+        .with_handler(|msg: CanonicalMessage| async move {
+            let request: serde_json::Value = serde_json::from_slice(&msg.payload).unwrap();
+            match request["sequence"].as_str() {
+                Some("1") => std::future::pending().await,
+                Some("2") => Err(crate::HandlerError::Retryable(anyhow::anyhow!("not this one"))),
+                _ => Ok(Handled::Publish(msg)),
+            }
+        });
+        let handle = route.run("grpc-direct-independent").await.unwrap();
+
+        let client_config = dynamic_config(address, "Unary").with_request(serde_json::Value::Null);
+        let publisher = DynamicPublisher::new(&client_config, &client_config.url)
+            .await
+            .unwrap();
+        let request = |sequence: u32| {
+            let payload = format!(r#"{{"sequence":"{sequence}"}}"#);
+            publisher.send_batch(vec![CanonicalMessage::new(payload.into_bytes(), None)])
+        };
+        let mut waiting = std::pin::pin!(request(1));
+        assert!(futures::poll!(&mut waiting).is_pending());
+        tokio::select! {
+            _ = &mut waiting => panic!("its handler never answers"),
+            _ = async {
+                let failed = request(2).await;
+                let error = match failed {
+                    Err(error) => error.to_string(),
+                    Ok(SentBatch::Partial { failed, .. }) => failed[0].1.to_string(),
+                    Ok(sent) => panic!("a failed handler is an error: {sent:?}"),
+                };
+                assert!(error.contains("the route failed the request"), "{error}");
+                let answered = request(3).await.unwrap();
+                assert!(matches!(answered, SentBatch::Partial { responses: Some(r), .. } if r.len() == 1));
+            } => {}
+            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("held up"),
+        }
+        handle.stop().await;
+        handle.join().await.unwrap();
+    }
+
     #[tokio::test]
     async fn server_mode_rejects_unservable_method_configs() {
         let err = ServerModeConsumer::new(&served_config("Stream"), "127.0.0.1:0")
@@ -1302,9 +1352,10 @@ mod server {
     async fn server_mode_partial_batch_does_not_linger_before_commit() {
         let (tx, rx) = mpsc::channel(1);
         let shared_server = Arc::new(SharedGrpcServer {
-            router: Arc::new(SharedGrpcRouter::new()),
+            router: Arc::new(SharedGrpcRouter::new(1)),
             handle: tokio::spawn(std::future::pending()),
             bound_addr: "127.0.0.1:0".parse().unwrap(),
+            runtimes: crate::support::io_runtimes::IoRuntimes::caller_only(),
         });
         let mut consumer = ServerModeConsumer {
             route_id: GRPC_ROUTE_ID.fetch_add(1, Ordering::Relaxed),
@@ -1383,7 +1434,7 @@ mod server {
     }
 
     fn service_with_topic(topic: &str) -> BridgeService {
-        let router = Arc::new(SharedGrpcRouter::new());
+        let router = Arc::new(SharedGrpcRouter::new(1));
         let (tx, _rx) = mpsc::channel::<InboundDelivery>(8);
         router
             .register_route(1, topic.to_string(), vec![tx])
@@ -1423,7 +1474,7 @@ mod server {
 
     #[tokio::test]
     async fn subscriber_lag_closes_the_stream_and_reconnect_replays_retained_messages() {
-        let router = Arc::new(SharedGrpcRouter::new());
+        let router = Arc::new(SharedGrpcRouter::new(1));
         let (tx, _rx) = mpsc::channel::<InboundDelivery>(8);
         let (broadcast_tx, _) = broadcast::channel(2);
         router.routes.write().unwrap().insert(

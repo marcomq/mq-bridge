@@ -68,6 +68,12 @@ impl RouteParts {
             .set_redelivery_needed(self.policy.nacks_and_goes_on());
         negotiate_packing(name, self.consumer.as_mut(), &self.publisher);
         self.connect(name).await?;
+        if options.are_default()
+            && self.publisher.answers_requests()
+            && self.consumer.offer_direct(&self.publisher)
+        {
+            return self.serve_direct(name, signals).await;
+        }
         let ordered_commits = self.consumer.commit_requires_order();
         let holding = Senders::holding(options);
         let setup = RunSetup::new(
@@ -133,6 +139,25 @@ impl RouteParts {
         };
         // The reconnect loop and `run_until_err` take `true` for a stopped run.
         let end = setup.finish(name, &*consumer, result).await;
+        end.map(|end| end == RunEnd::Stopped)
+    }
+
+    /// Waits for the stop signal while the consumer answers its requests itself.
+    async fn serve_direct(self, name: &str, signals: RunSignals) -> anyhow::Result<bool> {
+        info!(
+            "Requests of route '{}' go straight to its output.",
+            route_display_name(name)
+        );
+        if let Some(tx) = signals.ready_tx {
+            let _ = tx.send(()).await;
+        }
+        let _ = signals.shutdown_rx.recv().await;
+        run_consumer_disconnect_hook(name, &*self.consumer).await;
+        drop(self.consumer);
+        let end = self
+            .policy
+            .close_publisher(name, &self.publisher, Ok(RunEnd::Stopped))
+            .await;
         end.map(|end| end == RunEnd::Stopped)
     }
 
