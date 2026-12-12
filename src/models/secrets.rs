@@ -147,7 +147,6 @@ fn sanitize_secret_key(key: &str) -> String {
 /// Reverses [`encode_secret_map_key`]. A map key that round-tripped through
 /// `extract_secrets` and back in from the environment arrives hex-encoded, so a
 /// consumer has to decode it before using it as the original name.
-#[cfg(feature = "grpc")]
 pub(crate) fn decode_secret_map_key(key: &str) -> Option<String> {
     if key.is_empty() || !key.len().is_multiple_of(2) {
         return None;
@@ -162,6 +161,11 @@ pub(crate) fn decode_secret_map_key(key: &str) -> Option<String> {
         })
         .collect();
     String::from_utf8(bytes?).ok()
+}
+
+/// The name of a string map key that `extract_sensitive_string_map_entries` encoded, if it is one.
+pub(crate) fn decode_sensitive_map_key(key: &str) -> Option<String> {
+    decode_secret_map_key(key).filter(|key| is_sensitive_map_key(key))
 }
 
 fn encode_secret_map_key(key: &str) -> String {
@@ -486,6 +490,12 @@ impl SecretExtractor for Middleware {
                 &mut cfg.store,
                 &format!("{}__{}", prefix, "AGGREGATE"),
                 "STORE",
+                secrets,
+            ),
+            Middleware::Metadata(cfg) => extract_sensitive_string_map_entries(
+                &mut cfg.set,
+                &format!("{}__{}", prefix, "METADATA"),
+                "SET",
                 secrets,
             ),
             Middleware::Custom { config, .. } => extract_custom_config_secrets(

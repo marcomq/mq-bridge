@@ -771,6 +771,19 @@
           "additionalProperties": false
         },
         {
+          "description": "Sets and removes message metadata. Input and output.",
+          "type": "object",
+          "properties": {
+            "metadata": {
+              "$ref": "#/$defs/MetadataMiddleware"
+            }
+          },
+          "required": [
+            "metadata"
+          ],
+          "additionalProperties": false
+        },
+        {
           "type": "object",
           "properties": {
             "transform": {
@@ -1532,6 +1545,29 @@
           "format": "uint",
           "minimum": 0,
           "default": 256
+        }
+      },
+      "additionalProperties": false
+    },
+    "MetadataMiddleware": {
+      "description": "Metadata middleware configuration.\n\nSets and removes metadata of each message. `set` reads the message before anything changes.",
+      "type": "object",
+      "properties": {
+        "set": {
+          "description": "Metadata keys to set. Values may use `%{payload:…}`, `%{metadata:…}`, `%{message:…}` and `%{gen:…}`.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "remove": {
+          "description": "Metadata keys to remove, e.g. `correlation_id`. Names must match exactly.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
         }
       },
       "additionalProperties": false

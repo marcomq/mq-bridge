@@ -126,6 +126,7 @@ sink is retried. A `dlq` still captures what the handler rejects permanently, un
 | [`limiter`](#limiter) | ✅ | ✅ | – | Cap throughput to a message rate |
 | [`delay`](#delay) | ✅ | ✅ | – | Fixed delay per receive/send |
 | [`timeout`](#timeout) | – | ✅ | – | Fail a send that does not finish in time as retryable |
+| [`metadata`](#metadata) | ✅ | ✅ | – | Set, rename and remove message metadata |
 | [`cookie_jar`](#cookie_jar) | ✅ | ✅ | – | Persist HTTP cookies / session values across messages |
 | [`encryption`](#encryption) | ✅ | ✅ | `encryption` | AEAD-encrypt payloads on send, decrypt on receive |
 | [`compression`](#compression) | ✅ | ✅ | `compression` | Compress payloads on send, decompress on receive |
@@ -709,6 +710,40 @@ have accepted a batch that timed out, so a retry can deliver it twice.
 
 Without this middleware a stuck send is still visible: a route whose send has been
 pending for a minute reports `healthy: false` with `details.state: "send pending"`.
+
+### `metadata`
+
+Sets and removes message metadata. Input and output.
+
+| Field | Type | Default |
+|---|---|---|
+| `set` | map string→string, values may be [placeholders](#placeholders) | `{}` |
+| `remove` | list of strings, exact names | `[]` |
+
+```yaml middleware
+- metadata:
+    set: { tenant: "acme", order_id: "%{payload:id}" }
+    remove: ["correlation_id"]
+```
+
+The payload stays as it is. Metadata that a broker or HTTP endpoint sends on as headers is changed
+there too, so the example keeps `correlation_id` out of an HTTP response.
+
+- **A handler's output always has a `correlation_id`**: its own, else the input message's, else the
+  input's `message_id` in hex. To leave it out, list `metadata` on the **output**; a handler
+  behind an input `metadata` adds it again. Don't remove it in front of a `stream_buffer`, which
+  refuses messages without one. `memory`, `kafka` and `mongodb` inputs put the request's id back
+  into a request/reply answer.
+- **Rename** by setting the new key from the old one:
+  `{ set: { new: "%{metadata:old}" }, remove: ["old"] }`. Every template reads the message as it
+  arrived, so the order of the entries in `set` doesn't matter.
+- **A template that doesn't resolve removes its key**, so a value the sender put there can't pass
+  as a derived one.
+- A message that fails to send goes back to `retry` or `dlq` with its original metadata.
+- Startup errors: no entry at all, a key in both fields, an empty key, and the reserved
+  `mqb.src.*` (replay position) and `mqb.pack.*` keys.
+- A fixed value or a removal keeps block transfer (see [`pack`](#pack)) possible. A template in
+  `set` turns it off, because the value may differ per record.
 
 ### `cookie_jar`
 

@@ -1109,6 +1109,7 @@ with_value_setters!(BufferMiddleware { with_max_messages => max_messages: usize,
 with_string_setters!(CookieJarMiddleware { with_cookie_metadata_key => cookie_metadata_key, with_set_cookie_metadata_key => set_cookie_metadata_key });
 with_optional_string_setters!(CookieJarMiddleware { with_shared_scope => shared_scope, with_export_metadata_prefix => export_metadata_prefix });
 with_value_setters!(CookieJarMiddleware { with_capture_metadata_keys => capture_metadata_keys: Vec<String>, with_inject_metadata => inject_metadata: HashMap<String, String> });
+with_value_setters!(MetadataMiddleware { with_set => set: HashMap<String, String>, with_remove => remove: Vec<String> });
 with_string_setters!(WeakJoinMiddleware { with_group_by => group_by });
 with_optional_string_setters!(WeakJoinMiddleware { with_branch_by => branch_by });
 with_value_setters!(WeakJoinMiddleware { with_expected_count => expected_count: usize, with_timeout_ms => timeout_ms: u64, with_required => required: Vec<String>, with_on_timeout => on_timeout: WeakJoinTimeout, with_ack => ack: WeakJoinAck });

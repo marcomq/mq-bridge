@@ -63,6 +63,10 @@ fn why_serial(middleware: &Middleware) -> Option<&'static str> {
         | Middleware::Id(_)
         | Middleware::Compression(_)
         | Middleware::Encryption(_) => None,
+        // Each lane has its own counter, so numbers would repeat.
+        Middleware::Metadata(config) => (config.set.values())
+            .any(|value| value.contains("gen:counter"))
+            .then_some("it uses `%{gen:counter}`"),
         Middleware::Custom { name, config } => {
             let factory = get_middleware_factory(name);
             let allowed = factory.is_some_and(|factory| factory.can_run_in_parallel(config));

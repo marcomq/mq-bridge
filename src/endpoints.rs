@@ -1396,6 +1396,7 @@ fn output_middlewares_allow_http_inline_fast_path(middlewares: &[Middleware]) ->
             Middleware::Buffer(_)
                 | Middleware::Delay(_)
                 | Middleware::Limiter(_)
+                | Middleware::Metadata(_)
                 | Middleware::Metrics(_)
         )
     })
@@ -1452,7 +1453,7 @@ async fn run_http_inline_response_fast_path(
     );
     tracing::debug!(
         route = name,
-        "HTTP inline response fast path differences: no input middlewares, no fire-and-forget, only buffer/delay/limiter/metrics output middlewares allowed, and unchanged request metadata is not echoed back as response headers"
+        "HTTP inline response fast path differences: no input middlewares, no fire-and-forget, only buffer/delay/limiter/metadata/metrics output middlewares allowed, and unchanged request metadata is not echoed back as response headers"
     );
     if let Some(tx) = ready_tx {
         let _ = tx.send(()).await;
@@ -2902,6 +2903,7 @@ mod tests {
             Middleware::Limiter(crate::models::LimiterMiddleware {
                 messages_per_second: 1_000_000.0,
             }),
+            Middleware::Metadata(Default::default()),
         ]));
 
         assert!(!output_middlewares_allow_http_inline_fast_path(&[

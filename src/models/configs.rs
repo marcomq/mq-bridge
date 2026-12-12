@@ -519,6 +519,21 @@ pub struct CookieJarMiddleware {
     pub max_cookies: usize,
 }
 
+/// Metadata middleware configuration.
+///
+/// Sets and removes metadata of each message. `set` reads the message before anything changes.
+#[derive(Debug, Default, Deserialize, Serialize, Clone)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct MetadataMiddleware {
+    /// Metadata keys to set. Values may use `%{payload:…}`, `%{metadata:…}`, `%{message:…}` and `%{gen:…}`.
+    #[serde(default)]
+    pub set: HashMap<String, String>,
+    /// Metadata keys to remove, e.g. `correlation_id`. Names must match exactly.
+    #[serde(default)]
+    pub remove: Vec<String>,
+}
+
 /// Weak Join middleware configuration.
 ///
 /// Correlates messages by a metadata key and joins them within a timeout window.

@@ -52,6 +52,7 @@ pub(crate) mod filter;
 mod id;
 mod limiter;
 pub(crate) mod lookup;
+mod metadata;
 #[cfg(feature = "metrics")]
 mod metrics;
 #[cfg(feature = "otel")]
@@ -80,6 +81,7 @@ use encryption::{EncryptionConsumer, EncryptionPublisher};
 use filter::{FilterConsumer, FilterPublisher};
 use id::IdConsumer;
 use limiter::{LimiterConsumer, LimiterPublisher};
+use metadata::{MetadataConsumer, MetadataPublisher};
 #[cfg(feature = "metrics")]
 use metrics::{MetricsConsumer, MetricsPublisher};
 use pack::{PackPublisher, UnpackConsumer};
@@ -254,6 +256,7 @@ async fn wrap_consumer(
             Middleware::Limiter(cfg) => Box::new(invalid(LimiterConsumer::new(consumer, cfg))?),
             Middleware::Buffer(cfg) => Box::new(invalid(BufferConsumer::new(consumer, cfg))?),
             Middleware::CookieJar(cfg) => Box::new(CookieJarConsumer::new(consumer, cfg)),
+            Middleware::Metadata(cfg) => Box::new(invalid(MetadataConsumer::new(consumer, cfg))?),
             Middleware::Transform(cfg) => Box::new(invalid(TransformConsumer::new(consumer, cfg))?),
             #[cfg(feature = "encryption")]
             Middleware::Encryption(cfg) => {
@@ -411,6 +414,7 @@ async fn wrap_publisher(
             Middleware::Limiter(cfg) => Box::new(invalid(LimiterPublisher::new(publisher, cfg))?),
             Middleware::Buffer(cfg) => Box::new(invalid(BufferPublisher::new(publisher, cfg))?),
             Middleware::CookieJar(cfg) => Box::new(CookieJarPublisher::new(publisher, cfg)),
+            Middleware::Metadata(cfg) => Box::new(invalid(MetadataPublisher::new(publisher, cfg))?),
             Middleware::Transform(cfg) => {
                 Box::new(invalid(TransformPublisher::new(publisher, cfg))?)
             }

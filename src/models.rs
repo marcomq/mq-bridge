@@ -51,6 +51,8 @@ pub(crate) use crate::route::endpoint_label;
 mod untyped;
 #[cfg(feature = "grpc")]
 pub(crate) use secrets::decode_secret_map_key;
+#[cfg(feature = "config")]
+pub(crate) use secrets::decode_sensitive_map_key;
 #[cfg(not(feature = "config"))]
 pub(crate) use untyped::{
     create_consumer, create_publisher, endpoint_label, retries_and_dead_letters,
@@ -366,6 +368,9 @@ pub enum Middleware {
     Buffer(BufferMiddleware),
     #[cfg(feature = "config")]
     CookieJar(CookieJarMiddleware),
+    #[cfg(feature = "config")]
+    /// Sets and removes message metadata. Input and output.
+    Metadata(MetadataMiddleware),
     #[cfg(feature = "config")]
     Transform(TransformMiddleware),
     #[cfg(feature = "config")]

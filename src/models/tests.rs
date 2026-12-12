@@ -321,6 +321,7 @@ kafka_to_nats:
                 Middleware::Limiter(_) => {}
                 Middleware::Buffer(_) => {}
                 Middleware::CookieJar(_) => {}
+                Middleware::Metadata(_) => {}
                 Middleware::Transform(_) => {}
                 Middleware::Encryption(_) => {}
                 Middleware::Compression(_) => {}

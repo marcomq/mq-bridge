@@ -6,6 +6,10 @@ All notable changes to `mq-bridge`. Newest first.
 
 ### Added
 
+- **New middleware `metadata` sets and removes message metadata,** on inputs and outputs:
+  `metadata: { set: { tenant: "acme", order_id: "%{payload:id}" }, remove: ["correlation_id"] }`.
+  On an output it keeps the `correlation_id` that every handler output gets out of the response,
+  for example out of the HTTP headers.
 - **A plugin sink can take packed messages (plugin ABI 1.7).** The new nullable
   `publisher_accepts_packed` entry passes `MessagePublisher::accepts_packed` across the ABI, so a
   source such as a CSV file or a Postgres cursor sends one message per block to a sink in a

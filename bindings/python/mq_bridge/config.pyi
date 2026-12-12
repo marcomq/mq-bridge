@@ -659,6 +659,12 @@ class MemoryConfig(TypedDict, total=False):
     url: str
 
 
+class MetadataMiddleware(TypedDict, total=False):
+    """Metadata middleware configuration."""
+    remove: List[str]
+    set: Dict[str, str]
+
+
 class MetricsMiddleware(TypedDict, total=False):
     """Metrics middleware configuration."""
     pass
@@ -679,6 +685,7 @@ class Middleware(TypedDict, total=False):
     id: str
     limiter: LimiterMiddleware
     lookup: LookupMiddleware
+    metadata: MetadataMiddleware
     metrics: MetricsMiddleware
     otel: OtelMiddleware
     pack: PackMiddleware

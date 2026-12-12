@@ -51,6 +51,7 @@ LookupEntry = dict
 LookupMiddleware = dict
 MeilisearchConfig = dict
 MemoryConfig = dict
+MetadataMiddleware = dict
 MetricsMiddleware = dict
 Middleware = dict
 MongoDbConfig = dict
@@ -212,6 +213,7 @@ __all__ = [
     "MappingRule",
     "MeilisearchConfig",
     "MemoryConfig",
+    "MetadataMiddleware",
     "MetricsMiddleware",
     "Middleware",
     "MongoConsume",
