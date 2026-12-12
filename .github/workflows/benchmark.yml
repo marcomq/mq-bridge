@@ -11,6 +11,8 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # Runs kept per series on gh-pages; older ones are deleted. At least 3 months of `main`.
+  BENCH_HISTORY: 265
 
 # Every job runs once per ref: `main` on a push to it, and nightly also every `dev*` branch,
 # so a regression there shows up as it lands rather than at the merge. A schedule only fires
@@ -591,6 +593,7 @@ jobs:
           # Push on both main and dev so dev commits appear in the benchmark graph.
           # This mints a gh-pages deployment per run; the next step prunes old ones.
           auto-push: true
+          max-items-in-chart: ${{ env.BENCH_HISTORY }}
           alert-threshold: '40000%'
           comment-on-alert: true
           fail-on-alert: false
@@ -605,6 +608,7 @@ jobs:
           ref: ${{ steps.data_path.outputs.sha }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
           auto-push: true
+          max-items-in-chart: ${{ env.BENCH_HISTORY }}
           alert-threshold: '150%'
           comment-on-alert: false
           fail-on-alert: false
@@ -619,6 +623,7 @@ jobs:
           ref: ${{ steps.head.outputs.sha }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
           auto-push: true
+          max-items-in-chart: ${{ env.BENCH_HISTORY }}
           alert-threshold: '300%'
           comment-on-alert: false
           fail-on-alert: false
