@@ -38,6 +38,7 @@ from the client's ``Accept-Encoding``, identity otherwise.
 
 from __future__ import annotations
 
+import asyncio
 import json as _json
 import os
 import signal
@@ -258,7 +259,7 @@ def _init_pool():
     if not url:
         return None
     try:
-        from psycopg_pool import ConnectionPool
+        from psycopg_pool import AsyncConnectionPool
     except ImportError:
         return None
     budget = int(os.environ.get("DATABASE_MAX_CONN", "256"))
@@ -266,23 +267,21 @@ def _init_pool():
     # rather than handed to each. Postgres runs with max_connections=256 and
     # reserves a few of those for the superuser.
     max_conn = max(1, (budget - 8) // max(1, _worker_count()))
-    try:
-        return ConnectionPool(url, min_size=1, max_size=max_conn, open=True)
-    except Exception as exc:  # noqa: BLE001 - non-fatal, DB endpoints degrade
-        print(f"Postgres connection failed ({exc}); DB endpoints degrade")
-        return None
+    return AsyncConnectionPool(url, min_size=1, max_size=max_conn, open=False)
 
 
-def _fetch(sql: str, params: tuple = (), one: bool = False):
+async def _fetch(sql: str, params: tuple = (), one: bool = False):
     """Run one query on the pool. Returns the rows (or the single row, which is
     None when nothing matched); raises `_DbError` when the pool is missing or
     the query fails, so callers never confuse "no such row" with "no database"."""
     if _POOL is None:
         raise _DbError(503)
     try:
-        with _POOL.connection() as conn:
-            cur = conn.execute(sql, params)
-            return cur.fetchone() if one else cur.fetchall()
+        # Opened here, as the pool belongs to the handlers' event loop; a no-op once open.
+        await _POOL.open()
+        async with _POOL.connection() as conn:
+            cur = await conn.execute(sql, params)
+            return await (cur.fetchone() if one else cur.fetchall())
     except Exception:  # noqa: BLE001
         raise _DbError(500) from None
 
@@ -314,12 +313,12 @@ def _load_fortunes_template():
 FORTUNES_TEMPLATE = _load_fortunes_template()
 
 
-def _fortunes() -> tuple[bytes, dict]:
+async def _fortunes() -> tuple[bytes, dict]:
     """Query, append the runtime row in memory, sort by ordinal byte order
     (never locale-aware — that reorders per runtime), then render per request."""
     if FORTUNES_TEMPLATE is None:
         return UNAVAILABLE
-    rows = list(_fetch("SELECT id, message FROM fortune"))
+    rows = list(await _fetch("SELECT id, message FROM fortune"))
     rows.append(RUNTIME_FORTUNE)
     # Python compares str by code point, which is the same ordering as UTF-8
     # byte order, so this is the ordinal sort the profile asks for.
@@ -329,20 +328,13 @@ def _fortunes() -> tuple[bytes, dict]:
 
 # ---------- async delay ----------
 
-def _delay(raw: str) -> tuple[bytes, dict]:
-    """Blocking sleep, which the profile's standard rules permit explicitly.
-
-    mq-bridge calls the Python handler from a single thread per process, so the
-    wait is not overlapped within a worker and concurrency is the process count
-    (`MQB_WORKERS`, one per core by default) rather than the connection count.
-    That is the cost this profile exists to price; nothing here answers before
-    its own delay has elapsed."""
+async def _delay(raw: str) -> tuple[bytes, dict]:
     try:
         ms = int(raw)
     except ValueError:
         return NOT_FOUND
     if ms > 0:
-        time.sleep(ms / 1000.0)
+        await asyncio.sleep(ms / 1000.0)
     return str(ms).encode(), TEXT_META
 
 
@@ -362,7 +354,7 @@ def _baseline_post(message: Message, qs: dict[str, list[str]]) -> tuple[bytes, d
 
 
 # Exact (method, path) matches. Every handler takes (message, query) and returns
-# (body, metadata) so `handle` builds the reply Message in exactly one place.
+# (body, metadata), or a coroutine of it when it has to wait.
 EXACT_ROUTES = {
     ("GET", "/pipeline"): lambda m, qs: (b"ok", TEXT_META),
     ("GET", "/baseline11"): _baseline,
@@ -391,27 +383,33 @@ def _int_or(text: str, default: int) -> int:
 _DB_ERRORS = {503: UNAVAILABLE, 500: SERVER_ERROR}
 
 
-def handle(message: Message) -> Message:
+async def _reply(result) -> Message:
+    """Finishes the routes that wait; mq-bridge runs it on its asyncio loop."""
+    try:
+        body, reply_meta = await result
+    except _DbError as exc:
+        body, reply_meta = _DB_ERRORS[exc.code]
+    return Message(body, reply_meta)
+
+
+def handle(message: Message):
     meta = message.metadata
     method = meta.get("http_method", "")
     path = meta.get("http_path", "")
     qs = parse_qs(meta.get("http_query", ""))
 
-    try:
-        route = EXACT_ROUTES.get((method, path))
-        if route is not None:
-            body, reply_meta = route(message, qs)
+    route = EXACT_ROUTES.get((method, path))
+    if route is not None:
+        result = route(message, qs)
+    else:
+        for verb, prefix, fn in PREFIX_ROUTES:
+            if method == verb and path.startswith(prefix):
+                result = fn(message, qs, path[len(prefix):])
+                break
         else:
-            for verb, prefix, fn in PREFIX_ROUTES:
-                if method == verb and path.startswith(prefix):
-                    body, reply_meta = fn(message, qs, path[len(prefix):])
-                    break
-            else:
-                body, reply_meta = NOT_FOUND
-    except _DbError as exc:
-        body, reply_meta = _DB_ERRORS[exc.code]
+            result = NOT_FOUND
 
-    return Message(body, reply_meta)
+    return Message(*result) if type(result) is tuple else _reply(result)
 
 
 # ---------- process model ----------

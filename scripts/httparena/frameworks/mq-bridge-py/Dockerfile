@@ -6,7 +6,7 @@
 # without compiling from source. Pin MQB_VERSION to a released version.
 FROM python:3.12-slim
 
-ARG MQB_VERSION=2.0.0
+ARG MQB_VERSION=2.1.0
 
 RUN groupadd --system appuser \
     && useradd --system --gid appuser --create-home --home-dir /home/appuser --shell /usr/sbin/nologin appuser \

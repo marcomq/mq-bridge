@@ -97,7 +97,7 @@ scripts/httparena/frameworks/
 ## Submitting upstream
 
 1. Pin the version: each Rust `Cargo.toml` pins tag `v2.0.0` of this repo and
-   the Python `Dockerfile` pins `MQB_VERSION=2.0.0` (PyPI package `mq-bridge`) —
+   the Python `Dockerfile` pins `MQB_VERSION=2.1.0` (PyPI package `mq-bridge`; the first with `async def` handlers) —
    bump to the release you want to benchmark.
 2. HttpArena is the source of truth once an entry is merged there: maintainers
    edit `meta.json` (e.g. retiring profiles), and entries get reworked in PRs on
