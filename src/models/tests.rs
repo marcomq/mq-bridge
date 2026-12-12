@@ -661,6 +661,20 @@ kafka_to_nats:
     }
 
     #[test]
+    fn a_secret_map_key_that_came_back_encoded_is_extracted_under_the_same_name() {
+        let mut middleware: Middleware =
+            serde_json::from_value(serde_json::json!({"metadata": {"set": {
+                "617574686f72697a6174696f6e": "Bearer t",
+                "cafe": "kept",
+            }}}))
+            .unwrap();
+        let mut secrets = HashMap::new();
+        middleware.extract_secrets("M", &mut secrets);
+        let name = "M__METADATA__SET__617574686F72697A6174696F6E".to_string();
+        assert_eq!(secrets, HashMap::from([(name, "Bearer t".to_string())]));
+    }
+
+    #[test]
     fn custom_config_secrets_are_extracted_by_field_name_and_url() {
         let mut endpoint = Endpoint {
             endpoint_type: EndpointType::Custom {

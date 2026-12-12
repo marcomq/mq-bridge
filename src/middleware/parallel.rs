@@ -17,6 +17,7 @@ use crate::extensions::get_middleware_factory;
 use crate::models::{Middleware, ParallelMiddleware};
 use crate::route::{TURN, Turn, send_in_turn};
 use crate::support::deferred_commit::{DeferredCommits, run_all, run_all_keeping_nacks};
+use crate::support::interpolation::CompiledTemplate;
 use crate::traits::{
     BatchCommitFunc, BoxFuture, ConsumerError, EndpointStatus, MessageConsumer, MessageDisposition,
     MessagePublisher, PublisherError, ReceivedBatch, Sent, SentBatch,
@@ -65,7 +66,10 @@ fn why_serial(middleware: &Middleware) -> Option<&'static str> {
         | Middleware::Encryption(_) => None,
         // Each lane has its own counter, so numbers would repeat.
         Middleware::Metadata(config) => (config.set.values())
-            .any(|value| value.contains("gen:counter"))
+            // A template that doesn't compile fails when the middleware is built.
+            .any(|value| {
+                CompiledTemplate::compile(value, None).is_ok_and(|value| value.has_counter())
+            })
             .then_some("it uses `%{gen:counter}`"),
         Middleware::Custom { name, config } => {
             let factory = get_middleware_factory(name);
@@ -946,6 +950,22 @@ mod tests {
             max_in_flight: Some(4),
         };
         assert!(check_output(&sized, &[], "r").is_err());
+    }
+
+    #[test]
+    fn a_metadata_counter_is_refused_above_the_marker_but_not_its_text() {
+        let allowed = |value: &str| {
+            let above: Vec<Middleware> =
+                serde_json::from_value(serde_json::json!([{"metadata": {"set": {"n": value}}}]))
+                    .unwrap();
+            lane_count(&ParallelMiddleware::default(), &above, "r").is_ok()
+        };
+        for counter in ["%{gen:counter}", "a-%{ gen : counter | raw }", "${gen: counter}"] {
+            assert!(!allowed(counter), "{counter}");
+        }
+        for text in ["gen:counter", "%%{gen:counter}", "%{gen:uuid}"] {
+            assert!(allowed(text), "{text}");
+        }
     }
 
     #[derive(Debug)]

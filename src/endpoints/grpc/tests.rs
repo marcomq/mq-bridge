@@ -806,6 +806,41 @@ mod dynamic {
         handle.join().await.unwrap();
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_whose_body_never_ends_does_not_hold_up_the_stop() {
+        use super::super::RawProtobufCodec;
+        use crate::models::{Endpoint, EndpointType, Route};
+        let mut config = served_config("Unary");
+        config.url = format!("127.0.0.1:{}", crate::test_utils::get_free_port());
+        let url = format!("http://{}", config.url);
+        let route = Route::new(
+            Endpoint::new(EndpointType::Grpc(config)),
+            Endpoint::new_response(),
+        );
+        let handle = route.run("grpc-unfinished-body").await.unwrap();
+
+        let channel = tonic::transport::Endpoint::from_shared(url).unwrap();
+        let mut client = tonic::client::Grpc::new(channel.connect().await.unwrap());
+        let path = || "/mqbridge.test.v1.DynamicFixture/Unary".parse().unwrap();
+        let mut unfinished_client = client.clone();
+        unfinished_client.ready().await.unwrap();
+        let body = tonic::Request::new(futures::stream::pending::<Vec<u8>>());
+        let mut unfinished =
+            Box::pin(unfinished_client.client_streaming(body, path(), RawProtobufCodec));
+        assert!(futures::poll!(&mut unfinished).is_pending());
+        // On the same connection, so the server has seen the unfinished call when this is answered.
+        client.ready().await.unwrap();
+        let request = tonic::Request::new(Vec::new());
+        let answered = client.unary(request, path(), RawProtobufCodec).await;
+        let _: tonic::Response<Vec<u8>> = answered.unwrap();
+
+        handle.stop().await;
+        tokio::time::timeout(Duration::from_secs(5), handle.join())
+            .await
+            .expect("the unfinished request holds up the stop")
+            .unwrap();
+    }
+
     /// A subscriber gets each request once, whether it was a unary call or a `Publish`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_subscriber_sees_the_requests_of_a_served_method() {

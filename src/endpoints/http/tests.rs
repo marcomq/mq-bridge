@@ -1353,6 +1353,41 @@ async fn test_http_route_inline_response_does_not_echo_unchanged_request_headers
 }
 
 #[tokio::test]
+async fn an_inline_response_keeps_headers_that_equal_the_requests_but_are_its_own() {
+    init_crypto();
+    let addr = format!("127.0.0.1:{}", get_free_port());
+    let input = Endpoint::new(EndpointType::Http(HttpConfig::new(addr.clone())));
+    let mut output = Endpoint::new_response();
+    output.middlewares = serde_json::from_value(serde_json::json!([
+        { "metadata": { "set": { "x-tenant": "acme" } } }
+    ]))
+    .unwrap();
+    output.handler = Some(std::sync::Arc::new(|msg: CanonicalMessage| async move {
+        let msg = msg.with_metadata_kv("vary", "accept-encoding");
+        Ok(crate::traits::Handled::Publish(msg))
+    }));
+    let route = crate::Route::new(input, output);
+    let handle = route.run("http_inline_own_headers").await.unwrap();
+
+    let client = hyper_util::client::legacy::Client::builder(TokioExecutor::new())
+        .build(HttpConnector::new());
+    let request = Request::builder()
+        .uri(format!("http://{addr}/"))
+        .header("x-tenant", "acme")
+        .header("vary", "accept-encoding")
+        .header("x-request-id", "req-123")
+        .body(http_body_util::Full::<Bytes>::default())
+        .unwrap();
+    let response = client.request(request).await.unwrap();
+    assert_eq!(response.headers().get("x-tenant").unwrap(), "acme");
+    assert_eq!(response.headers().get("vary").unwrap(), "accept-encoding");
+    assert!(response.headers().get("x-request-id").is_none());
+
+    handle.stop().await;
+    let _ = handle.join().await;
+}
+
+#[tokio::test]
 async fn test_http_route_inline_response_can_be_disabled() {
     init_crypto();
     let port = get_free_port();

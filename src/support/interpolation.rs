@@ -301,6 +301,19 @@ impl CompiledTemplate {
         })
     }
 
+    /// Whether any token is a `%{gen:counter}`.
+    pub(crate) fn has_counter(&self) -> bool {
+        self.segments.iter().any(|segment| {
+            matches!(
+                segment,
+                Segment::Token(Token {
+                    source: Source::Gen(Gen::Counter),
+                    ..
+                })
+            )
+        })
+    }
+
     /// Whether every token is derived from data that remains stable across message replays.
     pub fn has_only_replay_stable_tokens(&self) -> bool {
         self.segments.iter().all(|segment| match segment {

@@ -133,6 +133,8 @@ struct RequestMetadataView<'a> {
     version: hyper::Version,
     headers: &'a hyper::HeaderMap,
     conn_info: &'a HttpConnInfo,
+    /// Metadata the route sets itself, so it is no echo of the request.
+    route_headers: &'a [String],
 }
 
 type BoxBody = http_body_util::combinators::BoxBody<Bytes, anyhow::Error>;
@@ -200,6 +202,8 @@ struct HttpConsumerState {
     compression_enabled: bool,
     compression_threshold_bytes: usize,
     custom_headers: HashMap<String, String>,
+    /// See [`RequestMetadataView::route_headers`].
+    route_headers: Vec<String>,
     concurrency_limit: ConcurrencyLimiter,
     max_body_bytes: u64,
     method: Option<hyper::Method>,
@@ -744,8 +748,17 @@ impl HttpConsumer {
         config: &HttpConfig,
         inline_publisher: Option<Arc<dyn MessagePublisher>>,
     ) -> anyhow::Result<Self> {
+        Self::new_inline(config, inline_publisher, Vec::new()).await
+    }
+
+    /// `route_headers` are sent even when they equal a header of the request.
+    pub(crate) async fn new_inline(
+        config: &HttpConfig,
+        inline_publisher: Option<Arc<dyn MessagePublisher>>,
+        route_headers: Vec<String>,
+    ) -> anyhow::Result<Self> {
         let (request_rx, state, buffer_size) =
-            setup_http_state_and_channel(config, inline_publisher)?;
+            setup_http_state_and_channel(config, inline_publisher, route_headers)?;
         let listen_address = &config.url;
         let addr: SocketAddr = listen_address
             .parse()
@@ -792,6 +805,7 @@ impl HttpConsumer {
 fn setup_http_state_and_channel(
     config: &HttpConfig,
     inline_publisher: Option<Arc<dyn MessagePublisher>>,
+    route_headers: Vec<String>,
 ) -> anyhow::Result<(
     tokio::sync::mpsc::Receiver<HttpSourceMessage>,
     HttpConsumerState,
@@ -875,6 +889,7 @@ fn setup_http_state_and_channel(
         compression_enabled: config.consumer_compression_enabled(),
         compression_threshold_bytes,
         custom_headers: config.custom_headers.clone(),
+        route_headers,
         concurrency_limit: ConcurrencyLimiter::new(config.concurrency_limit.unwrap_or(100)),
         max_body_bytes: config.max_body_bytes.unwrap_or(MAX_HTTP_BODY_BYTES),
         method,
@@ -1735,6 +1750,7 @@ async fn handle_request_internal(
         version: parts.version,
         headers: &parts.headers,
         conn_info: &conn_info,
+        route_headers: &state.route_headers,
     };
 
     // Unprefixed hex is read only after decimal, so `42` stays 42.
@@ -2028,10 +2044,13 @@ fn make_response(
                 // request header of the same name (so echo routes don't re-emit `x-request-id`).
                 // `content-type` is exempt: it describes the response, so it must always be sent
                 // even when it equals the request's — otherwise the reply falls back to
-                // `application/octet-stream`.
+                // `application/octet-stream`. So are `vary` and what the route's `metadata` sets.
                 if !is_content_type
-                    && request_metadata
-                        .is_some_and(|metadata| request_metadata_matches(metadata, key, value))
+                    && request_metadata.is_some_and(|metadata| {
+                        request_metadata_matches(metadata, key, value)
+                            && !key.eq_ignore_ascii_case("vary")
+                            && !metadata.route_headers.iter().any(|header| header == key)
+                    })
                 {
                     continue;
                 }

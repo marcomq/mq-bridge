@@ -23,12 +23,14 @@ fn extract_sensitive_string_map_entries(
 ) {
     let secret_keys = values
         .keys()
-        .filter(|key| is_sensitive_map_key(key))
+        .filter(|key| is_sensitive_map_key(key) || decode_sensitive_map_key(key).is_some())
         .cloned()
         .collect::<Vec<_>>();
 
     for key in secret_keys {
         if let Some(value) = values.remove(&key) {
+            // A key that came back from the environment is encoded already.
+            let key = decode_sensitive_map_key(&key).unwrap_or(key);
             secrets.insert(
                 sanitize_secret_key(&format!(
                     "{}__{}__{}",

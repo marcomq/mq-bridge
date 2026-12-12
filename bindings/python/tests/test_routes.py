@@ -468,6 +468,32 @@ def test_async_batch_handler_maps_results_and_fails_the_whole_batch() -> None:
             caller.call(n=-1)
 
 
+def test_a_handler_may_return_any_awaitable() -> None:
+    class Later:
+        def __init__(self, value):
+            self.value = value
+
+        def __await__(self):
+            yield from asyncio.sleep(0.01).__await__()
+            return self.value
+
+    def done(value):
+        loop = asyncio.new_event_loop()
+        future = loop.create_future()
+        future.set_result(value)
+        loop.close()
+        return future
+
+    for kind, wrap in (("later", Later), ("future", done)):
+        route = _answering_route(f"await_{kind}")
+        with Caller.from_route(route.with_handler(lambda m: wrap(m.json()))) as caller:
+            assert caller.call(n=1) == {"n": 1}
+        route = _answering_route(f"await_batch_{kind}")
+        handler = route.with_batch_handler(lambda ms: wrap([m.json() for m in ms]))
+        with Caller.from_route(handler) as caller:
+            assert caller.call_many([{"n": n} for n in range(3)]) == [{"n": n} for n in range(3)]
+
+
 def test_a_waiting_async_handler_is_not_garbage_collected() -> None:
     async def handler(msg):
         loop = asyncio.get_running_loop()

@@ -2995,17 +2995,18 @@ fn invoke_python_handler_many(
                             json_bytes_to_python(py, message.payload.as_ref())
                         }
                     };
-                    match arg.and_then(|arg| callable.bind(py).call1((arg,))) {
-                        Ok(result) if is_coroutine(&result) => {
+                    let returned = arg.and_then(|arg| callable.bind(py).call1((arg,)));
+                    match returned.as_ref().ok().and_then(to_coroutine) {
+                        Some(coroutine) => {
                             let (reply_tx, reply_rx) = oneshot::channel();
                             coroutines.push(HandlerCoroutine {
-                                coroutine: result.unbind(),
+                                coroutine,
                                 label: label.to_string(),
                                 reply: CoroutineReply::Message(message, reply_tx),
                             });
                             HandlerOutcome::Pending(reply_rx)
                         }
-                        result => HandlerOutcome::Ready(message_result(label, message, result)),
+                        None => HandlerOutcome::Ready(message_result(label, message, returned)),
                     }
                 })
                 .collect()
@@ -3039,8 +3040,8 @@ fn invoke_python_batch_handler(
         }
         callable.bind(py).call1((batch,))
     })();
-    match returned {
-        Ok(result) if is_coroutine(&result) => {
+    match returned.as_ref().ok().and_then(to_coroutine) {
+        Some(coroutine) => {
             let (replies, outcomes) = messages
                 .iter()
                 .map(|_| {
@@ -3049,13 +3050,13 @@ fn invoke_python_batch_handler(
                 })
                 .unzip();
             coroutines.push(HandlerCoroutine {
-                coroutine: result.unbind(),
+                coroutine,
                 label: label.to_string(),
                 reply: CoroutineReply::Batch(messages, replies),
             });
             outcomes
         }
-        returned => batch_results(label, messages, returned)
+        None => batch_results(label, messages, returned)
             .into_iter()
             .map(HandlerOutcome::Ready)
             .collect(),
@@ -3120,6 +3121,7 @@ fn batch_results(
 
 static COROUTINE_TYPE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static GET_HANDLER_LOOP: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+static AWAIT_RESULT: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 /// The handler tasks that run: asyncio itself only keeps weak references to its tasks.
 static HANDLER_TASKS: PyOnceLock<Py<PySet>> = PyOnceLock::new();
 
@@ -3134,13 +3136,35 @@ thread_local! {
     static ON_HANDLER_LOOP: Cell<bool> = const { Cell::new(false) };
 }
 
-fn is_coroutine(result: &Bound<'_, PyAny>) -> bool {
-    COROUTINE_TYPE
-        .import(result.py(), "types", "CoroutineType")
-        .is_ok_and(|coroutine| result.get_type().is(coroutine))
+/// What a handler returned, as a coroutine for the handler loop; `None` if it is no awaitable.
+fn to_coroutine(result: &Bound<'_, PyAny>) -> Option<Py<PyAny>> {
+    let py = result.py();
+    let is_coroutine = COROUTINE_TYPE
+        .import(py, "types", "CoroutineType")
+        .is_ok_and(|coroutine| result.get_type().is(coroutine));
+    if is_coroutine {
+        return Some(result.clone().unbind());
+    }
+    // The usual plain results, told by their type alone: looking up `__await__` costs more.
+    if result.is_none()
+        || result.is_exact_instance_of::<Message>()
+        || result.is_exact_instance_of::<PyDict>()
+        || result.is_exact_instance_of::<PyList>()
+        || result.is_exact_instance_of::<PyBytes>()
+        || result.is_exact_instance_of::<PyString>()
+        || !(result.get_type().hasattr(pyo3::intern!(py, "__await__"))).unwrap_or(false)
+    {
+        return None;
+    }
+    // `create_task` takes only coroutines, not a future or another awaitable.
+    AWAIT_RESULT
+        .import(py, "mq_bridge._handler_loop", "await_result")
+        .and_then(|wrap| wrap.call1((result,)))
+        .ok()
+        .map(Bound::unbind)
 }
 
-/// A coroutine an `async def` handler returned, with the messages its result answers.
+/// A coroutine for what a handler returned, with the messages its result answers.
 struct HandlerCoroutine {
     coroutine: Py<PyAny>,
     label: String,

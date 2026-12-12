@@ -1421,8 +1421,15 @@ async fn run_http_inline_response_fast_path(
     } else {
         publisher
     };
+    let route_headers = (route.output.middlewares.iter())
+        .filter_map(|middleware| match middleware {
+            Middleware::Metadata(config) => Some(config.set_names()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
     let consumer =
-        http::HttpConsumer::new_with_inline_publisher(&http_config, Some(publisher.clone()))
+        http::HttpConsumer::new_inline(&http_config, Some(publisher.clone()), route_headers)
             .await?;
 
     if let Err(err) = crate::route::run_publisher_connect_hook(name, &publisher).await {

@@ -15,7 +15,7 @@ use anyhow::{Context, bail};
 use async_trait::async_trait;
 use bytes::Bytes;
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 /// The compiled `set` and `remove` of a `metadata` middleware.
 struct Edits {
@@ -30,17 +30,26 @@ struct Undo {
     values: Vec<Option<String>>,
 }
 
+/// A secret in `set` comes back from the environment under an encoded name.
+fn set_name(key: &String) -> String {
+    decode_sensitive_map_key(key).unwrap_or_else(|| key.clone())
+}
+
+impl MetadataMiddleware {
+    /// The metadata keys that `set` writes.
+    #[cfg(feature = "http")]
+    pub(crate) fn set_names(&self) -> impl Iterator<Item = String> {
+        self.set.keys().map(set_name)
+    }
+}
+
 impl Edits {
     fn new(config: &MetadataMiddleware) -> anyhow::Result<Self> {
         if config.set.is_empty() && config.remove.is_empty() {
             bail!("`metadata` middleware needs at least one entry in `set` or `remove`");
         }
-        // A secret in `set` comes back from the environment under an encoded name.
         let set: BTreeMap<String, &String> = (config.set.iter())
-            .map(|(key, value)| {
-                let key = decode_sensitive_map_key(key).unwrap_or_else(|| key.clone());
-                (key, value)
-            })
+            .map(|(key, value)| (set_name(key), value))
             .collect();
         for key in set.keys().chain(&config.remove) {
             if key.is_empty() {
@@ -107,13 +116,18 @@ impl Edits {
     }
 }
 
-/// Takes the undo of `message`. Messages sharing an id are told apart by their payload.
-fn take_undo(undos: &mut Vec<Undo>, message: &CanonicalMessage) -> Option<Undo> {
+/// Takes the undo of `message`. Messages sharing an id are told apart by their payload's place
+/// in memory, then by its bytes, then by their order.
+fn take_undo(undos: &mut VecDeque<Undo>, message: &CanonicalMessage) -> Option<Undo> {
     let same_id = |undo: &Undo| undo.message_id == message.message_id;
+    let same_buffer = |undo: &Undo| undo.payload.as_ptr() == message.payload.as_ptr();
     let at = (undos.iter())
-        .position(|undo| same_id(undo) && undo.payload == message.payload)
+        .position(|undo| same_id(undo) && same_buffer(undo) && undo.payload == message.payload)
+        .or_else(|| {
+            (undos.iter()).position(|undo| same_id(undo) && undo.payload == message.payload)
+        })
         .or_else(|| undos.iter().position(same_id))?;
-    Some(undos.swap_remove(at))
+    undos.remove(at)
 }
 
 /// Sets and removes metadata on each received message.
@@ -190,9 +204,9 @@ impl MessagePublisher for MetadataPublisher {
         &self,
         mut messages: Vec<CanonicalMessage>,
     ) -> Result<SentBatch, PublisherError> {
-        let mut undos = Vec::with_capacity(messages.len());
+        let mut undos = VecDeque::with_capacity(messages.len());
         for message in &mut messages {
-            undos.push(self.edits.undo(message));
+            undos.push_back(self.edits.undo(message));
             self.edits.apply(message);
         }
         let mut sent = self.inner.send_batch(messages).await?;
@@ -355,6 +369,26 @@ mod tests {
             assert!(!sent[at].has_metadata("gone"));
             assert_eq!(failed[at].0.get_metadata("n"), Some(n));
             assert_eq!(failed[at].0.get_metadata("gone"), Some("g"));
+        }
+    }
+
+    #[test]
+    fn equal_messages_get_their_own_metadata_back() {
+        let edits = Edits::new(&config("{ remove: [n] }")).unwrap();
+        let mut messages: Vec<_> = (0..4)
+            .map(|n: usize| {
+                let mut message = CanonicalMessage::from("same").with_metadata_kv("n", n.to_string());
+                message.message_id = 1;
+                message
+            })
+            .collect();
+        let mut undos: VecDeque<_> = messages.iter().map(|m| edits.undo(m)).collect();
+        for at in [2, 0, 3, 1] {
+            let message = &mut messages[at];
+            edits.apply(message);
+            let undo = take_undo(&mut undos, message).unwrap();
+            edits.restore(message, undo);
+            assert_eq!(message.get_metadata("n"), Some(at.to_string().as_str()));
         }
     }
 

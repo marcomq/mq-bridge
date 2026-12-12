@@ -1591,6 +1591,8 @@ mod tests {
     #[tokio::test]
     async fn a_failed_write_cancels_the_waiting_handler() {
         use crate::{Route, models::Endpoint, models::EndpointType};
+        // However slow the machine is, the first reply is still held when the client resets.
+        let hold_time = reply_buffer::TEST_HOLD_TIME.replace(std::time::Duration::MAX);
         let port = crate::test_utils::get_free_port();
         let client = Arc::new(std::sync::Mutex::new(None::<ClientWebSocketStream>));
         let (alive, cancelled) = tokio::sync::oneshot::channel::<()>();
@@ -1627,6 +1629,7 @@ mod tests {
         assert!(cancelled.expect("the handler is still running").is_err());
         handle.stop().await;
         handle.join().await.unwrap();
+        reply_buffer::TEST_HOLD_TIME.set(hold_time);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -211,11 +211,17 @@ struct DynamicUnaryService {
 /// what one thread can do.
 #[derive(Default)]
 #[repr(align(128))]
-pub(super) struct MethodTable(RwLock<HashMap<String, Arc<ServedMethod>>>);
+pub(super) struct MethodTable(RwLock<HashMap<String, TableEntry>>);
+
+struct TableEntry {
+    served: Arc<ServedMethod>,
+    /// Keeps what `served.direct` points to.
+    _direct: Option<Arc<DirectOutput>>,
+}
 
 impl MethodTable {
     fn get(&self, path: &str) -> Option<Arc<ServedMethod>> {
-        self.0.read().ok()?.get(path).cloned()
+        Some(self.0.read().ok()?.get(path)?.served.clone())
     }
 }
 
@@ -227,7 +233,8 @@ struct ServedMethod {
     /// From a descriptor pool of its own, as each use of it counts on the pool.
     method: MethodDescriptor,
     /// The route's output once it was offered; requests go through the route's queue until then.
-    direct: Option<Arc<DirectOutput>>,
+    /// Weak, so that a request whose body is still arriving doesn't hold up a stopping route.
+    direct: Option<Weak<DirectOutput>>,
 }
 
 /// A route's output, and what runs the handler in it.
@@ -237,10 +244,14 @@ struct DirectOutput {
     /// For the `Subscribe` streams of the method's topic.
     route: SharedGrpcRoute,
     /// Dropped with the last call, which a stopping route waits for.
-    _running: watch::Receiver<bool>,
+    running: watch::Receiver<bool>,
 }
 
 impl DirectOutput {
+    fn is_stopping(&self) -> bool {
+        !matches!(self.running.has_changed(), Ok(false))
+    }
+
     /// Sends one request to the output; its answer is the disposition.
     async fn answer(self: &Arc<Self>, message: CanonicalMessage) -> MessageDisposition {
         let this = self.clone();
@@ -304,7 +315,10 @@ impl tonic::server::UnaryService<Vec<u8>> for DynamicUnaryService {
                 .map_err(|e| Status::invalid_argument(format!("invalid request: {e}")))?;
             let payload = serde_json::to_vec(&input)
                 .map_err(|e| Status::internal(format!("request to JSON failed: {e}")))?;
-            let disposition = if let Some(output) = &served.direct {
+            let disposition = if let Some(direct) = &served.direct {
+                let output = (direct.upgrade())
+                    .filter(|output| !output.is_stopping())
+                    .ok_or_else(|| Status::unavailable("the route has stopped"))?;
                 let message =
                     CanonicalMessage::new(payload, None).with_metadata_kv("mq_bridge.topic", path);
                 if output.route.subscribers.load(Ordering::Relaxed) > 0 {
@@ -677,7 +691,13 @@ impl SharedGrpcRouter {
             };
             (table.0.write())
                 .map_err(|_| anyhow::anyhow!("gRPC method registry lock poisoned"))?
-                .insert(path.to_string(), Arc::new(served));
+                .insert(
+                    path.to_string(),
+                    TableEntry {
+                        served: Arc::new(served),
+                        _direct: None,
+                    },
+                );
         }
         Ok(())
     }
@@ -1049,15 +1069,19 @@ impl ServerModeConsumer {
             let Ok(mut methods) = table.0.write() else {
                 return false;
             };
-            let Some(served) = methods.get_mut(path) else {
+            let Some(entry) = methods.get_mut(path) else {
                 return false;
             };
-            *served = Arc::new(ServedMethod {
-                path: path.clone(),
-                router: served.router.clone(),
-                method: served.method.clone(),
-                direct: direct(),
-            });
+            let direct = direct();
+            *entry = TableEntry {
+                served: Arc::new(ServedMethod {
+                    path: path.clone(),
+                    router: entry.served.router.clone(),
+                    method: entry.served.method.clone(),
+                    direct: direct.as_ref().map(Arc::downgrade),
+                }),
+                _direct: direct,
+            };
             true
         })
     }
@@ -1339,7 +1363,7 @@ impl MessageConsumer for ServerModeConsumer {
                 publisher: output.clone(),
                 user_code: Arc::new(self.shared_server.runtimes.user_code()),
                 route: route.clone(),
-                _running: running.clone(),
+                running: running.clone(),
             }))
         });
         if !offered {

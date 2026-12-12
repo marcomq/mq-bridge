@@ -16,6 +16,23 @@ const MAX_HELD: usize = 16 * 1024;
 /// A flush this long after the last read writes, so a slow handler doesn't delay replies.
 const MAX_HOLD_TIME: Duration = Duration::from_millis(1);
 
+#[cfg(not(test))]
+fn max_hold_time() -> Duration {
+    MAX_HOLD_TIME
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Lets a test on one thread hold replies for as long as it needs.
+    pub(super) static TEST_HOLD_TIME: std::cell::Cell<Duration> =
+        const { std::cell::Cell::new(MAX_HOLD_TIME) };
+}
+
+#[cfg(test)]
+fn max_hold_time() -> Duration {
+    TEST_HOLD_TIME.get()
+}
+
 /// A stream that, while it [holds](Self::hold), keeps flushed bytes until the next read needs
 /// the socket. `tokio-websockets` reads only once every buffered frame was handed out, so the
 /// replies to one read leave together. A reader that stops reading has to release them.
@@ -126,7 +143,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ReplyBuffer<S> {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        if this.holding && this.last_read.elapsed() < MAX_HOLD_TIME {
+        if this.holding && this.last_read.elapsed() < max_hold_time() {
             return Poll::Ready(Ok(()));
         }
         this.poll_release(cx)

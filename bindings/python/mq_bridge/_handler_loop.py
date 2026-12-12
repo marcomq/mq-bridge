@@ -8,7 +8,7 @@ import asyncio
 import logging
 import os
 import threading
-from typing import Optional
+from typing import Any, Awaitable, Optional
 
 _lock = threading.Lock()
 _loop: Optional[asyncio.AbstractEventLoop] = None
@@ -25,6 +25,11 @@ def get_loop() -> asyncio.AbstractEventLoop:
             ).start()
             _loop = loop
         return _loop
+
+
+async def await_result(awaitable: Awaitable[Any]) -> Any:
+    """Wrap a future or other awaitable, as a task can only run a coroutine."""
+    return await awaitable
 
 
 def _run(loop: asyncio.AbstractEventLoop) -> None:
