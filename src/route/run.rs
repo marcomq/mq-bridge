@@ -356,20 +356,21 @@ impl RunSetup {
         }
         self.commit_router.shutdown().await;
         let closed = consumer_disconnect_result(name, consumer).await;
-        let context = self.send_context;
-        let end = context
-            .policy
-            .close_publisher(name, &context.publisher, result)
-            .await;
-        match (end, closed) {
-            // Permanent only: the output is complete, so a reconnect must not drain again.
+        // Before the publisher closes, so it doesn't commit a load of a failed pass. Permanent
+        // only: every message was sent, so a reconnect must not drain again.
+        let result = match (result, closed) {
             (Ok(RunEnd::Drained), Err(err))
                 if matches!(err.downcast_ref(), Some(ConsumerError::Permanent(_))) =>
             {
                 Err(err)
             }
-            (end, _) => end,
-        }
+            (result, _) => result,
+        };
+        let context = self.send_context;
+        context
+            .policy
+            .close_publisher(name, &context.publisher, result)
+            .await
     }
 }
 

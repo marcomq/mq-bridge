@@ -13,9 +13,14 @@ Explained in the book: [Microservices in Rust and Python](https://marcomq.github
 | [`src/main.rs`](src/main.rs) | `pricing` in Rust |
 
 The Rust build has no connectors. It loads them from the full plugin: install it with
-`brew install marcomq/tap/mq-bridge-full`, or unpack `mq-bridge-full-<version>-<target>.tar.gz`
-from the [releases](https://github.com/marcomq/mq-bridge/releases) and set `MQB_PLUGIN_DIR` to
-its directory. Then, in three terminals:
+`mqb plugin install full` or `brew install marcomq/tap/mq-bridge-full`, or unpack
+`mq-bridge-full-<version>-<target>.tar.gz` from the
+[releases](https://github.com/marcomq/mq-bridge/releases) and set `MQB_PLUGIN_DIR` to its
+directory. To build without the plugin, replace the feature `plugin` with `grpc` in
+[`Cargo.toml`](Cargo.toml), and in `src/main.rs` remove the `load_installed_plugin` line and
+`plugin` from the `use mq_bridge::{...}` line.
+
+Then, in three terminals:
 
 ```bash
 pip install -r python/requirements.txt

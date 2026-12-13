@@ -37,8 +37,20 @@ pub(super) enum SqlLookup {
 
 impl SqlLookup {
     pub(super) fn parse(sql: &str, driver_name: &str) -> anyhow::Result<Self> {
-        let backslash = matches!(driver_name, "MySQL" | "MariaDB");
-        let Some(query) = lookup_batch::parse_sql(sql, backslash)? else {
+        let mut list = lookup_batch::parse_sql(sql, false);
+        if matches!(driver_name, "MySQL" | "MariaDB") {
+            // `sql_mode` decides whether `\` escapes a quote. A query that only one reading
+            // accepts may hide a `LIMIT`, so it runs per message.
+            let escaped = lookup_batch::parse_sql(sql, true);
+            if list.is_ok() != escaped.is_ok() {
+                info!(
+                    "SQLx lookup_query runs once per message: whether it can be batched depends \
+                     on how the server's sql_mode reads `\\`"
+                );
+                list = Ok(None);
+            }
+        }
+        let Some(query) = list? else {
             let (sql, sources) = parse_insert_template(sql, driver_name)?;
             return Ok(Self::Single(sql, sources));
         };

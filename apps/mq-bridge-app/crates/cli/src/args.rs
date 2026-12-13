@@ -135,6 +135,27 @@ pub(super) enum Command {
 
     /// Show how to write one endpoint or middleware: URI form, example, params.
     Describe(catalog_cmd::DescribeArgs),
+
+    /// Install a native plugin library.
+    #[cfg(feature = "plugin-install")]
+    Plugin {
+        #[command(subcommand)]
+        action: PluginAction,
+    },
+}
+
+#[cfg(feature = "plugin-install")]
+#[derive(Subcommand, Debug)]
+pub(super) enum PluginAction {
+    /// Download a plugin from its GitHub release into this user's plugin directory.
+    ///
+    /// The archive must match the SHA-256 that GitHub lists for it. An installed copy
+    /// is replaced. `GITHUB_TOKEN`, if set, raises GitHub's request limit.
+    Install {
+        /// `pulsar`, `pulsar@0.3.0`, or `owner/repo[@version]` for any other plugin on GitHub.
+        #[arg(value_name = "PLUGIN")]
+        plugin: plugin_install::PluginSpec,
+    },
 }
 
 #[derive(clap::Args, Debug)]

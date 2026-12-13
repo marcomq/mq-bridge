@@ -3198,3 +3198,20 @@ async fn test_sqlx_batch_keeps_every_values_tuple_per_message() {
         );
     }
 }
+
+#[test]
+fn a_mysql_lookup_whose_limit_depends_on_the_sql_mode_runs_per_message() {
+    let is_list = |sql: &str, driver: &str| {
+        SqlLookup::parse(sql, driver).map(|lookup| matches!(lookup, SqlLookup::List { .. }))
+    };
+    let escaped = r"SELECT * FROM c WHERE id IN (%{payload:id}) AND t = 'it\'s' LIMIT 1 -- don't";
+    let literal = r"SELECT * FROM c WHERE id IN (%{payload:id}) AND t = 'C:\' LIMIT 1 -- 'a'";
+    assert!(!is_list(escaped, "MySQL").unwrap());
+    assert!(!is_list(literal, "MySQL").unwrap());
+    // Both readings agree here.
+    let batched = r"SELECT * FROM c WHERE id IN (%{payload:id}) AND t = 'it\'s'";
+    let capped = "SELECT * FROM c WHERE id IN (%{payload:id}) LIMIT 1";
+    assert!(is_list(batched, "MySQL").unwrap());
+    assert!(is_list(capped, "MySQL").is_err());
+    assert!(is_list(literal, "PostgreSQL").is_err());
+}

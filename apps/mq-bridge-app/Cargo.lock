@@ -2607,6 +2607,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "filetime"
+version = "0.2.30"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1255e7a9f1902190d4c10a75f2f7f495d3d3ce13e9ba26e6c48683a0f4dbed7"
+dependencies = [
+ "cfg-if",
+ "libc",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4790,6 +4800,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "flate2",
  "hyper",
  "hyper-util",
  "libtest-mimic",
@@ -4799,13 +4810,16 @@ dependencies = [
  "mq-bridge-app-core",
  "percent-encoding",
  "rcgen",
+ "reqwest",
  "rmcp",
  "rustls",
  "schemars 1.2.3",
  "serde",
  "serde_json",
  "serde_yaml_ng",
+ "sha2 0.11.3",
  "sqlx",
+ "tar",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -8400,6 +8414,16 @@ name = "tap"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
+
+[[package]]
+name = "tar"
+version = "0.4.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f6221d9a6003c78398e3b239969f352578258df48c8eb051caadae0015bc840"
+dependencies = [
+ "filetime",
+ "libc",
+]
 
 [[package]]
 name = "target-lexicon"

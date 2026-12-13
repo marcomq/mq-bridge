@@ -32,6 +32,8 @@ mod copy_cmd;
 mod logging;
 mod mcp;
 mod mcp_install;
+#[cfg(feature = "plugin-install")]
+mod plugin_install;
 mod serve;
 mod status_cmd;
 
@@ -291,6 +293,10 @@ async fn run_command(command: Command, args: Args) -> anyhow::Result<()> {
             load_cli_plugins(&args.plugins)?;
             catalog_cmd::describe(describe_args)
         }
+        #[cfg(feature = "plugin-install")]
+        Command::Plugin {
+            action: PluginAction::Install { plugin },
+        } => plugin_install::install(&plugin).await,
         Command::ToCli => {
             let (config, _) = load_config(
                 args.config,

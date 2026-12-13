@@ -146,11 +146,21 @@ fn search_path_from(
     }
     dirs.extend(prefixes.iter().flat_map(|prefix| prefix_dirs(prefix)));
     if let Some(data) = data_dir {
-        dirs.push(data.join("mq-bridge").join("plugins"));
+        dirs.push(plugin_dir_in(data));
     }
     let mut seen = HashSet::new();
     dirs.retain(|dir| seen.insert(dir.clone()));
     dirs
+}
+
+/// This user's own plugin directory, the last one on [`plugin_search_path`]. It may not
+/// exist yet; `None` if the environment names no home directory.
+pub fn user_plugin_dir() -> Option<PathBuf> {
+    user_data_dir().as_deref().map(plugin_dir_in)
+}
+
+fn plugin_dir_in(data_dir: &Path) -> PathBuf {
+    data_dir.join("mq-bridge").join("plugins")
 }
 
 fn user_data_dir() -> Option<PathBuf> {

@@ -2702,6 +2702,7 @@ struct HookState {
     fail_consumer_disconnect: Arc<AtomicBool>,
     permanent_disconnect_error: Arc<AtomicBool>,
     fail_publisher_disconnect: Arc<AtomicBool>,
+    publisher_outcome: Arc<Mutex<Option<DisconnectOutcome>>>,
 }
 
 struct HookConsumer {
@@ -2765,6 +2766,7 @@ impl MessagePublisher for HookPublisher {
             self.state
                 .publisher_disconnects
                 .fetch_add(1, Ordering::SeqCst);
+            *self.state.publisher_outcome.lock().unwrap() = crate::traits::disconnect_outcome();
             if self.state.fail_publisher_disconnect.load(Ordering::SeqCst) {
                 return Err(anyhow::anyhow!("publisher disconnect hook failed"));
             }
@@ -2840,6 +2842,10 @@ async fn test_lifecycle_hooks_called_once_sequentially() {
     assert_eq!(state.publisher_connects.load(Ordering::SeqCst), 1);
     assert_eq!(state.publisher_disconnects.load(Ordering::SeqCst), 1);
     assert_eq!(state.shared_mutations.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        *state.publisher_outcome.lock().unwrap(),
+        Some(DisconnectOutcome::Completed)
+    );
 }
 
 /// A source that can't save its position at the end fails the drain, and isn't drained again.
@@ -2862,6 +2868,10 @@ async fn test_permanent_consumer_disconnect_failure_fails_a_drained_route() {
         Some(ConsumerError::Permanent(_))
     ));
     assert_eq!(state.publisher_disconnects.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *state.publisher_outcome.lock().unwrap(),
+        Some(DisconnectOutcome::Failed)
+    );
 }
 
 #[tokio::test]

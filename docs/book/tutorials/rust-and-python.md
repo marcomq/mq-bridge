@@ -72,7 +72,7 @@ if __name__ == "__main__":
 ```python
 """The `pricing` service in Python. `src/main.rs` is the same service in Rust."""
 
-from mq_bridge import NonRetryableError, Route
+from mq_bridge import Message, Route
 
 MAX_QUANTITY = (2**64 - 1) // 250  # the total fits a u64, as in Rust
 
@@ -81,7 +81,8 @@ def price(message):
     order = message.json()
     quantity = order.get("quantity")
     if type(quantity) is not int or not 0 <= quantity <= MAX_QUANTITY:
-        raise NonRetryableError("invalid quantity")
+        # A reply, not an exception: that would fail the whole gRPC call of `orders`.
+        return Message.from_json({"error": "invalid quantity"}, {"http_status_code": "400"})
     order["total_cents"] = quantity * 250
     order["priced_by"] = "python"
     return order
@@ -97,16 +98,21 @@ if __name__ == "__main__":
 //! The `pricing` service in Rust. `python/pricing.py` is the same service in Python.
 
 use mq_bridge::{CanonicalMessage, Handled, HandlerError, Route, anyhow, plugin};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 async fn price(message: CanonicalMessage) -> Result<Handled, HandlerError> {
     let mut order: Value = message
         .parse()
         .map_err(|error| HandlerError::NonRetryable(error.into()))?;
-    let total = order["quantity"]
+    let Some(total) = order["quantity"]
         .as_u64()
         .and_then(|quantity| quantity.checked_mul(250))
-        .ok_or_else(|| HandlerError::NonRetryable(anyhow::anyhow!("invalid quantity")))?;
+    else {
+        // A reply, not an error: an error would fail the whole gRPC call of `orders`.
+        let rejection = CanonicalMessage::from(json!({ "error": "invalid quantity" }))
+            .with_metadata_kv("http_status_code", "400");
+        return Ok(Handled::Publish(rejection));
+    };
     order["total_cents"] = total.into();
     order["priced_by"] = "rust".into();
     Ok(Handled::Publish(CanonicalMessage::from(order)))
@@ -114,7 +120,9 @@ async fn price(message: CanonicalMessage) -> Result<Handled, HandlerError> {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    plugin::load_installed_plugin("full")?; // provides the gRPC endpoint
+    // Provides the gRPC endpoint. With the feature `grpc` instead of `plugin`, remove this line
+    // and the `plugin` import.
+    plugin::load_installed_plugin("full")?;
 
     let route = Route::from_file("routes.yaml", "pricing")?.with_handler(price);
     let service = route.run("pricing").await?;
@@ -137,6 +145,15 @@ The Rust build compiles no connectors and loads them from the full plugin, as in
 [minimal host](plugin-host.md#get-the-plugin). It uses `plugin` instead of `plugin-host`,
 because the `response` output and `Route::from_file` need the typed configuration.
 
+To build without a plugin, compile the gRPC endpoint in: replace the feature `plugin` with `grpc`,
+and remove the `load_installed_plugin` line and `plugin` from the `use mq_bridge::{...}` line. The
+binary then needs no plugin at runtime, but the first build takes longer. Every other
+transport needs its own feature, such as `http` or `nats`, and TLS also needs `rustls-aws-lc`.
+
+```toml
+mq-bridge = { version = "2", default-features = false, features = ["grpc", "yaml"] }
+```
+
 Start `orders` and one of the two `pricing` services, and send an order:
 
 ```console
@@ -158,7 +175,9 @@ port is closed for a few seconds meanwhile.
 
 Don't raise in `orders` to reject an order: a message that fails in the handler is dropped, and
 the client gets a 202. Put checks that need an error response into the service that answers
-with `response: {}`; there, an exception becomes a 500.
+with `response: {}`, and return the error as a reply with an `http_status_code`, as `pricing`
+does for an invalid quantity. An exception there fails the gRPC call, with the same effect on
+`orders` as an outage.
 
 ### When a handler needs the answer itself
 

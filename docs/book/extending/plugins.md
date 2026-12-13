@@ -9,7 +9,7 @@ connector.
 > `meilisearch` library to `--plugin` or `plugins:` fails at startup with
 > `` ... is already registered by another factory `` — that rejection is
 > deliberate, since a second factory under a live name would silently reroute traffic.
-> Pulsar is not compiled in: install `mq-bridge-pulsar` and address it as `pulsar: {...}`.
+> Pulsar is not compiled in: install it with `mqb plugin install pulsar` and address it as `pulsar: {...}`.
 >
 > To run a plugin in place of a built-in endpoint of the same name, install it (Homebrew,
 > conda) or put its directory in `MQB_PLUGIN_DIR`, and set `MQB_PLUGIN_OVERRIDE=<name>`. For
@@ -20,6 +20,13 @@ connector.
 This is the runtime counterpart to [custom endpoints](custom-endpoints.md): a custom
 endpoint is registered programmatically by code you compile in, a plugin is loaded from
 a file named in the config.
+
+## Installing
+
+`mqb plugin install pulsar`, or `mqb plugin install <owner>/<repo>` for a plugin `mqb` has no
+short name for, downloads it from its GitHub release. `mqb` then finds it by name, without a `plugins:` entry. See
+[Installing one with `mqb`](../engine/plugins.md#installing-one-with-mqb) for versions and what
+is verified.
 
 ## Loading
 

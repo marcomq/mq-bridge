@@ -6,6 +6,10 @@ All notable changes to `mq-bridge`. Newest first.
 
 ### Added
 
+- **`mqb plugin install pulsar` or `… owner/repo[@version]` installs a native plugin** from its
+  GitHub release into the user's plugin directory, where `mqb` finds it without further setup.
+  Short names come from a list built into `mqb`. An archive that does not match the SHA-256
+  GitHub lists is refused. New in the library: `plugin::user_plugin_dir()`.
 - **New middleware `metadata` sets and removes message metadata,** on inputs and outputs:
   `metadata: { set: { tenant: "acme", order_id: "%{payload:id}" }, remove: ["correlation_id"] }`.
   On an output it keeps the `correlation_id` that every handler output gets out of the response,
@@ -61,6 +65,7 @@ All notable changes to `mq-bridge`. Newest first.
 - **A drained route fails when its `file` source with `group_subscribe` can't save the offset** at
   the end. It only logged a warning and ended as completed. Any source can do the same: return
   `ConsumerError::Permanent` from `on_disconnect_hook`. Other errors there are still only logged.
+  The sink sees the run as failed, so a `load_mode` load is rolled back.
 
 ### Fixed
 

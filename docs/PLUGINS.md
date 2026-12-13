@@ -215,6 +215,37 @@ endpoint — the brewed CLI, the desktop app, a Python or Node process in a
 virtualenv that calls `load_installed_plugin` — which is why the search covers `HOMEBREW_PREFIX` and
 `CONDA_PREFIX` rather than only the running binary's own prefix.
 
+### Installing one with `mqb`
+
+`mqb plugin install` needs no package manager:
+
+```console
+mqb plugin install pulsar          # the latest release
+mqb plugin install pulsar@0.3.0
+```
+
+It downloads the archive for this platform and puts its libraries into the user's plugin
+directory, number 6 in the list above. Installing again replaces them; to uninstall, delete
+the files. If a directory searched earlier holds the same plugin, for example from Homebrew,
+that copy still wins and the command says so.
+
+Short names come from a list built into `mqb`,
+[`plugin-registry.json`](https://github.com/marcomq/mq-bridge/blob/main/apps/mq-bridge-app/crates/cli/plugin-registry.json).
+Any other plugin on GitHub is installed by its repository:
+
+```console
+mqb plugin install acme/mq-bridge-broker
+```
+
+The plugin is then called `broker`: the repository name without `mq-bridge-`. Its release needs
+an asset `mq-bridge-broker-<version>-<target>.tar.gz` for each platform, holding the library
+named as in the table above and any helper library.
+
+**What is checked:** the archive must match the SHA-256 that GitHub lists for the asset.
+That detects a damaged download. It does not prove who built the archive: someone who can
+change the release can change both. A plugin runs with all rights of the process that loads it,
+so install only from owners you trust.
+
 ### Replacing an endpoint `mqb` already has
 
 Some endpoints are compiled into `mqb` itself — `meilisearch`, `typesense`, `elasticsearch`,
