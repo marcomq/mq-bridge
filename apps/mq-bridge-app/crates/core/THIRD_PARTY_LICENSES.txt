@@ -1205,6 +1205,11 @@ License: MIT OR Apache-2.0
 Source: https://github.com/Diggsey/rust-field-offset
 Copyright/attribution: Copyright (c) 2016-2021 Diggory Blake, and other contributors.
 
+filetime@0.2.30
+License: MIT/Apache-2.0
+Source: https://github.com/alexcrichton/filetime
+Copyright/attribution: Copyright (c) 2014 Alex Crichton
+
 fixedbitset@0.5.7
 License: MIT OR Apache-2.0
 Source: https://github.com/petgraph/fixedbitset
@@ -3719,6 +3724,11 @@ tap@1.0.1
 License: MIT
 Source: https://github.com/myrrlyn/tap
 Copyright/attribution: Copyright (c) 2017 Elliot Linder <darfink@gmail.com>
+
+tar@0.4.46
+License: MIT OR Apache-2.0
+Source: https://github.com/composefs/tar-rs
+Copyright/attribution: Copyright (c) The tar-rs Project Contributors
 
 tauri-codegen@2.7.1
 License: Apache-2.0 OR MIT
