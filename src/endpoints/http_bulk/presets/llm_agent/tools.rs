@@ -277,7 +277,8 @@ async fn connect(server: &LlmMcpServer) -> anyhow::Result<McpClient> {
                 bail!("MCP server `{name}`: 'token' needs 'url'");
             }
             let mut process = tokio::process::Command::new(command);
-            process.args(&server.args).envs(&server.env);
+            let env = crate::models::decode_string_map_keys(&server.env);
+            process.args(&server.args).envs(env);
             let transport = TokioChildProcess::new(process)
                 .with_context(|| format!("MCP server `{name}`: starting `{command}`"))?;
             tokio::time::timeout(CONNECT_TIMEOUT, ().serve(transport)).await

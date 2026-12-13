@@ -912,6 +912,95 @@ mod dynamic {
         handle.join().await.unwrap();
     }
 
+    /// The other listener keeps the shared runtimes, and so the old connection, alive.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_reaches_the_restarted_route_beside_another_listener() {
+        use super::super::RawProtobufCodec;
+        use crate::models::{Endpoint, EndpointType, Route};
+        let route = |url: &str| {
+            let mut config = served_config("Unary");
+            config.url = url.to_string();
+            Route::new(
+                Endpoint::new(EndpointType::Grpc(config)),
+                Endpoint::new_response(),
+            )
+        };
+        let address = || format!("127.0.0.1:{}", crate::test_utils::get_free_port());
+        let url = address();
+        let other = route(&address()).run("grpc-other").await.unwrap();
+        let handle = route(&url).run("grpc-restarted").await.unwrap();
+
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{url}")).unwrap();
+        let mut client = tonic::client::Grpc::new(channel.connect().await.unwrap());
+        let path = || "/mqbridge.test.v1.DynamicFixture/Unary".parse().unwrap();
+        client.ready().await.unwrap();
+        let request = tonic::Request::new(Vec::new());
+        let answered = client.unary(request, path(), RawProtobufCodec).await;
+        let _: tonic::Response<Vec<u8>> = answered.unwrap();
+
+        handle.stop().await;
+        handle.join().await.unwrap();
+        let handle = route(&url).run("grpc-restarted").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        client.ready().await.unwrap();
+        let request = tonic::Request::new(Vec::new());
+        let answered = client.unary(request, path(), RawProtobufCodec).await;
+        let _: tonic::Response<Vec<u8>> = answered.unwrap();
+
+        for handle in [handle, other] {
+            handle.stop().await;
+            handle.join().await.unwrap();
+        }
+    }
+
+    /// The `Subscribe` stream ends with its route, so the client can subscribe to the next one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_subscription_ends_with_its_route_beside_another_listener() {
+        use super::super::proto::{SubscribeRequest, bridge_client::BridgeClient};
+        use crate::models::{Endpoint, EndpointType, Route};
+        let route = |url: &str| {
+            let mut config = served_config("Unary");
+            config.url = url.to_string();
+            Route::new(
+                Endpoint::new(EndpointType::Grpc(config)),
+                Endpoint::new_response(),
+            )
+        };
+        let address = || format!("127.0.0.1:{}", crate::test_utils::get_free_port());
+        let url = address();
+        let other = route(&address()).run("grpc-sub-other").await.unwrap();
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{url}")).unwrap();
+        let mut client = BridgeClient::new(channel.connect_lazy());
+        for _ in 0..2 {
+            let handle = route(&url).run("grpc-sub-stopped").await.unwrap();
+            let request = SubscribeRequest {
+                topic: "/mqbridge.test.v1.DynamicFixture/Unary".to_string(),
+                consumer_id: "c".to_string(),
+            };
+            let mut requests = client.subscribe(request).await.unwrap().into_inner();
+            handle.stop().await;
+            handle.join().await.unwrap();
+            let end = tokio::time::timeout(Duration::from_secs(5), requests.message()).await;
+            let end = end.expect("the stream stays open");
+            assert!(matches!(end, Ok(None) | Err(_)), "{end:?}");
+        }
+        other.stop().await;
+        other.join().await.unwrap();
+    }
+
+    #[test]
+    fn a_secret_metadata_name_is_decoded_after_the_env_round_trip() {
+        let mut config = dynamic_config("127.0.0.1:1".parse().unwrap(), "Unary");
+        config.url = "https://localhost:1".to_string();
+        // `authorization` as `extract_secrets` encodes it.
+        let name = "617574686F72697A6174696F6E".to_string();
+        config.metadata = HashMap::from([(name, "Bearer x".to_string())]);
+        let mut metadata = tonic::metadata::MetadataMap::new();
+        super::super::dynamic::apply_call_metadata(&config, &mut metadata).unwrap();
+        assert_eq!(metadata.get("authorization").unwrap(), "Bearer x");
+        assert_eq!(metadata.len(), 1);
+    }
+
     #[tokio::test]
     async fn a_full_queue_passes_its_turn_to_the_next() {
         use super::super::server::hand_over;
@@ -1471,6 +1560,12 @@ mod dynamic {
         api_key_metadata
             .metadata
             .insert("x-api-key".to_string(), "key".to_string());
+        // `authorization` as `extract_secrets` encodes it.
+        let mut encoded_authorization = GrpcConfig::new("http://localhost:50051");
+        encoded_authorization.metadata.insert(
+            "617574686F72697A6174696F6E".to_string(),
+            "Bearer token".to_string(),
+        );
         let mut authorization_bin = GrpcConfig::new("http://localhost:50051");
         authorization_bin
             .binary_metadata
@@ -1486,6 +1581,7 @@ mod dynamic {
             GrpcConfig::new("http://localhost:50051").with_api_key("key"),
             authorization_metadata,
             api_key_metadata,
+            encoded_authorization,
             authorization_bin,
             binary_api_key_name,
         ] {

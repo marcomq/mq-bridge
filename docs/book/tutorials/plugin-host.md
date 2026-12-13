@@ -50,7 +50,7 @@ async fn main() -> mq_bridge::anyhow::Result<()> {
     }
 
     let route = Route::new(kafka, mongodb).with_exit_on_empty(true);
-    route.run("kafka_to_mongodb").await?.join().await?;
+    route.run_until_err("kafka_to_mongodb", None, None).await?;
     Ok(())
 }
 ```
@@ -69,8 +69,11 @@ async fn main() -> mq_bridge::anyhow::Result<()> {
   fails to start. A `metrics` middleware runs too, but the plugin forwards its samples to
   the host, and a host without the `metrics` feature discards them. That feature turns on
   `config` as well.
-- `exit_on_empty` ends the route once the topic is drained, so the program exits. Without it,
-  the route keeps running until `stop()` on the handle `run` returns.
+- `exit_on_empty` ends the route once the topic is drained, so the program exits.
+  `run_until_err` waits for that and returns the error if the route fails.
+- A service uses `route.run(name)` instead: it runs in the background, reconnects after a
+  failure, and stops with `stop()` on the handle it returns. `join()` on that handle only waits;
+  `outcome()` and `status()` tell whether the route failed.
 - `"format": "json"` stores each payload as a document instead of bytes.
 
 ## Query without a route
@@ -91,7 +94,7 @@ let ask = |id: i32| CanonicalMessage::from_json(json!({ "customer_id": id }));
 let answer = orders.request(ask(7)?).await?;
 let rows: Vec<serde_json::Value> = serde_json::from_slice(&answer.payload)?;
 
-// One answer per message, in order.
+// One answer per message. SQL answers are in order.
 let answers = orders.request_batch(vec![ask(7)?, ask(8)?]).await?;
 ```
 
@@ -103,9 +106,16 @@ let answers = orders.request_batch(vec![ask(7)?, ask(8)?]).await?;
   prepared, so it must be a single statement.
 - `clickhouse` has the same fields. `mongodb` takes a filter in `find` or a pipeline in
   `aggregate_query`, also with `lookup_result`.
-- `http` answers `request` with the response body.
+- `http` answers `request` with the response body. `request_batch` over `http` returns the answers
+  in the order they arrive; match them by `message_id`.
 
 `Caller`, which collects concurrent single calls into batches, needs the feature `config`.
+
+## Talk to a Python service
+
+A service written in Python with `pip install mq-bridge` uses the same endpoints and the same
+config, so both can exchange messages over gRPC, HTTP or a broker:
+[Microservices in Rust and Python](rust-and-python.md).
 
 ## Run it
 

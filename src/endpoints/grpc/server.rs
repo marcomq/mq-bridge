@@ -1269,7 +1269,11 @@ async fn get_or_create_shared_grpc_server(
         let (tx, rx) = mpsc::channel::<std::net::TcpStream>(64);
         let incoming = ReceiverStream::new(rx).map(TcpStream::from_std);
         let server = builder.clone();
-        serving.spawn_on(server.serve_with_incoming(services, incoming), runtime);
+        // With a signal, tonic closes each connection after its running calls once this task is
+        // aborted. Without one they would go on against a server without routes.
+        let never = std::future::pending();
+        let serve = server.serve_with_incoming_shutdown(services, incoming, never);
+        serving.spawn_on(serve, runtime);
         accepted.push(tx);
     }
     let handle = tokio::spawn(async move {
@@ -1336,7 +1340,8 @@ impl Drop for ServerModeConsumer {
 
         registry.retain(|_, server| !Arc::ptr_eq(server, &self.shared_server));
         self.shared_server.handle.abort();
-        // The connections end with their runtimes, so leave them time to write the last replies.
+        // Connections still open end with their runtimes, unless another listener uses those.
+        // Leave them time to write the last replies.
         if let Ok(current) = tokio::runtime::Handle::try_current() {
             let runtimes = self.shared_server.runtimes.clone();
             current.spawn(async move {

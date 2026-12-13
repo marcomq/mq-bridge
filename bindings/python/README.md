@@ -17,6 +17,7 @@
 
 <p align="center">
 📚 <a href="https://marcomq.github.io/mq-bridge/">Book</a> ·
+🐍 <a href="https://marcomq.github.io/mq-bridge/tutorials/python.html">Python guide</a> ·
 📖 <a href="https://github.com/marcomq/mq-bridge/blob/main/docs/REFERENCE.md">Endpoint &amp; middleware reference</a> ·
 ⚙️ <a href="https://github.com/marcomq/mq-bridge/blob/main/docs/CONFIGURATION.md">Config</a> ·
 📊 <a href="https://github.com/marcomq/mq-bridge/blob/main/apps/mq-bridge-app/benches/etl/README.md">Benchmarks</a> ·
@@ -250,6 +251,10 @@ def handle(msg):
     return msg.with_json({"ok": True})
 ```
 
+### Worker processes
+
+Create routes, publishers and consumers in the process that uses them. A `Publisher` created before a `fork` hangs in the child, so with `multiprocessing`, Celery or gunicorn's `--preload`, create it in the worker or use the `spawn` start method.
+
 ## Calling a route like a function
 
 `Caller` deploys a route whose input is an in-process `memory` endpoint and returns each call's answer, like a function call. Calls made at the same time from several threads reach the route as one batch, so batched lookups and the `parallel` middleware still apply.
@@ -299,7 +304,7 @@ while not consumer.exhausted:
 
 ### Per-batch tokens: `poll_batch` / `ack` / `nack`
 
-When you need to ack or release **specific** batches (rather than everything since the last commit), use the token form. `poll_batch(max, timeout_ms)` returns `(messages, token)`; `ack(token)` commits just that batch, and `nack(token)` releases it for redelivery (`nack()` with no argument nacks every outstanding batch). This is the shape a [`dlt`](https://dlthub.com) resource wants — poll → yield records → load package commits → `ack(token)` — and is demonstrated in [`examples/dlt_source.py`](https://github.com/marcomq/mq-bridge/blob/main/bindings/python/examples/dlt_source.py) with the wiring brief in [`examples/OMNILOAD_INTEGRATION.md`](https://github.com/marcomq/mq-bridge/blob/main/bindings/python/examples/OMNILOAD_INTEGRATION.md).
+When you need to ack or release **specific** batches (rather than everything since the last commit), use the token form. `poll_batch(max, timeout_ms)` returns `(messages, token)`; `ack(token)` commits just that batch, and `nack(token)` releases it for redelivery (`nack()` with no argument nacks every outstanding batch). This is the shape a [`dlt`](https://dlthub.com) resource wants — poll → yield records → load package commits → `ack(token)` — and is demonstrated in [`examples/dlt_source.py`](https://github.com/marcomq/mq-bridge/blob/main/bindings/python/examples/dlt_source.py).
 
 ```python
 messages, token = consumer.poll_batch(max=500, timeout_ms=1000)  # ([], None) on timeout
@@ -395,7 +400,7 @@ Rows still come one message each when no source in the route can write blocks, a
 
 Each endpoint instance runs on its own thread and never sees concurrent calls, so it need not be thread-safe. Register before starting a route that names it; the registry is process-global and rejects a duplicate name, so use `unregister_endpoint(name)` / `unregister_middleware(name)` to release one once the routes using it have stopped.
 
-**Full guide, including the Rust path:** [EXTENDING.md](https://github.com/marcomq/mq-bridge/blob/main/docs/EXTENDING.md).
+**Full guide:** [EXTENDING.md](https://github.com/marcomq/mq-bridge/blob/main/docs/EXTENDING.md). To write it in Rust and load it into Python, see [PLUGINS.md](https://github.com/marcomq/mq-bridge/blob/main/docs/PLUGINS.md).
 
 ## Config types and schema
 
@@ -463,6 +468,7 @@ These knobs are read from the environment at startup:
 | [`examples/json_route.py`](https://github.com/marcomq/mq-bridge/blob/main/bindings/python/examples/json_route.py) | `kind`-based JSON handler |
 | [`examples/consume_pull.py`](https://github.com/marcomq/mq-bridge/blob/main/bindings/python/examples/consume_pull.py) | pull-based `Consumer` |
 | [`examples/dlt_source.py`](https://github.com/marcomq/mq-bridge/blob/main/bindings/python/examples/dlt_source.py) | `dlt` resource with `poll_batch` / `ack` |
+| [`examples/rust-and-python`](https://github.com/marcomq/mq-bridge/tree/main/examples/rust-and-python) | two microservices, one of them in Rust or Python |
 | [`examples/bench_memory.py`](https://github.com/marcomq/mq-bridge/blob/main/bindings/python/examples/bench_memory.py) | in-memory throughput benchmark |
 
 From a checkout:

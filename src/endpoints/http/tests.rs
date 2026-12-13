@@ -3094,3 +3094,21 @@ async fn a_pooled_connection_the_server_closed_is_replaced() {
     }
     assert_eq!(accepted.load(Ordering::SeqCst), 3);
 }
+
+#[tokio::test]
+async fn a_secret_header_name_is_decoded_after_the_env_round_trip() {
+    // `Authorization` as `extract_secrets` encodes it.
+    let encoded = "417574686F72697A6174696F6E";
+    let headers = [(encoded, "new"), ("Authorization", "old"), ("X-Trace", "t")];
+    let config = HttpConfig {
+        url: "127.0.0.1:0".to_string(),
+        custom_headers: headers
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .into(),
+        ..Default::default()
+    };
+    let (_rx, state, _) = setup_http_state_and_channel(&config, None, Vec::new()).unwrap();
+    assert_eq!(state.custom_headers.len(), 2);
+    assert_eq!(state.custom_headers["Authorization"], "new");
+    assert_eq!(state.custom_headers["X-Trace"], "t");
+}

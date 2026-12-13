@@ -1315,6 +1315,36 @@ mod secret_extraction_tests {
     }
 
     #[test]
+    fn a_map_key_beside_its_encoded_form_is_reported() {
+        let encoded = "617574686f72697a6174696f6e";
+        let check = |other: &str, value: &str| {
+            let map = serde_json::json!({ "authorization": "a", other: value });
+            let http =
+                |map| serde_json::json!({ "http": { "url": "http://h", "custom_headers": map } });
+            let endpoints = [
+                http(map.clone()),
+                serde_json::json!({ "fanout": [http(map.clone())] }),
+                serde_json::json!({ "http_bulk": { "url": "http://h", "headers": map } }),
+                serde_json::json!({ "grpc": { "url": "https://h", "metadata": map } }),
+                serde_json::json!({ "llm_agent": { "model": "m",
+                    "mcp_servers": [{ "name": "s", "command": "c", "env": map }] } }),
+                serde_json::json!({ "memory": { "topic": "t" },
+                    "middlewares": [{ "metadata": { "set": map } }] }),
+            ];
+            endpoints.map(|endpoint| {
+                let endpoint: Endpoint = serde_json::from_value(endpoint).unwrap();
+                endpoint.check_secret_keys()
+            })
+        };
+        for result in check(encoded, "b") {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("same secret key"), "{error}");
+        }
+        assert!(check(encoded, "a").iter().all(Result::is_ok));
+        assert!(check("x-api-key", "b").iter().all(Result::is_ok));
+    }
+
+    #[test]
     fn only_whole_words_mark_a_header_as_a_secret() {
         for (header, secret) in [
             ("X-Api-Key", true),

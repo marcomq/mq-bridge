@@ -166,7 +166,7 @@ const CAPABILITIES: &[EndpointCapabilities] = &[
         ordered_commit: No,
         replies: Depends,
         input_note: "A server answers the caller, who resends on failure. A Bridge client acknowledges; a dynamic client (descriptor set or reflection) does not.",
-        output_note: "The dynamic client returns the RPC's reply.",
+        output_note: "A Bridge client returns the remote route's reply, if it has one; the dynamic client returns the RPC's reply.",
         security_note: "A server checks client certificates with `tls.ca_file` and has no other authentication; reflection is always on. A client sends `api_key` or `bearer_token`.",
         answers: Depends,
         ..row("grpc", TlsBlock)

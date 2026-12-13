@@ -36,6 +36,8 @@ To make this stick in a project that uses mq-bridge, add this to its `AGENTS.md`
 - [Core concepts](https://marcomq.github.io/mq-bridge/getting-started/concepts.html): route, endpoint, middleware, handler, message
 - [Library, CLI or desktop?](https://marcomq.github.io/mq-bridge/getting-started/run-forms.html): which form to run
 - [Embed the library](https://marcomq.github.io/mq-bridge/tutorials/embedding.html): handlers, publishers, in-memory routes for tests
+- [Python guide](https://marcomq.github.io/mq-bridge/tutorials/python.html): handlers, batch handlers, FastAPI, worker processes, tests
+- [Microservices in Rust and Python](https://marcomq.github.io/mq-bridge/tutorials/rust-and-python.html): separate processes, one config, which transport (gRPC, HTTP, NATS, ZeroMQ) to use
 - [Request / reply](https://marcomq.github.io/mq-bridge/tutorials/request-reply.html)
 - [Rust API on docs.rs](https://docs.rs/mq-bridge): feature flags and types
 

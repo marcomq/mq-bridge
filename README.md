@@ -172,7 +172,7 @@ The first CSV row reuses an existing, independently published 1M-row CSV → JSO
 All figures: mq-bridge 2.0.0 and every compared tool, on an Apple M5 (10 cores, 16 GB), every Kafka consumer with the same options ([results](apps/mq-bridge-app/benches/etl/README.md#200-on-apple-m5)). DuckDB is a throughput ceiling for the conversion itself, not an ETL tool.
 
 
-**External benchmark:** both the Rust library ([`mq-bridge`](https://www.http-arena.com/#sort=rps:-1&q=rust)) and the Python binding ([`mq-bridge-py`](https://www.http-arena.com/#sort=rps:-1&q=python)) are entries on the third-party [http-arena.com](https://www.http-arena.com/) leaderboard, which compares HTTP frameworks by requests per second (live, so rankings shift over time). It measures mq-bridge's HTTP (and WebSocket) serving path, which is one endpoint among many, not broker or ETL throughput; those are covered under [Benchmarks](#benchmarks). See [the Python analysis notes](bindings/python/README.md#analysis) for the local comparison harness.
+**External benchmark:** both the Rust library ([`mq-bridge`](https://www.http-arena.com/#sort=rps:-1&q=rust)) and the Python package ([`mq-bridge`](https://www.http-arena.com/#sort=rps:-1&q=python), listed there as `mq-bridge-py`) are entries on the third-party [http-arena.com](https://www.http-arena.com/) leaderboard, which compares HTTP frameworks by requests per second (live, so rankings shift over time). It measures mq-bridge's HTTP (and WebSocket) serving path, which is one endpoint among many, not broker or ETL throughput; those are covered under [Benchmarks](#benchmarks). See [the Python analysis notes](bindings/python/README.md#benchmarks) for the local comparison harness.
 
 
 ## Why mq-bridge

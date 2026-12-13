@@ -78,7 +78,7 @@ route code should still be able to receive a batch, process it, publish it, and 
 ## Where to go next
 
 - Writing code? Start with the [library quick start](getting-started/library-quick-start.md),
-  then [Embed the library](tutorials/embedding.md).
+  then [Embed the library](tutorials/embedding.md) or the [Python guide](tutorials/python.md).
 - Moving data without code? Start with [Installation](INSTALL.md) and the
   [`copy` quick start](quick-start.md).
 - Starting from a problem? The [Use cases](use-cases/README.md) solve one each, such as

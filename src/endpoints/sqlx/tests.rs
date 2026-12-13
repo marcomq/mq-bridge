@@ -2031,6 +2031,31 @@ async fn lookup_result_all_answers_with_every_row() {
 }
 
 #[tokio::test]
+async fn a_row_matched_by_two_lookup_chunks_is_collected_once() {
+    let (_dir, url) = setup_db_file().await;
+    let pool = AnyPool::connect(&url).await.unwrap();
+    for sql in [
+        "CREATE TABLE orders (id INTEGER, customer TEXT COLLATE NOCASE)",
+        "INSERT INTO orders VALUES (1, 'a'), (1, 'a')",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    let config = SqlxConfig::new(url, "orders")
+        .with_lookup_query("SELECT customer, id FROM orders WHERE customer IN (%{payload:c})")
+        .with_lookup_result(LookupResult::All);
+    let publisher = SqlxPublisher::new(&config).await.unwrap();
+    let ask = |c: &str| CanonicalMessage::from_json(serde_json::json!({ "c": c })).unwrap();
+    // `A` and `a` land in different chunks, and both queries return the rows of `a`.
+    let mut requests = vec![ask("A")];
+    requests.extend((1..lookup_batch::MAX_KEYS_PER_QUERY).map(|i| ask(&format!("k{i}"))));
+    requests.push(ask("a"));
+    let answers = publisher.lookup_batch(&requests).await.unwrap().unwrap();
+    assert_eq!(answers[0], Some(serde_json::json!([])));
+    let row = serde_json::json!({"customer": "a", "id": 1});
+    assert_eq!(answers.last(), Some(&Some(serde_json::json!([row, row]))));
+}
+
+#[tokio::test]
 async fn lookup_result_all_collects_the_rows_a_writing_lookup_returns() {
     let (_dir, url) = setup_db_file().await;
     let pool = AnyPool::connect(&url).await.unwrap();

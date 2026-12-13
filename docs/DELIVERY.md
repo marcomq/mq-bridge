@@ -767,7 +767,12 @@ To make a handler *effectively*-once, its own effect has to be idempotent:
   lease, owner id or epoch. Kafka consumer groups and Postgres replication slots fence structurally;
   the checkpoint stores do not, so a zombie instance after a partial partition can re-emit.
 - **Resuming a re-read source after a reconnect.** A plain `file` source goes on after the rows
-  its route committed, for the rest of that run. A compressed or encrypted file starts over
+  its route committed, for the rest of that run, and leaves out what other workers delivered
+  behind a failed batch. It can only leave out rows whose place in the file is known. A blank
+  or otherwise skipped line hides the place of the rows read together with it, so some of them
+  can come again although they were acknowledged; `group_subscribe` knows the place of every
+  row. After a restart of the process only the offset of `group_subscribe`
+  counts, so rows delivered behind a failed batch come again then. A compressed or encrypted file starts over
   after a reconnect, so a sink outage repeats what was already sent. A pipe or piped stdin cannot
   be read again: after a reconnect it goes on where the reader stopped, and what the earlier reader
   had taken from it but not delivered is lost. Stdin redirected from a regular file resumes like

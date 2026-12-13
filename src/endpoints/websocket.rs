@@ -840,6 +840,8 @@ async fn accept_direct_connections(
                     Ok(parts) => parts,
                     Err(error) => {
                         warn!(error = %error, route = %server.route, "WebSocket direct accept failed");
+                        // Out of file descriptors, for example: give connections time to end.
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                         continue;
                     }
                 };

@@ -75,7 +75,7 @@ impl Connection {
             bail!("http_bulk tls.required needs an https URL");
         }
         let mut headers = HeaderMap::new();
-        for (name, value) in &config.headers {
+        for (name, value) in &crate::models::decode_string_map_keys(&config.headers) {
             headers.insert(
                 HeaderName::from_bytes(name.as_bytes())
                     .with_context(|| format!("http_bulk header name '{name}' is not valid"))?,

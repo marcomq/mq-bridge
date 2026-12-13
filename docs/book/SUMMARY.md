@@ -11,7 +11,9 @@
 
 # Using the library
 - [Embed the library (Rust/Python/Node)](tutorials/embedding.md)
+- [Python guide](tutorials/python.md)
 - [Minimal host: core + full plugin](tutorials/plugin-host.md)
+- [Microservices in Rust and Python](tutorials/rust-and-python.md)
 - [Request / reply](tutorials/request-reply.md)
 - [Batching lookups behind one call](tutorials/batching.md)
 - [Language bindings API](reference/bindings.md)

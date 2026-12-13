@@ -203,18 +203,45 @@ fn column_before_in(text: &str) -> anyhow::Result<String> {
     Ok(column.to_string())
 }
 
-/// A plain `LIMIT n` would cap the whole batch, not each key; `LIMIT n BY …` is per key.
+/// `sql` with a space for each quoted text and comment. One that is never closed stays, so a
+/// misread quote cannot hide the SQL behind it.
+#[cfg_attr(not(any(feature = "sqlite", feature = "clickhouse")), allow(dead_code))]
+fn without_quotes_and_comments(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut rest = sql;
+    while let Some(at) = rest.find(['\'', '"', '`', '-', '/']) {
+        let (code, tail) = rest.split_at(at);
+        out.push_str(code);
+        let end = match tail.as_bytes() {
+            [quote @ (b'\'' | b'"' | b'`'), ..] => {
+                tail[1..].find(char::from(*quote)).map(|i| i + 2)
+            }
+            [b'-', b'-', ..] => Some(tail.find('\n').unwrap_or(tail.len())),
+            [b'/', b'*', ..] => tail[2..].find("*/").map(|i| i + 4),
+            _ => None,
+        };
+        out.push_str(if end.is_some() { " " } else { &tail[..1] });
+        rest = &tail[end.unwrap_or(1)..];
+    }
+    out + rest
+}
+
+/// A plain `LIMIT n`, also written `LIMIT(n)`, would cap the whole batch, not each key;
+/// `LIMIT n BY …` is per key.
 #[cfg_attr(not(any(feature = "sqlite", feature = "clickhouse")), allow(dead_code))]
 fn has_plain_limit(sql: &str) -> bool {
-    let words: Vec<&str> = sql.split_whitespace().collect();
-    words.iter().enumerate().any(|(i, w)| {
-        w.eq_ignore_ascii_case("limit")
-            && words
-                .get(i + 1)
-                .is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()))
-            && !words
-                .get(i + 2)
-                .is_some_and(|b| b.eq_ignore_ascii_case("by"))
+    let space_or = |bracket: char| move |c: char| c.is_whitespace() || c == bracket;
+    let sql = without_quotes_and_comments(sql).to_ascii_lowercase();
+    sql.match_indices("limit").any(|(at, word)| {
+        let after = &sql[at + word.len()..];
+        let count = after.trim_start_matches(space_or('('));
+        let rest = count
+            .trim_start_matches(|c: char| c.is_ascii_digit())
+            .trim_start_matches(space_or(')'));
+        (at == 0 || sql[..at].ends_with(space_or(')')))
+            && count.len() < after.len()
+            && count.starts_with(|c: char| c.is_ascii_digit())
+            && rest.split(|c: char| !c.is_alphanumeric()).next() != Some("by")
     })
 }
 
@@ -343,6 +370,28 @@ pub(crate) fn distinct(keys: &[Option<String>]) -> Vec<usize> {
         .enumerate()
         .filter_map(|(i, k)| k.as_ref().filter(|k| seen.insert(*k)).map(|_| i))
         .collect()
+}
+
+/// Drops the records added since `from` whose key is not in `chunk`. A loose match, e.g. under
+/// a case-insensitive collation, also returns another chunk's records, which would count twice.
+#[cfg_attr(not(any(feature = "sqlite", feature = "clickhouse")), allow(dead_code))]
+pub(crate) fn keep_chunk(
+    records: &mut Vec<Value>,
+    from: usize,
+    keys: &[Option<String>],
+    chunk: &[usize],
+    key: &str,
+) {
+    if keys.len() <= MAX_KEYS_PER_QUERY {
+        return;
+    }
+    let wanted: std::collections::HashSet<&str> =
+        chunk.iter().filter_map(|&i| keys[i].as_deref()).collect();
+    let added = records.split_off(from);
+    records.extend(added.into_iter().filter(|record| {
+        // `answer` reports a record without the key field.
+        field(record, key).is_none_or(|k| key_of(k).is_some_and(|k| wanted.contains(k.as_str())))
+    }));
 }
 
 /// The answers of one batched query, by key.
@@ -558,10 +607,24 @@ mod tests {
             "SELECT * FROM c WHERE id IN (${payload:id}) AND t = ${payload:t}",
             "SELECT * FROM c WHERE id IN (${payload:id}, 3)",
             "SELECT * FROM c WHERE id IN (${payload:id}) LIMIT 1",
+            "SELECT * FROM c WHERE id IN (${payload:id}) LIMIT(1)",
+            "SELECT * FROM c WHERE id IN (${payload:id}) limit ( 1 );",
+            "SELECT * FROM c WHERE id IN (${payload:id})LIMIT 1",
+            "SELECT * FROM c WHERE id IN (${payload:id}) AND t = 'it''s' LIMIT 1 -- all",
+            "SELECT * FROM c WHERE id IN (${payload:id}) AND t = 'it\\'s' LIMIT 1",
             "SELECT * FROM c WHERE (a, b) IN (${payload:id})",
             "SELECT * FROM c WHERE id NOT IN (${payload:id})",
         ] {
             assert!(parse_sql(q).is_err(), "{q}");
+        }
+        for q in [
+            "SELECT * FROM c WHERE id IN (${payload:id})",
+            "SELECT * FROM c WHERE id IN (${payload:id}) LIMIT(1) BY id",
+            "SELECT limit1, rate_limit FROM c WHERE id IN (${payload:id}) AND rate_limit > 5",
+            "SELECT * FROM c WHERE id IN (${payload:id}) AND t = 'no limit 1' -- limit 2",
+            "SELECT * /* limit 3 */ FROM c WHERE id IN (${payload:id}) AND \" limit 4\" = 1",
+        ] {
+            assert!(parse_sql(q).unwrap().is_some(), "{q}");
         }
     }
 

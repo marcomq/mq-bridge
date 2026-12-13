@@ -4733,7 +4733,7 @@ fn the_first_record_skips_leading_blank_lines() {
     let input = dir.path().join("rows.csv");
     std::fs::write(&input, "\r\n\nid,name\r\n1,a\n").unwrap();
     let first = super::read_first_record(
-        &input.to_string_lossy(),
+        &std::fs::File::open(&input).unwrap(),
         b"\n",
         &FileFormat::Csv,
         &super::CsvDialect::default(),
@@ -4766,7 +4766,9 @@ async fn a_redelivered_record_keeps_its_index() {
     (first.commit)(vec![Ack, Nack]).await.unwrap();
 
     let again = consumer.receive_batch(10).await.unwrap();
-    assert_eq!(records(&again), ["1", "2"]);
+    assert_eq!(records(&again), ["1"]);
+    let next = consumer.receive_batch(10).await.unwrap();
+    assert_eq!(records(&next), ["2"]);
 }
 
 /// An envelope that only carries a `mqb.pack.count` is one source record; only a block in
@@ -4825,4 +4827,203 @@ async fn a_csv_batch_over_several_write_windows_keeps_one_header_and_its_order()
         .map(|line| line.split(',').next().unwrap())
         .collect();
     assert_eq!(firsts, ["n", "0", "1", "2"]);
+}
+
+/// The next batch of up to `max` payloads, and its commit.
+async fn next_payloads(
+    consumer: &mut FileConsumer,
+    max: usize,
+) -> (Vec<String>, crate::traits::BatchCommitFunc) {
+    let wait = std::time::Duration::from_secs(10);
+    loop {
+        let batch = tokio::time::timeout(wait, consumer.receive_batch(max)).await;
+        let batch = batch.expect("no data").unwrap();
+        let payloads: Vec<_> = (batch.messages.iter())
+            .map(|m| m.get_payload_str().into_owned())
+            .collect();
+        if !payloads.is_empty() {
+            return (payloads, batch.commit);
+        }
+    }
+}
+
+/// A copied envelope can carry the `file_offset` of the file it was first read from.
+#[tokio::test]
+async fn an_offset_in_the_content_is_no_position() {
+    use crate::traits::MessageDisposition::Ack;
+    let dir = tempdir().unwrap();
+    let input = dir.path().join("copied.jsonl");
+    let line = |i: u64| {
+        format!(r#"{{"message_id":"{i}","payload":"{i}","metadata":{{"file_offset":"{}"}}}}"#, (i + 1) * 90)
+    };
+    let lines: Vec<_> = (0..4).map(line).collect();
+    // The blank line hides the positions of the messages. 180 is inside the third line.
+    std::fs::write(&input, format!("{}\n\n", lines.join("\n"))).unwrap();
+    let source = FileConfig::new(input.to_string_lossy());
+    let positions = crate::route::RunPositions::default();
+    let run = async {
+        let mut consumer = FileConsumer::new(&source).await.unwrap();
+        let (first, commit) = next_payloads(&mut consumer, 2).await;
+        assert_eq!(first, ["0", "1"]);
+        commit(vec![Ack, Ack]).await.unwrap();
+        drop(consumer);
+        let mut consumer = FileConsumer::new(&source).await.unwrap();
+        assert_eq!(next_payloads(&mut consumer, 10).await.0, ["0", "1", "2", "3"]);
+    };
+    crate::route::RUN_POSITIONS.scope(positions, run).await;
+
+    // A consumer group stamps the offsets of this file over the copied ones.
+    let source = FileConfig {
+        mode: Some(FileConsumerMode::GroupSubscribe {
+            group_id: "g".to_string(),
+            read_from_tail: false,
+        }),
+        ..source
+    };
+    let mut consumer = FileConsumer::new(&source).await.unwrap();
+    let (_, commit) = next_payloads(&mut consumer, 1).await;
+    commit(vec![Ack]).await.unwrap();
+    let stored = std::fs::read_to_string(dir.path().join("copied.jsonl.g.offset")).unwrap();
+    assert_eq!(stored.parse::<usize>().unwrap(), lines[0].len() + 1);
+}
+
+/// A batch that fails before anything was committed is read again after the reconnect, also
+/// when the file was created, or replaced, while the route ran.
+#[tokio::test]
+async fn a_tail_reads_its_first_failed_batch_again() {
+    use crate::traits::MessageDisposition::{Ack, Nack};
+    let group = FileConsumerMode::GroupSubscribe {
+        group_id: "g".to_string(),
+        read_from_tail: true,
+    };
+    for mode in [FileConsumerMode::Subscribe { delete: false }, group] {
+        for start in [None, Some(""), Some("old\n")] {
+            let dir = tempdir().unwrap();
+            let input = dir.path().join("app.log");
+            if let Some(start) = start {
+                std::fs::write(&input, start).unwrap();
+            }
+            let source = FileConfig {
+                format: FileFormat::Raw,
+                mode: Some(mode.clone()),
+                ..FileConfig::new(input.to_string_lossy())
+            };
+            let append = |text: &str| {
+                let mut options = std::fs::OpenOptions::new();
+                let mut file = options.append(true).create(true).open(&input).unwrap();
+                std::io::Write::write_all(&mut file, text.as_bytes()).unwrap();
+            };
+            let run = async {
+                let mut consumer = FileConsumer::new(&source).await.unwrap();
+                append("a\nb\n");
+                let (first, commit) = next_payloads(&mut consumer, 1).await;
+                assert_eq!(first, ["a"], "{mode:?} {start:?}");
+                commit(vec![Nack]).await.unwrap();
+                drop(consumer);
+
+                let mut consumer = FileConsumer::new(&source).await.unwrap();
+                let (again, commit) = next_payloads(&mut consumer, 1).await;
+                assert_eq!(again, ["a"], "{mode:?} {start:?}");
+                commit(vec![Ack]).await.unwrap();
+                drop(consumer);
+                let mut consumer = FileConsumer::new(&source).await.unwrap();
+                assert_eq!(next_payloads(&mut consumer, 1).await.0, ["b"]);
+            };
+            let positions = crate::route::RunPositions::default();
+            crate::route::RUN_POSITIONS.scope(positions, run).await;
+        }
+    }
+}
+
+/// A position is one in the file it was saved for: another file at the path is read from its
+/// start, also when it only comes once the route has reconnected.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_reconnect_uses_its_position_only_in_the_same_file() {
+    use crate::traits::MessageDisposition::Ack;
+    let group = FileConsumerMode::GroupSubscribe {
+        group_id: "g".to_string(),
+        read_from_tail: false,
+    };
+    let (all, rest) = (vec!["n1", "n2", "n3"], vec!["2", "3"]);
+    for mode in [FileConsumerMode::Consume { delete: false }, group] {
+        for (replaced, late) in [(true, false), (true, true), (false, true)] {
+            let dir = tempdir().unwrap();
+            let input = dir.path().join("rows.csv");
+            let aside = dir.path().join("rows.csv.1");
+            std::fs::write(&input, "id\n1\n2\n3\n").unwrap();
+            let source = FileConfig {
+                format: FileFormat::Csv,
+                mode: Some(mode.clone()),
+                ..FileConfig::new(input.to_string_lossy())
+            };
+            let put = || match replaced {
+                true => std::fs::write(&input, "id\nn1\nn2\nn3\n").unwrap(),
+                false => std::fs::rename(&aside, &input).unwrap(),
+            };
+            let run = async {
+                let mut consumer = FileConsumer::new(&source).await.unwrap();
+                let (_, commit) = next_payloads(&mut consumer, 1).await;
+                commit(vec![Ack]).await.unwrap();
+                drop(consumer);
+
+                std::fs::rename(&input, &aside).unwrap();
+                if !late {
+                    put();
+                }
+                let mut consumer = FileConsumer::new(&source).await.unwrap();
+                if late {
+                    put();
+                }
+                let expected = if replaced { &all } else { &rest };
+                let expected: Vec<_> = (expected.iter())
+                    .map(|id| format!(r#"{{"id":"{id}"}}"#))
+                    .collect();
+                let (rows, _) = next_payloads(&mut consumer, 10).await;
+                assert_eq!(rows, expected, "{mode:?} {replaced} {late}");
+            };
+            let positions = crate::route::RunPositions::default();
+            crate::route::RUN_POSITIONS.scope(positions, run).await;
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_reconnect_keeps_the_progress_in_a_rotated_file() {
+    use crate::traits::MessageDisposition::{Ack, Nack};
+    for mode in [
+        FileConsumerMode::Consume { delete: false },
+        FileConsumerMode::Subscribe { delete: false },
+    ] {
+        let dir = tempdir().unwrap();
+        let input = dir.path().join("app.log");
+        std::fs::write(&input, "").unwrap();
+        let source = FileConfig {
+            format: FileFormat::Raw,
+            mode: Some(mode),
+            ..FileConfig::new(input.to_string_lossy())
+        };
+        let run = async {
+            let mut consumer = FileConsumer::new(&source).await.unwrap();
+            std::fs::write(&input, "old\n").unwrap();
+            let (old, commit) = next_payloads(&mut consumer, 10).await;
+            assert_eq!(old, ["old"]);
+            commit(vec![Ack]).await.unwrap();
+
+            std::fs::rename(&input, dir.path().join("app.log.1")).unwrap();
+            std::fs::write(&input, "first\nsecond\nthird\n").unwrap();
+            let (first, commit) = next_payloads(&mut consumer, 1).await;
+            assert_eq!(first, ["first"]);
+            commit(vec![Ack]).await.unwrap();
+            let (_, commit) = next_payloads(&mut consumer, 1).await;
+            commit(vec![Nack]).await.unwrap();
+            drop(consumer);
+
+            let mut consumer = FileConsumer::new(&source).await.unwrap();
+            assert_eq!(next_payloads(&mut consumer, 10).await.0, ["second", "third"]);
+        };
+        let positions = crate::route::RunPositions::default();
+        crate::route::RUN_POSITIONS.scope(positions, run).await;
+    }
 }

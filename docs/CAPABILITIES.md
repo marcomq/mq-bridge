@@ -132,7 +132,7 @@ ends when its source is empty if the route has `exit_on_empty`, so there is no c
 | `elasticsearch` | no | with `operation` |  |
 | `fanout` | depends | depends | Replies when one of its endpoints does; the first in list order wins. Ordered when one of them is. |
 | `file` | no | yes |  |
-| `grpc` | depends | no | The dynamic client returns the RPC's reply. |
+| `grpc` | depends | no | A Bridge client returns the remote route's reply, if it has one; the dynamic client returns the RPC's reply. |
 | `http` | yes | no | The reply is the HTTP response, with the status in `http_status_code`. |
 | `http_bulk` | depends | with `operation` | Replies with `query` set; with `query.stream_to` each token is sent there first. |
 | `ibmmq` | no | no |  |

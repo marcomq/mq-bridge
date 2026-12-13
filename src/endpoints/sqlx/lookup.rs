@@ -642,6 +642,7 @@ impl SqlxPublisher {
             .collect();
         let mut records = Vec::new();
         for chunk in lookup_batch::distinct(&keys).chunks(lookup_batch::MAX_KEYS_PER_QUERY) {
+            let from = records.len();
             if let Some(sql) = self.pg_any_sql(query, chunk.iter().map(|&i| &values[i])) {
                 let literal = lookup_batch::pg_array_literal(
                     chunk.iter().filter_map(|&i| keys[i].as_deref()),
@@ -652,6 +653,7 @@ impl SqlxPublisher {
                     .await
                     .map_err(lookup_error)?;
                 push_json_rows(&rows, &mut records)?;
+                lookup_batch::keep_chunk(&mut records, from, &keys, chunk, &query.key);
                 continue;
             }
             let sql = query.expand(chunk.len(), |i| {
@@ -673,6 +675,7 @@ impl SqlxPublisher {
             }
             let rows = select.fetch_all(&self.pool).await.map_err(lookup_error)?;
             push_json_rows(&rows, &mut records)?;
+            lookup_batch::keep_chunk(&mut records, from, &keys, chunk, &query.key);
         }
         lookup_batch::answer(&keys, records, &query.key, self.lookup_result)
             .map_err(PublisherError::NonRetryable)

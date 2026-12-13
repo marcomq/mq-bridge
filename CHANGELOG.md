@@ -40,8 +40,7 @@ All notable changes to `mq-bridge`. Newest first.
 - **`grpc`: a served unary method calls the route's output directly** when the route has default
   options and no middleware. Its requests now run at the same time instead of one after the other,
   a failed one returns `INTERNAL` without affecting the others, and a handler stops when its client
-  cancels the call. A `Subscribe` stream on the method's topic no longer sees these calls, only
-  those made with `Publish`. Set `concurrency` or `batch_size` to keep the read loop. The listener also
+  cancels the call. Set `concurrency` or `batch_size` to keep the read loop. The listener also
   sets `TCP_NODELAY`.
 - **`grpc` servers, and direct `websocket` routes on Linux, serve each connection on one thread.**
   They start one single-threaded runtime per tokio worker (threads named `mqb-io`). A gRPC
@@ -59,6 +58,36 @@ All notable changes to `mq-bridge`. Newest first.
   query per message before.
 - **`lookup`: an empty array counts as not found.** `lookup.found` is `false` for `[]` from any
   source, for example `http`; the `[]` is still written into the payload. It was `true` before.
+
+### Fixed
+
+- **A `file` source with `group_subscribe` no longer loses a batch that failed while other workers
+  delivered later ones.** With `concurrency` above 1 and a failed send, the saved offset moved on
+  past the failed batch, so the reconnect skipped it and the route still ended as completed. The
+  offset now stays in front of the first batch that was not delivered.
+- **After a reconnect, a `file` source reads again only what was not delivered.** It went back to
+  the first failed batch and repeated everything other workers had delivered behind it (19,000
+  duplicates for 200,000 lines with `concurrency: 10`). It now keeps those ranges for the route's
+  run and leaves them out. A send whose outcome is unknown can still repeat, and so can delivered
+  rows read together with a blank line, which hides their place in the file.
+- **A killed `group_subscribe` route repeats far fewer rows.** Every commit waited for its own sync
+  of the offset file, so up to `commit_concurrency_limit` batches queued up behind it. A commit now
+  writes the offset and one sync at a time follows in the background. After a power loss the
+  offset can be as old as the last finished sync, which repeats rows but loses none. An offset
+  that could not be written is written with the next commit or when the route stops.
+- **A `file` source with `subscribe` or `read_from_tail` no longer skips a batch that failed before
+  anything was committed.** The reconnect started at the end of the file again. It now goes on
+  where the route started, and reads a file that was replaced meanwhile from its beginning.
+- **After a log rotation, a reconnect keeps the progress in the new file.** It was saved under the
+  old file, so `consume` repeated the new file and `subscribe` jumped to its end. A file replaced
+  while the route reconnects is read from its beginning, also with `group_subscribe`.
+- **Secrets in a map keep their names when they come back from the environment.** A header such as
+  `Authorization` in the `custom_headers` of `http` or the `headers` of `http_bulk`, gRPC
+  `metadata` and the `env` of an MCP server were used under their encoded name.
+- **A stopped `grpc` server closes its connections.** Some stayed open and answered every call
+  with `UNIMPLEMENTED`, also after the route had started again on the same address.
+- **A direct `websocket` route no longer loops at full CPU while `accept` fails,** for example
+  without free file descriptors.
 
 ## 2.0.0 (2026-12-11)
 

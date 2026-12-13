@@ -596,9 +596,11 @@ impl ClickHousePublisher {
                 format!("{{p{i}:{ty}}}")
             });
             let body = self.select(&sql, &params).await?;
+            let from = records.len();
             for row in json_rows(&body) {
                 records.push(row?);
             }
+            lookup_batch::keep_chunk(&mut records, from, &keys, chunk, &list.key);
         }
         lookup_batch::answer(&keys, records, &list.key, self.lookup_result)
             .map_err(PublisherError::NonRetryable)
@@ -1368,6 +1370,25 @@ mod tests {
                 (String::from_utf8_lossy(&m.payload).into_owned(), retryable)
             })
             .collect()
+    }
+
+    /// The server matches loosely: each of the two chunk queries returns both rows of `a`.
+    #[tokio::test]
+    async fn a_row_returned_for_two_lookup_chunks_is_collected_once() {
+        let row = r#"{"id":"a","n":1}"#;
+        let url = serve(move |_| (200, format!("{row}\n{row}\n"))).await;
+        let mut config = config(&url);
+        config.lookup_query = Some("SELECT id, n FROM t WHERE id IN (%{payload:id})".into());
+        config.lookup_result = LookupResult::All;
+        let publisher = ClickHousePublisher::new(&config).await.unwrap();
+        let ask = |id: &str| msg(&serde_json::json!({ "id": id }), &[]);
+        let mut requests = vec![ask("A")];
+        requests.extend((1..lookup_batch::MAX_KEYS_PER_QUERY).map(|i| ask(&format!("k{i}"))));
+        requests.push(ask("a"));
+        let answers = publisher.lookup_batch(&requests).await.unwrap().unwrap();
+        assert_eq!(answers[0], Some(serde_json::json!([])));
+        let row = serde_json::json!({"id": "a", "n": 1});
+        assert_eq!(answers.last(), Some(&Some(serde_json::json!([row, row]))));
     }
 
     #[tokio::test]

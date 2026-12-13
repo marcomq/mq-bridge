@@ -6220,6 +6220,213 @@ async fn a_reconnect_resumes_a_file_after_its_committed_rows() {
     }
 }
 
+/// Says how many messages of a batch holding these rows get through before the rest fails.
+type FailAfter = Arc<dyn Fn(&[u64]) -> Option<usize> + Send + Sync>;
+
+/// Delivers rows as their id and `mqb.src.file_record`, and fails where `fail_after` says so.
+struct RowSink {
+    packed: bool,
+    fail_after: FailAfter,
+    delivered: Arc<Mutex<Vec<(u64, String)>>>,
+}
+
+#[async_trait::async_trait]
+impl MessagePublisher for RowSink {
+    async fn send_batch(
+        &self,
+        mut messages: Vec<CanonicalMessage>,
+    ) -> Result<SentBatch, PublisherError> {
+        let rows_of = |message: &CanonicalMessage| -> Vec<(u64, String)> {
+            let payload = message.get_payload_str();
+            let record = message.get_metadata("mqb.src.file_record");
+            let record = record.unwrap_or_default().to_string();
+            if crate::support::pack::is_block(message, crate::support::pack::CSV) {
+                let ids = payload
+                    .lines()
+                    .skip(1)
+                    .map(|r| r.split(',').next().unwrap());
+                return ids.map(|id| (id.parse().unwrap(), String::new())).collect();
+            }
+            let row: serde_json::Value = serde_json::from_str(&payload).unwrap();
+            vec![(row["id"].as_str().unwrap().parse().unwrap(), record)]
+        };
+        let rows: Vec<_> = messages.iter().map(rows_of).collect();
+        let ids: Vec<u64> = rows.iter().flatten().map(|(id, _)| *id).collect();
+        let Some(sent) = (self.fail_after)(&ids) else {
+            tokio::task::yield_now().await;
+            self.delivered
+                .lock()
+                .unwrap()
+                .extend(rows.into_iter().flatten());
+            return Ok(SentBatch::Ack);
+        };
+        // The other workers deliver the batches behind this one meanwhile.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if sent == 0 {
+            return Err(PublisherError::Connection(anyhow::anyhow!("restarted")));
+        }
+        let sent = sent.min(messages.len());
+        let delivered = rows.into_iter().take(sent).flatten();
+        self.delivered.lock().unwrap().extend(delivered);
+        let busy = || PublisherError::Retryable(anyhow::anyhow!("busy"));
+        let failed = messages.drain(sent..).map(|m| (m, busy())).collect();
+        Ok(SentBatch::Partial {
+            responses: None,
+            failed,
+        })
+    }
+
+    fn accepts_packed(&self, format: &str) -> crate::traits::PackSupport {
+        match self.packed && format == crate::support::pack::CSV {
+            true => crate::traits::PackSupport::Accept,
+            false => crate::traits::PackSupport::Unsupported("test sink".into()),
+        }
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Drains the CSV `content` into a [`RowSink`] and returns the delivered rows, sorted.
+async fn drain_rows(
+    content: &str,
+    mode: Option<&str>,
+    packed: bool,
+    retry: bool,
+    concurrency: usize,
+    fail_after: FailAfter,
+) -> Vec<(u64, String)> {
+    let id = fast_uuid_v7::gen_id().to_string();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rows.csv");
+    std::fs::write(&path, content).unwrap();
+
+    let delivered = Arc::new(Mutex::new(Vec::new()));
+    let mut factory = MockEndpointFactory::new();
+    let sink_delivered = Arc::clone(&delivered);
+    factory.publisher_behavior = Arc::new(Mutex::new(move || {
+        Ok(Box::new(RowSink {
+            packed,
+            fail_after: Arc::clone(&fail_after),
+            delivered: Arc::clone(&sink_delivered),
+        }) as Box<dyn MessagePublisher>)
+    }));
+    let factory_name = format!("row_sink_{id}");
+    register_endpoint_factory(&factory_name, Arc::new(factory)).unwrap();
+
+    let mut file = serde_json::json!({
+        "path": path.to_str().unwrap(), "format": "csv", "source_metadata": !packed
+    });
+    if let Some(mode) = mode {
+        file["mode"] = mode.into();
+        file["group_id"] = "g".into();
+    }
+    let input: Endpoint = serde_json::from_value(serde_json::json!({ "file": file })).unwrap();
+    let mut output = Endpoint::new(EndpointType::Custom {
+        name: factory_name,
+        config: serde_json::Value::Null,
+    });
+    if retry {
+        let retry = serde_json::json!({ "retry": { "max_attempts": 1 } });
+        output.middlewares = vec![serde_json::from_value(retry).unwrap()];
+    }
+    let mut route = Route::new(input, output)
+        .with_batch_size(4)
+        .with_concurrency(concurrency);
+    route.options.exit_on_empty = true;
+    route.options.reconnect_interval_ms = 1;
+
+    let handle = route.run(&format!("drain_rows_{id}")).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while handle.outcome().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the route did not finish");
+    let error = handle.status().error;
+    assert_eq!(handle.outcome(), Some(RouteOutcome::Completed), "{error:?}");
+    let mut rows = delivered.lock().unwrap().clone();
+    rows.sort_unstable();
+    rows
+}
+
+/// Workers behind a failed batch deliver theirs before the route reconnects. The file source
+/// reads again only what was not delivered: no row twice, and none lost.
+#[tokio::test]
+async fn a_reconnect_skips_what_other_workers_delivered_behind_a_failed_batch() {
+    let rows: String = (0..400).map(|i| format!("{i},row {i}\n")).collect();
+    let content = format!("id,name\n{rows}");
+    for (case, mode, packed) in [
+        ("group", Some("group_subscribe"), false),
+        ("rows", None, false),
+        ("blocks", None, true),
+    ] {
+        let failed = AtomicBool::new(false);
+        let fail_after: FailAfter = Arc::new(move |ids| {
+            (ids.contains(&5) && !failed.swap(true, Ordering::SeqCst)).then_some(0)
+        });
+        let rows = drain_rows(&content, mode, packed, false, 4, fail_after).await;
+        let ids: Vec<u64> = rows.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, (0..400).collect::<Vec<u64>>(), "{case}");
+        // The positions a sink names its parts by stay those of a run without a failure.
+        if case == "rows" {
+            assert!(rows.iter().all(|(id, record)| *record == id.to_string()));
+        }
+    }
+}
+
+/// Random outages and partly failed batches lose no row, and where every row's position is
+/// known none comes twice. Blank lines hide positions: a row may come again, never be lost.
+#[tokio::test]
+async fn random_sink_failures_lose_and_repeat_no_file_row() {
+    for seed in 1..=24u64 {
+        let packed = seed % 3 == 0;
+        let mode = (seed % 3 == 1).then_some("group_subscribe");
+        let (retry, blanks) = (seed % 2 == 0, seed % 8 >= 6);
+        let concurrency = [1, 4, 8][(seed % 5 % 3) as usize];
+        let blank = |i: u64| if blanks && i % 7 == 3 { "\n" } else { "" };
+        let rows: String = (0..1000)
+            .map(|i| format!("{i},row {i}\n{}", blank(i)))
+            .collect();
+
+        let random = Mutex::new((seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), 6));
+        let fail_after: FailAfter = Arc::new(move |ids| {
+            // A drain that delivered nothing yet gives up instead of reconnecting.
+            if ids.contains(&0) {
+                return None;
+            }
+            let mut random = random.lock().unwrap();
+            for shift in [13, 7, 17] {
+                random.0 ^= if shift == 7 {
+                    random.0 >> shift
+                } else {
+                    random.0 << shift
+                };
+            }
+            let value = random.0 >> 20;
+            if random.1 == 0 || value % 12 != 0 {
+                return None;
+            }
+            random.1 -= 1;
+            Some((value / 12 % 4) as usize)
+        });
+        let content = format!("id,name\n{rows}");
+        let rows = drain_rows(&content, mode, packed, retry, concurrency, fail_after).await;
+        let mut ids: Vec<u64> = rows.iter().map(|(id, _)| *id).collect();
+        if blanks {
+            ids.dedup();
+        }
+        assert_eq!(ids.len(), 1000, "seed {seed}: rows lost or repeated");
+        assert_eq!(ids, (0..1000).collect::<Vec<u64>>(), "seed {seed}");
+        if mode.is_none() && !packed {
+            let kept = rows.iter().all(|(id, record)| *record == id.to_string());
+            assert!(kept, "seed {seed}: a row changed its record index");
+        }
+    }
+}
+
 /// A source of requests outside the crate gets the output of a route that answers them.
 #[tokio::test]
 async fn a_custom_source_is_offered_an_output_that_answers_requests() {

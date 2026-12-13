@@ -53,6 +53,8 @@ mod untyped;
 pub(crate) use secrets::decode_secret_map_key;
 #[cfg(feature = "config")]
 pub(crate) use secrets::decode_sensitive_map_key;
+#[cfg(any(feature = "http", feature = "http-bulk", feature = "grpc"))]
+pub(crate) use secrets::decode_string_map_keys;
 #[cfg(not(feature = "config"))]
 pub(crate) use untyped::{
     create_consumer, create_publisher, endpoint_label, retries_and_dead_letters,
