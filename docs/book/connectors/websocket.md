@@ -46,7 +46,8 @@ at the moment the server goes away is lost. Connect, TLS and upgrade together ma
 10 seconds. A send has no limit of its own: add the `timeout` middleware for a server that
 may stop reading.
 
-A listener closes its connections when its route stops. A client that does not read its
+A listener closes its connections when its route stops or reconnects, which it does when the
+output lost its connection or once sends have failed for 5 seconds (at least 10) without a success in between. A client that does not read its
 replies for 10 seconds is disconnected. A message the route rejects is not signalled to
 the client; only a reply is. A route with a `websocket` input is therefore at-most-once, and
 `required_delivery: at_least_once` refuses it.

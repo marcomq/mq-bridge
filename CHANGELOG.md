@@ -69,6 +69,16 @@ All notable changes to `mq-bridge`. Newest first.
 
 ### Fixed
 
+- **An `http` or served `grpc` route no longer reports a dropped message as delivered.** When the
+  output, a handler or an output middleware such as `transform` failed a message for good, the
+  caller got `202 Message processed` (gRPC: an acknowledgement or an empty reply). It now gets
+  `500` (gRPC: `INTERNAL`, or a NACK for a Bridge client), as routes on the inline path already
+  answered. The caller may therefore resend it; a `dlq` on the output still turns it into a
+  success. Messages that an input middleware drops are still acknowledged.
+- **A failed send no longer closes the port of an `http`, `websocket` or served `grpc` route for
+  `reconnect_interval_ms`.** One failed database `lookup` made the listener unreachable for 5
+  seconds and disconnected every WebSocket client. Now only the message concerned fails. The route still reconnects after a lost
+  connection, or once sends have failed for 5 seconds (at least 10) without a success in between.
 - **A `file` source with `group_subscribe` no longer loses a batch that failed while other workers
   delivered later ones.** With `concurrency` above 1 and a failed send, the saved offset moved on
   past the failed batch, so the reconnect skipped it and the route still ended as completed. The

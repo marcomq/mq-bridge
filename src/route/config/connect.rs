@@ -239,6 +239,7 @@ impl Route {
             has_parallel_marker: has(|m| matches!(m, Middleware::Parallel(_))),
             commits_on_close: self.output_load_mode().is_some(),
             transient_failure_policy,
+            serves_clients: crate::endpoints::delivery::serves_clients(input),
         };
         Ok(RouteParts {
             publisher,

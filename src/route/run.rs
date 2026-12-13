@@ -319,6 +319,7 @@ impl RunSetup {
             drops: signals.drops.take(),
             sends: signals.sends.take(),
             nacked_in_a_row: Default::default(),
+            failing_since: Default::default(),
             awaiting_redelivery: Default::default(),
             any_awaiting_redelivery: Default::default(),
         });

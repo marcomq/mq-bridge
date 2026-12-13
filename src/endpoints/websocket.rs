@@ -1551,6 +1551,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_send_keeps_the_clients_connected() {
+        let mut config = WebSocketConfig::new("127.0.0.1:0");
+        config.url = format!("127.0.0.1:{}", crate::test_utils::get_free_port());
+        let url = format!("ws://{}", config.url);
+        let input = crate::models::EndpointType::WebSocket(config);
+        let route = crate::Route::new(input.into(), crate::models::Endpoint::new_response())
+            .with_batch_size(2) // not the direct path
+            .with_handler(|msg: CanonicalMessage| async move {
+                match msg.get_payload_str().as_ref() {
+                    "busy" => Err(crate::HandlerError::Retryable(anyhow!("busy"))),
+                    _ => Ok(crate::Handled::Publish(msg)),
+                }
+            });
+        let handle = route.run("websocket_failed_send").await.unwrap();
+        let mut client = raw_client(&url).await;
+        for _ in 0..3 {
+            client.send(Message::text("busy")).await.unwrap();
+            // A batch of their own each: the handler aborts a batch after a retryable error.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            client.send(Message::text("ok")).await.unwrap();
+            let reply = tokio::time::timeout(std::time::Duration::from_secs(5), client.next()).await;
+            let reply = reply.expect("no reply").expect("disconnected").unwrap();
+            assert_eq!(reply.as_text(), Some("ok"));
+        }
+        handle.stop().await;
+    }
+
+    #[tokio::test]
     async fn a_dropped_listener_closes_its_idle_connections() {
         let consumer = listener_with(WebSocketConfig::new("127.0.0.1:0")).await;
         let mut client = raw_client(consumer.url()).await;

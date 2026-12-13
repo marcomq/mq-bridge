@@ -379,11 +379,15 @@ input:
 
 This is useful when you want stable, explicit semantics regardless of future optimizations, or when you want to avoid the inline path's response behavior differences. In particular, the inline path does not automatically echo unchanged request metadata back as HTTP response headers.
 
+When the output fails a request, an HTTP route answers it with `500` and keeps listening. It
+reconnects, with the port closed for `reconnect_interval_ms`, only when the output lost its
+connection or once sends have failed for 5 seconds (at least 10) without a success in between.
+
 For HTTP publishers, `pass_through_status: true` treats non-2xx response statuses as response
 data instead of publisher errors. On a non-streaming HTTP request/reply route, it also keeps the
-listener running after a transient sink failure and returns HTTP 502 to the request. For composite
-outputs such as `fanout`, every leaf sink must opt in; mixed outputs retain the normal
-stop-and-reconnect policy. Streamable HTTP inputs retain their protocol-specific error frames;
+listener running after every transient sink failure and returns HTTP 502 to the request. For
+composite outputs such as `fanout`, every leaf sink must opt in; mixed outputs retain the policy
+above. Streamable HTTP inputs retain their protocol-specific error frames;
 neither they nor `fire_and_forget` consumers use this 502 behavior.
 
 ### Connection Sharing

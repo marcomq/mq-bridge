@@ -170,13 +170,12 @@ $ curl -X POST localhost:8080 -d '{"id": 1, "quantity": 3}'
 {"id":1,"quantity":3,"total_cents":750,"priced_by":"python"}
 ```
 
-If `pricing` is down, the client gets a 500. The `orders` route then reconnects, and its HTTP
-port is closed for a few seconds meanwhile.
+If `pricing` is down, the client gets a 500. If that goes on for 5 seconds, the `orders`
+route reconnects, and its HTTP port is closed for a few seconds meanwhile.
 
-Don't raise in `orders` to reject an order: a message that fails in the handler is dropped, and
-the client gets a 202. Put checks that need an error response into the service that answers
-with `response: {}`, and return the error as a reply with an `http_status_code`, as `pricing`
-does for an invalid quantity. An exception there fails the gRPC call, with the same effect on
+Don't raise in `orders` to reject an order: the client gets a 500 without the reason. Put
+checks that need an error response into the service that answers with `response: {}`, and return
+the error as a reply with an `http_status_code`, as `pricing` does for an invalid quantity. An exception there fails the gRPC call, with the same effect on
 `orders` as an outage.
 
 ### When a handler needs the answer itself

@@ -3117,3 +3117,59 @@ async fn a_secret_header_name_is_decoded_after_the_env_round_trip() {
     assert_eq!(state.custom_headers["Authorization"], "new");
     assert_eq!(state.custom_headers["X-Trace"], "t");
 }
+
+/// What callers see when the output fails: an error status for every failed message, and a
+/// listener that stays open. Only failures without any success in between reconnect the route.
+#[tokio::test]
+async fn failed_sends_answer_500_and_keep_the_listener_open() {
+    init_crypto();
+    let addr = format!("127.0.0.1:{}", get_free_port());
+    let input = Endpoint::new(EndpointType::Http(HttpConfig {
+        url: addr.clone(),
+        ..Default::default()
+    }));
+    let output = Endpoint::new(EndpointType::Null);
+    let mut route = crate::Route::new(input, output).with_handler(|msg: CanonicalMessage| async move {
+        match msg.get_payload_str().as_ref() {
+            "refused" => Err(crate::HandlerError::NonRetryable(anyhow::anyhow!("refused"))),
+            "busy" => Err(crate::HandlerError::Retryable(anyhow::anyhow!("busy"))),
+            _ => Ok(crate::Handled::Ack),
+        }
+    });
+    // Longer than the test: a reconnect would leave the port closed.
+    route.options.reconnect_interval_ms = 60_000;
+    let handle = route.run("http_failed_sends").await.unwrap();
+
+    let client = reqwest::Client::new();
+    let post = |body: &'static str| client.post(format!("http://{addr}")).body(body).send();
+    let cases = [("refused", 500), ("ok", 202), ("busy", 500), ("ok", 202)];
+    for round in 0..6 {
+        for (body, expected) in cases {
+            let status = post(body).await.unwrap().status().as_u16();
+            assert_eq!(status, expected, "{body} in round {round}");
+        }
+    }
+
+    // In one batch, each caller gets the answer to its own message.
+    let mixed = (0..60).map(|i| cases[i % 2]).map(|(body, expected)| {
+        let sent = post(body);
+        async move { assert_eq!(sent.await.unwrap().status().as_u16(), expected, "{body}") }
+    });
+    futures::future::join_all(mixed).await;
+
+    // A short outage under load stays below the time limit.
+    for _ in 0..30 {
+        assert_eq!(post("busy").await.unwrap().status().as_u16(), 500);
+    }
+    assert_eq!(post("ok").await.unwrap().status().as_u16(), 202);
+
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while handle.status().healthy {
+            let _ = post("busy").await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("a route whose sends all fail must reconnect");
+    handle.stop().await;
+}

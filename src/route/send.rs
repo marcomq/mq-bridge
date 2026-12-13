@@ -34,7 +34,18 @@ pub(super) struct OutputPolicy {
     /// The disconnect hook commits what was loaded, as with `load_mode`.
     pub(super) commits_on_close: bool,
     pub(super) transient_failure_policy: TransientPublishFailurePolicy,
+    /// The input is a server, whose clients resend: a refused message is nacked instead of
+    /// acked, and a transient failure leaves the listener open.
+    pub(super) serves_clients: bool,
 }
+
+/// Failed sends in a row after which a route that serves clients reconnects after all: some
+/// outputs report a connection only a new publisher can replace as a retryable error.
+const MAX_FAILED_ANSWERS: u32 = 10;
+
+/// How long sends must have failed as well, so that a short outage under load, which fails many
+/// requests within milliseconds, doesn't close the port.
+const MAX_FAILING_TIME: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl OutputPolicy {
     /// Whether a failed send nacks its messages and the run goes on, expecting them back.
@@ -54,6 +65,8 @@ pub(super) struct SendContext {
     pub(super) sends: Option<Arc<PendingSends>>,
     /// Batches in a row that were nacked as a whole while the route kept running.
     pub(super) nacked_in_a_row: std::sync::atomic::AtomicU32,
+    /// When the first of these failed, on a route that serves clients.
+    pub(super) failing_since: std::sync::Mutex<Option<tokio::time::Instant>>,
     /// Messages nacked for the source to deliver again while the run went on, until delivered.
     pub(super) awaiting_redelivery: std::sync::Mutex<Awaiting>,
     /// Whether `awaiting_redelivery` has any, so a send checks it without the lock.
@@ -149,6 +162,22 @@ pub(super) fn apply_server_failure_policy(
     for (message_id, disposition) in message_ids.iter().zip(dispositions) {
         if matches!(disposition, MessageDisposition::Nack) {
             *disposition = bad_gateway_reply(*message_id);
+        }
+    }
+}
+
+/// Nacks the refused messages among `message_ids`, so their caller isn't told they arrived.
+fn nack_refused(
+    message_ids: &[u128],
+    failed: &[(crate::CanonicalMessage, PublisherError)],
+    dispositions: &mut [MessageDisposition],
+) {
+    let failed_ids: HashSet<u128> = failed.iter().map(|(m, _)| m.message_id).collect();
+    // A single message fails as a whole, whatever ids its failures carry.
+    let single = message_ids.len() == 1 && !failed.is_empty();
+    for (id, disposition) in message_ids.iter().zip(dispositions) {
+        if matches!(disposition, MessageDisposition::Ack) && (single || failed_ids.contains(id)) {
+            *disposition = MessageDisposition::Nack;
         }
     }
 }
@@ -319,7 +348,11 @@ pub(super) async fn send_batch_and_commit(
             let rows = crate::canonical_message::packed_rows(
                 failed.iter().filter(|(_, e)| drops(e)).map(|(m, _)| m),
             );
-            let dispositions = scratch.dispositions(responses, &failed, policy.has_dlq_middleware);
+            let mut dispositions =
+                scratch.dispositions(responses, &failed, policy.has_dlq_middleware);
+            if policy.serves_clients {
+                nack_refused(&scratch.message_ids, &failed, &mut dispositions);
+            }
             let dropped = (failed.into_iter())
                 .filter(|(_, e)| drops(e))
                 .map(|(m, e)| (m.message_id, e))
@@ -481,6 +514,22 @@ impl SendContext {
         }
     }
 
+    /// Whether the route keeps its listener open after a transient failure.
+    fn keeps_answering(&self) -> bool {
+        if !self.policy.serves_clients {
+            return false;
+        }
+        let failed_before = self.nacked_in_a_row.fetch_add(1, Ordering::Relaxed);
+        let mut since = (self.failing_since.lock()).unwrap_or_else(|e| e.into_inner());
+        if failed_before == 0 {
+            *since = None;
+        }
+        let failing = since
+            .get_or_insert_with(tokio::time::Instant::now)
+            .elapsed();
+        failed_before + 1 < MAX_FAILED_ANSWERS || failing < MAX_FAILING_TIME
+    }
+
     /// Some messages failed, one of them transiently: commit the batch at once, then keep
     /// listening, stop the route, or let the failed ones be redelivered.
     #[allow(clippy::too_many_arguments)]
@@ -522,6 +571,9 @@ impl SendContext {
             .filter(|(_, d)| matches!(d, MessageDisposition::Nack))
             .map(|(id, _)| *id)
             .collect();
+        if policy.serves_clients {
+            nack_refused(&scratch.message_ids, &failed, &mut dispositions);
+        }
         match commit(dispositions).await {
             Ok(()) => record_dropped(
                 self.drops.as_ref(),
@@ -535,6 +587,10 @@ impl SendContext {
                 "Transient publisher error returned to server request; keeping listener active: {}",
                 err
             );
+            return Ok(());
+        }
+        if !lost_connection && self.keeps_answering() {
+            warn!("Transient error, nothing is redelivered; keeping listener active: {err}");
             return Ok(());
         }
         // An ordered sink must not take later batches ahead of the redelivered ones, and a
@@ -568,7 +624,11 @@ impl SendContext {
             e,
             PublisherError::Retryable(_) | PublisherError::Connection(_)
         );
-        let disposition = failure_disposition(&e, policy.has_dlq_middleware);
+        let disposition = if policy.serves_clients {
+            MessageDisposition::Nack
+        } else {
+            failure_disposition(&e, policy.has_dlq_middleware)
+        };
         let mut dispositions = vec![disposition; scratch.message_ids.len()];
         if transient {
             apply_server_failure_policy(
@@ -601,6 +661,10 @@ impl SendContext {
                 scratch.message_ids.iter().map(|id| (*id, &e)),
                 scratch.rows,
             );
+            Ok(())
+        } else if matches!(e, PublisherError::Retryable(_)) && self.keeps_answering() {
+            commit_result?;
+            warn!("Transient error, nothing is redelivered; keeping listener active: {e}");
             Ok(())
         } else {
             Err(e.into())
