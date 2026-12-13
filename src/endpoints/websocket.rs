@@ -1557,7 +1557,7 @@ mod tests {
         let url = format!("ws://{}", config.url);
         let input = crate::models::EndpointType::WebSocket(config);
         let route = crate::Route::new(input.into(), crate::models::Endpoint::new_response())
-            .with_batch_size(2) // not the direct path
+            .with_batch_size(1) // not the direct path; a retryable error aborts the rest of its batch
             .with_handler(|msg: CanonicalMessage| async move {
                 match msg.get_payload_str().as_ref() {
                     "busy" => Err(crate::HandlerError::Retryable(anyhow!("busy"))),
@@ -1568,8 +1568,6 @@ mod tests {
         let mut client = raw_client(&url).await;
         for _ in 0..3 {
             client.send(Message::text("busy")).await.unwrap();
-            // A batch of their own each: the handler aborts a batch after a retryable error.
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             client.send(Message::text("ok")).await.unwrap();
             let reply = tokio::time::timeout(std::time::Duration::from_secs(5), client.next()).await;
             let reply = reply.expect("no reply").expect("disconnected").unwrap();
