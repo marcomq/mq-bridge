@@ -31,15 +31,15 @@ struct Undo {
 }
 
 /// A secret in `set` comes back from the environment under an encoded name.
-fn set_name(key: &String) -> String {
-    decode_sensitive_map_key(key).unwrap_or_else(|| key.clone())
+fn set_name(key: &str) -> String {
+    decode_sensitive_map_key(key).unwrap_or_else(|| key.to_owned())
 }
 
 impl MetadataMiddleware {
     /// The metadata keys that `set` writes.
     #[cfg(feature = "http")]
     pub(crate) fn set_names(&self) -> impl Iterator<Item = String> {
-        self.set.keys().map(set_name)
+        self.set.keys().map(|key| set_name(key))
     }
 }
 
