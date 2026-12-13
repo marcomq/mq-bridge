@@ -837,7 +837,7 @@ fn setup_http_state_and_channel(
     // Validate custom header names/values once at startup so a malformed entry is a
     // configuration error instead of a per-request panic in the response builders
     // (which unwrap after `builder.header(...)`).
-    let custom_headers = crate::models::decode_string_map_keys(&config.custom_headers);
+    let custom_headers = crate::models::decode_header_map_keys(&config.custom_headers);
     for (name, value) in &custom_headers {
         hyper::header::HeaderName::from_bytes(name.as_bytes())
             .map_err(|e| anyhow::anyhow!("Invalid custom_headers name '{name}': {e}"))?;

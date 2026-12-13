@@ -129,7 +129,7 @@ struct LookupQuery {
 
 impl LookupQuery {
     fn parse(sql: &str) -> anyhow::Result<Self> {
-        let list = lookup_batch::parse_sql(sql)?;
+        let list = lookup_batch::parse_sql(sql, true)?;
         let mut parts = Vec::new();
         let mut tokens = Vec::new();
         let mut part = String::new();

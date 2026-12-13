@@ -3473,7 +3473,12 @@ impl MessageConsumer for FileConsumer {
             return None;
         };
         let tracker = &c.tracking.as_ref().filter(|_| c.has_offset_file())?.tracker;
-        Some(Box::pin(async move { Ok(tracker.sync().await?) }))
+        Some(Box::pin(async move {
+            tracker.sync().await.map_err(|e| {
+                let reason = anyhow::Error::new(e).context("the group's offset was not saved");
+                ConsumerError::Permanent(reason).into()
+            })
+        }))
     }
 
     /// Packs CSV records into blocks when the sink takes them and no offset is committed per
@@ -3589,7 +3594,9 @@ impl FileConsumer {
                         // Stop at the end-of-file marker; remember it so the next
                         // call surfaces the empty batch after this data is served.
                         Ok(chunk) if chunk.messages.is_empty() => c.pending_eof = true,
-                        Ok(chunk) if chunk.seam.is_some() => c.after_seam = Some(chunk),
+                        Ok(chunk) if chunk.seam.is_some() && !c.buffer.is_empty() => {
+                            c.after_seam = Some(chunk)
+                        }
                         Ok(chunk) => c.take_chunk(chunk, &mut self.next_record),
                         Err(_) => break, // Channel is empty or disconnected
                     }

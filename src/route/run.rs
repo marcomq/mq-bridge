@@ -355,12 +355,21 @@ impl RunSetup {
             gate.shutdown().await;
         }
         self.commit_router.shutdown().await;
-        run_consumer_disconnect_hook(name, consumer).await;
+        let closed = consumer_disconnect_result(name, consumer).await;
         let context = self.send_context;
-        context
+        let end = context
             .policy
             .close_publisher(name, &context.publisher, result)
-            .await
+            .await;
+        match (end, closed) {
+            // Permanent only: the output is complete, so a reconnect must not drain again.
+            (Ok(RunEnd::Drained), Err(err))
+                if matches!(err.downcast_ref(), Some(ConsumerError::Permanent(_))) =>
+            {
+                Err(err)
+            }
+            (end, _) => end,
+        }
     }
 }
 

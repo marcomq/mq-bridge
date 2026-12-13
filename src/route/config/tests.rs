@@ -2700,6 +2700,7 @@ struct HookState {
     shared_mutations: Arc<AtomicUsize>,
     fail_consumer_connect: Arc<AtomicBool>,
     fail_consumer_disconnect: Arc<AtomicBool>,
+    permanent_disconnect_error: Arc<AtomicBool>,
     fail_publisher_disconnect: Arc<AtomicBool>,
 }
 
@@ -2730,7 +2731,11 @@ impl MessageConsumer for HookConsumer {
                 .consumer_disconnects
                 .fetch_add(1, Ordering::SeqCst);
             if self.state.fail_consumer_disconnect.load(Ordering::SeqCst) {
-                return Err(anyhow::anyhow!("consumer disconnect hook failed"));
+                let error = anyhow::anyhow!("consumer disconnect hook failed");
+                if self.state.permanent_disconnect_error.load(Ordering::SeqCst) {
+                    return Err(ConsumerError::Permanent(error).into());
+                }
+                return Err(error);
             }
             Ok(())
         }))
@@ -2835,6 +2840,28 @@ async fn test_lifecycle_hooks_called_once_sequentially() {
     assert_eq!(state.publisher_connects.load(Ordering::SeqCst), 1);
     assert_eq!(state.publisher_disconnects.load(Ordering::SeqCst), 1);
     assert_eq!(state.shared_mutations.load(Ordering::SeqCst), 2);
+}
+
+/// A source that can't save its position at the end fails the drain, and isn't drained again.
+#[tokio::test]
+async fn test_permanent_consumer_disconnect_failure_fails_a_drained_route() {
+    let state = HookState::default();
+    state
+        .permanent_disconnect_error
+        .store(true, Ordering::SeqCst);
+    state.fail_consumer_disconnect.store(true, Ordering::SeqCst);
+    let route = hook_route(state.clone(), 1);
+
+    let err = route
+        .run_until_err("test_consumer_disconnect_failure", None, None)
+        .await
+        .unwrap_err();
+
+    assert!(matches!(
+        err.downcast_ref::<ConsumerError>(),
+        Some(ConsumerError::Permanent(_))
+    ));
+    assert_eq!(state.publisher_disconnects.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

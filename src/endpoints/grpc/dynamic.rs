@@ -92,7 +92,7 @@ pub(super) fn apply_call_metadata(config: &GrpcConfig, metadata: &mut MetadataMa
         );
     }
 
-    for (name, value) in &crate::models::decode_string_map_keys(&config.metadata) {
+    for (name, value) in &crate::models::decode_header_map_keys(&config.metadata) {
         let key = MetadataKey::<Ascii>::from_bytes(name.as_bytes())
             .map_err(|error| anyhow::anyhow!("invalid gRPC metadata key '{name}': {error}"))?;
         let value = MetadataValue::<Ascii>::try_from(value.as_str()).map_err(|error| {

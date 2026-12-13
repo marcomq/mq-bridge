@@ -370,6 +370,8 @@ pub trait MessageConsumer: Send + Sync {
     ///
     /// The route awaits this hook during shutdown or reconnect cleanup. Errors are logged as
     /// warnings and do not replace the route's original result.
+    /// A [`ConsumerError::Permanent`] is different: it fails a drained route, for a position
+    /// that could not be saved at the end.
     fn on_disconnect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
         None
     }

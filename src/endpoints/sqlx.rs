@@ -1075,7 +1075,7 @@ impl MessagePublisher for SqlxPublisher {
             writes: false,
         }) = &self.lookup
         {
-            let answers = self.lookup_list(query, source, &messages).await;
+            let answers = self.lookup_list(query, source, false, &messages).await;
             if let Some(sent) = lookup_batch::sent_batch(&messages, answers, FOUND_KEY) {
                 return sent;
             }
@@ -1122,8 +1122,8 @@ impl MessagePublisher for SqlxPublisher {
         requests: &[CanonicalMessage],
     ) -> Option<Result<Vec<Option<serde_json::Value>>, PublisherError>> {
         match &self.lookup {
-            Some(SqlLookup::List { query, source, .. }) => {
-                Some(self.lookup_list(query, source, requests).await)
+            Some(SqlLookup::List { query, source, writes }) => {
+                Some(self.lookup_list(query, source, *writes, requests).await)
             }
             Some(SqlLookup::Single(sql, sources)) => {
                 self.lookup_writing_batch(sql, sources, requests).await

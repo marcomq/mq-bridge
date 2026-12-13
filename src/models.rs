@@ -49,11 +49,13 @@ pub(crate) use crate::endpoints::{
 pub(crate) use crate::route::endpoint_label;
 #[cfg(not(feature = "config"))]
 mod untyped;
+#[cfg(any(feature = "http", feature = "http-bulk", feature = "grpc"))]
+pub(crate) use secrets::decode_header_map_keys;
 #[cfg(feature = "grpc")]
 pub(crate) use secrets::decode_secret_map_key;
 #[cfg(feature = "config")]
 pub(crate) use secrets::decode_sensitive_map_key;
-#[cfg(any(feature = "http", feature = "http-bulk", feature = "grpc"))]
+#[cfg(feature = "llm-agent")]
 pub(crate) use secrets::decode_string_map_keys;
 #[cfg(not(feature = "config"))]
 pub(crate) use untyped::{

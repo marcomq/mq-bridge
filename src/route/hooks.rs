@@ -79,12 +79,21 @@ pub(crate) async fn publisher_disconnect_result(
 }
 
 pub(crate) async fn run_consumer_disconnect_hook(route_name: &str, consumer: &dyn MessageConsumer) {
-    if let Some(hook) = consumer.on_disconnect_hook() {
-        if let Err(err) = hook.await {
-            warn!(
-                "Consumer on_disconnect hook failed for route '{}': {}",
-                route_name, err
-            );
-        }
-    }
+    let _ = consumer_disconnect_result(route_name, consumer).await;
+}
+
+/// Runs the consumer's disconnect hook and also returns its error, which is otherwise only logged.
+pub(super) async fn consumer_disconnect_result(
+    route_name: &str,
+    consumer: &dyn MessageConsumer,
+) -> anyhow::Result<()> {
+    let Some(hook) = consumer.on_disconnect_hook() else {
+        return Ok(());
+    };
+    hook.await.inspect_err(|err| {
+        warn!(
+            "Consumer on_disconnect hook failed for route '{}': {}",
+            route_name, err
+        );
+    })
 }

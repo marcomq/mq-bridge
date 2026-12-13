@@ -69,7 +69,7 @@ jobs:
       - name: Run
         run: |
           pip install -r python/requirements.txt
-          cargo build --locked
+          cargo build --locked --target-dir target
           python python/orders.py &
           ask() {
             curl -sSf --retry 20 --retry-delay 1 --retry-all-errors \

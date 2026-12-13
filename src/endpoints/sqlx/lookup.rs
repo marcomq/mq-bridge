@@ -37,7 +37,8 @@ pub(super) enum SqlLookup {
 
 impl SqlLookup {
     pub(super) fn parse(sql: &str, driver_name: &str) -> anyhow::Result<Self> {
-        let Some(query) = lookup_batch::parse_sql(sql)? else {
+        let backslash = matches!(driver_name, "MySQL" | "MariaDB");
+        let Some(query) = lookup_batch::parse_sql(sql, backslash)? else {
             let (sql, sources) = parse_insert_template(sql, driver_name)?;
             return Ok(Self::Single(sql, sources));
         };
@@ -299,8 +300,15 @@ impl SqlxPublisher {
                     rows => rows.json()?,
                 }
             }
-            (Some(SqlLookup::List { query, source, .. }), _) => self
-                .lookup_list(query, source, std::slice::from_ref(message))
+            (
+                Some(SqlLookup::List {
+                    query,
+                    source,
+                    writes,
+                }),
+                _,
+            ) => self
+                .lookup_list(query, source, *writes, std::slice::from_ref(message))
                 .await?
                 .pop()
                 .flatten(),
@@ -620,11 +628,13 @@ impl SqlxPublisher {
         Ok(Some(answers))
     }
 
-    /// Answers every message with one `IN (…)` query per chunk of distinct keys.
+    /// Answers every message with one `IN (…)` query per chunk of distinct keys. A query that
+    /// `writes` may return a row only once, so its rows count for the keys of any chunk.
     pub(super) async fn lookup_list(
         &self,
         query: &ListQuery,
         source: &ColumnSource,
+        writes: bool,
         messages: &[CanonicalMessage],
     ) -> Result<Vec<Option<serde_json::Value>>, PublisherError> {
         let values: Vec<BindValue> = messages
@@ -653,7 +663,9 @@ impl SqlxPublisher {
                     .await
                     .map_err(lookup_error)?;
                 push_json_rows(&rows, &mut records)?;
-                lookup_batch::keep_chunk(&mut records, from, &keys, chunk, &query.key);
+                if !writes {
+                    lookup_batch::keep_chunk(&mut records, from, &keys, chunk, &query.key);
+                }
                 continue;
             }
             let sql = query.expand(chunk.len(), |i| {
@@ -675,7 +687,9 @@ impl SqlxPublisher {
             }
             let rows = select.fetch_all(&self.pool).await.map_err(lookup_error)?;
             push_json_rows(&rows, &mut records)?;
-            lookup_batch::keep_chunk(&mut records, from, &keys, chunk, &query.key);
+            if !writes {
+                lookup_batch::keep_chunk(&mut records, from, &keys, chunk, &query.key);
+            }
         }
         lookup_batch::answer(&keys, records, &query.key, self.lookup_result)
             .map_err(PublisherError::NonRetryable)

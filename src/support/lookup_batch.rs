@@ -204,9 +204,9 @@ fn column_before_in(text: &str) -> anyhow::Result<String> {
 }
 
 /// `sql` with a space for each quoted text and comment. One that is never closed stays, so a
-/// misread quote cannot hide the SQL behind it.
+/// misread quote cannot hide the SQL behind it. With `backslash`, `\'` doesn't end a quote.
 #[cfg_attr(not(any(feature = "sqlite", feature = "clickhouse")), allow(dead_code))]
-fn without_quotes_and_comments(sql: &str) -> String {
+fn without_quotes_and_comments(sql: &str, backslash: bool) -> String {
     let mut out = String::with_capacity(sql.len());
     let mut rest = sql;
     while let Some(at) = rest.find(['\'', '"', '`', '-', '/']) {
@@ -214,7 +214,13 @@ fn without_quotes_and_comments(sql: &str) -> String {
         out.push_str(code);
         let end = match tail.as_bytes() {
             [quote @ (b'\'' | b'"' | b'`'), ..] => {
-                tail[1..].find(char::from(*quote)).map(|i| i + 2)
+                let mut escaped = false;
+                let close = tail.bytes().skip(1).position(|b| {
+                    let closes = b == *quote && !escaped;
+                    escaped = backslash && b == b'\\' && !escaped;
+                    closes
+                });
+                close.map(|i| i + 2)
             }
             [b'-', b'-', ..] => Some(tail.find('\n').unwrap_or(tail.len())),
             [b'/', b'*', ..] => tail[2..].find("*/").map(|i| i + 4),
@@ -229,9 +235,9 @@ fn without_quotes_and_comments(sql: &str) -> String {
 /// A plain `LIMIT n`, also written `LIMIT(n)`, would cap the whole batch, not each key;
 /// `LIMIT n BY …` is per key.
 #[cfg_attr(not(any(feature = "sqlite", feature = "clickhouse")), allow(dead_code))]
-fn has_plain_limit(sql: &str) -> bool {
+fn has_plain_limit(sql: &str, backslash: bool) -> bool {
     let space_or = |bracket: char| move |c: char| c.is_whitespace() || c == bracket;
-    let sql = without_quotes_and_comments(sql).to_ascii_lowercase();
+    let sql = without_quotes_and_comments(sql, backslash).to_ascii_lowercase();
     sql.match_indices("limit").any(|(at, word)| {
         let after = &sql[at + word.len()..];
         let count = after.trim_start_matches(space_or('('));
@@ -257,9 +263,10 @@ fn starts_subquery(element: &str) -> bool {
 }
 
 /// Parses a SQL lookup query. `Ok(None)` when it runs per message (the token is compared
-/// directly); `Ok(Some(_))` when the only token sits inside `column IN (…)`.
+/// directly); `Ok(Some(_))` when the only token sits inside `column IN (…)`. `backslash` tells
+/// whether the dialect escapes quotes with `\`.
 #[cfg_attr(not(any(feature = "sqlite", feature = "clickhouse")), allow(dead_code))]
-pub(crate) fn parse_sql(sql: &str) -> anyhow::Result<Option<ListQuery>> {
+pub(crate) fn parse_sql(sql: &str, backslash: bool) -> anyhow::Result<Option<ListQuery>> {
     let found = tokens(sql)?;
     let list = found.iter().find_map(|&(start, end)| {
         enclosing_list(sql, start, b'(', b')', ends_with_in_keyword).map(|l| (start, end, l))
@@ -279,7 +286,7 @@ pub(crate) fn parse_sql(sql: &str) -> anyhow::Result<Option<ListQuery>> {
             "`IN (…)` must hold just the one element with the token, e.g. `IN (%{{payload:id}})`"
         );
     }
-    if has_plain_limit(sql) {
+    if has_plain_limit(sql, backslash) {
         bail!(
             "drop `LIMIT` from a lookup query with `IN (%{{…}})`: it would cap the whole batch, not each key"
         );
@@ -531,24 +538,29 @@ mod tests {
     #[test]
     fn a_compared_token_runs_per_message() {
         let q = "SELECT avg(amount) FROM p WHERE card = ${payload:card} ORDER BY ts DESC LIMIT 20";
-        assert_eq!(parse_sql(q).unwrap(), None);
+        assert_eq!(parse_sql(q, false).unwrap(), None);
         assert_eq!(
-            parse_sql("SELECT * FROM c WHERE id = lower(${payload:id})").unwrap(),
+            parse_sql("SELECT * FROM c WHERE id = lower(${payload:id})", false).unwrap(),
             None
         );
         assert_eq!(
-            parse_sql("SELECT * FROM c WHERE id IN (SELECT cid FROM o WHERE ref = ${payload:ref})")
-                .unwrap(),
+            parse_sql(
+                "SELECT * FROM c WHERE id IN (SELECT cid FROM o WHERE ref = ${payload:ref})",
+                false
+            )
+            .unwrap(),
             None
         );
     }
 
     #[test]
     fn escapes_around_the_list_are_decoded_as_a_rendering_would() {
-        let q =
-            parse_sql("SELECT * FROM t WHERE id IN (%{payload:id}) AND tag = '%%{payload:tag}'")
-                .unwrap()
-                .unwrap();
+        let q = parse_sql(
+            "SELECT * FROM t WHERE id IN (%{payload:id}) AND tag = '%%{payload:tag}'",
+            false,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(q.after, ") AND tag = '%{payload:tag}'");
         let q = parse_mongodb(r#"{"_id": {"$in": [%{payload:id}]}, "tag": "$${x}"}"#)
             .unwrap()
@@ -560,6 +572,7 @@ mod tests {
     fn a_token_inside_in_is_a_list_query() {
         let q = parse_sql(
             "SELECT c.id, name FROM customers c WHERE c.id in (${payload:id}::bigint) ORDER BY id",
+            false,
         )
         .unwrap()
         .unwrap();
@@ -573,7 +586,7 @@ mod tests {
             q.pg_any("text").unwrap(),
             "SELECT c.id, name FROM customers c WHERE c.id = ANY($1::bigint[]) ORDER BY id"
         );
-        let uncast = parse_sql("SELECT * FROM t WHERE k IN(${payload:k})")
+        let uncast = parse_sql("SELECT * FROM t WHERE k IN(${payload:k})", false)
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -588,16 +601,21 @@ mod tests {
 
     #[test]
     fn a_wrapped_element_and_a_quoted_column_are_kept() {
-        let q =
-            parse_sql(r#"SELECT * FROM t WHERE "Id" IN (toUInt64(${payload:id})) LIMIT 1 BY "Id""#)
-                .unwrap()
-                .unwrap();
+        let q = parse_sql(
+            r#"SELECT * FROM t WHERE "Id" IN (toUInt64(${payload:id})) LIMIT 1 BY "Id""#,
+            false,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(q.key, "Id");
         assert_eq!((q.prefix.as_str(), q.suffix.as_str()), ("toUInt64(", ")"));
         assert_eq!(q.pg_any("text"), None);
-        let collated = parse_sql(r#"SELECT * FROM t WHERE k IN (${payload:k}::text COLLATE "C")"#)
-            .unwrap()
-            .unwrap();
+        let collated = parse_sql(
+            r#"SELECT * FROM t WHERE k IN (${payload:k}::text COLLATE "C")"#,
+            false,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(collated.pg_any("text"), None);
     }
 
@@ -615,7 +633,7 @@ mod tests {
             "SELECT * FROM c WHERE (a, b) IN (${payload:id})",
             "SELECT * FROM c WHERE id NOT IN (${payload:id})",
         ] {
-            assert!(parse_sql(q).is_err(), "{q}");
+            assert!(parse_sql(q, false).is_err(), "{q}");
         }
         for q in [
             "SELECT * FROM c WHERE id IN (${payload:id})",
@@ -624,8 +642,20 @@ mod tests {
             "SELECT * FROM c WHERE id IN (${payload:id}) AND t = 'no limit 1' -- limit 2",
             "SELECT * /* limit 3 */ FROM c WHERE id IN (${payload:id}) AND \" limit 4\" = 1",
         ] {
-            assert!(parse_sql(q).unwrap().is_some(), "{q}");
+            assert!(parse_sql(q, false).unwrap().is_some(), "{q}");
         }
+        // Where `\'` is an escaped quote, the literal goes on behind it.
+        let capped =
+            r"SELECT * FROM c WHERE id IN (${payload:id}) AND t = 'it\'s' LIMIT 1 -- don't";
+        let quoted = r"SELECT * FROM c WHERE id IN (${payload:id}) AND t = 'it\'s limit 1'";
+        let masked =
+            r"SELECT * FROM c WHERE id IN (${payload:id}) AND t = 'it\'s' LIMIT 1 SETTINGS a = 'b'";
+        assert!(parse_sql(capped, true).is_err());
+        assert!(parse_sql(masked, true).is_err());
+        assert!(parse_sql(quoted, true).unwrap().is_some());
+        // Elsewhere a backslash is an ordinary character.
+        let path = r"SELECT * FROM c WHERE id IN (${payload:id}) AND t = 'C:\' LIMIT 1 -- 'a'";
+        assert!(parse_sql(path, false).is_err());
     }
 
     #[test]

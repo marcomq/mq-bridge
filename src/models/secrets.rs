@@ -222,6 +222,22 @@ pub(crate) fn decode_string_map_keys(values: &HashMap<String, String>) -> HashMa
     decoded
 }
 
+/// [`decode_string_map_keys`] for header names, which are the same in any case.
+#[cfg_attr(
+    not(any(feature = "http", feature = "http-bulk", feature = "grpc")),
+    allow(dead_code)
+)]
+pub(crate) fn decode_header_map_keys(values: &HashMap<String, String>) -> HashMap<String, String> {
+    let names: Vec<String> = (values.keys())
+        .filter_map(|key| decode_sensitive_map_key(key))
+        .collect();
+    let mut decoded = decode_string_map_keys(values);
+    decoded.retain(|key, _| {
+        names.contains(key) || !names.iter().any(|name| name.eq_ignore_ascii_case(key))
+    });
+    decoded
+}
+
 fn encode_secret_map_key(key: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut encoded = String::with_capacity(key.len() * 2);

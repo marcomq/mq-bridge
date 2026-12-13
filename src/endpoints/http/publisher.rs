@@ -154,7 +154,7 @@ impl HttpPublisher {
             compression: config.publisher_compression(),
             compression_threshold_bytes,
             basic_auth_header: basic_auth_header_value(config.basic_auth.as_ref()),
-            custom_headers: crate::models::decode_string_map_keys(&config.custom_headers),
+            custom_headers: crate::models::decode_header_map_keys(&config.custom_headers),
             pass_through_status: config.pass_through_status,
             stream_response_sink,
         })

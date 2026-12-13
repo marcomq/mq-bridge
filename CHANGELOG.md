@@ -58,6 +58,9 @@ All notable changes to `mq-bridge`. Newest first.
   query per message before.
 - **`lookup`: an empty array counts as not found.** `lookup.found` is `false` for `[]` from any
   source, for example `http`; the `[]` is still written into the payload. It was `true` before.
+- **A drained route fails when its `file` source with `group_subscribe` can't save the offset** at
+  the end. It only logged a warning and ended as completed. Any source can do the same: return
+  `ConsumerError::Permanent` from `on_disconnect_hook`. Other errors there are still only logged.
 
 ### Fixed
 

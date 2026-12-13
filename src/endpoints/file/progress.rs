@@ -403,14 +403,15 @@ impl Tracker {
         self.write_offset().await
     }
 
-    /// Writes the offset unless the offset file holds it already.
+    /// Writes the offset unless the offset file holds it already. Reports a failed background
+    /// sync in either case.
     async fn write_offset(&self) -> std::io::Result<()> {
         let Some(file) = &self.offset_file else {
             return Ok(());
         };
         let offset = self.progress().low.byte;
         match file.holds(offset) {
-            true => Ok(()),
+            true => file.take_failure(),
             false => file.write(offset).await,
         }
     }
@@ -599,6 +600,19 @@ mod tests {
             assert_eq!(stored.parse::<u64>().unwrap(), (i + 1) * 10);
         }
         tracker.sync().await.unwrap();
+    }
+
+    /// A commit that leaves the offset where it is still reports a failed background sync.
+    #[tokio::test]
+    async fn a_failed_sync_is_reported_by_a_commit_without_a_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("offset");
+        let file = OffsetFile::open(path.to_str().unwrap(), Some(0)).unwrap();
+        *file.failed.lock().unwrap() = Some(std::io::Error::other("sync failed"));
+        let tracker = Tracker::new(Progress::new(Mark::default(), &[]), None, Some(file));
+        let batch = read((0, 0), 0, &[10]);
+        assert!(tracker.commit(&batch, &[Nack]).await.is_err());
+        tracker.commit(&batch, &[Nack]).await.unwrap();
     }
 
     /// A failed write leaves the offset due: a later commit, or the disconnect, writes it.

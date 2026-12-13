@@ -50,11 +50,13 @@ What the handler does decides what happens to the message:
 | :--- | :--- |
 | returns a `Message`, dict, `str` or `bytes` | published to the output |
 | returns `None` | acknowledged and dropped |
-| raises `RetryableError` | the source delivers it again, so the handler must tolerate repeats |
+| raises `RetryableError` | the source delivers it again if it can, so the handler must tolerate repeats. A `memory` input with `enable_nack: false` drops it |
 | raises anything else | goes to the [`dlq`](../cookbook/dlq.md), or is logged and dropped without one |
 
-A returned value keeps the metadata of the incoming message. To change it, return
-`Message.from_json(data, metadata)`.
+A returned dict, `str` or `bytes` keeps the metadata of the incoming message, and so does
+`message.with_json(data)`. A new `Message` has only its own: `Message.from_json(data, metadata)`
+replaces the metadata, and without the second argument it is empty. A `kind` that a later
+handler dispatches on is then gone.
 
 The `dlq` line matters: without it, an unexpected `KeyError` loses the message. Call
 `init_logging()` at startup to see such errors in Python's `logging`; by default the engine

@@ -3099,7 +3099,12 @@ async fn a_pooled_connection_the_server_closed_is_replaced() {
 async fn a_secret_header_name_is_decoded_after_the_env_round_trip() {
     // `Authorization` as `extract_secrets` encodes it.
     let encoded = "417574686F72697A6174696F6E";
-    let headers = [(encoded, "new"), ("Authorization", "old"), ("X-Trace", "t")];
+    let headers = [
+        (encoded, "new"),
+        ("Authorization", "old"),
+        ("authorization", "old"),
+        ("X-Trace", "t"),
+    ];
     let config = HttpConfig {
         url: "127.0.0.1:0".to_string(),
         custom_headers: headers

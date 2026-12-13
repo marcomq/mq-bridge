@@ -7,8 +7,11 @@ async fn price(message: CanonicalMessage) -> Result<Handled, HandlerError> {
     let mut order: Value = message
         .parse()
         .map_err(|error| HandlerError::NonRetryable(error.into()))?;
-    let quantity = order["quantity"].as_u64().unwrap_or(0);
-    order["total_cents"] = (quantity * 250).into();
+    let total = order["quantity"]
+        .as_u64()
+        .and_then(|quantity| quantity.checked_mul(250))
+        .ok_or_else(|| HandlerError::NonRetryable(anyhow::anyhow!("invalid quantity")))?;
+    order["total_cents"] = total.into();
     order["priced_by"] = "rust".into();
     Ok(Handled::Publish(CanonicalMessage::from(order)))
 }

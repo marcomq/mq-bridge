@@ -72,12 +72,17 @@ if __name__ == "__main__":
 ```python
 """The `pricing` service in Python. `src/main.rs` is the same service in Rust."""
 
-from mq_bridge import Route
+from mq_bridge import NonRetryableError, Route
+
+MAX_QUANTITY = (2**64 - 1) // 250  # the total fits a u64, as in Rust
 
 
 def price(message):
     order = message.json()
-    order["total_cents"] = order.get("quantity", 0) * 250
+    quantity = order.get("quantity")
+    if type(quantity) is not int or not 0 <= quantity <= MAX_QUANTITY:
+        raise NonRetryableError("invalid quantity")
+    order["total_cents"] = quantity * 250
     order["priced_by"] = "python"
     return order
 
@@ -98,8 +103,11 @@ async fn price(message: CanonicalMessage) -> Result<Handled, HandlerError> {
     let mut order: Value = message
         .parse()
         .map_err(|error| HandlerError::NonRetryable(error.into()))?;
-    let quantity = order["quantity"].as_u64().unwrap_or(0);
-    order["total_cents"] = (quantity * 250).into();
+    let total = order["quantity"]
+        .as_u64()
+        .and_then(|quantity| quantity.checked_mul(250))
+        .ok_or_else(|| HandlerError::NonRetryable(anyhow::anyhow!("invalid quantity")))?;
+    order["total_cents"] = total.into();
     order["priced_by"] = "rust".into();
     Ok(Handled::Publish(CanonicalMessage::from(order)))
 }

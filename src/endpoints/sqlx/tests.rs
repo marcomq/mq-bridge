@@ -2055,6 +2055,30 @@ async fn a_row_matched_by_two_lookup_chunks_is_collected_once() {
     assert_eq!(answers.last(), Some(&Some(serde_json::json!([row, row]))));
 }
 
+/// The first chunk's write returns the row of a key in the second one, which then finds none.
+#[tokio::test]
+async fn a_row_written_by_another_lookup_chunk_is_not_lost() {
+    let (_dir, url) = setup_db_file().await;
+    let pool = AnyPool::connect(&url).await.unwrap();
+    for sql in [
+        "CREATE TABLE orders (id INTEGER, customer TEXT COLLATE NOCASE)",
+        "INSERT INTO orders VALUES (1, 'a')",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    let config = SqlxConfig::new(url, "orders").with_lookup_query(
+        "DELETE FROM orders WHERE customer IN (%{payload:c}) RETURNING customer, id",
+    );
+    let publisher = SqlxPublisher::new(&config).await.unwrap();
+    let ask = |c: &str| CanonicalMessage::from_json(serde_json::json!({ "c": c })).unwrap();
+    let mut requests = vec![ask("A")];
+    requests.extend((1..lookup_batch::MAX_KEYS_PER_QUERY).map(|i| ask(&format!("k{i}"))));
+    requests.push(ask("a"));
+    let answers = publisher.lookup_batch(&requests).await.unwrap().unwrap();
+    let row = serde_json::json!({"customer": "a", "id": 1});
+    assert_eq!(answers.last(), Some(&Some(row)));
+}
+
 #[tokio::test]
 async fn lookup_result_all_collects_the_rows_a_writing_lookup_returns() {
     let (_dir, url) = setup_db_file().await;
