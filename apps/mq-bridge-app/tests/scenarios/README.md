@@ -28,6 +28,13 @@ Scenarios using `{{fixture_plugin}}` need `cargo build -p mq-bridge-plugin-fixtu
 the repository root) first; without it they are ignored, or fail with
 `MQB_SCENARIO_REQUIRE_ALL=1`, as CI sets.
 
+Scenarios with `requires` need Docker; without it they are ignored, or fail with
+`MQB_SCENARIO_REQUIRE_ALL=1`. The runner starts each service from
+`tests/integration/docker-compose/<name>.yml` and stops it again. Such scenarios run one at a
+time. A service that is already running is used and left running, so write tables with
+`--load-mode replace` (rows of an earlier run may still be there) and don't expect a generated
+`id`, which goes on counting.
+
 To turn a bug report into a test, write it down here first, see it fail, then fix it.
 
 The scenarios run on Unix only: elsewhere they are reported as ignored.
@@ -43,6 +50,7 @@ instead of one they would guess from the folder name.
 description: |            # what the scenario proves; printed when it fails
   ...
 since: "2.0.0"            # first release with what it needs; older binaries skip it
+requires: [postgres]      # services to start in Docker, named like their Compose files
 env:                      # set for every command
   MQB_PLUGIN_CALL_TIMEOUT_SECS: "1"
 files:                    # written into the scenario's directory before the first step

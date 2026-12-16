@@ -13,10 +13,10 @@ pub fn is_retryable(status: u16) -> bool {
     matches!(status, 408 | 429) || (matches!(status, 500..=599) && !matches!(status, 501 | 505))
 }
 
-/// Wraps `error` as retryable or permanent according to `status`.
+/// Wraps `error` as retryable or permanent according to `status`, which a server did answer.
 pub fn publisher_error(status: u16, error: anyhow::Error) -> PublisherError {
     if is_retryable(status) {
-        PublisherError::Retryable(error)
+        PublisherError::Retryable(error).still_connected()
     } else {
         PublisherError::NonRetryable(error)
     }

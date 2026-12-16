@@ -2303,4 +2303,74 @@ mod server {
         let second = second.expect("the second route joins the listener the first one opened");
         assert_eq!(first.bound_addr, second.bound_addr);
     }
+
+    /// Publishes over a connection of its own, so that each call needs the port to be open.
+    /// False if the route failed the message.
+    async fn publish_anew(url: &str) -> bool {
+        let client = proto::bridge_client::BridgeClient::connect(url.to_string()).await;
+        let message = BridgeMessage {
+            payload: b"x".to_vec(),
+            id: fast_uuid_v7::gen_id().to_string(),
+            metadata: Default::default(),
+        };
+        let response = client.expect("the port is open").publish(message).await;
+        match response.expect("an answer").into_inner().result {
+            Some(proto::publish_response::Result::Ack(ack)) => {
+                let failed = ack.status() == proto::ack::Status::Nack;
+                // Any other reason means that the message never got to the route.
+                assert!(!failed || ack.reason == "Downstream processing failed", "{ack:?}");
+                !failed
+            }
+            other => panic!("no ack: {other:?}"),
+        }
+    }
+
+    fn served(url: &str) -> crate::models::EndpointType {
+        crate::models::EndpointType::Grpc(GrpcConfig {
+            url: url.to_string(),
+            topic: Some("default".to_string()),
+            server_mode: true,
+            ..Default::default()
+        })
+    }
+
+    /// A new output needs no new listener: clients get a NACK meanwhile, never a closed port.
+    #[tokio::test]
+    async fn a_lost_output_is_replaced_behind_the_open_listener() {
+        use crate::test_utils::LostOnce;
+        let url = free_server_url().await;
+        let (output, handle) = LostOnce::start_route("grpc_lost_once", served(&url), 200).await;
+        let mut refused = 0;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !publish_anew(&url).await {
+                refused += 1;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the output must come back");
+        assert!(refused > 5, "only {refused} calls while the output was away");
+        assert_eq!(output.connects(), 3);
+        assert_eq!(output.delivered(), ["x"]);
+        handle.stop().await;
+    }
+
+    /// Stopped while the output is away, the route still closes its port.
+    #[tokio::test]
+    async fn a_route_stopped_without_an_output_closes_its_port() {
+        use crate::test_utils::LostOnce;
+        let url = free_server_url().await;
+        let (_, handle) = LostOnce::start_route("grpc_lost_stop", served(&url), 60_000).await;
+        for _ in 0..3 {
+            assert!(!publish_anew(&url).await);
+        }
+        handle.stop().await;
+        tokio::time::timeout(Duration::from_secs(5), handle.join())
+            .await
+            .expect("the stop must not wait for the output")
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let addr = url.trim_start_matches("http://");
+        assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+    }
 }

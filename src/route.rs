@@ -103,6 +103,7 @@ mod config;
 mod flush_gate;
 mod handle;
 mod hooks;
+mod listener;
 mod names;
 mod options;
 mod order;
@@ -117,6 +118,7 @@ mod untyped;
 
 use commit::*;
 use flush_gate::FlushGate;
+use listener::KeptListener;
 use names::*;
 use order::*;
 #[cfg(test)]

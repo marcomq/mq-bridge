@@ -51,10 +51,9 @@ impl RetryPublisher {
                 Err(e @ PublisherError::Connection(_)) => return Err(e), // Propagate connection errors
                 Err(e @ PublisherError::Retryable(_)) => {
                     if attempt >= self.config.max_attempts {
-                        return Err(PublisherError::Retryable(anyhow!(
+                        return Err(e.reworded(format!(
                             "Retries exhausted after {} attempts: {}",
-                            self.config.max_attempts,
-                            e
+                            self.config.max_attempts, e
                         )));
                     }
                     warn!(
@@ -158,7 +157,7 @@ impl MessagePublisher for RetryPublisher {
                         let non_retryable_failures = retryable.into_iter().map(|(msg, e)| {
                             (
                                 msg,
-                                PublisherError::Retryable(anyhow!("Retries exhausted: {}", e)),
+                                e.reworded(format!("Retries exhausted: {e}")),
                             )
                         });
                         all_failed.extend(non_retryable_failures);
@@ -194,7 +193,7 @@ impl MessagePublisher for RetryPublisher {
                                 PublisherError::Connection(_) => {
                                     PublisherError::Connection(anyhow!("{reason}"))
                                 }
-                                PublisherError::Retryable(_) => PublisherError::Retryable(anyhow!(
+                                PublisherError::Retryable(_) => e.reworded(format!(
                                     "Retries exhausted after {max_attempts} attempts: {reason}"
                                 )),
                             };
@@ -218,10 +217,9 @@ impl MessagePublisher for RetryPublisher {
                         return Err(e);
                     }
                     if attempt >= self.config.max_attempts {
-                        return Err(PublisherError::Retryable(anyhow!(
+                        return Err(e.reworded(format!(
                             "Retries exhausted after {} attempts: {}",
-                            self.config.max_attempts,
-                            e
+                            self.config.max_attempts, e
                         )));
                     }
                     warn!(

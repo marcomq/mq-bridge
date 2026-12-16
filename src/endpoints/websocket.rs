@@ -376,10 +376,20 @@ async fn authenticate(
     }))
 }
 
-/// The acceptor of a listener with `tls.required`, built from its certificate and key.
+/// The listen address, with or without a `ws://` or `wss://` in front.
+fn listen_addr(config: &WebSocketConfig) -> anyhow::Result<SocketAddr> {
+    let url = config.url.as_str();
+    let address = url.strip_prefix("ws://").or(url.strip_prefix("wss://"));
+    (address.map_or(url, |a| a.trim_end_matches('/')).parse())
+        .with_context(|| format!("Invalid listen address: {url}"))
+}
+
+/// The acceptor of a listener with `tls.required` or a `wss://` URL, built from its certificate
+/// and key.
 fn tls_acceptor(config: &WebSocketConfig) -> anyhow::Result<Option<TlsAcceptor>> {
+    let tls_required = config.tls.required || config.url.starts_with("wss://");
     crate::support::tls_check::warn_listener_cert_unused("WebSocket listener", &config.tls);
-    if !config.tls.required
+    if !tls_required
         && authorization_value(config).is_some()
         && !crate::support::tls_check::is_loopback(&config.url)
     {
@@ -387,11 +397,11 @@ fn tls_acceptor(config: &WebSocketConfig) -> anyhow::Result<Option<TlsAcceptor>>
             "WebSocket listener has basic_auth but tls.required is off: clients send the credentials unencrypted."
         );
     }
-    if !config.tls.required {
+    if !tls_required {
         return Ok(None);
     }
     let mut server = crate::support::tls::server_config(&config.tls)
-        .context("WebSocket listener has tls.required set but its TLS config is not usable")?;
+        .context("WebSocket listener needs TLS but its TLS config is not usable")?;
     server.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Some(TlsAcceptor::from(Arc::new(server))))
 }
@@ -409,10 +419,7 @@ pub struct WebSocketConsumer {
 impl WebSocketConsumer {
     pub async fn new(config: &WebSocketConfig) -> anyhow::Result<Self> {
         let queue_capacity = config.routed_queue_capacity.unwrap_or(100).max(1);
-        let listen_addr: SocketAddr = config
-            .url
-            .parse()
-            .with_context(|| format!("Invalid listen address: {}", config.url))?;
+        let listen_addr = listen_addr(config)?;
         let tls = tls_acceptor(config)?;
         let (listeners, bound_addr) = bind_websocket_listeners(listen_addr, config.backlog)?;
         let path = config.path.as_deref().map(normalize_websocket_path);
@@ -758,10 +765,7 @@ pub(crate) async fn run_direct_response_route(
     shutdown_rx: async_channel::Receiver<()>,
     ready_tx: Option<async_channel::Sender<()>>,
 ) -> anyhow::Result<bool> {
-    let listen_addr: SocketAddr = config
-        .url
-        .parse()
-        .with_context(|| format!("Invalid listen address: {}", config.url))?;
+    let listen_addr = listen_addr(&config)?;
     let tls = tls_acceptor(&config)?;
     let admission = Admission::new(&config);
     let (listeners, _) = bind_websocket_listeners(listen_addr, config.backlog)?;
@@ -1291,6 +1295,18 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn a_listen_address_may_carry_its_scheme() {
+        for url in ["127.0.0.1:0", "ws://127.0.0.1:0", "ws://127.0.0.1:0/"] {
+            WebSocketConsumer::new(&WebSocketConfig::new(url))
+                .await
+                .unwrap_or_else(|e| panic!("{url}: {e:#}"));
+        }
+        // Never plain text behind a `wss://` URL.
+        let untrusted = WebSocketConsumer::new(&WebSocketConfig::new("wss://127.0.0.1:0")).await;
+        assert!(format!("{:#}", untrusted.err().unwrap()).contains("needs TLS"));
+    }
+
     fn tls_listener_config(cert: &str, key: &str) -> WebSocketConfig {
         WebSocketConfig::new("127.0.0.1:0")
             .with_path("/secure")
@@ -1403,6 +1419,42 @@ mod tests {
 
         let batch = consumer.receive_batch(1).await.expect("receives");
         assert_eq!(batch.messages[0].get_payload_str(), "secret");
+    }
+
+    /// TLS keeps what is written until a flush, so a reply held back too long would hang here.
+    #[tokio::test]
+    async fn a_direct_route_answers_a_burst_over_tls_in_order() {
+        let (_dir, cert, key) = localhost_certificate();
+        let mut config = tls_listener_config(&cert, &key);
+        let port = crate::test_utils::get_free_port();
+        config.url = format!("127.0.0.1:{port}");
+        let input = crate::models::EndpointType::WebSocket(config);
+        let route = crate::Route::new(input.into(), crate::models::Endpoint::new_response());
+        let handle = route.run("ws-tls-burst").await.unwrap();
+
+        let url = format!("wss://127.0.0.1:{port}/secure");
+        let trust = TlsConfig::new().with_ca_file(cert.clone());
+        let trust = crate::support::tls::client_config(&trust).unwrap();
+        let connector = Connector::Rustls(tokio_rustls::TlsConnector::from(Arc::new(trust)));
+        let (mut client, _) = ClientBuilder::from_uri(url.parse().unwrap())
+            .connector(&connector)
+            .connect()
+            .await
+            .unwrap();
+        let mut sent: Vec<String> = (0..300).map(|i| format!("m{i}")).collect();
+        // Larger than the reply buffer, behind small replies that are still held.
+        sent.push("L".repeat(100_000));
+        sent.push("last".to_string());
+        for text in &sent {
+            client.feed(Message::text(text.clone())).await.unwrap();
+        }
+        client.flush().await.unwrap();
+        for text in &sent {
+            let reply = tokio::time::timeout(std::time::Duration::from_secs(10), client.next());
+            let reply = reply.await.expect("a reply is stuck").unwrap().unwrap();
+            assert_eq!(reply.as_text(), Some(text.as_str()));
+        }
+        handle.stop().await;
     }
 
     #[tokio::test]
@@ -1574,6 +1626,54 @@ mod tests {
             assert_eq!(reply.as_text(), Some("ok"));
         }
         handle.stop().await;
+    }
+
+    /// A new output needs no new listener: clients stay connected, and new ones get in.
+    #[tokio::test]
+    async fn a_lost_output_is_replaced_behind_the_open_listener() {
+        use crate::test_utils::{LostOnce, get_free_port};
+        let addr = format!("127.0.0.1:{}", get_free_port());
+        let url = format!("ws://{addr}");
+        let input = crate::models::EndpointType::WebSocket(WebSocketConfig::new(addr));
+        let (output, handle) = LostOnce::start_route("ws_lost_once", input, 200).await;
+        let mut client = raw_client(&url).await;
+        let mut newcomers = 0;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while output.delivered().is_empty() {
+                client.send(Message::text("x")).await.expect("disconnected");
+                raw_client(&url).await;
+                newcomers += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the output must come back");
+        assert!(newcomers > 5, "only {newcomers} while the output was away");
+        assert_eq!(output.connects(), 3);
+        handle.stop().await;
+    }
+
+    /// Stopped while the output is away, the route still closes its port and its connections.
+    #[tokio::test]
+    async fn a_route_stopped_without_an_output_closes_its_port() {
+        use crate::test_utils::{LostOnce, get_free_port};
+        let limit = std::time::Duration::from_secs(5);
+        let addr = format!("127.0.0.1:{}", get_free_port());
+        let url = format!("ws://{addr}");
+        let input = crate::models::EndpointType::WebSocket(WebSocketConfig::new(addr.clone()));
+        let (_, handle) = LostOnce::start_route("ws_lost_stop", input, 60_000).await;
+        let mut client = raw_client(&url).await;
+        client.send(Message::text("x")).await.unwrap();
+        // A failed message gets no reply, so nothing tells when the output is gone.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        raw_client(&url).await;
+        handle.stop().await;
+        let joined = tokio::time::timeout(limit, handle.join()).await;
+        joined.expect("the stop must not wait for the output").unwrap();
+        let closed = tokio::time::timeout(limit, client.next()).await;
+        let frame = closed.expect("still connected");
+        assert!(!matches!(frame, Some(Ok(frame)) if !frame.is_close()));
+        assert!(TcpStream::connect(&addr).await.is_err());
     }
 
     #[tokio::test]

@@ -12,6 +12,11 @@
       "pattern": "^\\d+\\.\\d+\\.\\d+",
       "description": "First release with what the scenario needs; older binaries skip it."
     },
+    "requires": {
+      "type": "array",
+      "items": {"type": "string"},
+      "description": "Services to start in Docker, by the name of their file in tests/integration/docker-compose, e.g. postgres."
+    },
     "env": {
       "type": "object",
       "additionalProperties": {"type": "string"},

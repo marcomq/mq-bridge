@@ -64,6 +64,7 @@ pub(super) async fn run_attempt(
             has_dlq_middleware,
             ..OutputPolicy::default()
         },
+        kept_listener: false,
     };
     parts.run(name, &route.options, signals).await
 }

@@ -314,6 +314,7 @@ impl SharedHttpRouter {
                 methods.dedup();
                 RouteMatchResult::MethodNotAllowed(methods)
             }
+            None if table.routes.is_empty() => RouteMatchResult::Closing,
             None => RouteMatchResult::NotFound,
         })
     }
@@ -323,6 +324,8 @@ enum RouteMatchResult {
     Matched(Arc<HttpConsumerState>),
     MethodNotAllowed(Vec<hyper::Method>),
     NotFound,
+    /// The last route is gone, for good or until it reconnects; only open connections get here.
+    Closing,
 }
 
 struct SharedHttpServer {
@@ -1500,6 +1503,15 @@ fn route_miss_response(
                 "No HTTP consumer registered for this path",
                 accepts_text,
                 None,
+            );
+        }
+        RouteMatchResult::Closing => {
+            let close = HashMap::from([("Connection".to_string(), "close".to_string())]);
+            return text_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "The HTTP consumer is shutting down or reconnecting",
+                accepts_text,
+                Some(&close),
             );
         }
         RouteMatchResult::Matched(_) => unreachable!("a matched route is not a miss"),

@@ -379,9 +379,13 @@ input:
 
 This is useful when you want stable, explicit semantics regardless of future optimizations, or when you want to avoid the inline path's response behavior differences. In particular, the inline path does not automatically echo unchanged request metadata back as HTTP response headers.
 
-When the output fails a request, an HTTP route answers it with `500` and keeps listening. It
-reconnects, with the port closed for `reconnect_interval_ms`, only when the output lost its
-connection or once sends have failed for 5 seconds (at least 10) without a success in between.
+When the output fails a request, an HTTP route answers it with `500` and keeps listening. When the
+output lost its connection, or once sends have failed for 5 seconds (at least 10) without a success
+in between, the route connects its output again after `reconnect_interval_ms`. The port stays open
+meanwhile, and requests get `500` at once. Errors of the route's own handler don't count, nor do
+error statuses an HTTP target answers with, because a new connection can't fix them. Served `grpc`
+and `websocket` routes behave the same way, except that a failed WebSocket message gets no reply.
+If the input itself fails, for example an input `lookup` whose database is down, the port does close.
 
 For HTTP publishers, `pass_through_status: true` treats non-2xx response statuses as response
 data instead of publisher errors. On a non-streaming HTTP request/reply route, it also keeps the

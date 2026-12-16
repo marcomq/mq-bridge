@@ -46,6 +46,8 @@ pub(super) struct RunSignals {
     /// permanent sink rejection stays visible after the route completes.
     pub(super) drops: Option<Arc<RwLock<DropReport>>>,
     pub(super) sends: Option<Arc<PendingSends>>,
+    /// Takes the input when only the output of a route that serves clients failed.
+    pub(super) listener: Option<Arc<KeptListener>>,
 }
 
 /// What a run needs besides its options, so the loops don't read the configuration.
@@ -53,6 +55,8 @@ pub(super) struct RouteParts {
     pub(super) publisher: Arc<dyn MessagePublisher>,
     pub(super) consumer: Box<dyn MessageConsumer>,
     pub(super) policy: OutputPolicy,
+    /// The consumer comes from [`KeptListener`], already connected.
+    pub(super) kept_listener: bool,
 }
 
 impl RouteParts {
@@ -67,7 +71,12 @@ impl RouteParts {
         self.consumer
             .set_redelivery_needed(self.policy.nacks_and_goes_on());
         negotiate_packing(name, self.consumer.as_mut(), &self.publisher);
-        self.connect(name).await?;
+        if let Err(err) = self.connect(name).await {
+            if let Some(listener) = signals.listener.filter(|_| self.kept_listener) {
+                listener.keep(self.consumer).await;
+            }
+            return Err(err);
+        }
         if options.are_default() && self.publisher.answers_requests() && self.offer_direct(&signals)
         {
             return self.serve_direct(name, signals).await;
@@ -85,6 +94,8 @@ impl RouteParts {
         .await;
         let context = &setup.send_context;
         let mut consumer = self.consumer;
+        let serves_clients = context.policy.serves_clients;
+        let mut input_failed = false;
         let mut seq = 0;
         let mut passes = 0;
         // A drained source is read again for the messages nacked for redelivery meanwhile.
@@ -112,7 +123,10 @@ impl RouteParts {
                             }
                         }
                         Read::Idle => idle = true,
-                        Read::End(end) => break end,
+                        Read::End(end) => {
+                            input_failed = end.is_err();
+                            break end;
+                        }
                     },
                 }
             };
@@ -136,7 +150,14 @@ impl RouteParts {
             );
         };
         // The reconnect loop and `run_until_err` take `true` for a stopped run.
-        let end = setup.finish(name, &*consumer, result).await;
+        let keeps = serves_clients && !input_failed && result.is_err();
+        let end = match signals.listener.filter(|_| keeps) {
+            Some(listener) => {
+                listener.keep(consumer).await;
+                setup.finish(name, None, result).await
+            }
+            None => setup.finish(name, Some(&*consumer), result).await,
+        };
         end.map(|end| end == RunEnd::Stopped)
     }
 
@@ -173,12 +194,16 @@ impl RouteParts {
         end.map(|end| end == RunEnd::Stopped)
     }
 
-    /// Runs both connect hooks. When one fails, the disconnect hooks of both run.
+    /// Runs both connect hooks. When one fails, the disconnect hooks of both run. A kept
+    /// consumer is connected and stays so.
     async fn connect(&self, name: &str) -> anyhow::Result<()> {
         let (publisher, consumer) = (&self.publisher, self.consumer.as_ref());
         if let Err(err) = run_publisher_connect_hook(name, publisher).await {
             run_publisher_disconnect_hook(name, publisher, DisconnectOutcome::Failed).await;
             return Err(err);
+        }
+        if self.kept_listener {
+            return Ok(());
         }
         if let Err(err) = run_consumer_connect_hook(name, consumer).await {
             run_consumer_disconnect_hook(name, consumer).await;
@@ -344,11 +369,12 @@ impl RunSetup {
         }
     }
 
-    /// Stops the gate and the sequencer once every commit has run, then runs both disconnect hooks.
+    /// Stops the gate and the sequencer once every commit has run, then runs both disconnect
+    /// hooks; without a `consumer`, only the publisher's.
     async fn finish(
         self,
         name: &str,
-        consumer: &dyn MessageConsumer,
+        consumer: Option<&dyn MessageConsumer>,
         result: anyhow::Result<RunEnd>,
     ) -> anyhow::Result<RunEnd> {
         drop(self.err_rx);
@@ -356,7 +382,10 @@ impl RunSetup {
             gate.shutdown().await;
         }
         self.commit_router.shutdown().await;
-        let closed = consumer_disconnect_result(name, consumer).await;
+        let closed = match consumer {
+            Some(consumer) => consumer_disconnect_result(name, consumer).await,
+            None => Ok(()),
+        };
         // Before the publisher closes, so it doesn't commit a load of a failed pass. Permanent
         // only: every message was sent, so a reconnect must not drain again.
         let result = match (result, closed) {

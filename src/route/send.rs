@@ -514,10 +514,11 @@ impl SendContext {
         }
     }
 
-    /// Whether the route keeps its listener open after a transient failure.
-    fn keeps_answering(&self) -> bool {
-        if !self.policy.serves_clients {
-            return false;
+    /// Whether the route goes on after a transient failure. One that a new connection can't fix,
+    /// with `still_connected`, doesn't count: clients must not be able to cause a reconnect.
+    fn keeps_answering(&self, still_connected: bool) -> bool {
+        if !self.policy.serves_clients || still_connected {
+            return self.policy.serves_clients;
         }
         let failed_before = self.nacked_in_a_row.fetch_add(1, Ordering::Relaxed);
         let mut since = (self.failing_since.lock()).unwrap_or_else(|e| e.into_inner());
@@ -544,9 +545,10 @@ impl SendContext {
         accepted: bool,
     ) -> anyhow::Result<()> {
         let policy = &self.policy;
-        let lost_connection = failed
-            .iter()
-            .any(|(_, e)| matches!(e, PublisherError::Connection(_)));
+        let lost_connection = (failed.iter())
+            .any(|(_, e)| matches!(e, PublisherError::Connection(_)) && !e.is_still_connected());
+        let still_connected = (failed.iter())
+            .all(|(_, e)| matches!(e, PublisherError::NonRetryable(_)) || e.is_still_connected());
         let mut dispositions = scratch.dispositions(responses, &failed, policy.has_dlq_middleware);
         apply_server_failure_policy(
             policy.transient_failure_policy,
@@ -589,7 +591,7 @@ impl SendContext {
             );
             return Ok(());
         }
-        if !lost_connection && self.keeps_answering() {
+        if !lost_connection && self.keeps_answering(still_connected) {
             warn!("Transient error, nothing is redelivered; keeping listener active: {err}");
             return Ok(());
         }
@@ -662,7 +664,9 @@ impl SendContext {
                 scratch.rows,
             );
             Ok(())
-        } else if matches!(e, PublisherError::Retryable(_)) && self.keeps_answering() {
+        } else if (matches!(e, PublisherError::Retryable(_)) || e.is_still_connected())
+            && self.keeps_answering(e.is_still_connected())
+        {
             commit_result?;
             warn!("Transient error, nothing is redelivered; keeping listener active: {e}");
             Ok(())

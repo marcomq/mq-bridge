@@ -1,0 +1,71 @@
+# yaml-language-server: $schema=../scenario.schema.json
+description: |
+  `lookup_result: all` on a SQL lookup, with one query per message and with one for the batch:
+  each message gets its own rows in query order, a repeated key too, and no match is `[]`.
+files:
+  orders.jsonl: |
+    {"id":1,"c":1}
+    {"id":2,"c":2}
+    {"id":3,"c":1}
+  customers.jsonl: |
+    {"id":0,"c":1}
+    {"id":1,"c":99}
+    {"id":2,"c":2}
+    {"id":3,"c":1}
+  config.yaml: |
+    routes:
+      single:
+        exit_on_empty: true
+        input:
+          file: {path: '{{dir}}/customers.jsonl', format: raw}
+        output:
+          file: {path: '{{dir}}/single.jsonl', format: raw}
+          middlewares:
+            - lookup:
+                from:
+                  sqlx:
+                    url: 'sqlite://{{dir}}/db.sqlite'
+                    table: orders
+                    lookup_query: "SELECT id FROM orders WHERE json_extract(payload, '$.c') = %{payload:c} ORDER BY id DESC"
+                    lookup_result: all
+                into: orders
+      batched:
+        exit_on_empty: true
+        input:
+          file: {path: '{{dir}}/customers.jsonl', format: raw}
+        output:
+          file: {path: '{{dir}}/batched.jsonl', format: raw}
+          middlewares:
+            - lookup:
+                from:
+                  sqlx:
+                    url: 'sqlite://{{dir}}/db.sqlite'
+                    table: orders
+                    lookup_query: "SELECT id, c FROM (SELECT id, json_extract(payload, '$.c') AS c FROM orders) WHERE c IN (%{payload:c}) ORDER BY id DESC"
+                    lookup_result: all
+                into: orders
+steps:
+  - run: [copy, --from, "file://{{dir}}/orders.jsonl?format=raw",
+          --to, "sqlite://{{dir}}/db.sqlite?table=orders&auto_create_table=true", --drain]
+  - run: [--no-ui, --no-metrics, --config, config.yaml]
+  - run: [copy, --from, "file://{{dir}}/single.jsonl?format=raw", --to, "-", --drain]
+    exit:
+      output_contains:
+        - '{"id":0,"c":1,"orders":[{"id":3},{"id":1}]}'
+        - '{"id":1,"c":99,"orders":[]}'
+        - '{"id":2,"c":2,"orders":[{"id":2}]}'
+        - '{"id":3,"c":1,"orders":[{"id":3},{"id":1}]}'
+  - run: [copy, --from, "file://{{dir}}/batched.jsonl?format=raw", --to, "-", --drain]
+    exit:
+      output_contains:
+        - '{"id":0,"c":1,"orders":[{"id":3,"c":1},{"id":1,"c":1}]}'
+        - '{"id":1,"c":99,"orders":[]}'
+        - '{"id":2,"c":2,"orders":[{"id":2,"c":2}]}'
+        - '{"id":3,"c":1,"orders":[{"id":3,"c":1},{"id":1,"c":1}]}'
+expect:
+  - files: [single.jsonl]
+    ids: 4
+    ordered: true
+  - files: [batched.jsonl]
+    ids: 4
+    ordered: true

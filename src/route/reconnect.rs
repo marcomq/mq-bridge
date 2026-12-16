@@ -61,6 +61,7 @@ where
                 publisher,
                 consumer,
                 policy,
+                kept_listener: false,
             };
             parts.run(&name, &options, signals).await
         }
@@ -121,6 +122,7 @@ impl RouteOptions {
             exit_on_empty: self.exit_on_empty,
             is_authentication_failure,
             reconnect_interval: tokio::time::Duration::from_millis(self.reconnect_interval_ms),
+            listener: Arc::default(),
         };
         let handle = tokio::spawn(reconnects.run(shutdown_rx, attempt));
 
@@ -219,6 +221,7 @@ struct Reconnects {
     exit_on_empty: bool,
     is_authentication_failure: fn(&anyhow::Error) -> bool,
     reconnect_interval: tokio::time::Duration,
+    listener: Arc<KeptListener>,
 }
 
 /// What the reconnect loop does once a connection's run ended.
@@ -247,6 +250,7 @@ impl Reconnects {
                 ready_tx: Some(ready_tx),
                 drops: Some(Arc::clone(&self.drops)),
                 sends: Some(Arc::clone(&self.sends)),
+                listener: Some(Arc::clone(&self.listener)),
             });
             let run_task = tokio::spawn(RUN_POSITIONS.scope(Arc::clone(&run_positions), run));
             match self
@@ -254,6 +258,7 @@ impl Reconnects {
                 .await
             {
                 Next::Stop(outcome) => {
+                    self.listener.close(&self.name).await;
                     self.outcome.set(outcome);
                     return;
                 }
@@ -265,6 +270,7 @@ impl Reconnects {
                 _ = tokio::time::sleep(self.reconnect_interval) => {}
                 _ = shutdown_rx.recv() => {
                     info!("Shutdown signal received for route '{}'.", self.shown);
+                    self.listener.close(&self.name).await;
                     self.outcome.set(RouteOutcome::Stopped);
                     return;
                 }

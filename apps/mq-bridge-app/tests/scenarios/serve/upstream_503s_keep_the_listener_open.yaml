@@ -1,0 +1,35 @@
+# yaml-language-server: $schema=../scenario.schema.json
+description: |
+  An upstream that answers 503 for seven seconds fails each caller's request, and only
+  that: it does answer, so the route in between has no reason to reconnect.
+files:
+  in.jsonl: {rows: 140}
+  config.yaml: |
+    routes:
+      upstream:
+        input: {http: {url: '127.0.0.1:39630'}}
+        output:
+          static: {body: '{"id":%{payload:id}}', raw: true, metadata: {http_status_code: '503'}}
+      front:
+        input: {http: {url: '127.0.0.1:39631'}}
+        output: {http: {url: 'http://127.0.0.1:39630'}}
+      client:
+        reconnect_interval_ms: 200
+        batch_size: 1
+        concurrency: 1
+        input:
+          file: {path: '{{dir}}/in.jsonl', format: raw}
+        output:
+          http: {url: 'http://127.0.0.1:39631'}
+          middlewares:
+            - retry: {max_attempts: 1}
+            - dlq: {endpoint: {file: {path: '{{dir}}/dlq.jsonl', format: raw}}}
+            - delay: {delay_ms: 50}
+steps:
+  - spawn: [--no-ui, --no-metrics, --config, config.yaml]
+  - wait_rows: {files: [dlq.jsonl], at_least: 140}
+  - signal: TERM
+  - exit: {within: 10, output_not: ["Route 'front' failed"]}
+expect:
+  - files: [dlq.jsonl]
+    ids: 140

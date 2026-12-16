@@ -77,8 +77,16 @@ All notable changes to `mq-bridge`. Newest first.
   success. Messages that an input middleware drops are still acknowledged.
 - **A failed send no longer closes the port of an `http`, `websocket` or served `grpc` route for
   `reconnect_interval_ms`.** One failed database `lookup` made the listener unreachable for 5
-  seconds and disconnected every WebSocket client. Now only the message concerned fails. The route still reconnects after a lost
-  connection, or once sends have failed for 5 seconds (at least 10) without a success in between.
+  seconds and disconnected every WebSocket client. Now only the message concerned fails, also
+  when a handler reports a retryable error for one message of a batch. After a lost connection, or
+  once sends have failed for 5 seconds (at least 10) without a success in between, the route
+  replaces its output only: the port stays open, and requests fail until the new output is there.
+  Failures of the route's own handler and error statuses an HTTP target answers with never cause
+  that, so a client can't trigger it.
+- **An open HTTP connection gets `503` instead of `404` once the last route of its port is gone,**
+  for good or until it reconnects.
+- **A `websocket` input takes a `url` with `ws://` or `wss://` in a config file too,** as
+  documented. `wss://` needs a certificate in `tls`, as with `tls.required`.
 - **A `file` source with `group_subscribe` no longer loses a batch that failed while other workers
   delivered later ones.** With `concurrency` above 1 and a failed send, the saved offset moved on
   past the failed batch, so the reconnect skipped it and the route still ended as completed. The

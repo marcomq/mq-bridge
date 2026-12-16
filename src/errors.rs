@@ -104,6 +104,48 @@ pub enum ConsumerError {
 #[error(transparent)]
 pub struct InvalidConfig(pub anyhow::Error);
 
+/// A failure that says nothing about the connection to the output: the target answered, or the
+/// route's own handler failed. A route that serves clients doesn't reconnect for it.
+#[derive(Error, Debug)]
+#[error(transparent)]
+pub(crate) struct StillConnected(anyhow::Error);
+
+impl ProcessingError {
+    pub(crate) fn still_connected(self) -> Self {
+        let mark = |e: anyhow::Error| match e.is::<StillConnected>() {
+            true => e,
+            false => StillConnected(e).into(),
+        };
+        match self {
+            Self::Retryable(e) => Self::Retryable(mark(e)),
+            Self::Connection(e) => Self::Connection(mark(e)),
+            permanent => permanent,
+        }
+    }
+
+    pub(crate) fn is_still_connected(&self) -> bool {
+        match self {
+            Self::Retryable(e) | Self::Connection(e) => e.is::<StillConnected>(),
+            Self::NonRetryable(_) => false,
+        }
+    }
+
+    /// `text` as a retryable error that stands for `self`.
+    #[cfg_attr(not(feature = "config"), allow(dead_code))]
+    pub(crate) fn reworded(&self, text: String) -> Self {
+        let error = Self::Retryable(anyhow::Error::msg(text));
+        match self.is_still_connected() {
+            true => error.still_connected(),
+            false => error,
+        }
+    }
+}
+
+/// Why a message that `Handler::handle_many` never handled failed.
+#[derive(Error, Debug)]
+#[error("batch aborted after earlier retryable handler failure")]
+pub(crate) struct BatchAborted;
+
 impl From<anyhow::Error> for ConsumerError {
     fn from(err: anyhow::Error) -> Self {
         // Preserve a classification the source already made — downgrading an existing

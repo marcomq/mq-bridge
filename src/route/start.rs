@@ -112,6 +112,7 @@ impl Route {
             ready_tx,
             drops: None,
             sends: None,
+            listener: None,
         };
         run_attempt(self, name, signals, false).await
     }

@@ -133,7 +133,9 @@ pub trait Handler: Send + Sync + 'static {
     ///
     /// A **retryable** or **connection** failure aborts the rest of the batch: those
     /// messages are nacked and redelivered together, so stopping early keeps the batch
-    /// intact and preserves order.
+    /// intact and preserves order. Behind an input whose clients wait for an answer (`http`,
+    /// `grpc`, `websocket`) nothing is redelivered: after a retryable failure the route hands
+    /// the rest to `handle` one by one, so that each caller gets its own result.
     ///
     /// A **non-retryable** failure only poisons its own message. The remaining ones are
     /// still handled, because a dropped message is never redelivered — aborting here
@@ -144,23 +146,20 @@ pub trait Handler: Send + Sync + 'static {
         for msg in msgs {
             remaining -= 1;
             let result = self.handle(msg).await;
-            type Abort = fn(anyhow::Error) -> HandlerError;
-            let aborted: Option<(Abort, &'static str)> = match &result {
-                Err(HandlerError::Retryable(_)) => Some((
-                    HandlerError::Retryable,
-                    "batch aborted after earlier retryable handler failure",
-                )),
-                Err(HandlerError::Connection(_)) => Some((
-                    HandlerError::Connection,
-                    "batch aborted after earlier handler connection failure",
-                )),
+            let aborted: Option<fn() -> HandlerError> = match &result {
+                Err(HandlerError::Retryable(_)) => {
+                    Some(|| HandlerError::Retryable(crate::errors::BatchAborted.into()))
+                }
+                Err(HandlerError::Connection(_)) => Some(|| {
+                    HandlerError::Connection(anyhow!(
+                        "batch aborted after earlier handler connection failure"
+                    ))
+                }),
                 Err(HandlerError::NonRetryable(_)) | Ok(_) => None,
             };
             results.push(result);
-            if let Some((make_error, reason)) = aborted {
-                for _ in 0..remaining {
-                    results.push(Err(make_error(anyhow!(reason))));
-                }
+            if let Some(error) = aborted {
+                results.extend((0..remaining).map(|_| Err(error())));
                 break;
             }
         }
