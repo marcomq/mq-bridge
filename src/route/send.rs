@@ -182,6 +182,13 @@ fn nack_refused(
     }
 }
 
+fn acked_ids(message_ids: &[u128], dispositions: &[MessageDisposition]) -> HashSet<u128> {
+    (message_ids.iter().zip(dispositions))
+        .filter(|(_, d)| matches!(d, MessageDisposition::Ack))
+        .map(|(id, _)| *id)
+        .collect()
+}
+
 /// Records a batch the route discarded after a permanent sink rejection.
 ///
 /// Dropping is deliberate — it is what stops a poison message from wedging the
@@ -356,16 +363,24 @@ pub(super) async fn send_batch_and_commit(
             }
             let drops = |e: &PublisherError| route_drops(e, policy.has_dlq_middleware);
             (failed.iter().filter(|(_, e)| !drops(e))).for_each(|(m, e)| log_drop(m.message_id, e));
-            let rows = crate::canonical_message::packed_rows(
-                failed.iter().filter(|(_, e)| drops(e)).map(|(m, _)| m),
-            );
             let mut dispositions =
                 scratch.dispositions(responses, &failed, policy.has_dlq_middleware);
-            if policy.serves_clients {
+            // A refused message is nacked to its caller, not dropped.
+            let acked = policy.serves_clients.then(|| {
                 nack_refused(&scratch.message_ids, &failed, &mut dispositions);
-            }
+                acked_ids(&scratch.message_ids, &dispositions)
+            });
+            let dropped_here = |m: &crate::CanonicalMessage, e: &PublisherError| {
+                drops(e) && acked.as_ref().is_none_or(|a| a.contains(&m.message_id))
+            };
+            let rows = crate::canonical_message::packed_rows(
+                failed
+                    .iter()
+                    .filter(|(m, e)| dropped_here(m, e))
+                    .map(|(m, _)| m),
+            );
             let dropped = (failed.into_iter())
-                .filter(|(_, e)| drops(e))
+                .filter(|(m, e)| dropped_here(m, e))
                 .map(|(m, e)| (m.message_id, e))
                 .collect();
             let commit = record_once_committed(commit, context.drops.clone(), dropped, rows);
@@ -566,17 +581,6 @@ impl SendContext {
             &scratch.message_ids,
             &mut dispositions,
         );
-        let acked: HashSet<u128> = (scratch.message_ids.iter().zip(&dispositions))
-            .filter(|(_, d)| matches!(d, MessageDisposition::Ack))
-            .map(|(id, _)| *id)
-            .collect();
-        // Non-retryable entries in a mixed batch are Ack'ed (dropped) below; counted once that
-        // commit went through, unless their message is nacked, as a block with a transient row is.
-        let permanent = || {
-            failed.iter().filter(|(m, e)| {
-                route_drops(e, policy.has_dlq_middleware) && acked.contains(&m.message_id)
-            })
-        };
         let nacked: Vec<u128> = scratch
             .message_ids
             .iter()
@@ -587,6 +591,15 @@ impl SendContext {
         if policy.serves_clients {
             nack_refused(&scratch.message_ids, &failed, &mut dispositions);
         }
+        let acked = acked_ids(&scratch.message_ids, &dispositions);
+        // Non-retryable entries in a mixed batch are Ack'ed (dropped) below; counted once that
+        // commit went through, unless their message is nacked, as a block with a transient row
+        // or a refused request is.
+        let permanent = || {
+            failed.iter().filter(|(m, e)| {
+                route_drops(e, policy.has_dlq_middleware) && acked.contains(&m.message_id)
+            })
+        };
         match commit(dispositions).await {
             Ok(()) => record_dropped(
                 self.drops.as_ref(),
@@ -665,6 +678,10 @@ impl SendContext {
         }
         if dropped {
             commit_result?;
+            // Nacked to its callers, nothing was dropped.
+            if policy.serves_clients {
+                return Ok(());
+            }
             // Acking a permanently-rejected batch keeps the route from
             // re-reading the same poison messages forever, but the data is
             // gone. Record it: a drop that leaves no trace is how a route

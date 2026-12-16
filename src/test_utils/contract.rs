@@ -1546,8 +1546,14 @@ async fn settle_open_batches(
     let middle = with_ours[1];
     let mut acked = HashSet::new();
     let mut commits: Vec<(usize, Vec<MessageDisposition>, BatchCommitFunc)> = Vec::new();
+    // Unordered, the dropped batch stays open while the later ones are acked, as in a route.
+    let mut dropped_last = None;
     for (index, (texts, commit)) in open.into_iter().enumerate() {
         let behind_a_gap = ordered && index > middle && matches!(failed, Failed::Dropped);
+        if index == middle && matches!(failed, Failed::Dropped) && !ordered {
+            dropped_last = Some(commit);
+            continue;
+        }
         if index == middle && matches!(failed, Failed::Dropped) || behind_a_gap {
             drop(commit);
             continue;
@@ -1568,6 +1574,7 @@ async fn settle_open_batches(
             .await
             .map_err(|error| anyhow!("commit of batch {index}: {error:#}"))?;
     }
+    drop(dropped_last);
     source.reconnect().await;
     Ok(acked)
 }

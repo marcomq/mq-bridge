@@ -2,6 +2,7 @@
 description: |
   `lookup_result: all` on MariaDB, with one query per message and with one for the batch: each
   message gets its own rows in query order, a repeated key too, and no match is `[]`.
+since: "2.1.0"
 requires: [mariadb]
 files:
   orders.jsonl: |

@@ -1707,6 +1707,14 @@ impl PageReader {
     }
 }
 
+impl SqlxCursorReader {
+    /// Where a page that runs into a batch settled behind an open one ends, after a nack.
+    fn settled_ahead_cut(&self, rows: &[(SqlCursor, Fetched)]) -> Option<usize> {
+        let position = self.position.lock().unwrap();
+        position.rows_before_settled(rows, |(cursor, _)| cursor)
+    }
+}
+
 /// Batches settled behind an open one, as JSON pairs of encoded cursors.
 fn encode_ahead(ahead: &[(SqlCursor, SqlCursor)]) -> String {
     let pairs: Vec<_> = ahead
@@ -1807,6 +1815,9 @@ impl MessageConsumer for SqlxCursorReader {
                     )));
                 }
             }
+            if let Some(cut) = self.settled_ahead_cut(&fetched[..emit_len]) {
+                emit_len = cut;
+            }
             let rest = fetched.split_off(emit_len);
             if let (true, Some(round)) = (from_range, self.round.as_mut()) {
                 rest.into_iter()
@@ -1844,7 +1855,7 @@ impl MessageConsumer for SqlxCursorReader {
                 messages.push(message);
                 cursors.drain(..cursors.len() - 1);
             }
-            {
+            let batch = {
                 let mut position = self.position.lock().unwrap();
                 // A nack rewound the cursor while this page was read: read from there instead.
                 if position.epoch != epoch {
@@ -1853,7 +1864,8 @@ impl MessageConsumer for SqlxCursorReader {
                 // Advance optimistically so the next page continues past these rows; rolled
                 // back in commit if a row is not acked.
                 position.last = cursors.last().cloned();
-            }
+                position.hand_out()
+            };
             trace!(count = messages.len(), "Received batch of SQLx cursor rows");
 
             let checkpoint = self.checkpoint.clone();
@@ -1863,7 +1875,7 @@ impl MessageConsumer for SqlxCursorReader {
             let mut unsettled = Unsettled {
                 position: self.position.clone(),
                 resume_from: last,
-                epoch,
+                batch,
                 settled: false,
             };
             let commit = Box::new(move |dispositions: Vec<MessageDisposition>| {

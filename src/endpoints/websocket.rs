@@ -1643,6 +1643,9 @@ mod tests {
                 client.send(Message::text("x")).await.expect("disconnected");
                 raw_client(&url).await;
                 newcomers += 1;
+                if newcomers == 6 {
+                    output.recover();
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
         })

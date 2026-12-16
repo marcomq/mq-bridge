@@ -2541,7 +2541,7 @@ async fn test_sequencer_ordered_commits() {
             .await
             .expect("Sequencer notify timed out");
         assert!(res.is_ok(), "Sequencer reported an error on commit");
-        assert!(res.unwrap().is_ok(), "Commit returned an error");
+        assert!(res.unwrap().0.is_ok(), "Commit returned an error");
     }
 
     // Close sender to allow sequencer task to exit and await it.
@@ -2554,6 +2554,30 @@ async fn test_sequencer_ordered_commits() {
         vec![0u64, 1u64, 2u64, 3u64],
         "Sequencer must process commits in order"
     );
+}
+
+/// A commit that moved nothing says so through the sequencer as well.
+#[tokio::test]
+async fn an_ordered_commit_reports_that_it_moved_nothing() {
+    let (seq_tx, sequencer_handle) = spawn_sequencer(4);
+    let commit = |moves: bool| -> BatchCommitFunc {
+        Box::new(move |_| {
+            Box::pin(async move {
+                if !moves {
+                    crate::traits::commit_moved_nothing();
+                }
+                Ok(())
+            })
+        })
+    };
+    for (seq, moves) in [(0, false), (1, true)] {
+        let ordered = wrap_commit(commit(moves), seq, seq_tx.clone(), None);
+        let (result, moved) = crate::traits::commit_and_see_progress(ordered, Vec::new()).await;
+        assert!(result.is_ok());
+        assert_eq!(moved, moves);
+    }
+    drop(seq_tx);
+    let _ = sequencer_handle.await;
 }
 
 #[tokio::test]
@@ -2602,7 +2626,7 @@ async fn test_sequencer_shutdown_notifies_pending() {
         .expect("Timeout waiting for notify_rx1")
         .expect("Sequencer closed notify channel");
     assert!(
-        r1.is_err(),
+        r1.0.is_err(),
         "Pending commit should receive Err on sequencer shutdown"
     );
 
@@ -2611,7 +2635,7 @@ async fn test_sequencer_shutdown_notifies_pending() {
         .expect("Timeout waiting for notify_rx2")
         .expect("Sequencer closed notify channel");
     assert!(
-        r2.is_err(),
+        r2.0.is_err(),
         "Pending commit should receive Err on sequencer shutdown"
     );
 

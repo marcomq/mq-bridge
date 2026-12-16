@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Scans the app's web UI and two HTTP routes with ZAP in Docker; reports go to target/zap/.
 #
-#   scripts/security/zap/run.sh                      builds the app if needed, then scans
-#   MQB_BIN=/path/to/mq-bridge-app scripts/...       scans another binary
+#   scripts/security/zap/run.sh                      builds the app, then scans
+#   MQB_BIN=/path/to/mq-bridge-app scripts/...       scans another binary, without a build
 #
 # Exit status: 0 clean, non-zero on a High alert, a warning level alert or a failed job.
 set -euo pipefail
@@ -10,12 +10,14 @@ cd "$(dirname "$0")/../../.."
 here=scripts/security/zap
 out=target/zap
 image=${ZAP_IMAGE:-zaproxy/zap-stable}
-bin=${MQB_BIN:-target/debug/mq-bridge-app}
+bin=${MQB_BIN:-}
 
 mkdir -p "$out"
 chmod a+rwx "$out"
-if [ ! -x "$bin" ]; then
+# Without MQB_BIN the scan is of this tree: an existing build may be stale, cargo knows.
+if [ -z "$bin" ]; then
   cargo build --manifest-path apps/mq-bridge-app/Cargo.toml -p mq-bridge-app
+  bin=target/debug/mq-bridge-app
 fi
 
 # Docker Desktop reaches the host's loopback through host.docker.internal; Linux needs the

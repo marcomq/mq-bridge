@@ -310,10 +310,6 @@ pub(crate) async fn commit_and_see_progress(
 
 /// For a commit that went through without moving the source's position, such as a replay or
 /// a batch kept behind an open one: a drain then doesn't count it as progress.
-#[cfg_attr(
-    not(any(feature = "clickhouse", feature = "sqlite", feature = "sqlx")),
-    allow(dead_code)
-)]
 pub(crate) fn commit_moved_nothing() {
     let _ = SOURCE_MOVED.try_with(|moved| moved.set(false));
 }

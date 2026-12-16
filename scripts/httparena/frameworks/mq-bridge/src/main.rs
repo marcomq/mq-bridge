@@ -209,12 +209,16 @@ fn reorder_arrays(value: &mut Value, k: u64) {
 
 // ---------- compliance (/spec) ----------
 
+const SPEC_ALLOW: &str = "GET, HEAD, POST, OPTIONS";
+
 fn spec(msg: &CanonicalMessage) -> CanonicalMessage {
     match msg.http_method() {
         "GET" | "HEAD" => text("spec ok".to_string()),
         "POST" => reply_bytes(msg.payload.clone(), "application/octet-stream"),
-        "OPTIONS" => text(String::new()).with_metadata_kv("Allow", "GET, HEAD, POST, OPTIONS"),
-        "PUT" | "DELETE" | "PATCH" | "TRACE" | "CONNECT" => status(405, "Method Not Allowed"),
+        "OPTIONS" => text(String::new()).with_metadata_kv("Allow", SPEC_ALLOW),
+        "PUT" | "DELETE" | "PATCH" | "TRACE" | "CONNECT" => {
+            status(405, "Method Not Allowed").with_metadata_kv("Allow", SPEC_ALLOW)
+        }
         _ => status(501, "Not Implemented"),
     }
 }

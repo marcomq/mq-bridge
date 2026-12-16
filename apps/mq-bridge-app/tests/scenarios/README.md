@@ -17,7 +17,8 @@ or an older version; `MQB_TEST_PLUGIN` loads plugins as in the other CLI tests.
 
 Comparing releases: run the files against the old binary and read the failures. A
 scenario that needs a config key, flag or syntax the old release lacks carries `since`, so
-it is reported as ignored there; a scenario without it that fails on the old release shows
+it is reported as ignored there (`since` applies only with `MQB_TEST_BIN`: the binary built
+here has everything its tree has); a scenario without it that fails on the old release shows
 behaviour that changed since.
 
 ```sh

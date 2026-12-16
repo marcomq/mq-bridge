@@ -1664,11 +1664,24 @@ fn file_identity(metadata: &std::fs::Metadata) -> Option<(u64, u64)> {
 fn run_identity(path: &str) -> Option<String> {
     #[cfg(windows)]
     {
+        handle_identity(&std::fs::File::open(path).ok()?)
+    }
+    // A stat, not an open, which would wait for a writer on a FIFO.
+    #[cfg(not(windows))]
+    {
+        let metadata = std::fs::metadata(path).ok()?;
+        file_identity(&metadata).map(|(dev, ino)| format!("{dev}:{ino}"))
+    }
+}
+
+/// [`run_identity`] of a file already open, so that it names the file being read.
+fn handle_identity(file: &std::fs::File) -> Option<String> {
+    #[cfg(windows)]
+    {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::{
             BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
         };
-        let file = std::fs::File::open(path).ok()?;
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         // SAFETY: the handle is `file`'s, open for the whole call, and `info` is a valid,
         // writable `BY_HANDLE_FILE_INFORMATION`, the struct the function fills.
@@ -1680,7 +1693,7 @@ fn run_identity(path: &str) -> Option<String> {
     }
     #[cfg(not(windows))]
     {
-        let metadata = std::fs::metadata(path).ok()?;
+        let metadata = file.metadata().ok()?;
         file_identity(&metadata).map(|(dev, ino)| format!("{dev}:{ino}"))
     }
 }
@@ -2015,7 +2028,7 @@ fn run_file_tail_task_sync(
                 let id = file_identity(&metadata);
                 let run_identity = || match id {
                     Some((dev, ino)) => Some(format!("{dev}:{ino}")),
-                    None => run_identity(&path),
+                    None => handle_identity(&file),
                 };
                 // Where to start was decided before this open, maybe for another file.
                 let expected = (tracker.as_ref().filter(|_| !initialized))

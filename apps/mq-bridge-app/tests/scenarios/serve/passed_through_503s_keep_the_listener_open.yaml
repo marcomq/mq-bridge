@@ -22,14 +22,24 @@ files:
         output:
           request:
             to: {http: {url: 'http://127.0.0.1:39611', pass_through_status: true}}
-            forward_to: {file: {path: '{{dir}}/out.jsonl', format: raw}}
+            forward_to:
+              switch:
+                metadata_key: http_status_code
+                cases:
+                  '503': {file: {path: '{{dir}}/out.jsonl', format: raw}}
+                default: {file: {path: '{{dir}}/other.jsonl', format: raw}}
           middlewares:
             - delay: {delay_ms: 50}
 steps:
   - spawn: [--no-ui, --no-metrics, --config, config.yaml]
-  - wait_rows: {files: [out.jsonl], at_least: 140}
+  - wait_rows: {files: [out.jsonl, other.jsonl], at_least: 140}
   - signal: TERM
-  - exit: {within: 10, output_not: ["Route 'front' failed"]}
+  - exit:
+      within: 10
+      output_not: ["Route 'front' failed", "inner send failed, forwarding original message"]
 expect:
   - files: [out.jsonl]
     ids: 140
+  # Any other status, or a request forwarded without a response.
+  - files: [other.jsonl]
+    ids: 0

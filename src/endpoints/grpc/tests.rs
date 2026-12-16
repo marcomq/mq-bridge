@@ -2438,6 +2438,9 @@ mod server {
         tokio::time::timeout(Duration::from_secs(10), async {
             while !publish_anew(&url).await {
                 refused += 1;
+                if refused == 6 {
+                    output.recover();
+                }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })

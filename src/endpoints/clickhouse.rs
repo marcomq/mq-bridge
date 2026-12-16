@@ -1086,7 +1086,7 @@ impl MessageConsumer for ClickHouseCursorReader {
             });
         }
 
-        let (messages, cursors, last, epoch) = loop {
+        let (messages, cursors, last, batch) = loop {
             let (last, epoch) = {
                 let position = self.position.lock().unwrap();
                 (position.last.clone(), position.epoch)
@@ -1200,7 +1200,7 @@ impl MessageConsumer for ClickHouseCursorReader {
             }
             // Advance optimistically; rolled back in commit if a row is not acked.
             position.last = cursors.last().cloned();
-            break (messages, cursors, last, epoch);
+            break (messages, cursors, last, position.hand_out());
         };
         trace!(
             count = messages.len(),
@@ -1211,7 +1211,7 @@ impl MessageConsumer for ClickHouseCursorReader {
         let mut unsettled = Unsettled {
             position: self.position.clone(),
             resume_from: last,
-            epoch,
+            batch,
             settled: false,
         };
         let commit = Box::new(move |dispositions: Vec<MessageDisposition>| {

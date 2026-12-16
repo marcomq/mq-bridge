@@ -251,6 +251,103 @@ fn has_plain_limit(sql: &str, backslash: bool) -> bool {
     })
 }
 
+/// The plain columns of each `LIMIT n BY …` in `sql`, without table or quotes. An expression
+/// ends its list, so it never counts as a column.
+#[cfg_attr(not(any(feature = "sqlite", feature = "clickhouse")), allow(dead_code))]
+fn limit_by_columns(sql: &str, backslash: bool) -> Vec<Vec<String>> {
+    #[derive(PartialEq)]
+    enum Tok {
+        Word(String),
+        Ident(String),
+        Punct(char),
+    }
+    let mut toks = Vec::new();
+    let mut chars = sql.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                let mut escaped = false;
+                for c in chars.by_ref() {
+                    if c == '\'' && !escaped {
+                        break;
+                    }
+                    escaped = backslash && c == '\\' && !escaped;
+                }
+            }
+            '"' | '`' => toks.push(Tok::Ident(chars.by_ref().take_while(|&q| q != c).collect())),
+            '-' if chars.peek() == Some(&'-') => {
+                chars.by_ref().take_while(|&c| c != '\n').for_each(drop);
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut star = false;
+                for c in chars.by_ref() {
+                    if star && c == '/' {
+                        break;
+                    }
+                    star = c == '*';
+                }
+            }
+            c if c.is_alphanumeric() || c == '_' => {
+                let mut word = c.to_string();
+                while let Some(&c) = chars.peek().filter(|c| c.is_alphanumeric() || **c == '_') {
+                    word.push(c);
+                    chars.next();
+                }
+                toks.push(Tok::Word(word));
+            }
+            c if c.is_whitespace() => {}
+            c => toks.push(Tok::Punct(c)),
+        }
+    }
+    let word =
+        |t: Option<&Tok>, w: &str| matches!(t, Some(Tok::Word(x)) if x.eq_ignore_ascii_case(w));
+    let number =
+        |t: Option<&Tok>| matches!(t, Some(Tok::Word(x)) if x.bytes().all(|b| b.is_ascii_digit()));
+    let mut lists = Vec::new();
+    for at in (0..toks.len()).filter(|&i| word(toks.get(i), "limit")) {
+        let mut i = at + 1;
+        let bracket = toks.get(i) == Some(&Tok::Punct('('));
+        i += usize::from(bracket);
+        if !number(toks.get(i)) {
+            continue;
+        }
+        i += 1;
+        if bracket {
+            if toks.get(i) != Some(&Tok::Punct(')')) {
+                continue;
+            }
+            i += 1;
+        }
+        if !word(toks.get(i), "by") {
+            continue;
+        }
+        let mut columns = Vec::new();
+        loop {
+            let mut column = None;
+            while let Some(Tok::Word(name) | Tok::Ident(name)) = toks.get(i + 1) {
+                column = Some(name.clone());
+                i += 1;
+                if toks.get(i + 1) != Some(&Tok::Punct('.')) {
+                    break;
+                }
+                i += 1;
+            }
+            let Some(column) = column else { break };
+            if toks.get(i + 1) == Some(&Tok::Punct('(')) {
+                break;
+            }
+            columns.push(column);
+            if toks.get(i + 1) != Some(&Tok::Punct(',')) {
+                break;
+            }
+            i += 1;
+        }
+        lists.push(columns);
+    }
+    lists
+}
+
 /// True when `element` is a subquery (`SELECT …` / `WITH …`), not a value list.
 #[cfg_attr(not(any(feature = "sqlite", feature = "clickhouse")), allow(dead_code))]
 fn starts_subquery(element: &str) -> bool {
@@ -291,8 +388,17 @@ pub(crate) fn parse_sql(sql: &str, backslash: bool) -> anyhow::Result<Option<Lis
             "drop `LIMIT` from a lookup query with `IN (%{{…}})`: it would cap the whole batch, not each key"
         );
     }
+    let key = column_before_in(&sql[..open])?;
+    // `LIMIT n BY` without the key would cap rows across the keys of a batch.
+    let groups = limit_by_columns(sql, backslash);
+    if groups
+        .iter()
+        .any(|columns| !columns.iter().any(|c| c.eq_ignore_ascii_case(&key)))
+    {
+        return Ok(None);
+    }
     Ok(Some(ListQuery {
-        key: column_before_in(&sql[..open])?,
+        key,
         before: unescaped(&sql[..=open]),
         prefix: unescaped(&sql[open + 1..start]),
         token: sql[start..end].to_string(),
@@ -610,6 +716,19 @@ mod tests {
         assert_eq!(q.key, "Id");
         assert_eq!((q.prefix.as_str(), q.suffix.as_str()), ("toUInt64(", ")"));
         assert_eq!(q.pg_any("text"), None);
+        for per_key in [
+            "SELECT * FROM t WHERE id IN (${payload:id}) LIMIT 1 BY id, ts",
+            "SELECT * FROM t WHERE t.id IN (${payload:id}) LIMIT (2) BY t.`id`",
+        ] {
+            assert!(parse_sql(per_key, true).unwrap().is_some(), "{per_key}");
+        }
+        for across_keys in [
+            "SELECT * FROM t WHERE id IN (${payload:id}) LIMIT 1 BY region",
+            "SELECT * FROM t WHERE id IN (${payload:id}) LIMIT 1 BY toString(id)",
+            "SELECT * FROM t WHERE id IN (${payload:id}) LIMIT 1 BY id LIMIT 1 BY ts",
+        ] {
+            assert_eq!(parse_sql(across_keys, true).unwrap(), None, "{across_keys}");
+        }
         let collated = parse_sql(
             r#"SELECT * FROM t WHERE k IN (${payload:k}::text COLLATE "C")"#,
             false,

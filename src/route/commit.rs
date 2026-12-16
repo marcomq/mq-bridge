@@ -7,10 +7,12 @@
 
 use super::*;
 
+/// The notice carries whether the commit moved the source, which the waiting task reports
+/// in its own scope: the commit runs in the sequencer's.
 pub(super) type SequencerItem = (
     Vec<MessageDisposition>,
     BatchCommitFunc,
-    tokio::sync::oneshot::Sender<anyhow::Result<()>>,
+    tokio::sync::oneshot::Sender<(anyhow::Result<()>, bool)>,
 );
 
 /// Routes batch commits either through the ordered sequencer (cumulative-ack
@@ -45,7 +47,8 @@ pub(super) fn spawn_sequencer(
             // the notify sender, leaving the caller permanently blocked while next_seq
             // stays unadvanced — a deadlock.
             if let Some((dispositions, commit_func, notify)) = buffer.remove(&next_seq) {
-                let result = commit_func(dispositions).await;
+                let result =
+                    crate::traits::commit_and_see_progress(commit_func, dispositions).await;
                 let _ = notify.send(result);
                 next_seq += 1;
                 // Yield to allow other tasks to run, preventing busy-loop when buffer has many messages
@@ -62,11 +65,14 @@ pub(super) fn spawn_sequencer(
                             seq,
                             next_seq, "Sequencer received late item (seq < next_seq)"
                         );
-                        let _ = notify.send(Err(anyhow::anyhow!(
-                            "Sequencer received late item (seq {} < next_seq {})",
-                            seq,
-                            next_seq
-                        )));
+                        let _ = notify.send((
+                            Err(anyhow::anyhow!(
+                                "Sequencer received late item (seq {} < next_seq {})",
+                                seq,
+                                next_seq
+                            )),
+                            false,
+                        ));
                     } else {
                         buffer.insert(seq, item);
                     }
@@ -74,7 +80,8 @@ pub(super) fn spawn_sequencer(
                 Err(_) => {
                     // seq_tx was dropped — drain and notify any remaining buffered commits.
                     for (_, (_, _, notify)) in buffer {
-                        let _ = notify.send(Err(anyhow::anyhow!("Sequencer is shutting down")));
+                        let error = anyhow::anyhow!("Sequencer is shutting down");
+                        let _ = notify.send((Err(error), false));
                     }
                     break;
                 }
@@ -101,7 +108,12 @@ pub(super) fn wrap_commit(
                 .is_ok()
             {
                 match notify_rx.await {
-                    Ok(res) => res,
+                    Ok((res, moved)) => {
+                        if !moved {
+                            crate::traits::commit_moved_nothing();
+                        }
+                        res
+                    }
                     Err(_) => Err(anyhow::anyhow!(
                         "Sequencer dropped the commit channel unexpectedly"
                     )),

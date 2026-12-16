@@ -3168,6 +3168,26 @@ async fn failed_sends_answer_500_and_keep_the_listener_open() {
     handle.stop().await;
 }
 
+/// A request the output refuses is answered 500 and nacked, so the route counts no drop, alone
+/// in a batch or next to a retryable failure.
+#[tokio::test]
+async fn refused_requests_are_not_counted_as_dropped() {
+    init_crypto();
+    let (addr, handle) = start_fault_route(AnsweredBy::ReadLoop, "").await;
+    let client = reqwest::Client::new();
+    for _ in 0..3 {
+        assert_eq!(post(&client, &addr, "refused").await, 500);
+    }
+    let mixed = (0..40).map(|i| {
+        let (body, expected) = [("refused", 500), ("busy", 500), ("ok", 200)][i % 3];
+        let (client, addr) = (client.clone(), addr.clone());
+        async move { assert_eq!(post(&client, &addr, body).await, expected, "{body}") }
+    });
+    futures::future::join_all(mixed).await;
+    assert_eq!(handle.dropped().total, 0);
+    handle.stop().await;
+}
+
 /// Fails or answers as the request body says; a number is the status of the reply.
 async fn fault_handler(msg: CanonicalMessage) -> Result<crate::Handled, crate::HandlerError> {
     let body = msg.get_payload_str().into_owned();
@@ -3314,6 +3334,9 @@ async fn a_lost_output_is_replaced_behind_the_open_listener() {
             match post(&reqwest::Client::new(), &addr, "x").await {
                 500 => refused += 1,
                 status => break assert_eq!(status, 202),
+            }
+            if refused == 6 {
+                output.recover();
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }

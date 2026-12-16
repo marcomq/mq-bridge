@@ -4,7 +4,7 @@
 //!
 //! `MQB_TEST_BIN` and `MQB_TEST_PLUGIN` work as in the other CLI tests. `MQB_SCENARIO_KEEP=1`
 //! keeps every scenario's directory; a failing one is always kept, and its report names it.
-//! A scenario with `since` is ignored when the binary's `--version` is older, one with
+//! A scenario with `since` is ignored when `MQB_TEST_BIN`'s `--version` is older, one with
 //! `requires` when Docker is not running.
 mod common;
 
@@ -206,7 +206,8 @@ fn run_file(path: &Path) -> Result<Completion, Failed> {
     if !cfg!(unix) {
         return Ok(Completion::ignored_with("the scenarios run on Unix"));
     }
-    if let Some(since) = &scenario.since {
+    // The binary built here has what its tree has, even before the version is bumped.
+    if let Some(since) = scenario.since.as_ref().filter(|_| tests_another_binary()) {
         let needed = version(since).ok_or_else(|| format!("since: {since:?} is no version"))?;
         let binary = binary_version()?;
         if binary < needed {
@@ -278,7 +279,9 @@ impl Services {
     fn provide(&mut self, names: &[String]) -> Result<(), String> {
         self.keep_only(names)?;
         for name in names {
-            if self.0.contains(name) || !compose(name, &["ps", "-q"])?.is_empty() {
+            // The stacks share one Compose project, so another file's services count as orphans.
+            let running = compose(name, &["ps", "--orphans=false", "-q"])?;
+            if self.0.contains(name) || !running.is_empty() {
                 continue;
             }
             // Before the start, so that a half-started service is removed too.
@@ -289,8 +292,10 @@ impl Services {
     }
 
     fn keep_only(&mut self, names: &[String]) -> Result<(), String> {
+        // Tracked until it is down, so that the final cleanup tries again after a failure.
         while let Some(at) = self.0.iter().position(|name| !names.contains(name)) {
-            compose(&self.0.remove(at), &["down", "-v"])?;
+            compose(&self.0[at], &["down", "-v"])?;
+            self.0.remove(at);
         }
         Ok(())
     }
@@ -320,6 +325,10 @@ fn compose(name: &str, args: &[&str]) -> Result<Vec<u8>, String> {
     }
     let error = String::from_utf8_lossy(&output.stderr);
     Err(format!("docker compose {} for {name}: {error}", args[0]))
+}
+
+fn tests_another_binary() -> bool {
+    std::env::var_os("MQB_TEST_BIN").is_some()
 }
 
 /// `major.minor.patch` of a version, without a pre-release or build suffix.

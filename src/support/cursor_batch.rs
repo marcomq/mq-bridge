@@ -6,6 +6,7 @@
 //! The read position of a cursor-column source and the batches handed out from it.
 
 use crate::traits::MessageDisposition;
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 /// How two cursor values compare, where the source can tell: `None` for text, whose order is
@@ -18,8 +19,8 @@ pub(crate) trait CursorOrder {
 /// checkpoint then stops in front of it until a reconnect reads it again.
 const AHEAD_LIMIT: usize = 1024;
 
-/// Where the next page starts. A nack rewinds `last` and starts a new `epoch`; batches read
-/// in an older one are read again.
+/// Where the next page starts. A nack rewinds `last` and starts a new `epoch`; the batches
+/// handed out after the nacked one are read again, so their own nacks rewind nothing.
 pub(crate) struct CursorPosition<C> {
     pub last: Option<C>,
     pub epoch: u64,
@@ -28,11 +29,31 @@ pub(crate) struct CursorPosition<C> {
     /// Settled batches behind an unsettled one, as (cursor before, last cursor). A reader that
     /// gets back into one skips the rest of it instead of delivering it twice.
     pub ahead: Vec<(C, C)>,
+    /// Batches handed out and not settled, by [`CursorPosition::hand_out`] number.
+    open: BTreeSet<u64>,
+    /// Open batches handed out after one that rewound: they lie past `last`.
+    stale: BTreeSet<u64>,
+    handed_out: u64,
 }
 
 /// Whether `x` is the start of the settled batch `(from, to]` or inside it.
 fn within<C: PartialEq + CursorOrder>(from: &C, to: &C, x: &C) -> bool {
     x == from || (from.before(x) == Some(true) && x.before(to) == Some(true))
+}
+
+impl<C> CursorPosition<C> {
+    /// Takes the batch out of the open ones; whether it was read before every rewind since.
+    fn close(&mut self, batch: u64) -> bool {
+        self.open.remove(&batch);
+        !self.stale.remove(&batch)
+    }
+
+    fn rewind(&mut self, batch: u64, to: Option<C>) {
+        self.last = to;
+        self.epoch += 1;
+        let later: Vec<u64> = self.open.range(batch + 1..).copied().collect();
+        self.stale.extend(later);
+    }
 }
 
 impl<C: Clone + PartialEq + CursorOrder> CursorPosition<C> {
@@ -42,7 +63,30 @@ impl<C: Clone + PartialEq + CursorOrder> CursorPosition<C> {
             last,
             epoch: 0,
             ahead,
+            open: BTreeSet::new(),
+            stale: BTreeSet::new(),
+            handed_out: 0,
         }
+    }
+
+    /// Numbers a batch handed out from `last`; call it under the lock that moves `last` on.
+    pub fn hand_out(&mut self) -> u64 {
+        self.handed_out += 1;
+        self.open.insert(self.handed_out);
+        self.handed_out
+    }
+
+    /// How many of `rows`, read from `last` on, a page hands out: it ends in front of a batch
+    /// settled behind an open one, which the next poll skips. Never inside a run of equal values.
+    pub fn rows_before_settled<T>(&self, rows: &[T], cursor: impl Fn(&T) -> &C) -> Option<usize> {
+        if self.ahead.is_empty() {
+            return None;
+        }
+        let settled_next = |row: &C| self.ahead.iter().any(|(from, to)| within(from, to, row));
+        (1..rows.len()).find(|&i| {
+            let (row, prev) = (cursor(&rows[i]), cursor(&rows[i - 1]));
+            row != prev && settled_next(prev)
+        })
     }
 
     /// Records the rows after `from` up to `to` as settled; whether `committed` moved.
@@ -102,7 +146,8 @@ pub(crate) struct Unsettled<C> {
     pub position: Arc<Mutex<CursorPosition<C>>>,
     /// The cursor before this batch.
     pub resume_from: Option<C>,
-    pub epoch: u64,
+    /// Its [`CursorPosition::hand_out`] number.
+    pub batch: u64,
     pub settled: bool,
 }
 
@@ -120,13 +165,13 @@ impl<C: Clone + PartialEq + CursorOrder> Unsettled<C> {
             .take_while(|d| matches!(d, MessageDisposition::Ack | MessageDisposition::Reply(_)))
             .count();
         let mut position = self.position.lock().unwrap();
-        let current = position.epoch == self.epoch;
+        let current = position.close(self.batch);
         if current && acked < cursors.len() {
-            position.last = match acked {
+            let to = match acked {
                 0 => self.resume_from.clone(),
                 n => Some(cursors[n - 1].clone()),
             };
-            position.epoch += 1;
+            position.rewind(self.batch, to);
         }
         let moved =
             acked > 0 && position.settled(self.resume_from.take(), cursors[acked - 1].clone());
@@ -143,9 +188,8 @@ impl<C> Drop for Unsettled<C> {
             return;
         }
         let mut position = self.position.lock().unwrap();
-        if position.epoch == self.epoch {
-            position.last = self.resume_from.take();
-            position.epoch += 1;
+        if position.close(self.batch) {
+            position.rewind(self.batch, self.resume_from.take());
         }
     }
 }
@@ -162,13 +206,42 @@ mod tests {
     }
 
     fn batch(position: &Arc<Mutex<CursorPosition<u32>>>, from: Option<u32>) -> Unsettled<u32> {
-        let epoch = position.lock().unwrap().epoch;
+        let batch = position.lock().unwrap().hand_out();
         Unsettled {
             position: Arc::clone(position),
             resume_from: from,
-            epoch,
+            batch,
             settled: false,
         }
+    }
+
+    #[test]
+    fn an_earlier_batch_nacked_after_a_later_one_is_read_again() {
+        let position = Arc::new(Mutex::new(CursorPosition::new(None, Vec::new())));
+        let (mut first, mut second) = (batch(&position, None), batch(&position, Some(2)));
+        let mut third = batch(&position, Some(4));
+        second.settle(&[3, 4], &[Nack, Nack]);
+        assert_eq!(position.lock().unwrap().last, Some(2));
+        first.settle(&[1, 2], &[Ack, Nack]);
+        assert_eq!(position.lock().unwrap().last, Some(1));
+        // Read past the first rewind: its nack must not move `last` forward again.
+        third.settle(&[5, 6], &[Nack, Nack]);
+        assert_eq!(position.lock().unwrap().last, Some(1));
+        drop(batch(&position, Some(1)));
+        assert_eq!(position.lock().unwrap().last, Some(1));
+    }
+
+    #[test]
+    fn a_page_ends_in_front_of_a_settled_batch() {
+        let mut position = CursorPosition::new(Some(2), vec![(4, 6)]);
+        assert_eq!(
+            position.rows_before_settled(&[3, 4, 5, 6, 7], |c| c),
+            Some(2)
+        );
+        assert_eq!(position.rows_before_settled(&[3, 4, 4, 5], |c| c), Some(3));
+        assert_eq!(position.rows_before_settled(&[7, 8], |c| c), None);
+        position.ahead.clear();
+        assert_eq!(position.rows_before_settled(&[3, 4, 5], |c| c), None);
     }
 
     #[test]
@@ -257,7 +330,7 @@ mod tests {
         let unsettled = |from: Option<Text>| Unsettled {
             position: Arc::clone(&position),
             resume_from: from,
-            epoch: 0,
+            batch: position.lock().unwrap().hand_out(),
             settled: false,
         };
         let (mut first, mut second, mut third) = (

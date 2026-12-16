@@ -390,7 +390,8 @@ async def _delay(raw: str) -> tuple[bytes, dict]:
 # ---------- compliance (/spec) ----------
 
 SPEC_OK = (b"spec ok", TEXT_META)
-SPEC_OPTIONS = (b"", dict(TEXT_META, Allow="GET, HEAD, POST, OPTIONS"))
+SPEC_ALLOW = "GET, HEAD, POST, OPTIONS"
+SPEC_OPTIONS = (b"", dict(TEXT_META, Allow=SPEC_ALLOW))
 OCTET_META = {"content-type": "application/octet-stream"}
 _KNOWN_METHODS = {"PUT", "DELETE", "PATCH", "TRACE", "CONNECT"}
 _SENSITIVE_PREFIX = "mqb.src.http_"
@@ -398,7 +399,8 @@ _SENSITIVE_PREFIX = "mqb.src.http_"
 
 def _spec_other(method: str) -> tuple[bytes, dict]:
     if method in _KNOWN_METHODS:
-        return _status(405, b"Method Not Allowed")
+        body, meta = _status(405, b"Method Not Allowed")
+        return body, dict(meta, Allow=SPEC_ALLOW)
     return _status(501, b"Not Implemented")
 
 

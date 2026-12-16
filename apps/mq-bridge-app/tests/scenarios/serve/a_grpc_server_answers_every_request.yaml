@@ -22,7 +22,10 @@ steps:
   - spawn: [--no-ui, --no-metrics, --config, config.yaml]
   - wait_rows: {files: [out.jsonl], at_least: 2000}
   - signal: TERM
-  - exit: {within: 10, output_not: ["Route 'server' failed"]}
+  # A failed request is forwarded unanswered, which would count its id as well.
+  - exit:
+      within: 10
+      output_not: ["Route 'server' failed", "inner send failed, forwarding original message"]
 expect:
   - files: [out.jsonl]
     ids: 2000

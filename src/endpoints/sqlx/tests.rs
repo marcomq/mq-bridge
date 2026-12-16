@@ -2822,6 +2822,71 @@ async fn a_later_ack_does_not_move_the_cursor_past_a_nacked_row() {
     assert_eq!(first_id(&resumed), 2, "the checkpoint stops before it");
 }
 
+fn cursor_ids(batch: &crate::traits::ReceivedBatch) -> Vec<i64> {
+    let id = |m: &CanonicalMessage| {
+        serde_json::from_slice::<serde_json::Value>(&m.payload).unwrap()["id"]
+            .as_i64()
+            .unwrap()
+    };
+    batch.messages.iter().map(id).collect()
+}
+
+/// A worker nacks the later of two open batches first: the earlier one's nack still rewinds.
+#[tokio::test]
+async fn an_earlier_batch_nacked_after_a_later_one_is_read_again() {
+    let (_dir, url, _pool) = setup_arbitrary_table(6).await;
+    let config = SqlxConfig {
+        url,
+        table: "orders".to_string(),
+        cursor_column: Some("id".to_string()),
+        ..Default::default()
+    };
+    let mut reader = SqlxCursorReader::new(&config).await.unwrap();
+    let first = reader.receive_batch(2).await.unwrap();
+    let second = reader.receive_batch(2).await.unwrap();
+    (second.commit)(vec![MessageDisposition::Nack; 2])
+        .await
+        .unwrap();
+    (first.commit)(vec![MessageDisposition::Nack; 2])
+        .await
+        .unwrap();
+    let again = reader.receive_batch(4).await.unwrap();
+    assert_eq!(cursor_ids(&again), [1, 2, 3, 4]);
+}
+
+/// After a nack, the rows read again stop in front of a batch acked behind the nacked one.
+#[tokio::test]
+async fn rows_read_again_after_a_nack_leave_out_a_batch_settled_behind_it() {
+    let (_dir, url, _pool) = setup_arbitrary_table(6).await;
+    let config = SqlxConfig {
+        url,
+        table: "orders".to_string(),
+        cursor_column: Some("id".to_string()),
+        ..Default::default()
+    };
+    let mut reader = SqlxCursorReader::new(&config).await.unwrap();
+    let first = reader.receive_batch(2).await.unwrap();
+    let second = reader.receive_batch(2).await.unwrap();
+    let third = reader.receive_batch(2).await.unwrap();
+    assert_eq!(cursor_ids(&third), [5, 6]);
+    (third.commit)(vec![MessageDisposition::Ack; 2])
+        .await
+        .unwrap();
+    (first.commit)(vec![MessageDisposition::Ack; 2])
+        .await
+        .unwrap();
+    (second.commit)(vec![MessageDisposition::Nack; 2])
+        .await
+        .unwrap();
+    let again = reader.receive_batch(4).await.unwrap();
+    assert_eq!(cursor_ids(&again), [3, 4]);
+    (again.commit)(vec![MessageDisposition::Ack; 2])
+        .await
+        .unwrap();
+    let rest = reader.receive_batch(4).await.unwrap();
+    assert_eq!(cursor_ids(&rest), Vec::<i64>::new(), "5 and 6 were acked");
+}
+
 #[tokio::test]
 async fn a_batch_dropped_without_a_commit_is_read_again() {
     let (_dir, url, _pool) = setup_arbitrary_table(6).await;
