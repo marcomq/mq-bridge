@@ -440,7 +440,13 @@ impl Runner {
     fn start(&mut self, args: &[String], env: &BTreeMap<String, String>) -> Result<(), String> {
         self.started += 1;
         self.log = self.dir.file(&format!("run-{}.log", self.started));
-        let log = File::create(&self.log).map_err(|e| format!("create log: {e}"))?;
+        // Append mode: on Linux `--to -` reopens `/dev/stdout` as a new description, whose
+        // writes would otherwise be overwritten by stderr writing from offset 0.
+        let log = File::options()
+            .create(true)
+            .append(true)
+            .open(&self.log)
+            .map_err(|e| format!("create log: {e}"))?;
         let both = log.try_clone().map_err(|e| format!("share log: {e}"))?;
         let mut command = cli();
         command
