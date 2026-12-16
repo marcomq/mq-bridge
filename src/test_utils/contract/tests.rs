@@ -19,9 +19,11 @@ enum Fault {
     DropsMetadata,
     SwapsOrder,
     CorruptsLargePayloads,
+    /// An ack also settles every earlier message still open, as an offset commit does.
+    AcksPastOpenBatches,
 }
 
-const FAULTS: [Fault; 8] = [
+const FAULTS: [Fault; 9] = [
     Fault::None,
     Fault::LosesMessages,
     Fault::NackActsAsAck,
@@ -30,6 +32,7 @@ const FAULTS: [Fault; 8] = [
     Fault::DropsMetadata,
     Fault::SwapsOrder,
     Fault::CorruptsLargePayloads,
+    Fault::AcksPastOpenBatches,
 ];
 
 struct Broker {
@@ -151,6 +154,14 @@ impl MessageConsumer for FaultConsumer {
                         continue;
                     };
                     let nacked = matches!(disposition, MessageDisposition::Nack);
+                    if !nacked && broker.fault == Fault::AcksPastOpenBatches {
+                        let mut open = in_flight.lock().unwrap();
+                        let earlier: Vec<u64> = open.range(..first_tag).map(|(t, _)| *t).collect();
+                        for earlier in earlier {
+                            let message = open.remove(&earlier).expect("listed");
+                            acked.lock().unwrap().push(message);
+                        }
+                    }
                     if nacked && broker.fault != Fault::NackActsAsAck {
                         broker.redeliver(message);
                     } else {
@@ -161,6 +172,10 @@ impl MessageConsumer for FaultConsumer {
             })
         });
         Ok(ReceivedBatch { messages, commit })
+    }
+
+    fn commit_requires_order(&self) -> bool {
+        self.broker.fault != Fault::AcksPastOpenBatches
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -265,6 +280,7 @@ async fn every_fault_fails_exactly_its_checks() {
                 Check::SinkRefuses,
                 Check::ParallelWithRejects,
                 Check::RejectsThroughReconnect,
+                Check::OutOfOrderCommits,
             ],
         ),
         (Fault::ReplaysAcked, vec![Check::MixedAcks]),
@@ -275,6 +291,7 @@ async fn every_fault_fails_exactly_its_checks() {
         (Fault::DropsMetadata, vec![Check::Metadata]),
         (Fault::SwapsOrder, vec![Check::Order]),
         (Fault::CorruptsLargePayloads, vec![Check::PayloadFidelity]),
+        (Fault::AcksPastOpenBatches, vec![Check::OutOfOrderCommits]),
     ];
     let mut wrong = Vec::new();
     for (fault, expected) in cases {

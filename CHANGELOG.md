@@ -37,6 +37,22 @@ All notable changes to `mq-bridge`. Newest first.
 
 ### Changed
 
+- **`http` server: about 9 % less CPU per request** on a handler route (Linux, `perf`). A reply
+  reuses common header names and values instead of parsing and copying them, a request without a
+  body skips collecting it, and metadata is read without checking its UTF-8 again.
+- **A publisher or handler behind an `Arc` or `Box` no longer boxes each call a second time.**
+  This saves an allocation per `send`, `send_batch`, `handle` and `handle_many` on every route
+  that reaches its output or handler through one.
+- **App: the web UI sends `Content-Security-Policy`, `X-Frame-Options: DENY` and
+  `X-Content-Type-Options: nosniff`**, so another site can't frame it and inline scripts run
+  only if they are the UI's own; `eval` is not allowed. Found by the new ZAP scan
+  (`scripts/security/zap/`).
+- **`nats` is built without `async-nats`' `nkeys` feature.** No configuration used NKey or
+  creds-file authentication, and the feature pulled in `curve25519-dalek` 4 with
+  RUSTSEC-2026-0620.
+- **App: times in the web UI, in MCP results and in `mqb checkpoint` end with `Z`** instead of
+  `+00:00` (still RFC 3339, same instant). The app no longer uses `chrono`, which is no longer
+  maintained (RUSTSEC-2026-0543); it uses `jiff`.
 - **`websocket`: a direct route answers all frames of one read with one write.** Clients that send
   several messages without waiting get about 4 to 6 times the throughput (16 in flight, 64
   connections, local test). A reply is not held back while a handler waits, nor for longer than
@@ -69,6 +85,25 @@ All notable changes to `mq-bridge`. Newest first.
 
 ### Fixed
 
+- **A drain (`exit_on_empty`) no longer gives up while it makes progress.** It stopped after
+  ten failed passes in a row, counted as long as no pass stayed up for 30 s, so a long drain
+  against a sink with an error every few seconds failed although every pass delivered rows. A
+  source commit between two failures now starts the count again, like Kafka Connect's retry
+  budget per stuck record. A pass that only replays what is behind a gap commits nothing, so it
+  is still bounded.
+- **The `sqlx` source with `cursor_column` reads far less twice after a reconnect.** With
+  several workers, it resumed at the last batch committed in order and read again everything
+  the other workers had delivered past it: about 3,500 duplicates for 3,000 rows at 3 % failed
+  batches. Commits are now taken in any order, the batches delivered behind an open one are
+  remembered for the run and skipped after a reconnect, and the checkpoint still only moves up
+  to the first open batch. The same test now gives a few hundred.
+- **An `http` input's 500 answer no longer carries the internal error text**; it is logged.
+- **`file` with `mode: consume` and `delete: true` no longer deletes the wrong lines when
+  several batches are open** (route `concurrency` above 1). An ack deleted as many lines from
+  the front of the file as it acked, also when an earlier batch was nacked or not yet settled:
+  it deleted that batch's lines, which were lost on a restart or reconnect, while its own lines
+  were read again. A commit now deletes only the acked lines at the front; the lines behind an
+  open batch stay until it is acked. Found by the new `out_of_order_commits` contract check.
 - **An `http` or served `grpc` route no longer reports a dropped message as delivered.** When the
   output, a handler or an output middleware such as `transform` failed a message for good, the
   caller got `202 Message processed` (gRPC: an acknowledgement or an empty reply). It now gets

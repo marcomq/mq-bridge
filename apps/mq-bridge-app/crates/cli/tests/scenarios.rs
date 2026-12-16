@@ -11,7 +11,7 @@ mod common;
 use common::{TestDir, cli, exit_within};
 use libtest_mimic::{Arguments, Completion, Failed, Trial};
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -79,6 +79,9 @@ struct WaitRows {
     /// Lines counted across these files together.
     files: Vec<String>,
     at_least: usize,
+    /// Count distinct row ids instead of lines, so duplicates don't end the wait early.
+    #[serde(default)]
+    distinct: bool,
     #[serde(default = "default_within")]
     within: u64,
 }
@@ -464,7 +467,14 @@ impl Runner {
     fn wait_rows(&mut self, wait: &WaitRows) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(wait.within);
         loop {
-            let count: usize = wait.files.iter().map(|f| self.lines(f).len()).sum();
+            let lines = wait.files.iter().flat_map(|f| self.lines(f));
+            let count = match wait.distinct {
+                true => lines
+                    .filter_map(|line| row_id(&line))
+                    .collect::<HashSet<_>>()
+                    .len(),
+                false => lines.count(),
+            };
             if count >= wait.at_least {
                 return Ok(());
             }

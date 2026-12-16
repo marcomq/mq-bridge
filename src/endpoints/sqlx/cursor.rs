@@ -13,6 +13,16 @@ pub(super) enum SqlCursor {
     Text(String),
 }
 
+/// Integers compare; text is ordered by the database's collation, so it doesn't.
+impl crate::support::cursor_batch::CursorOrder for SqlCursor {
+    fn before(&self, other: &Self) -> Option<bool> {
+        match (self, other) {
+            (SqlCursor::Int(a), SqlCursor::Int(b)) => Some(a < b),
+            _ => None,
+        }
+    }
+}
+
 impl SqlCursor {
     pub(super) fn encode(&self) -> String {
         match self {
@@ -841,6 +851,11 @@ pub struct SqlxCursorReader {
     checkpoint: Option<Arc<dyn crate::checkpoint::CheckpointStore>>,
     position: Arc<Mutex<CursorPosition<SqlCursor>>>,
     run_position: Option<(crate::route::RunPositions, String)>,
+    /// Where this run keeps the batches settled behind an open one, so a reconnect skips them.
+    run_ahead: Option<(crate::route::RunPositions, String)>,
+    /// The cursor saved last. Commits settle concurrently, so saves take turns: a slow save of
+    /// an older position must not land after a newer one.
+    saved: Arc<tokio::sync::Mutex<Option<SqlCursor>>>,
     /// What a page read needs; shared with the range reads running as tasks.
     pages: Arc<PageReader>,
     /// Page queries, built once: only the bound cursor and limit vary between polls.
@@ -1177,6 +1192,23 @@ impl SqlxCursorReader {
                 saved.and_then(|s| SqlCursor::decode(&s))
             }),
         };
+        let run_ahead = crate::route::RUN_POSITIONS
+            .try_with(Arc::clone)
+            .ok()
+            .map(|positions| {
+                let id = config.cursor_id.as_deref().unwrap_or_default();
+                let key = format!(
+                    "sqlx ahead\n{}\n{}\n{cursor_column}\n{id}",
+                    config.url, config.table
+                );
+                (positions, key)
+            });
+        let ahead = run_ahead
+            .as_ref()
+            .map_or_else(Vec::new, |(positions, key)| {
+                let saved = positions.lock().unwrap().get(key).cloned();
+                saved.map_or_else(Vec::new, |saved| decode_ahead(&saved))
+            });
         info!(table = %config.table, cursor_id = ?config.cursor_id, has_checkpoint = %last_value.is_some(), "SQLx cursor reader initialized");
 
         let (projection, column_renders, read_columns) =
@@ -1261,11 +1293,10 @@ impl SqlxCursorReader {
                 config.max_polling_interval_ms.map(Duration::from_millis),
             ),
             checkpoint,
-            position: Arc::new(Mutex::new(CursorPosition {
-                last: last_value,
-                epoch: 0,
-            })),
+            saved: Arc::new(tokio::sync::Mutex::new(last_value.clone())),
+            position: Arc::new(Mutex::new(CursorPosition::new(last_value, ahead))),
             run_position,
+            run_ahead,
             pages: Arc::new(PageReader {
                 pool: pool.clone(),
                 table: config.table.clone(),
@@ -1676,8 +1707,30 @@ impl PageReader {
     }
 }
 
+/// Batches settled behind an open one, as JSON pairs of encoded cursors.
+fn encode_ahead(ahead: &[(SqlCursor, SqlCursor)]) -> String {
+    let pairs: Vec<_> = ahead
+        .iter()
+        .map(|(from, to)| (from.encode(), to.encode()))
+        .collect();
+    serde_json::to_string(&pairs).unwrap_or_default()
+}
+
+fn decode_ahead(saved: &str) -> Vec<(SqlCursor, SqlCursor)> {
+    let pairs: Vec<(String, String)> = serde_json::from_str(saved).unwrap_or_default();
+    let decode =
+        |(from, to): (String, String)| Some((SqlCursor::decode(&from)?, SqlCursor::decode(&to)?));
+    pairs.into_iter().filter_map(decode).collect()
+}
+
 #[async_trait]
 impl MessageConsumer for SqlxCursorReader {
+    /// Commits settle out of order: one past an open batch is kept until the gap closes, so a
+    /// reconnect skips what was delivered behind it instead of reading it again.
+    fn commit_requires_order(&self) -> bool {
+        false
+    }
+
     async fn receive_batch(&mut self, max_messages: usize) -> Result<ReceivedBatch, ConsumerError> {
         if max_messages == 0 {
             return Ok(ReceivedBatch {
@@ -1688,7 +1741,10 @@ impl MessageConsumer for SqlxCursorReader {
 
         loop {
             let (last, epoch) = {
-                let position = self.position.lock().unwrap();
+                let mut position = self.position.lock().unwrap();
+                if position.skip_settled() {
+                    self.round = None;
+                }
                 (position.last.clone(), position.epoch)
             };
             // Peek one extra row beyond the batch so we can detect a run of equal cursor
@@ -1802,6 +1858,8 @@ impl MessageConsumer for SqlxCursorReader {
 
             let checkpoint = self.checkpoint.clone();
             let run_position = self.run_position.clone();
+            let run_ahead = self.run_ahead.clone();
+            let saved = self.saved.clone();
             let mut unsettled = Unsettled {
                 position: self.position.clone(),
                 resume_from: last,
@@ -1810,13 +1868,32 @@ impl MessageConsumer for SqlxCursorReader {
             };
             let commit = Box::new(move |dispositions: Vec<MessageDisposition>| {
                 Box::pin(async move {
-                    let boundary = unsettled.settle(&cursors, &dispositions);
-                    if let (Some(cur), Some((positions, key))) = (&boundary, run_position) {
-                        positions.lock().unwrap().insert(key, cur.encode());
+                    let settled = unsettled.settle(&cursors, &dispositions).is_some();
+                    let position = &unsettled.position;
+                    // Read under the run's lock, so a later commit's position is never overwritten.
+                    if let Some((positions, key)) = run_ahead {
+                        let mut positions = positions.lock().unwrap();
+                        positions.insert(key, encode_ahead(&position.lock().unwrap().ahead));
                     }
-                    if let (Some(cur), Some(cp)) = (boundary, checkpoint) {
-                        if let Err(e) = cp.save(&cur.encode()).await {
-                            tracing::warn!(error = %e, "Failed to persist sql cursor. Rows may be reprocessed on restart.");
+                    if !settled {
+                        return Ok(());
+                    }
+                    if let Some((positions, key)) = run_position {
+                        let mut positions = positions.lock().unwrap();
+                        if let Some(cur) = position.lock().unwrap().committed.clone() {
+                            positions.insert(key, cur.encode());
+                        }
+                    }
+                    if let Some(cp) = checkpoint {
+                        let mut saved = saved.lock().await;
+                        let latest = position.lock().unwrap().committed.clone();
+                        if let Some(cur) = latest.as_ref().filter(|_| latest != *saved) {
+                            match cp.save(&cur.encode()).await {
+                                Ok(()) => *saved = latest,
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "Failed to persist sql cursor. Rows may be reprocessed on restart.")
+                                }
+                            }
                         }
                     }
                     Ok(())

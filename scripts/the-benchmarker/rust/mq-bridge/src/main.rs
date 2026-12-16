@@ -21,16 +21,22 @@
 //!   worker/disposition pipeline.
 //! * The handler reads only `content-type`, so no other header is copied into
 //!   the metadata.
+//! * A `metadata` middleware on the output drops the `correlation_id` header.
 
 use std::fmt::{self, Write};
 use std::marker::PhantomData;
 
 use mq_bridge::endpoints::http::{HttpRequestExt, HTTP_STATUS_CODE};
-use mq_bridge::models::{Endpoint, EndpointType, HttpConfig, HttpServerProtocol};
+use mq_bridge::models::{
+    Endpoint, EndpointType, HttpConfig, HttpServerProtocol, MetadataMiddleware, Middleware,
+};
 use mq_bridge::{CanonicalMessage, Handled, HandlerError, Route};
 use serde::de::{Deserialize, Deserializer, Error, IgnoredAny, MapAccess, Visitor};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const USER_PREFIX: &str = "/user/";
 const ITEM_COUNT: usize = 100;
@@ -252,7 +258,11 @@ async fn main() -> anyhow::Result<()> {
     http.internal_buffer_size = Some(16_384);
 
     let input = Endpoint::new(EndpointType::Http(http));
-    let output = Endpoint::new_response();
+    let output =
+        Endpoint::new_response().add_middleware(Middleware::Metadata(MetadataMiddleware {
+            remove: vec!["correlation_id".to_string()],
+            ..Default::default()
+        }));
 
     let route = Route::new(input, output).with_handler(|msg| handle(msg));
     let handle = route.run("the-benchmarker").await?;

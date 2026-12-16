@@ -90,7 +90,10 @@ impl<'a> Entry<'a> {
 }
 
 fn text(bytes: &[u8]) -> &str {
-    std::str::from_utf8(bytes).expect("only whole strings are stored")
+    debug_assert!(std::str::from_utf8(bytes).is_ok());
+    // SAFETY: `write_entry` is the only writer and stores whole `&str`s; `read_entry` slices
+    // the buffer at the lengths it wrote, so every key and value it yields is valid UTF-8.
+    unsafe { std::str::from_utf8_unchecked(bytes) }
 }
 
 fn write_entry(buffer: &mut Vec<u8>, tag: Tag, key: &str, value: &str) {
@@ -194,6 +197,7 @@ impl Metadata {
     }
 
     /// Bytes the pairs take, about what they take written out as JSON.
+    #[cfg_attr(not(any(feature = "file", feature = "object-store")), allow(dead_code))]
     pub(crate) fn byte_len(&self) -> usize {
         self.0.len()
     }

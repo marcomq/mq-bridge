@@ -194,7 +194,8 @@ struct HttpConsumerState {
     /// True when `inline_publisher` is a bare [`ResponsePublisher`], enabling the
     /// metadata-free echo fast path. Precomputed to keep the type check off the hot path.
     inline_echo: bool,
-    message_id_header: String,
+    /// `None` if the configured name is no valid header name: then no request carries it.
+    message_id_header: Option<hyper::header::HeaderName>,
     request_timeout: std::time::Duration,
     fire_and_forget: bool,
     receive_streamable: bool,
@@ -581,7 +582,7 @@ fn route_specificity(state: &HttpConsumerState) -> (u8, u8) {
 }
 
 fn request_accepts_text(headers: &hyper::HeaderMap) -> bool {
-    let accept_values = headers.get_all("accept");
+    let accept_values = headers.get_all(hyper::header::ACCEPT);
     if accept_values.iter().next().is_none() {
         return true;
     }
@@ -677,7 +678,13 @@ fn is_sensitive_request_header(name: &str) -> bool {
 /// response header, ever does. See the `sensitive_header_*` tests.
 pub const SENSITIVE_HEADER_METADATA_PREFIX: &str = "mqb.src.http_";
 
-fn request_metadata_matches(request: &RequestMetadataView<'_>, key: &str, value: &str) -> bool {
+/// `name` is `key` as a parsed header name, if it is one, so the lookup needn't parse it again.
+fn request_metadata_matches(
+    request: &RequestMetadataView<'_>,
+    key: &str,
+    name: Option<&hyper::header::HeaderName>,
+    value: &str,
+) -> bool {
     match key {
         HTTP_METHOD => request.method.as_str() == value,
         HTTP_PATH => request.path == value,
@@ -685,11 +692,12 @@ fn request_metadata_matches(request: &RequestMetadataView<'_>, key: &str, value:
         HTTP_VERSION => http_version_str(request.version) == value,
         "tls_cipher_suite" => request.conn_info.cipher_suite.as_deref() == Some(value),
         "tls_protocol_version" => request.conn_info.protocol_version.as_deref() == Some(value),
-        _ => request
-            .headers
-            .get(key)
-            .and_then(|header| header.to_str().ok())
-            .is_some_and(|original| original == value),
+        _ => (match name {
+            Some(name) => request.headers.get(name),
+            None => request.headers.get(key),
+        })
+        .and_then(|header| header.to_str().ok())
+        .is_some_and(|original| original == value),
     }
 }
 
@@ -820,10 +828,14 @@ fn setup_http_state_and_channel(
     let buffer_size = config.internal_buffer_size.unwrap_or(1024).max(1);
     let (request_tx, request_rx) = tokio::sync::mpsc::channel::<HttpSourceMessage>(buffer_size);
 
-    let message_id_header = config
-        .message_id_header
-        .clone()
-        .unwrap_or_else(|| "message-id".to_string());
+    let message_id_header = hyper::header::HeaderName::from_bytes(
+        config
+            .message_id_header
+            .as_deref()
+            .unwrap_or("message-id")
+            .as_bytes(),
+    )
+    .ok();
     let request_timeout =
         std::time::Duration::from_millis(config.request_timeout_ms.unwrap_or(30000));
     let compression_threshold_bytes = config.compression_threshold_bytes.unwrap_or(1024);
@@ -1479,10 +1491,11 @@ async fn handle_request(
     match handle_request_internal(router, conn_info, req, accepts_text).await {
         Ok(res) => Ok(res),
         Err(e) => {
+            // The cause goes to the log only: it can name internals a client has no business seeing.
             tracing::error!("Internal error handling HTTP request: {}", e);
             Ok(text_error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Internal error: {}", e),
+                "Internal error",
                 accepts_text,
                 None,
             ))
@@ -1600,6 +1613,9 @@ async fn read_request_body(
     state: &HttpConsumerState,
     accepts_text: bool,
 ) -> Result<Bytes, Box<Response<BoxBody>>> {
+    if content_encoding.is_none() && http_body::Body::is_end_stream(&body) {
+        return Ok(Bytes::new());
+    }
     // Read body with a timeout to prevent hanging on abandoned client connections.
     // This prevents "zombie" tasks from saturating the runtime during retry storms.
     let limited = http_body_util::Limited::new(
@@ -1767,7 +1783,8 @@ async fn handle_request_internal(
     };
 
     // Unprefixed hex is read only after decimal, so `42` stays 42.
-    let message_id = (parts.headers.get(state.message_id_header.as_str()))
+    let message_id = (state.message_id_header.as_ref())
+        .and_then(|name| parts.headers.get(name))
         .and_then(|value| value.to_str().ok())
         .and_then(|s| parse_message_id(s).or_else(|| u128::from_str_radix(s, 16).ok()));
 
@@ -2053,6 +2070,9 @@ fn make_response(
                     continue;
                 }
                 let is_content_type = key.eq_ignore_ascii_case("content-type");
+                // `set-cookie` holds one cookie per line and is checked per cookie below.
+                let is_set_cookie = key.eq_ignore_ascii_case("set-cookie");
+                let header = metadata_header(key, value);
                 // Request-echo suppression drops reply metadata that byte-matches the incoming
                 // request header of the same name (so echo routes don't re-emit `x-request-id`).
                 // `content-type` is exempt: it describes the response, so it must always be sent
@@ -2060,16 +2080,18 @@ fn make_response(
                 // `application/octet-stream`. So are `vary` and what the route's `metadata` sets.
                 if !is_content_type
                     && request_metadata.is_some_and(|metadata| {
-                        request_metadata_matches(metadata, key, value)
-                            && !key.eq_ignore_ascii_case("vary")
+                        request_metadata_matches(
+                            metadata,
+                            key,
+                            header.as_ref().map(|h| &h.0),
+                            value,
+                        ) && !key.eq_ignore_ascii_case("vary")
                             && !metadata.route_headers.iter().any(|header| header == key)
                     })
                 {
                     continue;
                 }
-                // `set-cookie` holds one cookie per line and is checked per cookie below.
-                let is_set_cookie = key.eq_ignore_ascii_case("set-cookie");
-                let header = match metadata_header(key, value) {
+                let header = match header {
                     Some(header) => Some(header),
                     None if is_set_cookie => None,
                     None => {
@@ -2109,7 +2131,7 @@ fn make_response(
             }
 
             if !has_content_type && status == StatusCode::OK {
-                builder = builder.header("content-type", "application/octet-stream");
+                builder = builder.header(hyper::header::CONTENT_TYPE, OCTET_STREAM);
             }
 
             // Compress payload only if the application did not pre-encode it, and
@@ -2256,11 +2278,27 @@ fn metadata_header(
     key: &str,
     value: &str,
 ) -> Option<(hyper::header::HeaderName, hyper::header::HeaderValue)> {
-    Some((
-        hyper::header::HeaderName::from_bytes(key.as_bytes()).ok()?,
-        hyper::header::HeaderValue::from_str(value).ok()?,
-    ))
+    use crate::canonical_message::CORRELATION_ID_KEY;
+    use hyper::header::{self, HeaderName, HeaderValue};
+    // Names and values most replies carry are reused as they are, without a parse or a copy.
+    let name = match key {
+        "content-type" => header::CONTENT_TYPE,
+        CORRELATION_ID_KEY => const { HeaderName::from_static(CORRELATION_ID_KEY) },
+        _ => HeaderName::from_bytes(key.as_bytes()).ok()?,
+    };
+    let value = match value {
+        "application/json" => const { HeaderValue::from_static("application/json") },
+        "application/octet-stream" => OCTET_STREAM,
+        "text/plain; charset=utf-8" => {
+            const { HeaderValue::from_static("text/plain; charset=utf-8") }
+        }
+        _ => HeaderValue::from_str(value).ok()?,
+    };
+    Some((name, value))
 }
+
+const OCTET_STREAM: hyper::header::HeaderValue =
+    hyper::header::HeaderValue::from_static("application/octet-stream");
 
 /// Headers that describe one connection and are not passed on to the next one.
 fn is_connection_header(key: &str) -> bool {

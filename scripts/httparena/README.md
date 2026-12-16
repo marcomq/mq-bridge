@@ -10,29 +10,31 @@ via `meta.json`.
 
 | Directory                | Language | Port  | Profiles |
 |--------------------------|----------|-------|----------|
-| `frameworks/mq-bridge/`            | Rust   | 8080-8082 + 8443 | baseline, async, latency-1m, latency-10k, pipelined, limited-conn, json-comp, json-tls, 8gbit, static-tls, async-db, fortunes, baseline-h2, static-h2, baseline-h2c, json-h2c |
+| `frameworks/mq-bridge/`            | Rust   | 8080-8082 + 8443 | baseline, async, latency-1m, latency-10k, connections-1m, uneven-con, json, limited-conn, json-comp, json-tls, 8gbit, static-tls, async-db, fortunes, baseline-h2, static-h2, baseline-h2c, json-h2c; spec h1, h2 |
 | `frameworks/mq-bridge-h2c/`        | Rust   | 8082 | baseline-h2c, json-h2c |
-| `frameworks/mq-bridge-websocket/`  | Rust   | 8080 | echo-ws |
-| `frameworks/mq-bridge-py/`         | Python | 8080-8082 + 8443 | baseline, latency-1m, latency-10k, pipelined, limited-conn, json-comp, 8gbit, fortunes, json-tls, baseline-h2, static-tls, static-h2, baseline-h2c, json-h2c, async |
+| `frameworks/mq-bridge-websocket/`  | Rust   | 8080 | echo-ws, echo-ws-pipeline, echo-ws-limited; spec ws |
+| `frameworks/mq-bridge-py/`         | Python | 8080-8082 + 8443 | baseline, latency-1m, latency-10k, connections-1m, uneven-con, limited-conn, json, json-comp, 8gbit, async-db, fortunes, json-tls, baseline-h2, static-tls, static-h2, baseline-h2c, json-h2c, async; spec h1, h2 |
 
 ## Endpoint contract (implemented)
 
-A single catch-all `http -> response` route dispatches on `http_method` /
-`http_path` / `http_query` metadata:
+A catch-all `http -> response` route dispatches on `http_method` /
+`http_path` / `http_query` metadata. `POST /echo` (answered without a handler) and
+`/spec/headers` (which forwards every request header) are their own routes on the
+same listeners:
 
 | Route                          | Behaviour                                            | Profiles            | Entries |
 |--------------------------------|------------------------------------------------------|---------------------|---------|
-| `GET  /pipeline`               | `ok`                                                 | baseline/pipelined/limited-conn | Rust, Python |
 | `GET  /baseline11?a=&b=`       | `a+b`                                                | baseline            | Rust, Python |
 | `POST /baseline11?a=&b=`+body  | `a+b+body`                                           | baseline            | Rust, Python |
 | `GET  /baseline2?a=&b=`        | `a+b`                                                | baseline            | Rust, Python |
-| `GET  /json/{count}?m=`        | processed dataset JSON, `total = price*quantity*m`   | json / json-comp    | Rust, Python |
-| `POST /echo`+body              | the request body, unchanged                          | 8gbit / in-out      | Rust, Python |
+| `GET  /json/{count}?m=`        | processed dataset JSON, `total = price*quantity*m`   | json-comp / json-tls / json-h2c | Rust, Python |
+| `POST /json?k=`+JSON           | the document, every array reversed and rotated by `k` | json               | Rust, Python |
+| `POST /echo`+body              | the request body, unchanged                          | 8gbit               | Rust, Python |
 | `GET  /delay/{ms}`             | `ms`, after waiting `ms` ms                          | async               | Rust, Python |
-| `GET  /async-db?min=&max=&limit=` | Postgres `items` rows as JSON                     | async-db            | Rust only |
+| `GET  /async-db?min=&max=&limit=` | Postgres `items` rows as JSON                     | async-db            | Rust, Python |
 | `GET  /fortunes`               | rendered HTML table                                  | fortunes            | Rust, Python |
-| `GET/POST/PUT /crud/items[/{id}]` | paginated list, cached item, upsert, update       | crud                | Rust only |
-| `GET  /static/{file}`          | file from `/data/static` (path-traversal-safe)       | static              | Rust, Python |
+| `GET  /static/{file}`          | file from `/data/static` via `StaticFiles`           | static-tls / static-h2 | Rust, Python |
+| `/spec`, `/spec/headers`       | the compliance contract: echo, `HEAD`, `OPTIONS`, header echo | spec h1 / h2 | Rust, Python |
 
 Harness inputs: dataset from `/data/dataset.json` (`DATASET_PATH`), static assets
 from `/data/static` (`STATIC_DIR`), Postgres from `DATABASE_URL`. A missing DB is
@@ -96,7 +98,8 @@ scripts/httparena/frameworks/
 
 ## Submitting upstream
 
-1. Pin the version: each Rust `Cargo.toml` pins tag `v2.0.0` of this repo and
+1. Pin the version: the Rust HTTP entry pins tag `v2.1.0` of this repo (the first with
+   `StaticFiles`), the WebSocket entry `v2.0.0`, and
    the Python `Dockerfile` pins `MQB_VERSION=2.1.0` (PyPI package `mq-bridge`; the first with `async def` handlers) —
    bump to the release you want to benchmark.
 2. HttpArena is the source of truth once an entry is merged there: maintainers

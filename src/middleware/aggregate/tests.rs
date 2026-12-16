@@ -1459,15 +1459,15 @@ fn time_is_validated_and_a_message_without_one_fails() {
 }
 
 #[test]
-fn timestamps_parse_like_chrono() {
+fn timestamps_parse_like_jiff() {
     for text in [
         "2026-10-03T12:34:56Z",
         "2026-02-28T23:59:59.250+02:00",
         "1999-12-31T00:00:00-05:30",
         "2024-02-29T06:00:00.5Z",
     ] {
-        let expected = chrono::DateTime::parse_from_rfc3339(text).unwrap();
-        let expected = expected.timestamp_millis() as f64 / 1000.0;
+        let expected = text.parse::<jiff::Timestamp>().unwrap();
+        let expected = expected.as_millisecond() as f64 / 1000.0;
         assert_eq!(timestamp(text), Some(expected), "{text}");
     }
     assert_eq!(

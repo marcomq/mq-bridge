@@ -81,7 +81,7 @@
           "default": false
         },
         "exit_on_empty": {
-          "description": "If true, the route exits gracefully once the source yields an empty batch\n(drain-then-exit). Off by default — routes normally poll indefinitely.\nA drain that fails before it delivered anything ends at once; later it gives up after ten reconnects.",
+          "description": "If true, the route exits gracefully once the source yields an empty batch\n(drain-then-exit). Off by default — routes normally poll indefinitely.\nA drain that fails before it delivered anything ends at once; later after ten reconnects without a commit between.",
           "type": "boolean"
         },
         "required_delivery": {

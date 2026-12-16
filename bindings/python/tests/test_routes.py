@@ -19,8 +19,10 @@ from mq_bridge import (
     Caller,
     Consumer,
     MemoryDrainer,
+    Message,
     NonRetryableError,
     Publisher,
+    RetryableError,
     Route,
     StaticFiles,
 )
@@ -611,3 +613,102 @@ def test_acall_answers_after_its_caller_is_gone() -> None:
 
     assert asyncio.run(asyncio.wait_for(call_a_temporary_caller(), 10)) == {"n": 1}
 
+
+
+def _handled_route(name: str, concurrency: int) -> tuple:
+    in_topic = _unique(f"pytest.{name}.in")
+    out_topic = _unique(f"pytest.{name}.out")
+    dlq_topic = _unique(f"pytest.{name}.dlq")
+    config = {
+        "routes": {
+            name: {
+                "concurrency": concurrency,
+                "batch_size": 8,
+                "reconnect_interval_ms": 50,
+                "input": {"memory": {"topic": in_topic, "capacity": 4096}},
+                "output": {
+                    "memory": {"topic": out_topic, "capacity": 4096},
+                    "middlewares": [
+                        {"dlq": {"endpoint": {"memory": {"topic": dlq_topic, "capacity": 4096}}}}
+                    ],
+                },
+            }
+        },
+        "publishers": {"pub": {"memory": {"topic": in_topic, "capacity": 4096}}},
+    }
+    return (
+        Route.from_config(config, name),
+        Publisher.from_config(config, "pub"),
+        Consumer.from_config({"memory": {"topic": out_topic, "capacity": 4096}}),
+        Consumer.from_config({"memory": {"topic": dlq_topic, "capacity": 4096}}),
+    )
+
+
+def _received(consumer: Consumer, count: int, timeout: float = 20.0) -> list:
+    """The `n` of each message the consumer gets, until `count` arrived and a short wait
+    brings no more."""
+    received = []
+    deadline = time.monotonic() + timeout
+    while len(received) < count and time.monotonic() < deadline:
+        batch = consumer.poll(max=count - len(received), timeout_ms=200)
+        received.extend(m.json()["n"] for m in batch)
+    received.extend(m.json()["n"] for m in consumer.poll(max=16, timeout_ms=300))
+    consumer.commit()
+    return sorted(received)
+
+
+@pytest.mark.parametrize("concurrency", [1, 4])
+@pytest.mark.parametrize("kind", ["sync", "async"])
+def test_messages_a_handler_refuses_go_to_the_dlq_and_none_is_lost(kind: str, concurrency: int) -> None:
+    def check(msg):
+        if msg.json()["n"] % 5 == 0:
+            raise NonRetryableError("refused")
+        return msg
+
+    async def check_async(msg):
+        await asyncio.sleep(0)
+        return check(msg)
+
+    route, publisher, out, dlq = _handled_route(f"refuse_{kind}_{concurrency}", concurrency)
+    route = route.with_handler(check if kind == "sync" else check_async)
+    route.start()
+    try:
+        for n in range(100):
+            publisher.send(Message(json.dumps({"n": n}).encode()))
+        assert _received(out, 80) == [n for n in range(100) if n % 5 != 0]
+        assert _received(dlq, 20) == [n for n in range(100) if n % 5 == 0]
+    finally:
+        route.stop()
+        route.join()
+
+
+@pytest.mark.parametrize("concurrency", [1, 4])
+@pytest.mark.parametrize("kind", ["sync", "async"])
+def test_a_retryable_handler_error_brings_the_message_back(kind: str, concurrency: int) -> None:
+    failed_once = set()
+    lock = threading.Lock()
+
+    def check(msg):
+        n = msg.json()["n"]
+        with lock:
+            first = n % 3 == 0 and n not in failed_once
+            failed_once.add(n)
+        if first:
+            raise RetryableError("busy")
+        return msg
+
+    async def check_async(msg):
+        await asyncio.sleep(0)
+        return check(msg)
+
+    route, publisher, out, dlq = _handled_route(f"retry_{kind}_{concurrency}", concurrency)
+    route = route.with_handler(check if kind == "sync" else check_async)
+    route.start()
+    try:
+        for n in range(60):
+            publisher.send(Message(json.dumps({"n": n}).encode()))
+        assert _received(out, 60) == list(range(60))
+        assert _received(dlq, 0, timeout=0) == []
+    finally:
+        route.stop()
+        route.join()

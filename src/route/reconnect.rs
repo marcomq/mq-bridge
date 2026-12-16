@@ -9,10 +9,11 @@
 use super::*;
 
 /// How many reconnects in a row a route with `exit_on_empty` may make before it is
-/// declared failed, once it has delivered something. A drain job that keeps failing on
-/// the same pass never reaches the empty batch it exits on. A drain that has delivered
-/// nothing does not reconnect at all: see [`drain_gives_up`]. A continuous route has no
-/// bound: coming back after an outage is the whole point.
+/// declared failed, once it has delivered something. A source commit between two failures
+/// starts the count again, as Kafka Connect counts its retry budget per stuck record. A drain
+/// job that keeps failing on the same pass never reaches the empty batch it exits on. A drain
+/// that has delivered nothing does not reconnect at all: see [`drain_gives_up`]. A continuous
+/// route has no bound: coming back after an outage is the whole point.
 pub(super) const DRAIN_MAX_RECONNECT_ATTEMPTS: usize = 10;
 
 /// How long a connection has to stay up before the route counts as recovered: the flap
@@ -365,6 +366,12 @@ impl Reconnects {
         // A drain that can't get past the same failure never reaches its
         // empty batch; a continuous route reconnects indefinitely.
         let delivered_anything = self.sends.delivered.load(Ordering::Relaxed);
+        let committed = self.sends.committed.swap(false, Ordering::Relaxed);
+        let failed_again = if committed {
+            1
+        } else {
+            self.consecutive_failures + 1
+        };
         match pass {
             Pass::Completed { end_of_stream } => {
                 let how = match end_of_stream {
@@ -384,8 +391,8 @@ impl Reconnects {
             Pass::Failed { why, permanent } => {
                 let why = self.show(why);
                 set_health(&self.status, Some(why.clone()));
-                self.consecutive_failures += 1;
-                let failures = self.consecutive_failures;
+                self.consecutive_failures = failed_again;
+                let failures = failed_again;
                 let permanent = permanent || self.single_attempt;
                 if !permanent && self.exit_on_empty && drain_gives_up(delivered_anything, failures)
                 {
@@ -409,8 +416,8 @@ impl Reconnects {
             }
             Pass::Died { why, .. } => {
                 set_health(&self.status, Some(format!("route task panicked: {why}")));
-                self.consecutive_failures += 1;
-                let failures = self.consecutive_failures;
+                self.consecutive_failures = failed_again;
+                let failures = failed_again;
                 if self.single_attempt {
                     error!(
                         "Route '{shown}' task panicked; a `load_mode` output does not reconnect, its load was rolled back. Error: {why}"

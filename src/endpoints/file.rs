@@ -2021,7 +2021,8 @@ fn run_file_tail_task_sync(
                 let expected = (tracker.as_ref().filter(|_| !initialized))
                     .and_then(|tracker| tracker.identity());
                 let replaced = (identity.is_some() && id != identity)
-                    || (expected.is_some() && run_identity().is_some_and(|id| Some(id) != expected));
+                    || (expected.is_some()
+                        && run_identity().is_some_and(|id| Some(id) != expected));
                 if replaced || metadata.len() < last_position {
                     if replaced {
                         warn!(
@@ -2269,10 +2270,51 @@ fn run_file_tail_task_sync(
 /// message deletes them too.
 type ExtraLines = Arc<StdMutex<HashMap<u128, usize>>>;
 
+/// The served messages of a queue by their place in the file, so a commit deletes only the
+/// acked records at the front: records behind a nacked or unsettled one stay in the file.
+#[derive(Default)]
+struct Ledger {
+    /// The place of the next message served for the first time.
+    next: u64,
+    /// The place of the first message still in the file.
+    head: u64,
+    /// The places of the nacked messages at the front of the buffer, in its order: they are
+    /// served again with their own place, whatever ids they share. Changed under the buffer's lock.
+    requeued: std::collections::VecDeque<u64>,
+    /// Acked places past `head`, with the records each takes in the file.
+    acked: std::collections::BTreeMap<u64, usize>,
+    /// Records whose deletion failed, deleted with the next ones.
+    owed: usize,
+}
+
+impl Ledger {
+    /// The places of the first `count` messages of the buffer, which are being served.
+    fn places(&mut self, count: usize) -> Vec<u64> {
+        let requeued = count.min(self.requeued.len());
+        let mut places: Vec<u64> = self.requeued.drain(..requeued).collect();
+        let fresh = (count - requeued) as u64;
+        places.extend(self.next..self.next + fresh);
+        self.next += fresh;
+        places
+    }
+
+    /// Records `place` as acked and returns how many records at the front may go now.
+    fn ack(&mut self, place: u64, records: usize) -> usize {
+        self.acked.insert(place, records);
+        let mut front = std::mem::take(&mut self.owed);
+        while let Some(entry) = self.acked.first_entry().filter(|e| *e.key() == self.head) {
+            front += entry.remove();
+            self.head += 1;
+        }
+        front
+    }
+}
+
 struct FileQueueConsumer {
     msg_rx: async_channel::Receiver<Vec<CanonicalMessage>>,
     lines_in_memory: Arc<AtomicUsize>,
     extra_lines: ExtraLines,
+    ledger: Arc<StdMutex<Ledger>>,
     /// 1 once a CSV header was read: it stays at the front of the file for a restart.
     kept_header: Arc<AtomicUsize>,
     path: String,
@@ -3169,6 +3211,7 @@ impl FileConsumer {
                     msg_rx,
                     lines_in_memory,
                     extra_lines,
+                    ledger: Default::default(),
                     kept_header,
                     path: config.path.clone(),
                     file_lock,
@@ -3665,6 +3708,11 @@ impl FileConsumer {
 
                 let count = std::cmp::min(buffer.len(), max_messages);
                 let batch: Vec<_> = buffer.drain(0..count).collect();
+                let ledger = c.ledger.clone();
+                let places = ledger
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .places(count);
                 drop(buffer);
 
                 let path = c.path.clone();
@@ -3706,23 +3754,38 @@ impl FileConsumer {
                                 }
                             }
 
+                            let lines = {
+                                let mut ledger = ledger.lock().unwrap_or_else(|e| e.into_inner());
+                                let mut extra =
+                                    extra_lines.lock().unwrap_or_else(|e| e.into_inner());
+                                batch_for_commit[..leading_acks]
+                                    .iter()
+                                    .zip(&places)
+                                    .map(|(m, place)| {
+                                        ledger.ack(
+                                            *place,
+                                            1 + extra.remove(&m.message_id).unwrap_or(0),
+                                        )
+                                    })
+                                    .sum::<usize>()
+                            };
+
+                            // Everything from the first nack on is served again, with its place.
                             if !nacked_msgs.is_empty() {
                                 let mut buf = buffer_clone.lock().await;
+                                let requeued = &places[leading_acks..][..nacked_msgs.len()];
+                                let mut ledger = ledger.lock().unwrap_or_else(|e| e.into_inner());
+                                for place in requeued.iter().rev() {
+                                    ledger.requeued.push_front(*place);
+                                }
+                                drop(ledger);
                                 let old_buf = std::mem::take(&mut *buf);
                                 let mut new_buf = nacked_msgs;
                                 new_buf.extend(old_buf);
                                 *buf = new_buf;
                             }
 
-                            if leading_acks > 0 {
-                                let lines = {
-                                    let mut extra =
-                                        extra_lines.lock().unwrap_or_else(|e| e.into_inner());
-                                    batch_for_commit[..leading_acks]
-                                        .iter()
-                                        .map(|m| 1 + extra.remove(&m.message_id).unwrap_or(0))
-                                        .sum()
-                                };
+                            if lines > 0 {
                                 let _guard = lock.lock().await;
                                 let keep = kept_header.load(Ordering::SeqCst);
                                 if let Err(e) = remove_lines_from_file(
@@ -3732,6 +3795,7 @@ impl FileConsumer {
                                 {
                                     // The lines stay counted, so this run skips them.
                                     tracing::error!("Failed to remove lines from {}: {}", path, e);
+                                    ledger.lock().unwrap_or_else(|e| e.into_inner()).owed += lines;
                                 } else {
                                     lines_mem.fetch_sub(lines, Ordering::SeqCst);
                                 }

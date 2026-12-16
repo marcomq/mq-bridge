@@ -2318,11 +2318,105 @@ mod server {
             Some(proto::publish_response::Result::Ack(ack)) => {
                 let failed = ack.status() == proto::ack::Status::Nack;
                 // Any other reason means that the message never got to the route.
-                assert!(!failed || ack.reason == "Downstream processing failed", "{ack:?}");
+                assert!(
+                    !failed || ack.reason == "Downstream processing failed",
+                    "{ack:?}"
+                );
                 !failed
             }
             other => panic!("no ack: {other:?}"),
         }
+    }
+
+    /// What an output or one of its middlewares does with a message reaches the Bridge client:
+    /// a failure is a NACK, a `dlq` that takes it is an ACK, and so is a message an input
+    /// middleware drops. The same with the default options, behind workers and in batches.
+    #[cfg(feature = "filter")]
+    #[tokio::test]
+    async fn output_failures_reach_the_client_on_every_path() {
+        use crate::models::{Endpoint, Middleware, Route};
+        let fault = |mode: &str| serde_json::json!({ "random_panic": { "mode": mode } });
+        let dlq = serde_json::json!({ "dlq": { "endpoint": { "null": null } } });
+        let keep = serde_json::json!({ "filter": "keep" });
+        let cases = [
+            ("refused", vec![], vec![fault("json_format_error")], false),
+            ("retryable", vec![], vec![fault("timeout")], false),
+            ("disconnected", vec![], vec![fault("disconnect")], false),
+            ("panicked", vec![], vec![fault("panic")], false),
+            (
+                "refused into a dlq",
+                vec![],
+                vec![fault("json_format_error"), dlq],
+                true,
+            ),
+            ("dropped by the input", vec![keep], vec![], true),
+        ];
+        let paths = [
+            ("default", None, None),
+            ("workers", Some(4), None),
+            ("batched", Some(2), Some(8)),
+        ];
+        let mut wrong = Vec::new();
+        for (case, input_middlewares, output_middlewares, acked) in &cases {
+            for (path, concurrency, batch_size) in paths {
+                let url = free_server_url().await;
+                let mut input = Endpoint::new(served(&url));
+                input.middlewares =
+                    serde_json::from_value::<Vec<Middleware>>(input_middlewares.clone().into())
+                        .unwrap();
+                let mut output = Endpoint::new(crate::models::EndpointType::Null);
+                output.middlewares =
+                    serde_json::from_value::<Vec<Middleware>>(output_middlewares.clone().into())
+                        .unwrap();
+                let mut route = Route::new(input, output);
+                route.options.allow_fault_injection = true;
+                route.options.reconnect_interval_ms = 60_000;
+                if let Some(concurrency) = concurrency {
+                    route.options.concurrency = concurrency;
+                }
+                if let Some(batch_size) = batch_size {
+                    route.options.batch_size = batch_size;
+                }
+                let handle = route.run(&format!("grpc_matrix_{url}")).await.unwrap();
+                let publish = || async {
+                    let client = proto::bridge_client::BridgeClient::connect(url.clone()).await;
+                    let message = BridgeMessage {
+                        payload: br#"{"keep":false}"#.to_vec(),
+                        id: fast_uuid_v7::gen_id().to_string(),
+                        metadata: Default::default(),
+                    };
+                    let response = client.expect("the port is open").publish(message).await;
+                    match response.map(|r| r.into_inner().result) {
+                        Ok(Some(proto::publish_response::Result::Ack(ack))) => {
+                            Ok(ack.status() != proto::ack::Status::Nack)
+                        }
+                        other => Err(format!("{case} with {path}: {other:?}")),
+                    }
+                };
+                // Batched: sent at once, so the route gets more than one in a batch.
+                let results = if batch_size.is_some() {
+                    futures::future::join_all((0..6).map(|_| publish())).await
+                } else {
+                    let mut results = Vec::new();
+                    for _ in 0..6 {
+                        results.push(publish().await);
+                    }
+                    results
+                };
+                let mut answers = Vec::new();
+                for result in results {
+                    match result {
+                        Ok(answer) => answers.push(answer),
+                        Err(e) => wrong.push(e),
+                    }
+                }
+                if answers.iter().any(|answer| answer != acked) {
+                    wrong.push(format!("{case} with {path}: acked {answers:?}"));
+                }
+                handle.stop().await;
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     fn served(url: &str) -> crate::models::EndpointType {
@@ -2349,7 +2443,10 @@ mod server {
         })
         .await
         .expect("the output must come back");
-        assert!(refused > 5, "only {refused} calls while the output was away");
+        assert!(
+            refused > 5,
+            "only {refused} calls while the output was away"
+        );
         assert_eq!(output.connects(), 3);
         assert_eq!(output.delivered(), ["x"]);
         handle.stop().await;

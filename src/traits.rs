@@ -212,12 +212,27 @@ pub trait Handler: Send + Sync + 'static {
 
 #[async_trait]
 impl<T: Handler + ?Sized> Handler for Arc<T> {
-    async fn handle(&self, msg: CanonicalMessage) -> Result<Handled, HandlerError> {
-        (**self).handle(msg).await
+    // Not `async`: the inner future is already boxed, so it is handed on instead of boxed again.
+    fn handle<'life0, 'async_trait>(
+        &'life0 self,
+        msg: CanonicalMessage,
+    ) -> BoxFuture<'async_trait, Result<Handled, HandlerError>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        (**self).handle(msg)
     }
 
-    async fn handle_many(&self, msgs: Vec<CanonicalMessage>) -> Vec<Result<Handled, HandlerError>> {
-        (**self).handle_many(msgs).await
+    fn handle_many<'life0, 'async_trait>(
+        &'life0 self,
+        msgs: Vec<CanonicalMessage>,
+    ) -> BoxFuture<'async_trait, Vec<Result<Handled, HandlerError>>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        (**self).handle_many(msgs)
     }
 
     fn prefers_batches(&self) -> bool {
@@ -273,6 +288,35 @@ pub type CommitFunc =
 pub type BatchCommitFunc = Box<
     dyn FnOnce(Vec<MessageDisposition>) -> BoxFuture<'static, anyhow::Result<()>> + Send + 'static,
 >;
+
+tokio::task_local! {
+    static SOURCE_MOVED: std::cell::Cell<bool>;
+}
+
+/// Runs `commit` and tells whether it moved the source's position: yes, unless it called
+/// [`commit_moved_nothing`].
+pub(crate) async fn commit_and_see_progress(
+    commit: BatchCommitFunc,
+    dispositions: Vec<MessageDisposition>,
+) -> (anyhow::Result<()>, bool) {
+    let watched = async move {
+        let result = commit(dispositions).await;
+        (result, SOURCE_MOVED.with(std::cell::Cell::get))
+    };
+    SOURCE_MOVED
+        .scope(std::cell::Cell::new(true), watched)
+        .await
+}
+
+/// For a commit that went through without moving the source's position, such as a replay or
+/// a batch kept behind an open one: a drain then doesn't count it as progress.
+#[cfg_attr(
+    not(any(feature = "clickhouse", feature = "sqlite", feature = "sqlx")),
+    allow(dead_code)
+)]
+pub(crate) fn commit_moved_nothing() {
+    let _ = SOURCE_MOVED.try_with(|moved| moved.set(false));
+}
 
 /// Status information about an endpoint (Consumer or Publisher).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -735,15 +779,27 @@ impl<T: MessagePublisher + ?Sized> MessagePublisher for Arc<T> {
         (**self).on_disconnect_hook()
     }
 
-    async fn send(&self, message: CanonicalMessage) -> Result<Sent, PublisherError> {
-        (**self).send(message).await
+    // Not `async`: the inner future is already boxed, so it is handed on instead of boxed again.
+    fn send<'life0, 'async_trait>(
+        &'life0 self,
+        message: CanonicalMessage,
+    ) -> BoxFuture<'async_trait, Result<Sent, PublisherError>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        (**self).send(message)
     }
 
-    async fn send_batch(
-        &self,
+    fn send_batch<'life0, 'async_trait>(
+        &'life0 self,
         messages: Vec<CanonicalMessage>,
-    ) -> Result<SentBatch, PublisherError> {
-        (**self).send_batch(messages).await
+    ) -> BoxFuture<'async_trait, Result<SentBatch, PublisherError>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        (**self).send_batch(messages)
     }
 
     async fn lookup_batch(
@@ -807,15 +863,27 @@ impl<T: MessagePublisher + ?Sized> MessagePublisher for Box<T> {
         (**self).on_disconnect_hook()
     }
 
-    async fn send(&self, message: CanonicalMessage) -> Result<Sent, PublisherError> {
-        (**self).send(message).await
+    // Not `async`: the inner future is already boxed, so it is handed on instead of boxed again.
+    fn send<'life0, 'async_trait>(
+        &'life0 self,
+        message: CanonicalMessage,
+    ) -> BoxFuture<'async_trait, Result<Sent, PublisherError>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        (**self).send(message)
     }
 
-    async fn send_batch(
-        &self,
+    fn send_batch<'life0, 'async_trait>(
+        &'life0 self,
         messages: Vec<CanonicalMessage>,
-    ) -> Result<SentBatch, PublisherError> {
-        (**self).send_batch(messages).await
+    ) -> BoxFuture<'async_trait, Result<SentBatch, PublisherError>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        (**self).send_batch(messages)
     }
 
     async fn lookup_batch(

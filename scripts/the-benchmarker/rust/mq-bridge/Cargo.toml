@@ -18,6 +18,7 @@ path = "src/main.rs"
 
 [dependencies]
 mq-bridge = { version = "2.0", default-features = false, features = ["http"] }
+mimalloc = { version = "0.1", default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 anyhow = "1"
 form_urlencoded = "1"

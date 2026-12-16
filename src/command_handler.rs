@@ -23,13 +23,12 @@ pub(crate) fn set_correlation_id<'a>(
     original_id: u128,
 ) {
     if response.get_correlation_id().is_none() {
-        let id = match inbound() {
-            Some(id) => id.to_owned(),
-            None => fast_uuid_v7::format_uuid_hex(original_id)
-                .as_str()
-                .to_owned(),
-        };
-        response.set_correlation_id(id);
+        match inbound() {
+            Some(id) => response.set_correlation_id(id),
+            None => {
+                response.set_correlation_id(fast_uuid_v7::format_uuid_hex(original_id).as_str())
+            }
+        }
     }
 }
 

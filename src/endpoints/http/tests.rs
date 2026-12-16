@@ -3129,13 +3129,16 @@ async fn failed_sends_answer_500_and_keep_the_listener_open() {
         ..Default::default()
     }));
     let output = Endpoint::new(EndpointType::Null);
-    let mut route = crate::Route::new(input, output).with_handler(|msg: CanonicalMessage| async move {
-        match msg.get_payload_str().as_ref() {
-            "refused" => Err(crate::HandlerError::NonRetryable(anyhow::anyhow!("refused"))),
-            "busy" => Err(crate::HandlerError::Retryable(anyhow::anyhow!("busy"))),
-            _ => Ok(crate::Handled::Ack),
-        }
-    });
+    let mut route =
+        crate::Route::new(input, output).with_handler(|msg: CanonicalMessage| async move {
+            match msg.get_payload_str().as_ref() {
+                "refused" => Err(crate::HandlerError::NonRetryable(anyhow::anyhow!(
+                    "refused"
+                ))),
+                "busy" => Err(crate::HandlerError::Retryable(anyhow::anyhow!("busy"))),
+                _ => Ok(crate::Handled::Ack),
+            }
+        });
     // Longer than the test: a reconnect would leave the port closed.
     route.options.reconnect_interval_ms = 60_000;
     let handle = route.run("http_failed_sends").await.unwrap();
@@ -3169,7 +3172,9 @@ async fn failed_sends_answer_500_and_keep_the_listener_open() {
 async fn fault_handler(msg: CanonicalMessage) -> Result<crate::Handled, crate::HandlerError> {
     let body = msg.get_payload_str().into_owned();
     match body.as_str() {
-        "refused" => Err(crate::HandlerError::NonRetryable(anyhow::anyhow!("refused"))),
+        "refused" => Err(crate::HandlerError::NonRetryable(anyhow::anyhow!(
+            "refused"
+        ))),
         "busy" => Err(crate::HandlerError::Retryable(anyhow::anyhow!("busy"))),
         "lost" => Err(crate::HandlerError::Connection(anyhow::anyhow!("lost"))),
         "ok" => Ok(crate::Handled::Publish(msg)),
@@ -3223,9 +3228,7 @@ async fn post(client: &reqwest::Client, addr: &str, body: &'static str) -> u16 {
 
 /// Sends nothing but `body` for longer than a route tolerates failures, then checks that the
 /// route never went away. `between` is sent after each one, if set.
-async fn assert_stays_up(
-    cases: &[(AnsweredBy, &'static str, u16, Option<&'static str>)],
-) {
+async fn assert_stays_up(cases: &[(AnsweredBy, &'static str, u16, Option<&'static str>)]) {
     init_crypto();
     let (upstream, upstream_handle) = start_fault_route(AnsweredBy::Inline, "").await;
     let runs = cases.iter().map(|&(answered_by, body, expected, between)| {
@@ -3317,7 +3320,10 @@ async fn a_lost_output_is_replaced_behind_the_open_listener() {
     })
     .await
     .expect("the output must come back");
-    assert!(refused > 5, "only {refused} requests while the output was away");
+    assert!(
+        refused > 5,
+        "only {refused} requests while the output was away"
+    );
     assert_eq!(output.connects(), 3);
 
     handle.stop().await;
@@ -3368,4 +3374,73 @@ async fn a_retryable_failure_fails_only_its_own_caller() {
         .collect();
     assert!(wrong.is_empty(), "{} of 60: {wrong:?}", wrong.len());
     handle.stop().await;
+}
+
+/// What an output or one of its middlewares does with a message reaches the caller: a failure
+/// is a 500, a `dlq` that takes it is a delivery, and a message an input middleware drops is
+/// acknowledged. The same on the inline path, behind the read loop and in batches.
+#[cfg(feature = "filter")]
+#[tokio::test]
+async fn output_failures_reach_the_caller_on_every_path() {
+    init_crypto();
+    let fault = |mode: &str| serde_json::json!({ "random_panic": { "mode": mode } });
+    let dlq = serde_json::json!({ "dlq": { "endpoint": { "null": null } } });
+    let keep = serde_json::json!({ "filter": "keep" });
+    let cases = [
+        ("refused", vec![], vec![fault("json_format_error")], 500),
+        ("retryable", vec![], vec![fault("timeout")], 500),
+        ("disconnected", vec![], vec![fault("disconnect")], 500),
+        ("panicked", vec![], vec![fault("panic")], 500),
+        (
+            "refused into a dlq",
+            vec![],
+            vec![fault("json_format_error"), dlq],
+            202,
+        ),
+        ("dropped by the input", vec![keep], vec![], 202),
+    ];
+    let paths = [
+        ("inline", None, None),
+        ("read loop", Some(4), None),
+        ("batched", Some(2), Some(8)),
+    ];
+    let mut wrong = Vec::new();
+    for (case, input_middlewares, output_middlewares, expected) in &cases {
+        for (path, concurrency, batch_size) in paths {
+            let addr = format!("127.0.0.1:{}", get_free_port());
+            let input: Endpoint = serde_json::from_value(serde_json::json!({
+                "http": { "url": addr, "inline_response_fast_path": concurrency.is_none() },
+                "middlewares": input_middlewares,
+            }))
+            .unwrap();
+            let output: Endpoint = serde_json::from_value(serde_json::json!({
+                "null": null, "middlewares": output_middlewares,
+            }))
+            .unwrap();
+            let mut route = crate::Route::new(input, output);
+            route.options.allow_fault_injection = true;
+            route.options.reconnect_interval_ms = 60_000;
+            if let Some(concurrency) = concurrency {
+                route.options.concurrency = concurrency;
+            }
+            if let Some(batch_size) = batch_size {
+                route.options.batch_size = batch_size;
+            }
+            let handle = route.run(&format!("http_matrix_{addr}")).await.unwrap();
+            let client = reqwest::Client::new();
+            let sends = (0..12).map(|_| async {
+                let sent = client
+                    .post(format!("http://{addr}"))
+                    .body(r#"{"keep":false}"#);
+                sent.send().await.map(|r| r.status().as_u16()).unwrap_or(0)
+            });
+            let statuses = futures::future::join_all(sends).await;
+            let after = post(&client, &addr, r#"{"keep":false}"#).await;
+            if statuses.iter().any(|status| status != expected) || after != *expected {
+                wrong.push(format!("{case} on the {path}: {statuses:?} then {after}"));
+            }
+            handle.stop().await;
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

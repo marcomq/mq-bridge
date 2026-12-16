@@ -79,6 +79,9 @@ pub(crate) struct PendingSends {
     pub(super) slots: Box<[AtomicU64]>,
     /// Set once the sink accepted a batch at least in part: the drain rule's sign of progress.
     pub(super) delivered: std::sync::atomic::AtomicBool,
+    /// Set when a source commit went through, cleared by each failed pass: the drain counts
+    /// failures in a row by it. Progress at the source, so a replay behind a gap isn't any.
+    pub(super) committed: std::sync::atomic::AtomicBool,
     /// The sends a source of requests waits for, counted per thread so that threads don't share
     /// a cache line.
     direct: [DirectSends; 16],
@@ -180,6 +183,7 @@ impl PendingSends {
             epoch: std::time::Instant::now(),
             slots: (0..workers.max(1)).map(|_| AtomicU64::new(0)).collect(),
             delivered: std::sync::atomic::AtomicBool::new(false),
+            committed: std::sync::atomic::AtomicBool::new(false),
             direct: Default::default(),
         }
     }

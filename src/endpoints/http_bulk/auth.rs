@@ -747,7 +747,9 @@ mod tests {
             .iter()
             .filter(|(name, _)| names.contains(&name.as_str()) && !name.starts_with("x-amz-"));
         let date = request.header("x-amz-date").unwrap();
-        let time = chrono::NaiveDateTime::parse_from_str(date, "%Y%m%dT%H%M%SZ").unwrap();
+        let time = jiff::civil::DateTime::strptime("%Y%m%dT%H%M%SZ", date)
+            .and_then(|time| jiff::tz::Offset::UTC.to_timestamp(time))
+            .unwrap();
         let identity =
             aws_sdk_sns::config::Credentials::new("AKIDEXAMPLE", "secret", None, None, "t");
         let mut settings = SigningSettings::default();
@@ -757,7 +759,7 @@ mod tests {
             .identity(&identity)
             .region("us-east-1")
             .name("bedrock")
-            .time(time.and_utc().into())
+            .time(std::time::UNIX_EPOCH + std::time::Duration::from_secs(time.as_second() as u64))
             .settings(settings)
             .build()
             .unwrap()

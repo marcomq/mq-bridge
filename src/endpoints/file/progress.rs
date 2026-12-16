@@ -552,7 +552,10 @@ mod tests {
         progress.identity = Some("1:2".to_string());
         let saved = Progress::decode(&progress.encode(), "1:2").unwrap();
         assert_eq!(saved.0, progress.low);
-        assert_eq!(saved.1, progress.ahead.values().copied().collect::<Vec<_>>());
+        assert_eq!(
+            saved.1,
+            progress.ahead.values().copied().collect::<Vec<_>>()
+        );
         assert!(Progress::decode(&progress.encode(), "1:3").is_none());
 
         let spans = vec![failed.spans()[1]];

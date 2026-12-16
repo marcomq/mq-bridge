@@ -62,7 +62,7 @@ steps:                    # each step is one of:
   - run: [copy, --from, ..., --drain]   # start the binary, wait for it to exit
     exit: {code: 0}                     # optional, the default
   - spawn: [--no-ui, --config, config.yaml]   # start it and go on
-  - wait_rows: {files: [out.jsonl], at_least: 300, within: 60}
+  - wait_rows: {files: [out.jsonl], at_least: 300, within: 60}   # distinct: true counts ids, not lines
   - sleep_ms: 500
   - signal: TERM          # TERM, INT or KILL, to the spawned process
   - exit:                 # wait for the spawned process

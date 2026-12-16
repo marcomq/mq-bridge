@@ -187,7 +187,9 @@ mongodb = { version = "3.8", optional = true, features = ["cert-key-password"] }
 object_store = { version = "0.14", optional = true, default-features = false, features = ["aws", "gcp", "azure", "http", "fs"] }
 
 # NATS
-async-nats = { version = "0.53", optional = true }
+# Without `nkeys` (NKey and creds-file auth, which no config here exposes): it pulls in
+# `curve25519-dalek` 4, affected by RUSTSEC-2026-0620.
+async-nats = { version = "0.53", optional = true, default-features = false, features = ["server_2_10", "server_2_11", "server_2_12", "server_2_14", "service", "ring", "jetstream", "crypto", "object-store", "kv", "websockets", "nuid"] }
 
 # MQTT.
 # `use-rustls-no-provider` pulls tokio-rustls without a crypto provider (its
@@ -476,7 +478,7 @@ tokio = { workspace = true, features = ["test-util"] }
 serde_yaml_ng = "0.10"
 tempfile = "3.27"
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "testing"] }
-chrono = "0.4"
+jiff = { version = "1.1", default-features = false, features = ["std"] }
 metrics-util = "0.21"
 # pgoutput decoder unit tests decode hex-encoded wire fixtures.
 hex = "0.4"

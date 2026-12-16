@@ -881,6 +881,48 @@ async fn test_file_consumer_nack_behavior() {
     assert_eq!(batch3.messages[0].payload.as_ref(), b"msg2");
 }
 
+/// Records may share an id: each nacked one keeps its own place in the file, so acking one
+/// served again never deletes the record of another that is still open.
+#[tokio::test]
+async fn nacks_out_of_order_of_records_with_one_id_keep_each_place() {
+    use crate::traits::MessageDisposition::{Ack, Nack};
+    let dir = tempdir().unwrap();
+    let file_path = dir.path().join("shared_ids.log");
+    let line = |payload: &str| {
+        format!(r#"{{"message_id":"019f9b12-d786-7ebe-a7ec-a1aa71bc47ae","payload":"{payload}"}}"#)
+    };
+    let content = format!("{}\n{}\n{}\n", line("a"), line("b"), line("c"));
+    tokio::fs::write(&file_path, &content).await.unwrap();
+    let config = FileConfig {
+        path: file_path.to_str().unwrap().to_string(),
+        mode: Some(FileConsumerMode::Consume { delete: true }),
+        format: FileFormat::Normal,
+        ..Default::default()
+    };
+    let mut consumer = FileConsumer::new(&config).await.unwrap();
+
+    let first = consumer.receive_batch(1).await.unwrap();
+    let second = consumer.receive_batch(1).await.unwrap();
+    assert_eq!(first.messages[0].message_id, second.messages[0].message_id);
+    (second.commit)(vec![Nack]).await.unwrap();
+    (first.commit)(vec![Nack]).await.unwrap();
+
+    let a = consumer.receive_batch(1).await.unwrap();
+    let b = consumer.receive_batch(1).await.unwrap();
+    assert_eq!(a.messages[0].payload.as_ref(), b"a");
+    assert_eq!(b.messages[0].payload.as_ref(), b"b");
+    (b.commit)(vec![Ack]).await.unwrap();
+    assert_eq!(
+        tokio::fs::read_to_string(&file_path).await.unwrap(),
+        content
+    );
+    (a.commit)(vec![Ack]).await.unwrap();
+    assert_eq!(
+        tokio::fs::read_to_string(&file_path).await.unwrap(),
+        format!("{}\n", line("c"))
+    );
+}
+
 #[tokio::test]
 async fn test_file_consumer_consume_no_delete() {
     let dir = tempdir().unwrap();
@@ -4854,7 +4896,10 @@ async fn an_offset_in_the_content_is_no_position() {
     let dir = tempdir().unwrap();
     let input = dir.path().join("copied.jsonl");
     let line = |i: u64| {
-        format!(r#"{{"message_id":"{i}","payload":"{i}","metadata":{{"file_offset":"{}"}}}}"#, (i + 1) * 90)
+        format!(
+            r#"{{"message_id":"{i}","payload":"{i}","metadata":{{"file_offset":"{}"}}}}"#,
+            (i + 1) * 90
+        )
     };
     let lines: Vec<_> = (0..4).map(line).collect();
     // The blank line hides the positions of the messages. 180 is inside the third line.
@@ -4868,7 +4913,10 @@ async fn an_offset_in_the_content_is_no_position() {
         commit(vec![Ack, Ack]).await.unwrap();
         drop(consumer);
         let mut consumer = FileConsumer::new(&source).await.unwrap();
-        assert_eq!(next_payloads(&mut consumer, 10).await.0, ["0", "1", "2", "3"]);
+        assert_eq!(
+            next_payloads(&mut consumer, 10).await.0,
+            ["0", "1", "2", "3"]
+        );
     };
     crate::route::RUN_POSITIONS.scope(positions, run).await;
 
@@ -5021,9 +5069,64 @@ async fn a_reconnect_keeps_the_progress_in_a_rotated_file() {
             drop(consumer);
 
             let mut consumer = FileConsumer::new(&source).await.unwrap();
-            assert_eq!(next_payloads(&mut consumer, 10).await.0, ["second", "third"]);
+            assert_eq!(
+                next_payloads(&mut consumer, 10).await.0,
+                ["second", "third"]
+            );
         };
         let positions = crate::route::RunPositions::default();
         crate::route::RUN_POSITIONS.scope(positions, run).await;
+    }
+}
+
+/// Several batches open at once: an ack behind a nacked or unsettled batch must not delete
+/// that batch's lines, or a new consumer never reads them.
+#[tokio::test]
+async fn consume_keeps_the_lines_of_a_batch_settled_after_later_acks() {
+    use crate::traits::MessageDisposition::{Ack, Nack};
+    // The json envelope takes the id from the record, so two records can share one.
+    let same_id = |payload: &str| format!(r#"{{"message_id":"7","payload":"{payload}"}}"#);
+    let envelopes = ["a", "b", "c", "d", "e", "f"].map(same_id).join("\n") + "\n";
+    let cases = [
+        (true, "a\nb\nc\nd\ne\nf\n".to_string(), FileFormat::Raw),
+        (false, "a\nb\nc\nd\ne\nf\n".to_string(), FileFormat::Raw),
+        (true, envelopes.clone(), FileFormat::Json),
+    ];
+    for (nack_the_middle, content, format) in cases {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("queue.log");
+        tokio::fs::write(&file_path, &content).await.unwrap();
+        let config = FileConfig {
+            path: file_path.to_str().unwrap().to_string(),
+            mode: Some(FileConsumerMode::Consume { delete: true }),
+            format: format.clone(),
+            ..Default::default()
+        };
+        let mut consumer = FileConsumer::new(&config).await.unwrap();
+        let mut batches = Vec::new();
+        while batches.len() < 3 {
+            let batch = consumer.receive_batch(2).await.unwrap();
+            if !batch.messages.is_empty() {
+                batches.push(batch);
+            }
+        }
+        let [first, middle, last] = <[_; 3]>::try_from(batches).ok().unwrap();
+        (first.commit)(vec![Ack, Ack]).await.unwrap();
+        if nack_the_middle {
+            (middle.commit)(vec![Nack, Nack]).await.unwrap();
+        }
+        (last.commit)(vec![Ack, Ack]).await.unwrap();
+        let case = format!("nack_the_middle: {nack_the_middle}, {format:?}");
+        let left = tokio::fs::read_to_string(&file_path).await.unwrap();
+        let behind_the_first = &content[content.match_indices('\n').nth(1).unwrap().0 + 1..];
+        assert_eq!(left, behind_the_first, "{case}");
+
+        if nack_the_middle {
+            let again = consumer.receive_batch(2).await.unwrap();
+            assert_eq!(again.messages.len(), 2, "{case}");
+            (again.commit)(vec![Ack, Ack]).await.unwrap();
+            let left = tokio::fs::read_to_string(&file_path).await.unwrap();
+            assert_eq!(left, "", "{case}");
+        }
     }
 }

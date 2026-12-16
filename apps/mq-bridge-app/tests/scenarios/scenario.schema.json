@@ -71,6 +71,7 @@
               "description": "Lines counted across these files together."
             },
             "at_least": {"type": "integer", "minimum": 0},
+            "distinct": {"type": "boolean", "description": "Count distinct row ids instead of lines."},
             "within": {"$ref": "#/definitions/within"}
           }
         },

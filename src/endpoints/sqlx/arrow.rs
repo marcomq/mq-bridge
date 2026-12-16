@@ -499,9 +499,14 @@ mod tests {
 
     #[test]
     fn copy_text_writes_dates_as_postgres_reads_them() {
-        let days = |y, m, d| {
-            let date = chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap();
-            (date - chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap()).num_days() as i32
+        // Days since 1970-01-01 in the proleptic Gregorian calendar (H. Hinnant's days_from_civil).
+        let days = |y: i32, m: i32, d: i32| {
+            let y = if m <= 2 { y - 1 } else { y };
+            let era = y.div_euclid(400);
+            let yoe = y - era * 400;
+            let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+            let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+            era * 146_097 + doe - 719_468
         };
         let dates: ArrayRef = Arc::new(Date32Array::from(vec![
             days(2024, 2, 29),

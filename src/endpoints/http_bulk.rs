@@ -294,7 +294,10 @@ mod tests {
         std::fs::write(&ca, generated.cert.pem()).unwrap();
         let key =
             rustls::pki_types::PrivateKeyDer::Pkcs8(generated.signing_key.serialize_der().into());
-        let server = rustls::ServerConfig::builder()
+        let provider = crate::endpoints::get_crypto_provider().unwrap();
+        let server = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(vec![generated.cert.der().clone()], key)
             .unwrap();

@@ -286,10 +286,21 @@ async fn spawn_commit(
         report_join_result(res, "Commit task");
     }
     let err_tx = context.err_tx.clone();
+    // Only until the first commit is seen: a set flag costs the batches after it nothing.
+    let unseen = (context.sends.as_ref()).filter(|s| !s.committed.load(Ordering::Relaxed));
+    let progress = unseen.cloned();
     commit_tasks.spawn(async move {
         let _permit = permit;
-        if let Err(e) = commit(dispositions).await {
-            report_commit_failure(&err_tx, e);
+        let Some(sends) = progress else {
+            if let Err(e) = commit(dispositions).await {
+                report_commit_failure(&err_tx, e);
+            }
+            return;
+        };
+        match crate::traits::commit_and_see_progress(commit, dispositions).await {
+            (Ok(()), true) => sends.committed.store(true, Ordering::Relaxed),
+            (Ok(()), false) => {}
+            (Err(e), _) => report_commit_failure(&err_tx, e),
         }
     });
 }

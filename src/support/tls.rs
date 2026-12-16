@@ -30,9 +30,9 @@ pub(crate) fn server_config(tls_config: &TlsConfig) -> anyhow::Result<rustls::Se
     let certs = load_certs(cert_file)?;
     let key = load_private_key(key_file)?;
 
-    let config_builder =
-        rustls::ServerConfig::builder_with_provider(crate::endpoints::get_crypto_provider()?)
-            .with_safe_default_protocol_versions()?;
+    let provider = crate::endpoints::get_crypto_provider()?;
+    let config_builder = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()?;
 
     let config = if let Some(ca_file) = &tls_config.ca_file {
         if !matches!(tls_config.ca_roots(), CaRoots::File(_)) {
@@ -51,10 +51,12 @@ pub(crate) fn server_config(tls_config: &TlsConfig) -> anyhow::Result<rustls::Se
         for cert in rustls_pemfile::certs(&mut pem) {
             client_auth_roots.add(cert?)?;
         }
-        let client_verifier =
-            rustls::server::WebPkiClientVerifier::builder(std::sync::Arc::new(client_auth_roots))
-                .build()
-                .context("Failed to build client certificate verifier")?;
+        let client_verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            std::sync::Arc::new(client_auth_roots),
+            provider,
+        )
+        .build()
+        .context("Failed to build client certificate verifier")?;
         config_builder
             .with_client_cert_verifier(client_verifier)
             .with_single_cert(certs, key)

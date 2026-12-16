@@ -1,0 +1,31 @@
+# yaml-language-server: $schema=../scenario.schema.json
+description: |
+  Eight workers read a file with a group offset; the fixture plugin refuses some batches
+  for good and fails single rows of others. With a `dlq` and no `retry`, each row lands
+  once, either in the sink or in the DLQ, and the drain completes.
+files:
+  in.jsonl: {rows: 3000}
+  config.yaml: |
+    routes:
+      load:
+        exit_on_empty: true
+        concurrency: 8
+        batch_size: 16
+        input: {file: {path: '{{dir}}/in.jsonl', format: raw, mode: group_subscribe, group_id: g}}
+        output:
+          custom:
+            name: fixture
+            config: {queue: q, chaos: {seed: 5, fault_percent: 25, faults: [permanent, partial], max_delay_ms: 2}}
+          middlewares:
+            - dlq: {endpoint: {file: {path: '{{dir}}/dlq.jsonl', format: raw}}}
+      unload:
+        input: {custom: {name: fixture, config: {queue: q}}}
+        output: {file: {path: '{{dir}}/out.jsonl', format: raw}}
+steps:
+  - spawn: [--no-ui, --no-metrics, --plugin, "{{fixture_plugin}}", --config, config.yaml]
+  - wait_rows: {files: [out.jsonl, dlq.jsonl], at_least: 3000, within: 60}
+  - signal: TERM
+  - exit: {within: 10}
+expect:
+  - files: [out.jsonl, dlq.jsonl]
+    ids: 3000

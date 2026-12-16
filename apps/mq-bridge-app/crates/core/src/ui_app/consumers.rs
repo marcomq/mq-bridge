@@ -607,8 +607,8 @@ impl UiApp {
                         let time = capture_time_ms
                             .parse::<i64>()
                             .ok()
-                            .and_then(chrono::DateTime::from_timestamp_millis)
-                            .map(|dt| dt.to_rfc3339())
+                            .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
+                            .map(|ts| ts.to_string())
                             .unwrap_or_default();
 
                         let response = metadata.remove("ui_response_payload");

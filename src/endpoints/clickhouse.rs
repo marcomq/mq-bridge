@@ -862,6 +862,13 @@ fn arrow_rows(
 
 // --- Consumer (cursor source) ---
 
+/// Commits come in order here, so settled batches need no order: they are matched exactly.
+impl crate::support::cursor_batch::CursorOrder for ChCursor {
+    fn before(&self, _other: &Self) -> Option<bool> {
+        None
+    }
+}
+
 /// A resume cursor value; encodes losslessly to/from the checkpoint store's opaque string.
 #[derive(Debug, Clone, PartialEq)]
 enum ChCursor {
@@ -1064,10 +1071,7 @@ impl ClickHouseCursorReader {
                 config.max_polling_interval_ms.map(Duration::from_millis),
             ),
             checkpoint,
-            position: Arc::new(Mutex::new(CursorPosition {
-                last: last_value,
-                epoch: 0,
-            })),
+            position: Arc::new(Mutex::new(CursorPosition::new(last_value, Vec::new()))),
         })
     }
 }

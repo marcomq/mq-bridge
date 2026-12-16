@@ -25,7 +25,11 @@ async fn tls_handshake_example() -> Result<()> {
     root_store.add(ca.der().clone())?;
 
     // Build a basic client config that trusts our test CA.
-    let _client_config = rustls::ClientConfig::builder()
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .expect("a rustls CryptoProvider is installed");
+    let _client_config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
         .with_root_certificates(root_store)
         .with_no_client_auth();
 

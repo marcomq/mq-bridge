@@ -10,3 +10,7 @@ language:
   engines:
     mq-bridge:
       command: python /usr/src/app/server.py
+      environment:
+        # The cyclic GC runs every 100,000 messages instead of on allocation counts:
+        # `off`, as in HttpArena, is unsafe if the multipart parser keeps a cycle.
+        MQ_BRIDGE_PY_GC_MODE: "count"

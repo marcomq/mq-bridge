@@ -183,9 +183,9 @@ fn print_entry(checkpoint: &Arc<VersionedCheckpoint>, entry: Option<CheckpointEn
     }
     if let Some(updated) = entry
         .updated_at_ms
-        .and_then(|ms| chrono::DateTime::from_timestamp_millis(ms as i64))
+        .and_then(|ms| jiff::Timestamp::from_millisecond(ms as i64).ok())
     {
-        println!("updated: {}", updated.to_rfc3339());
+        println!("updated: {updated}");
     }
 }
 
