@@ -64,6 +64,7 @@ checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
  "const-random",
+ "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -2503,7 +2504,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2555,14 +2556,13 @@ dependencies = [
 
 [[package]]
 name = "fanring"
-version = "0.3.13"
+version = "0.3.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d455c45490fe49beef846de4576fe12262f8faf069748258118df31e9d0029b7"
+checksum = "a149a076f1459e62f46f016bc5b9d7acd9b88ceaadde59c7b4e181c7c8cf433b"
 dependencies = [
  "arc-swap",
  "atomic-waker",
  "concurrent-queue",
- "loom",
  "yring",
 ]
 
@@ -3074,7 +3074,7 @@ dependencies = [
  "gobject-sys",
  "libc",
  "system-deps 9.0.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5440,9 +5440,9 @@ dependencies = [
 
 [[package]]
 name = "omq-proto"
-version = "0.44.2"
+version = "0.44.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "60c22c1a1c29f6dd20b78a68a4529c346f6141a33cab4bc964ef99db9e3172e3"
+checksum = "e25bfb10c973333c56bdb9e71054373c089892fb3f63363b4639fbe69e5acd01"
 dependencies = [
  "bytes",
  "concurrent-queue",
@@ -5456,9 +5456,9 @@ dependencies = [
 
 [[package]]
 name = "omq-shm"
-version = "0.12.2"
+version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b52cac77b91102a0ffb6e68d8a2a3e9c6209238fcfd6bfa57eb72f3b7322c433"
+checksum = "63ecebf5ffc4f53e7e3382b7266da62808ddd4d90031600a0f28b1122935b51b"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -5470,9 +5470,9 @@ dependencies = [
 
 [[package]]
 name = "omq-tokio"
-version = "0.42.2"
+version = "0.42.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b8e453ee1b439015c52c7088568f891d7d8479884481e9662bca26d27a3e82b"
+checksum = "895c355a59dbf4220f6a08e8b4a8332f34a5258c3b0f1216678a3cb051f43e21"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -6466,7 +6466,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7113,7 +7113,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7196,7 +7196,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -8696,10 +8696,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -9738,7 +9738,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -10443,12 +10443,9 @@ dependencies = [
 
 [[package]]
 name = "yring"
-version = "0.3.22"
+version = "0.3.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d9711debb4e69f22b935b1de5a5c8d0329ec79bb9de7a585b513e39aee19eed3"
-dependencies = [
- "loom",
-]
+checksum = "df6c0e638031add76603dfc0b948fcf9f0c8698df753899eeb163f96563e1e9b"
 
 [[package]]
 name = "zbus"
