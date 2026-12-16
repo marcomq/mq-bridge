@@ -48,11 +48,16 @@ pub(super) struct StaticAssets;
 pub fn ui_security_headers() -> HashMap<String, String> {
     use base64::Engine as _;
     use sha2::{Digest, Sha256};
-    let index = StaticAssets::get("index.html").map(|asset| asset.data).unwrap_or_default();
+    let index = StaticAssets::get("index.html")
+        .map(|asset| asset.data)
+        .unwrap_or_default();
     let hashes: String = inline_scripts(&String::from_utf8_lossy(&index))
         .map(|script| {
             let digest = Sha256::digest(script.as_bytes());
-            format!(" 'sha256-{}'", base64::engine::general_purpose::STANDARD.encode(digest))
+            format!(
+                " 'sha256-{}'",
+                base64::engine::general_purpose::STANDARD.encode(digest)
+            )
         })
         .collect();
     let csp = format!(
@@ -231,7 +236,10 @@ mod tests {
     #[test]
     fn the_csp_allows_exactly_the_inline_scripts_of_the_page() {
         let html = "<script>a()</script><script type=\"module\" src=\"/x.js\"></script><script>\n b()\n</script>";
-        assert_eq!(inline_scripts(html).collect::<Vec<_>>(), ["a()", "\n b()\n"]);
+        assert_eq!(
+            inline_scripts(html).collect::<Vec<_>>(),
+            ["a()", "\n b()\n"]
+        );
 
         let index = StaticAssets::get("index.html").expect("index.html is embedded");
         let inline = inline_scripts(&String::from_utf8_lossy(&index.data)).count();

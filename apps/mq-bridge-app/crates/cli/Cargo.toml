@@ -83,6 +83,11 @@ rmcp = { version = "3.12", features = ["server", "macros", "transport-io", "tran
 hyper = { version = "1", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["server", "server-auto", "tokio", "service"] }
 
+# For `fcntl`, to put a regular-file stdout in append mode for `copy --to -`.
+# Already in the graph via tokio; std exposes no equivalent.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [features]
 default = ["full"]
 # mimalloc global allocator; disable (--no-default-features) on platforms
