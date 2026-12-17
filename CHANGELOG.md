@@ -2,14 +2,15 @@
 
 All notable changes to `mq-bridge`. Newest first.
 
-## Unreleased
+## 2.1.0 (2026-12-17)
 
 ### Added
 
 - **`mqb plugin install pulsar` or `… owner/repo[@version]` installs a native plugin** from its
   GitHub release into the user's plugin directory, where `mqb` finds it without further setup.
   Short names come from a list built into `mqb`. An archive that does not match the SHA-256
-  GitHub lists is refused. New in the library: `plugin::user_plugin_dir()`.
+  GitHub lists is refused, and so is a library not named after the plugin, so that one plugin
+  cannot replace another's files. New in the library: `plugin::user_plugin_dir()`.
 - **New middleware `metadata` sets and removes message metadata,** on inputs and outputs:
   `metadata: { set: { tenant: "acme", order_id: "%{payload:id}" }, remove: ["correlation_id"] }`.
   On an output it keeps the `correlation_id` that every handler output gets out of the response,

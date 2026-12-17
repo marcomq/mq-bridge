@@ -9,8 +9,8 @@
 //! other plugin is named by its `owner/repo`.
 //!
 //! A release asset is `mq-bridge-<name>-<version>-<target>.tar.gz`, holding
-//! `libmq_bridge_<name>` and any helper library next to it. The SHA-256 comes from the
-//! GitHub API, so it proves an intact download, not who built the archive.
+//! `libmq_bridge_<name>` and any helper `libmq_bridge_<name>_*` next to it. The SHA-256
+//! comes from the GitHub API, so it proves an intact download, not who built the archive.
 
 use anyhow::{Context, Result, bail, ensure};
 use mq_bridge_app::mq_bridge::plugin::{library_file_name, plugin_search_path, user_plugin_dir};
@@ -251,7 +251,9 @@ fn unpack(archive: &[u8], name: &str, dir: &Path) -> Result<PathBuf> {
 
 fn unpack_via(staging: &Path, archive: &[u8], name: &str, dir: &Path) -> Result<PathBuf> {
     let library = library_file_name(name);
+    let stem = &library[..library.len() - std::env::consts::DLL_SUFFIX.len()];
     let mut files = Vec::new();
+    let mut aliases = Vec::new();
     let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(archive));
     for entry in tar.entries()? {
         let mut entry = entry?;
@@ -260,20 +262,45 @@ fn unpack_via(staging: &Path, archive: &[u8], name: &str, dir: &Path) -> Result<
         let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        if !entry.header().entry_type().is_file()
+        let kind = entry.header().entry_type();
+        if !(kind.is_file() || kind.is_symlink())
             || !is_library(file_name, std::env::consts::DLL_SUFFIX)
         {
             continue;
         }
+        ensure!(
+            is_own(file_name, stem),
+            "{file_name} is not named after the plugin, so it could replace another plugin's \
+             library; a helper library must be named {stem}_<something>"
+        );
         // Asks the file system, as it may ignore case.
         let staged = staging.join(file_name);
         ensure!(
-            !staged.exists(),
+            staged.symlink_metadata().is_err(),
             "the archive contains {file_name} more than once"
         );
-        let mut file = std::fs::File::create(staged)?;
-        std::io::copy(&mut entry.by_ref(), &mut file)?;
+        if kind.is_symlink() {
+            let target = entry.link_name()?.unwrap_or_default();
+            let target = target
+                .to_str()
+                .filter(|target| is_library(target, std::env::consts::DLL_SUFFIX))
+                .filter(|target| {
+                    Path::new(target).file_name() == Some(std::ffi::OsStr::new(target))
+                })
+                .with_context(|| format!("{file_name} links outside the archive"))?;
+            symlink(target, &staged)?;
+            aliases.push(file_name.to_string());
+        } else {
+            let mut file = std::fs::File::create(staged)?;
+            std::io::copy(&mut entry.by_ref(), &mut file)?;
+        }
         files.push(file_name.to_string());
+    }
+    for alias in &aliases {
+        ensure!(
+            staging.join(alias).is_file(),
+            "{alias} links to a library the archive does not contain"
+        );
     }
     ensure!(
         files.contains(&library),
@@ -296,6 +323,28 @@ fn unpack_via(staging: &Path, archive: &[u8], name: &str, dir: &Path) -> Result<
         })?;
     }
     Ok(dir.join(library))
+}
+
+/// Whether `file_name` is the plugin's own library or one of its helpers, `<stem>_*`. Ignores
+/// case, as the file system may.
+fn is_own(file_name: &str, stem: &str) -> bool {
+    file_name
+        .get(..stem.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(stem))
+        && file_name[stem.len()..].starts_with(['_', '.'])
+}
+
+#[cfg(unix)]
+fn symlink(target: &str, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[cfg(not(unix))]
+fn symlink(_target: &str, _link: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "a plugin archive for this platform must hold regular files, not symlinks",
+    ))
 }
 
 #[cfg(test)]
@@ -439,6 +488,73 @@ mod tests {
             assert!(!published, "published while another install held the lock");
             assert!(install.join().unwrap().is_file());
         });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_libraries_named_after_the_plugin_are_installed() {
+        let dir = temp_dir("own");
+        let foreign = library_file_name("full");
+        std::fs::write(dir.join(&foreign), "full").unwrap();
+        for file in [
+            foreign.clone(),
+            foreign.replace("full", "FULL"),
+            library_file_name("demox"),
+        ] {
+            let data = archive(&[(&library_file_name("demo"), b"x"), (&file, b"y")]);
+            let error = unpack(&data, "demo", &dir).unwrap_err().to_string();
+            assert!(
+                error.contains("not named after the plugin"),
+                "{file}: {error}"
+            );
+        }
+        assert_eq!(std::fs::read(dir.join(&foreign)).unwrap(), b"full");
+        assert!(!dir.join(library_file_name("demo")).exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn archive_with_link(library: &str, link: &str, target: &str) -> Vec<u8> {
+        let gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut tar = tar::Builder::new(gzip);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(3);
+        header.set_mode(0o644);
+        tar.append_data(&mut header, library, &b"new"[..]).unwrap();
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_size(0);
+        tar.append_link(&mut header, link, target).unwrap();
+        tar.into_inner().unwrap().finish().unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_library_in_the_archive_is_kept() {
+        let dir = temp_dir("alias");
+        let suffix = std::env::consts::DLL_SUFFIX;
+        let versioned = format!("libmq_bridge_demo.1{suffix}");
+        let library = library_file_name("demo");
+        let data = archive_with_link(&versioned, &library, &versioned);
+        let installed = unpack(&data, "demo", &dir).unwrap();
+        assert!(installed.is_symlink());
+        assert_eq!(std::fs::read(installed).unwrap(), b"new");
+
+        let outside = format!("../{versioned}");
+        let absolute = format!("/tmp/{versioned}");
+        for target in [
+            outside.as_str(),
+            &absolute,
+            "libmq_bridge_demo_missing.so",
+            "LICENSE",
+        ] {
+            let data = archive_with_link(&versioned, &library, target);
+            let error = unpack(&data, "demo", &dir).unwrap_err().to_string();
+            assert!(
+                error.contains("links outside") || error.contains("does not contain"),
+                "{target}: {error}"
+            );
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

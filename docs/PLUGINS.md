@@ -238,8 +238,19 @@ mqb plugin install acme/mq-bridge-broker
 ```
 
 The plugin is then called `broker`: the repository name without `mq-bridge-`. Its release needs
-an asset `mq-bridge-broker-<version>-<target>.tar.gz` for each platform, holding the library
-named as in the table above and any helper library.
+an asset `mq-bridge-broker-<version>-<target>.tar.gz` for each platform, where `<target>` is the
+Rust target triple of the platform, such as `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin` or
+`x86_64-pc-windows-msvc` (not `linux-x86_64`). The archive
+holds the library named as in the table above and any helper library. A helper must be named
+after the plugin, such as `libmq_bridge_broker_go.so`; the installer refuses any other library
+name. That name is also the library of a plugin called `broker-go`, so don't install two plugins
+whose names differ only by such a suffix: each would replace the other's file. A library is a
+regular file, or on Linux and macOS a symlink to another library in the archive, such as
+`libmq_bridge_broker.so -> libmq_bridge_broker.so.1`.
+
+The files are replaced one by one once all are unpacked. A program that loads the plugin while
+an install runs may see the old library next to a new helper, so stop the programs that use a
+plugin with helper libraries before you update it.
 
 **What is checked:** the archive must match the SHA-256 that GitHub lists for the asset.
 That detects a damaged download. It does not prove who built the archive: someone who can

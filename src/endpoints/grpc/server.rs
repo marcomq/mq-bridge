@@ -1276,6 +1276,8 @@ async fn get_or_create_shared_grpc_server(
         serving.spawn_on(serve, runtime);
         accepted.push(tx);
     }
+    // Before accepting: a client that connects at once would otherwise find no route.
+    router.register_route(route_id, topic.clone(), txs.clone())?;
     let handle = tokio::spawn(async move {
         info!(server_addr = %local, "gRPC embedded server starting to serve");
         tokio::select! {
@@ -1316,7 +1318,6 @@ async fn get_or_create_shared_grpc_server(
             key.listen_addr
         ));
     }
-    server.router.register_route(route_id, topic, txs)?;
     registry.insert(key.clone(), server.clone());
     Ok(server)
 }

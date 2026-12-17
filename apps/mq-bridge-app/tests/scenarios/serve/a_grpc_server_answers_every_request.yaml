@@ -7,7 +7,7 @@ files:
   config.yaml: |
     routes:
       server:
-        input: {grpc: {url: '127.0.0.1:39640', server_mode: true}}
+        input: {grpc: {url: '127.0.0.1:39640', server_mode: true, topic: rpc}}
         output: {response: {}}
       client:
         reconnect_interval_ms: 200
@@ -16,7 +16,7 @@ files:
         input: {file: {path: '{{dir}}/in.jsonl', format: raw}}
         output:
           request:
-            to: {grpc: {url: 'http://127.0.0.1:39640'}}
+            to: {grpc: {url: 'http://127.0.0.1:39640', topic: rpc}}
             forward_to: {file: {path: '{{dir}}/out.jsonl', format: raw}}
 steps:
   - spawn: [--no-ui, --no-metrics, --config, config.yaml]
