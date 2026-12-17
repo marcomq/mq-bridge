@@ -26,6 +26,8 @@ const ALLOWED: &[(&str, &str)] = &[
     ("src/endpoints/memory/transport.rs", "\"XDG_RUNTIME_DIR\""),
     ("src/endpoints/websocket.rs", "WEBSOCKET_REUSEPORT_ENV"),
     ("src/endpoints/websocket.rs", "WEBSOCKET_ACCEPT_WORKERS_ENV"),
+    // A curve.secret_key written as `${env:VAR}`, as the encryption key does.
+    ("src/endpoints/zeromq/omq.rs", "var"),
     ("src/plugin/crash.rs", "\"MQB_PLUGIN_CRASH_HANDLER\""),
     ("src/plugin/crash.rs", "\"MQB_PLUGIN_CRASH_REPORT\""),
     ("src/plugin/crash.rs", "CHILD"),
