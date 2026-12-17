@@ -747,7 +747,7 @@ there too, so the example keeps `correlation_id` out of an HTTP response.
 - A message that fails to send goes back to `retry` or `dlq` with its original metadata.
 - Startup errors: no entry at all, a key in both fields, an empty key, the reserved
   `mqb.src.*` (replay position) and `mqb.pack.*` keys, and an `http_path` with a `.` or `..`
-  segment of its own next to an escaped value.
+  segment of its own, also as `%2e`, next to an escaped value.
 - **With [`pack`](#pack) on an output, list `metadata` after it** to change the records, because
   the last entry runs first. In `[metadata, pack]`, `pack` runs first: `metadata` then changes only
   the packed message, and the records inside keep the keys it removes.
@@ -1169,8 +1169,8 @@ Values from the message are escaped: in `http_path` and `http_query` they are pe
 so, or it starts with `{` or `[`) they are JSON-escaped, as in a [`static`](#static) body.
 Append `| raw` to a token to splice it verbatim. A message whose value would make `.` or `..` a
 whole segment of `http_path`, as `..` or `../admin` do, fails without a retry, because many servers
-resolve it to another path. A template with such a segment of its own next to an escaped value is a
-startup error.
+resolve it to another path. A template with such a segment of its own, also as `%2e`, next to an
+escaped value is a startup error.
 
 JSON escaping only protects a token inside quotes, such as `"%{payload:id}"`. Without quotes, as
 in `[%{payload:id}]`, the value `0,1` adds an array element. Quote the token, or check that the

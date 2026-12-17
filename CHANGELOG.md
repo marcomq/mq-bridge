@@ -13,7 +13,8 @@ All notable changes to `mq-bridge`. Newest first.
   `1?role=x`). Now `http_path` and `http_query` percent-encode such values, and a JSON `payload`
   JSON-escapes them, as a `static` body does. A message whose value would make `.` or `..` a whole
   segment of `http_path`, as `..` or `../admin` do, fails without a retry, as encoding doesn't help
-  there. A template with such a segment of its own next to an escaped value is a startup error. JSON
+  there. A template with such a segment of its own, also as `%2e`, next to an escaped value is a
+  startup error. JSON
   escaping protects tokens inside quotes only: an unquoted one, as in `[%{payload:id}]`, can still change
   the structure. A config that splices a path with `/`, a query string or a JSON fragment on
   purpose needs `| raw` on that token. Affects every release with `lookup`, 0.4.16 to 2.0.0.

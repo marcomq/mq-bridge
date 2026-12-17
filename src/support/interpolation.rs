@@ -956,16 +956,26 @@ fn json_escape_into(s: &str, out: &mut Vec<u8>) {
 
 /// Whether a URL path has a `.` or `..` segment, which a server may resolve to another path.
 /// Percent-encoding doesn't prevent that: `%2E` means the same as `.`, and some servers decode
-/// `%2F` before they resolve the segments, so it separates them here too.
+/// `%2F` before they resolve the segments, so both count in either spelling.
 pub(crate) fn has_dot_segment(path: &str) -> bool {
-    let path = path.split(['?', '#']).next().unwrap_or_default();
-    // Most paths have no dot, and this check is much cheaper than the split.
-    path.contains('.')
-        && path
-            .split('/')
-            .flat_map(|part| part.split("%2F"))
-            .flat_map(|part| part.split("%2f"))
-            .any(|segment| matches!(segment, "." | ".."))
+    let mut rest = path.as_bytes();
+    // How many dots the segment has so far; `None` once it holds anything else.
+    let mut dots = Some(0usize);
+    loop {
+        let (byte, tail) = match rest {
+            [] | [b'?' | b'#', ..] => return matches!(dots, Some(1 | 2)),
+            [b'%', b'2', b'e' | b'E', tail @ ..] => (b'.', tail),
+            [b'%', b'2', b'f' | b'F', tail @ ..] => (b'/', tail),
+            [byte, tail @ ..] => (*byte, tail),
+        };
+        dots = match (byte, dots) {
+            (b'/', Some(1 | 2)) => return true,
+            (b'/', _) => Some(0),
+            (b'.', Some(n)) => Some(n + 1),
+            _ => None,
+        };
+        rest = tail;
+    }
 }
 
 fn percent_encode_into(s: &str, out: &mut Vec<u8>) {

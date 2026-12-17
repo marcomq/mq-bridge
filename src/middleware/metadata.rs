@@ -5,6 +5,7 @@
 
 use crate::CanonicalMessage;
 use crate::canonical_message::is_source_metadata_key;
+use crate::command_handler::same_kind;
 use crate::models::{MetadataMiddleware, decode_sensitive_map_key};
 use crate::support::interpolation::CompiledTemplate;
 use crate::traits::{
@@ -287,14 +288,30 @@ impl MessagePublisher for MetadataPublisher {
                 Err(e) => refused.push((at, e)),
             }
         }
-        let refused = match refused.is_empty() {
+        let mut refused = match refused.is_empty() {
             true => Vec::new(),
             false => take_refused(&mut messages, refused),
         };
         if messages.is_empty() && !refused.is_empty() {
             return Ok(SentBatch::from_failures(refused));
         }
-        let mut sent = self.inner.send_batch(messages).await?;
+        // Kept only next to a refused message, which must not take the error of the others.
+        let submitted = match refused.is_empty() {
+            true => Vec::new(),
+            false => messages.clone(),
+        };
+        let mut sent = match self.inner.send_batch(messages).await {
+            Ok(sent) => sent,
+            Err(e) if refused.is_empty() => return Err(e),
+            Err(e) => {
+                let unsent = submitted.into_iter().zip(undos);
+                refused.extend(unsent.map(|(mut message, undo)| {
+                    self.edits.restore(&mut message, undo);
+                    (message, same_kind(&e))
+                }));
+                return Ok(SentBatch::from_failures(refused));
+            }
+        };
         // A `retry` sends these through here again, and a `dlq` keeps the original.
         if let SentBatch::Partial { failed, .. } = &mut sent {
             for (message, _) in failed {
@@ -427,6 +444,38 @@ mod tests {
         let sent = publisher.send_batch(with_ids(&[".", ".."])).await.unwrap();
         assert!(matches!(sent, SentBatch::Partial { failed, .. } if failed.len() == 2));
         assert!(channel.drain_messages().is_empty());
+    }
+
+    /// Fails every batch as a whole.
+    struct DownSink;
+
+    #[async_trait]
+    impl MessagePublisher for DownSink {
+        async fn send_batch(&self, _: Vec<CanonicalMessage>) -> Result<SentBatch, PublisherError> {
+            Err(PublisherError::Retryable(anyhow::anyhow!("down")))
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_message_keeps_its_error_when_the_batch_fails() {
+        let publisher = MetadataPublisher::new(Box::new(DownSink), &config(DOT_EDITS)).unwrap();
+        let sent = publisher.send_batch(with_ids(&["1", "..", "2"])).await;
+        let SentBatch::Partial { failed, .. } = sent.unwrap() else {
+            panic!("every message failed");
+        };
+        assert_eq!(failed.len(), 3);
+        for (message, error) in &failed {
+            let refused = message.payload == r#"{"id":".."}"#;
+            assert_eq!(matches!(error, PublisherError::NonRetryable(_)), refused);
+            assert_eq!(error.to_string().contains("down"), !refused, "{error}");
+            assert_eq!(message.get_metadata("gone"), Some("g"));
+            assert!(!message.has_metadata("http_path"));
+        }
+        assert!(publisher.send_batch(with_ids(&["1", "2"])).await.is_err());
     }
 
     /// Hands out its batches and records how each is settled.

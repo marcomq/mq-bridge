@@ -334,7 +334,7 @@ impl MessagePublisher for CommandPublisher {
 }
 
 /// One message's share of a whole batch's failure.
-fn same_kind(err: &PublisherError) -> PublisherError {
+pub(crate) fn same_kind(err: &PublisherError) -> PublisherError {
     match err {
         PublisherError::Retryable(e) => err.reworded(format!("{e:#}")),
         PublisherError::NonRetryable(e) => PublisherError::NonRetryable(anyhow::anyhow!("{e:#}")),

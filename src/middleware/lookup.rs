@@ -6,6 +6,7 @@
 //! Enriches each message with the responses of other, request-capable endpoints.
 
 use crate::CanonicalMessage;
+use crate::command_handler::same_kind;
 use crate::endpoints::create_publisher_from_route;
 use crate::errors::InvalidConfig;
 use crate::middleware::raw_json::write_at;
@@ -20,7 +21,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use serde_json::{Value, value::RawValue};
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 const FOUND: &str = "lookup.found";
@@ -433,9 +434,15 @@ impl MessagePublisher for LookupPublisher {
         let mut enriched = Vec::with_capacity(results.len());
         let mut originals = Vec::with_capacity(results.len());
         let mut failed = Vec::new();
+        let mut shared = HashSet::new();
         for (result, original) in results.into_iter().zip(arrived) {
             match result {
-                Ok(m) => {
+                Ok(mut m) => {
+                    // `into: $` can give several messages one buffer. Those with the same id
+                    // get their own, by which `restore_payloads` tells them apart.
+                    if !m.payload.is_unique() && !shared.insert(m.message_id) {
+                        m.payload = Bytes::copy_from_slice(&m.payload);
+                    }
                     originals.push((m.message_id, original, m.payload.clone()));
                     enriched.push(m);
                 }
@@ -445,12 +452,26 @@ impl MessagePublisher for LookupPublisher {
         if enriched.is_empty() && !failed.is_empty() {
             return Ok(SentBatch::from_failures(failed));
         }
-        match self.inner.send_batch(enriched).await? {
-            SentBatch::Ack => Ok(SentBatch::from_failures(failed)),
-            SentBatch::Partial {
+        // Kept only next to a refused message, which must not take the error of the others.
+        let submitted = match failed.is_empty() {
+            true => Vec::new(),
+            false => enriched.clone(),
+        };
+        match self.inner.send_batch(enriched).await {
+            Err(e) if failed.is_empty() => Err(e),
+            Err(e) => {
+                let unsent = submitted.into_iter().zip(originals);
+                failed.extend(unsent.map(|(mut message, (_, original, _))| {
+                    message.payload = original;
+                    (message, same_kind(&e))
+                }));
+                Ok(SentBatch::from_failures(failed))
+            }
+            Ok(SentBatch::Ack) => Ok(SentBatch::from_failures(failed)),
+            Ok(SentBatch::Partial {
                 responses,
                 failed: mut unsent,
-            } => {
+            }) => {
                 // A `retry` must look up the original, not the previous answer.
                 super::restore_payloads(originals, &mut unsent);
                 unsent.extend(failed);
@@ -1207,6 +1228,8 @@ entries:
             ("/a/%{payload:id}", "1/../../b"),
             ("/a/%{payload:id}", "b/."),
             ("/a%2f%{payload:id}", ".."),
+            ("/a/%2e%{payload:id}/b", "."),
+            ("/a/%{payload:id}%2E", "."),
         ] {
             assert!(refused(template, id), "{template} with {id}");
         }
@@ -1215,6 +1238,7 @@ entries:
             ("/a/%{payload:id}", "b/c"),
             ("/a/%{payload:id}", "%2F..%2F"),
             ("/a/%{payload:id}.json", ".."),
+            ("/a/%{payload:id}", "%2e%2e"),
             ("/a?p=/%{payload:id}/", ".."),
             ("/a/%{payload:id | raw}", "../b"),
         ] {
@@ -1224,7 +1248,14 @@ entries:
 
     #[test]
     fn a_fixed_dot_segment_next_to_a_value_fails_at_startup() {
-        for template in ["/a/../%{payload:id}", "./%{payload:id}", "/%{payload:id}/.."] {
+        for template in [
+            "/a/../%{payload:id}",
+            "./%{payload:id}",
+            "/%{payload:id}/..",
+            "/a/%2e%2E/%{payload:id}",
+            "/a/%2e./%{payload:id}",
+            "/%{payload:id}/%2E",
+        ] {
             let err = metadata_template("http_path", template).expect_err(template);
             assert!(err.to_string().contains(template), "{err}");
         }
@@ -1388,6 +1419,70 @@ entries:
         };
         let unsent: Vec<_> = failed.iter().map(|(m, _)| payload(m)).collect();
         assert_eq!(unsent, [json!({"id": "2"}), json!({"id": "1"})]);
+    }
+
+    /// Fails the messages at these places, in this order.
+    struct FailsAt(&'static [usize]);
+
+    #[async_trait]
+    impl MessagePublisher for FailsAt {
+        async fn send_batch(&self, m: Vec<CanonicalMessage>) -> Result<SentBatch, PublisherError> {
+            let down = || PublisherError::Retryable(anyhow::anyhow!("down"));
+            let failed = self.0.iter().map(|at| (m[*at].clone(), down())).collect();
+            Ok(SentBatch::from_failures(failed))
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    #[tokio::test]
+    async fn equal_answers_under_one_id_give_back_each_messages_own_payload() {
+        for from in [
+            r#"{ static: { body: "", raw: true } }"#,
+            r#"{ static: { body: "{}", raw: true } }"#,
+            r#"{ static: { body: '{"t":"${metadata:none}"}', raw: true } }"#,
+        ] {
+            let config = format!("from: {from}\ninto: $");
+            let config: LookupMiddleware = serde_yaml_ng::from_str(&config).unwrap();
+            for places in [&[1][..], &[2, 1, 0]] {
+                let sink = Box::new(FailsAt(places));
+                let publisher = LookupPublisher::new(sink, &config, "r").await.unwrap();
+                let batch = ["0", "1", "2"].map(|n| {
+                    let mut message = msg(json!({"n": n})).with_metadata_kv("n", n);
+                    message.message_id = 7;
+                    message
+                });
+                let sent = publisher.send_batch(batch.to_vec()).await.unwrap();
+                let SentBatch::Partial { failed, .. } = sent else {
+                    panic!("the sink fails some");
+                };
+                assert_eq!(failed.len(), places.len());
+                for ((message, _), at) in failed.iter().zip(places) {
+                    assert_eq!(message.get_metadata("n"), Some(at.to_string().as_str()));
+                    assert_eq!(payload(message), json!({"n": at.to_string()}), "{from}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_message_keeps_its_error_when_the_batch_fails() {
+        let (publisher, _) = path_lookup(true);
+        let batch = ["1", "..", "2"].map(|id| msg(json!({"id": id})));
+        let sent = publisher.send_batch(batch.to_vec()).await.unwrap();
+        let SentBatch::Partial { failed, .. } = sent else {
+            panic!("every message failed");
+        };
+        assert_eq!(failed.len(), 3);
+        for (message, error) in &failed {
+            let refused = payload(message) == json!({"id": ".."});
+            assert_eq!(matches!(error, PublisherError::NonRetryable(_)), refused);
+            assert_eq!(error.to_string().contains("down"), !refused, "{error}");
+        }
+        let ids: Vec<_> = failed.iter().map(|(m, _)| payload(m)["id"].clone()).collect();
+        assert_eq!(ids, ["..", "1", "2"]);
     }
 
     #[tokio::test]

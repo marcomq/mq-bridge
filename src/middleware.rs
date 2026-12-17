@@ -451,8 +451,8 @@ async fn wrap_publisher(
 }
 
 /// Puts the original payload back into each failed message. `originals` holds
-/// `(message_id, original, rewritten)` per sent message; messages sharing an id are
-/// told apart by the rewritten payload the failure still carries, then by their order.
+/// `(message_id, original, rewritten)` per sent message; messages sharing an id are told
+/// apart by the rewritten payload's place in memory, then by its bytes, then by their order.
 pub(crate) fn restore_payloads(
     originals: Vec<(u128, bytes::Bytes, bytes::Bytes)>,
     failed: &mut [(crate::CanonicalMessage, crate::traits::PublisherError)],
@@ -466,9 +466,12 @@ pub(crate) fn restore_payloads(
         let Some(candidates) = by_id.get_mut(&message.message_id) else {
             continue;
         };
-        let found = candidates
-            .iter()
-            .position(|(_, rewritten)| candidates.len() == 1 || *rewritten == message.payload);
+        let sent = &message.payload;
+        let found = (candidates.iter())
+            .position(|(_, r)| r.as_ptr() == sent.as_ptr() && r.len() == sent.len())
+            .or_else(|| {
+                (candidates.iter()).position(|(_, r)| candidates.len() == 1 || r == sent)
+            });
         if let Some(at) = found {
             message.payload = candidates.remove(at).0;
         }
