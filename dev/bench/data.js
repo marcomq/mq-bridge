@@ -1,392 +1,8 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797517644400,
+  "lastUpdate": 1797521564453,
   "repoUrl": "https://github.com/marcomq/mq-bridge",
   "entries": {
     "Rust Benchmark": [
-      {
-        "commit": {
-          "author": {
-            "email": "62469331+marcomq@users.noreply.github.com",
-            "name": "Marco Mengelkoch",
-            "username": "marcomq"
-          },
-          "committer": {
-            "email": "noreply@github.com",
-            "name": "GitHub",
-            "username": "web-flow"
-          },
-          "distinct": true,
-          "id": "5b3a9d439d4603269c2a46eca40bbaad8a7885b1",
-          "message": "Merge pull request #118 from marcomq/dependabot/cargo/apps/mq-bridge-app/dev/app-minor-and-patch-90fc52c29c\n\nBump the app-minor-and-patch group across 1 directory with 5 updates",
-          "timestamp": "2026-09-18T15:24:49+02:00",
-          "tree_id": "b85421a7f34f585bf046c1eea14d0b9d19efe46e",
-          "url": "https://github.com/marcomq/mq-bridge/commit/5b3a9d439d4603269c2a46eca40bbaad8a7885b1"
-        },
-        "date": 1789738896465,
-        "tool": "cargo",
-        "benches": [
-          {
-            "name": "performance/mongodb_single_write",
-            "value": 199450354,
-            "range": "± 13442378",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/mongodb_single_read",
-            "value": 599934180,
-            "range": "± 49309785",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/mongodb_batch_write",
-            "value": 10431518,
-            "range": "± 833971",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/mongodb_batch_read",
-            "value": 60723836,
-            "range": "± 5163187",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/postgres_single_write",
-            "value": 112710680,
-            "range": "± 2393250",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/postgres_single_read",
-            "value": 964080006,
-            "range": "± 42004101",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/postgres_batch_write",
-            "value": 8885610,
-            "range": "± 3779692",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/postgres_batch_read",
-            "value": 29300121,
-            "range": "± 4042320",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/zeromq_single_write",
-            "value": 3700651,
-            "range": "± 44373",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/zeromq_single_read",
-            "value": 1827777,
-            "range": "± 76254",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/zeromq_batch_write",
-            "value": 296567,
-            "range": "± 20360",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/zeromq_batch_read",
-            "value": 626482,
-            "range": "± 23331",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/memory_single_write",
-            "value": 408643,
-            "range": "± 8812",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/memory_single_read",
-            "value": 1484677,
-            "range": "± 21709",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/memory_batch_write",
-            "value": 150221,
-            "range": "± 7207",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/memory_batch_read",
-            "value": 34889,
-            "range": "± 922",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/memory_subscriber_single_write",
-            "value": 480470,
-            "range": "± 23928",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/memory_subscriber_single_read",
-            "value": 1824721,
-            "range": "± 43196",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/memory_subscriber_batch_write",
-            "value": 226779,
-            "range": "± 10035",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/memory_subscriber_batch_read",
-            "value": 170757,
-            "range": "± 4456",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/file_delete_single_write",
-            "value": 129463256,
-            "range": "± 4289712",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/file_delete_single_read",
-            "value": 1692681,
-            "range": "± 115747",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/file_delete_batch_write",
-            "value": 1617766,
-            "range": "± 94831",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/file_delete_batch_read",
-            "value": 151459,
-            "range": "± 24386",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/file_single_write",
-            "value": 127931527,
-            "range": "± 3045177",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/file_single_read",
-            "value": 2219785,
-            "range": "± 189489",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/file_batch_write",
-            "value": 1722507,
-            "range": "± 86092",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/file_batch_read",
-            "value": 66374,
-            "range": "± 10037",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/http_batch",
-            "value": 14814551,
-            "range": "± 551326",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/http_single",
-            "value": 14646609,
-            "range": "± 448072",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/websocket_single_write",
-            "value": 5843665,
-            "range": "± 199111",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/websocket_single_read",
-            "value": 6344587,
-            "range": "± 1428783",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/websocket_batch_write",
-            "value": 543435,
-            "range": "± 149412",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/websocket_batch_read",
-            "value": 5287813,
-            "range": "± 1759846",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/grpc_single_write",
-            "value": 87291543,
-            "range": "± 8876639",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/grpc_single_read",
-            "value": 3365882,
-            "range": "± 321647",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/grpc_batch_write",
-            "value": 43185288,
-            "range": "± 3199177",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/grpc_batch_read",
-            "value": 1392355,
-            "range": "± 101368",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/grpc_server_batch",
-            "value": 91944922,
-            "range": "± 10716170",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/grpc_server_single",
-            "value": 1108754417,
-            "range": "± 262298558",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/aws_single_write",
-            "value": 1339576759,
-            "range": "± 30350352",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/aws_single_read",
-            "value": 2918568854,
-            "range": "± 26988055",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/aws_batch_write",
-            "value": 203231660,
-            "range": "± 10006685",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/aws_batch_read",
-            "value": 322077955,
-            "range": "± 8507205",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/kafka_single_write",
-            "value": 66973069,
-            "range": "± 35468380",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/kafka_single_read",
-            "value": 5238353,
-            "range": "± 22743940",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/kafka_batch_write",
-            "value": 8213255,
-            "range": "± 2205592",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/kafka_batch_read",
-            "value": 4093520,
-            "range": "± 1271787",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/amqp_single_write",
-            "value": 26452850,
-            "range": "± 2389319",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/amqp_single_read",
-            "value": 20879356,
-            "range": "± 3854110",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/amqp_batch_write",
-            "value": 22385833,
-            "range": "± 1685153",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/amqp_batch_read",
-            "value": 20843678,
-            "range": "± 2782542",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/nats_single_write",
-            "value": 17577921,
-            "range": "± 12041913",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/nats_single_read",
-            "value": 9768361,
-            "range": "± 982929",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/nats_batch_write",
-            "value": 13540086,
-            "range": "± 1541159",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/nats_batch_read",
-            "value": 9198206,
-            "range": "± 621774",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/mqtt_single_write",
-            "value": 56103600,
-            "range": "± 11445062",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/mqtt_single_read",
-            "value": 2171357,
-            "range": "± 88381",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/mqtt_batch_write",
-            "value": 69935941,
-            "range": "± 6162128",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "performance/mqtt_batch_read",
-            "value": 344456,
-            "range": "± 31769",
-            "unit": "ns/iter"
-          }
-        ]
-      },
       {
         "commit": {
           "author": {
@@ -101125,6 +100741,366 @@ window.BENCHMARK_DATA = {
             "name": "performance/mqtt_batch_read",
             "value": 358704,
             "range": "± 23626",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "62469331+marcomq@users.noreply.github.com",
+            "name": "Marco Mengelkoch",
+            "username": "marcomq"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4cbc183c19868afd3e8b9f7c6a4741531d455128",
+          "message": "Merge pull request #249 from marcomq/dev\n\nfix dot escaping",
+          "timestamp": "2026-12-17T15:56:47+01:00",
+          "tree_id": "1142ce79dc88dded1223c39db857c951fe802cf3",
+          "url": "https://github.com/marcomq/mq-bridge/commit/4cbc183c19868afd3e8b9f7c6a4741531d455128"
+        },
+        "date": 1797521563666,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "performance/mongodb_single_write",
+            "value": 57362639,
+            "range": "± 7786826",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/mongodb_single_read",
+            "value": 413882187,
+            "range": "± 14848793",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/mongodb_batch_write",
+            "value": 6630742,
+            "range": "± 1262704",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/mongodb_batch_read",
+            "value": 50033344,
+            "range": "± 4636828",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/postgres_single_write",
+            "value": 126711418,
+            "range": "± 52911497",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/postgres_single_read",
+            "value": 1178539874,
+            "range": "± 193860272",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/postgres_batch_write",
+            "value": 8969475,
+            "range": "± 22511244",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/postgres_batch_read",
+            "value": 28441640,
+            "range": "± 18087533",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/memory_single_write",
+            "value": 320057,
+            "range": "± 10873",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/memory_single_read",
+            "value": 2074585,
+            "range": "± 135543",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/memory_batch_write",
+            "value": 125646,
+            "range": "± 64009",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/memory_batch_read",
+            "value": 237810,
+            "range": "± 11442",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/memory_subscriber_single_write",
+            "value": 393159,
+            "range": "± 59350",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/memory_subscriber_single_read",
+            "value": 2137453,
+            "range": "± 77663",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/memory_subscriber_batch_write",
+            "value": 198772,
+            "range": "± 22647",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/memory_subscriber_batch_read",
+            "value": 115011,
+            "range": "± 6350",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/file_delete_single_write",
+            "value": 38953292,
+            "range": "± 1134850",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/file_delete_single_read",
+            "value": 2713888,
+            "range": "± 555865",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/file_delete_batch_write",
+            "value": 953733,
+            "range": "± 955192",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/file_delete_batch_read",
+            "value": 284790,
+            "range": "± 38961",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/file_single_write",
+            "value": 39168752,
+            "range": "± 560084",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/file_single_read",
+            "value": 3324432,
+            "range": "± 268457",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/file_batch_write",
+            "value": 940625,
+            "range": "± 51755",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/file_batch_read",
+            "value": 328149,
+            "range": "± 58789",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/http_batch",
+            "value": 12247288,
+            "range": "± 337878",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/http_single",
+            "value": 11501532,
+            "range": "± 355608",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/websocket_single_write",
+            "value": 7262792,
+            "range": "± 500437",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/websocket_single_read",
+            "value": 6659403,
+            "range": "± 2311576",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/websocket_batch_write",
+            "value": 553982,
+            "range": "± 90264",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/websocket_batch_read",
+            "value": 4184124,
+            "range": "± 2030483",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/grpc_single_write",
+            "value": 88982113,
+            "range": "± 10855161",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/grpc_single_read",
+            "value": 3408588,
+            "range": "± 212445",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/grpc_batch_write",
+            "value": 43865632,
+            "range": "± 5930174",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/grpc_batch_read",
+            "value": 1344431,
+            "range": "± 206535",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/grpc_server_batch",
+            "value": 89535860,
+            "range": "± 1129301",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/grpc_server_single",
+            "value": 1430610185,
+            "range": "± 12209167",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/aws_single_write",
+            "value": 1416030760,
+            "range": "± 53031668",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/aws_single_read",
+            "value": 3027949925,
+            "range": "± 65448305",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/aws_batch_write",
+            "value": 210381891,
+            "range": "± 3367398",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/aws_batch_read",
+            "value": 337300217,
+            "range": "± 12864283",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/kafka_single_write",
+            "value": 99785623,
+            "range": "± 47895735",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/kafka_single_read",
+            "value": 5140859,
+            "range": "± 948070",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/kafka_batch_write",
+            "value": 6103954,
+            "range": "± 1255268",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/kafka_batch_read",
+            "value": 3085680,
+            "range": "± 1351309",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/amqp_single_write",
+            "value": 27378548,
+            "range": "± 1895452",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/amqp_single_read",
+            "value": 22936844,
+            "range": "± 2211347",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/amqp_batch_write",
+            "value": 20553027,
+            "range": "± 1124138",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/amqp_batch_read",
+            "value": 21636040,
+            "range": "± 2784968",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/nats_single_write",
+            "value": 21540182,
+            "range": "± 13199749",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/nats_single_read",
+            "value": 10732223,
+            "range": "± 476115",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/nats_batch_write",
+            "value": 15467851,
+            "range": "± 1680824",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/nats_batch_read",
+            "value": 9273823,
+            "range": "± 443118",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/mqtt_single_write",
+            "value": 57875777,
+            "range": "± 11941080",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/mqtt_single_read",
+            "value": 2234424,
+            "range": "± 241535",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/mqtt_batch_write",
+            "value": 67509711,
+            "range": "± 11247159",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "performance/mqtt_batch_read",
+            "value": 403100,
+            "range": "± 20610",
             "unit": "ns/iter"
           }
         ]
