@@ -33,6 +33,32 @@ struct Entry {
     found_key: String,
 }
 
+/// JSON-escapes values when the request is JSON: by its `content-type`, else by its first character.
+fn payload_template(
+    template: &str,
+    metadata: &HashMap<String, String>,
+) -> anyhow::Result<CompiledTemplate> {
+    let content_type = metadata
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.as_str())
+        .or_else(|| {
+            template
+                .trim_start()
+                .starts_with(['{', '['])
+                .then_some("application/json")
+        });
+    CompiledTemplate::compile(template, content_type)
+}
+
+/// Percent-encodes values in `http_path` and `http_query`, which a `http` sink builds its URL from.
+pub(crate) fn metadata_template(key: &str, template: &str) -> anyhow::Result<CompiledTemplate> {
+    match key {
+        "http_path" | "http_query" => CompiledTemplate::compile_url(template),
+        _ => CompiledTemplate::compile(template, None),
+    }
+}
+
 impl Entry {
     async fn new(
         from: &Endpoint,
@@ -58,13 +84,11 @@ impl Entry {
         if into.iter().any(String::is_empty) {
             anyhow::bail!("lookup: invalid `into` path '{}'", into.join("."));
         }
+        let payload = payload.map(|t| payload_template(t, metadata)).transpose()?;
         let metadata = metadata
             .iter()
-            .map(|(k, t)| Ok((k.clone(), CompiledTemplate::compile(t, None)?)))
+            .map(|(k, t)| Ok((k.clone(), metadata_template(k, t)?)))
             .collect::<anyhow::Result<_>>()?;
-        let payload = payload
-            .map(|t| CompiledTemplate::compile(t, None))
-            .transpose()?;
         if from
             .middlewares
             .iter()
@@ -994,7 +1018,10 @@ entries:
             found_key: format!("lookup.{into}.found"),
         };
         let lookup = Lookup {
-            entries: vec![entry(Arc::new(Drops), "skipped"), entry(Arc::new(Each), "user")],
+            entries: vec![
+                entry(Arc::new(Drops), "skipped"),
+                entry(Arc::new(Each), "user"),
+            ],
             concurrency: 16,
         };
         let out = lookup.enrich_batch(vec![msg(json!({"id": 1}))]).await;
@@ -1058,7 +1085,7 @@ entries:
         let entry = &mut lookup.entries[0];
         entry.metadata = vec![(
             "http_path".into(),
-            CompiledTemplate::compile("/users/${payload:id}", None).unwrap(),
+            metadata_template("http_path", "/users/${payload:id}").unwrap(),
         )];
         let mut incoming = msg(json!({"id": 7}));
         for (k, v) in [
@@ -1075,6 +1102,73 @@ entries:
         assert_eq!(meta("http_method"), None);
         assert_eq!(meta("http_query"), None);
         assert_eq!(meta("tenant"), Some("acme"));
+    }
+
+    #[test]
+    fn a_payload_is_json_by_its_content_type_or_its_first_character() {
+        let incoming = msg(json!({"c": "a\"b"}));
+        let render = |template: &str, content_type: Option<&str>| {
+            let metadata: HashMap<String, String> = content_type
+                .map(|ct| ("Content-Type".to_string(), ct.to_string()))
+                .into_iter()
+                .collect();
+            payload_template(template, &metadata)
+                .unwrap()
+                .render(Some(&incoming))
+        };
+        assert_eq!(&render(r#" ["%{payload:c}"]"#, None)[..], br#" ["a\"b"]"#);
+        assert_eq!(
+            &render("c=%{payload:c}", Some("application/json"))[..],
+            br#"c=a\"b"#
+        );
+        assert_eq!(
+            &render(r#"{"c":"%{payload:c}"}"#, Some("text/plain"))[..],
+            br#"{"c":"a"b"}"#
+        );
+    }
+
+    #[test]
+    fn request_values_cannot_change_the_url_or_the_json_structure() {
+        let (mut lookup, _) = batched_lookup(|_| Ok(Vec::new()));
+        let entry = &mut lookup.entries[0];
+        entry.metadata = vec![
+            (
+                "http_path".into(),
+                metadata_template("http_path", "/users/%{payload:id}").unwrap(),
+            ),
+            (
+                "http_query".into(),
+                metadata_template("http_query", "q=%{payload:q}&v=%{payload:q | raw}").unwrap(),
+            ),
+        ];
+        let template = r#"{"comment":"%{payload:c}","user":"%{metadata:user}"}"#;
+        entry.payload = Some(payload_template(template, &HashMap::new()).unwrap());
+        let mut incoming = msg(json!({
+            "id": "1/../admin?x=1#y",
+            "q": "a&b=c",
+            "c": "x\",\"user\":\"admin",
+        }));
+        incoming.set_metadata("user", "alice");
+        let request = entry.request(&incoming);
+        assert_eq!(
+            request.get_metadata("http_path"),
+            Some("/users/1%2F..%2Fadmin%3Fx%3D1%23y")
+        );
+        assert_eq!(
+            request.get_metadata("http_query"),
+            Some("q=a%26b%3Dc&v=a&b=c")
+        );
+        let body: Value = serde_json::from_slice(&request.payload).unwrap();
+        assert_eq!(
+            body,
+            json!({"comment": "x\",\"user\":\"admin", "user": "alice"})
+        );
+
+        let text = payload_template("user=%{payload:c}", &HashMap::new()).unwrap();
+        assert_eq!(
+            &text.render(Some(&incoming))[..],
+            br#"user=x","user":"admin"#
+        );
     }
 
     #[tokio::test]

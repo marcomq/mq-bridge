@@ -739,6 +739,8 @@ there too, so the example keeps `correlation_id` out of an HTTP response.
   arrived, so the order of the entries in `set` doesn't matter.
 - **A template that doesn't resolve removes its key**, so a value the sender put there can't pass
   as a derived one.
+- **In `http_path` and `http_query` values are percent-encoded** (`/`, `?`, `&` and `#` too), so
+  they can't change the URL an `http` output sends to. Append `| raw` to a token to splice it verbatim.
 - A message that fails to send goes back to `retry` or `dlq` with its original metadata.
 - Startup errors: no entry at all, a key in both fields, an empty key, and the reserved
   `mqb.src.*` (replay position) and `mqb.pack.*` keys.
@@ -1157,6 +1159,15 @@ whether they were found. On an input, the handler already sees the enriched mess
 | `payload` | template | the message's own payload and metadata |
 | `entries` | list of `{from, into, metadata, payload}` | `[]`; further lookups |
 | `concurrency` | integer | `16` requests in flight per entry, when `from` cannot answer a batch at once |
+
+Values from the message are escaped: in `http_path` and `http_query` they are percent-encoded
+(`/`, `?`, `&` and `#` too), and in a `payload` that is JSON (its `content-type` metadata says
+so, or it starts with `{` or `[`) they are JSON-escaped, as in a [`static`](#static) body.
+Append `| raw` to a token to splice it verbatim.
+
+JSON escaping only protects a token inside quotes, such as `"%{payload:id}"`. Without quotes, as
+in `[%{payload:id}]`, the value `0,1` adds an array element. Quote the token, or check that the
+value is a number before the `lookup`.
 
 ```yaml middleware
 - lookup:
@@ -2430,9 +2441,11 @@ Tokens use the `${namespace:selector}` form:
 `payload`/`metadata`/`message` read the request, so they are the useful ones on an **output**
 (e.g. an error reply that echoes the request); on an **input** (load-test source) only
 `gen` produces values. When the body's `content-type` metadata is a JSON type,
-interpolated request values are **JSON-escaped by default** so external data cannot break the
-structure — append `| raw` to a token to splice it verbatim, or `| base64` to emit it as
-standard base64 (`%{message:payload | base64}` encodes the payload bytes as they are).
+interpolated request values are **JSON-escaped by default**, so external data cannot break out of
+a quoted string. A token without quotes is not protected: in `[%{payload:id}]` the value `0,1`
+adds an array element, so quote it or check that the value is a number first. Append
+`| raw` to a token to splice it verbatim, or `| base64` to emit it as standard base64
+(`%{message:payload | base64}` encodes the payload bytes as they are).
 `| json_array` splices a value verbatim only if it is exactly one JSON array (for
 `%{message:payload}`, also valid UTF-8), so a payload cannot add fields to a JSON body. Any
 other value fails the whole body: an `http_bulk` query (and `openai_chat`) refuses the message
@@ -2441,6 +2454,12 @@ as non-retryable, and other endpoints get an empty body. The app refuses
 `%{…}`, write `%%{…}` (a bare `%%` is left as-is); a token with an unknown namespace, and a
 `%{…}` without a `namespace:`, is also left untouched. The older spelling `${payload:id}` still
 works, with `$${…}` as its escape.
+
+Escaping keeps a value inside its JSON string, URL part or SQL parameter, but it does not
+change what the value means to the system that reads it. A value placed in a field that the
+backend itself reads as a query language still works there as one: an Elasticsearch
+`query_string`, a MongoDB `$regex` or a SQL `LIKE` pattern with `%` and `_`. Use exact matches
+for such values, such as `term`, `$eq` or `=`, or check them with a `filter` first.
 
 ```yaml endpoint
 output:

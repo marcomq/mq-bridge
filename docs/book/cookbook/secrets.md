@@ -87,8 +87,9 @@ output:
   (e.g. an error reply echoing the request); on an **input** (a load-test source) only `gen`/`env`
   produce values.
 - When the body's `content-type` is a JSON type, interpolated request values are **JSON-escaped
-  by default** so external data can't break the structure — append `| raw` to a token to splice
-  it verbatim.
+  by default**, so external data can't break out of a quoted string. A token without quotes, as
+  in `[%{payload:id}]`, is not protected: quote it or check the value first. Append
+  `| raw` to a token to splice it verbatim.
 - To emit a literal `%{…}`, write `%%{…}`. A token with an unknown namespace is left
   untouched. The older spelling `${payload:id}` still works, with `$${…}` as its escape.
 

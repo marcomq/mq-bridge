@@ -65,7 +65,7 @@ impl Edits {
         }
         let set = (set.into_iter())
             .map(|(key, value)| {
-                let template = CompiledTemplate::compile(value, None)
+                let template = super::lookup::metadata_template(&key, value)
                     .with_context(|| format!("invalid `metadata` template for `{key}`"))?;
                 Ok((key, template))
             })
@@ -280,6 +280,24 @@ mod tests {
     }
 
     #[test]
+    fn a_value_cannot_change_the_url_of_an_http_sink() {
+        let message = CanonicalMessage::from(r#"{"id":"1/../admin?x=1"}"#);
+        let message = edited(
+            "{ set: { http_path: '/users/%{payload:id}', http_query: 'id=%{payload:id}', other: '%{payload:id}' } }",
+            message,
+        );
+        assert_eq!(
+            message.get_metadata("http_path"),
+            Some("/users/1%2F..%2Fadmin%3Fx%3D1")
+        );
+        assert_eq!(
+            message.get_metadata("http_query"),
+            Some("id=1%2F..%2Fadmin%3Fx%3D1")
+        );
+        assert_eq!(message.get_metadata("other"), Some("1/../admin?x=1"));
+    }
+
+    #[test]
     fn sets_renames_and_removes() {
         let message = CanonicalMessage::from(r#"{"id":7}"#)
             .with_metadata_kv("correlation_id", "c1")
@@ -302,7 +320,10 @@ mod tests {
         let message = CanonicalMessage::from("x")
             .with_metadata_kv("a", "1")
             .with_metadata_kv("b", "2");
-        let message = edited("{ set: { a: '%{metadata:b}', b: '%{metadata:a}' } }", message);
+        let message = edited(
+            "{ set: { a: '%{metadata:b}', b: '%{metadata:a}' } }",
+            message,
+        );
         assert_eq!(message.get_metadata("a"), Some("2"));
         assert_eq!(message.get_metadata("b"), Some("1"));
     }
@@ -377,7 +398,8 @@ mod tests {
         let edits = Edits::new(&config("{ remove: [n] }")).unwrap();
         let mut messages: Vec<_> = (0..4)
             .map(|n: usize| {
-                let mut message = CanonicalMessage::from("same").with_metadata_kv("n", n.to_string());
+                let mut message =
+                    CanonicalMessage::from("same").with_metadata_kv("n", n.to_string());
                 message.message_id = 1;
                 message
             })
