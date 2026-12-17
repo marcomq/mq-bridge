@@ -4553,6 +4553,65 @@ async fn test_file_queue_does_not_redeliver_after_a_failed_delete() {
     assert_eq!(seen, ["{\"b\":2}", "{\"c\":3}"]);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_replaced_queue_file_keeps_its_records_and_is_read_from_the_start() {
+    use crate::traits::MessageDisposition::Ack;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("queue.jsonl");
+    std::fs::write(&path, "{\"a\":1}\n{\"b\":2}\n{\"c\":3}\n").unwrap();
+    let config = FileConfig {
+        mode: Some(FileConsumerMode::Consume { delete: true }),
+        ..FileConfig::new(path.to_str().unwrap())
+    };
+    let mut source = FileConsumer::new(&config).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    // A failed delete leaves a record owed to the next one.
+    let first = source.receive_batch(1).await.unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+    (first.commit)(vec![Ack]).await.unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let rest = source.receive_batch(2).await.unwrap();
+    assert_eq!(rest.messages.len(), 2);
+
+    let successor = "{\"x\":1}\n{\"y\":2}\n{\"z\":3}\n{\"w\":4}\n";
+    let staged = dir.path().join("queue.new");
+    std::fs::write(&staged, successor).unwrap();
+    std::fs::rename(&staged, &path).unwrap();
+    (rest.commit)(vec![Ack, Ack]).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), successor);
+
+    let error = loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(2), source.receive_batch(8))
+            .await
+            .expect("the consumer must notice the replaced file")
+        {
+            Ok(batch) => assert!(
+                batch.messages.is_empty(),
+                "read the successor by old counts"
+            ),
+            Err(error) => break error,
+        }
+    };
+    assert!(
+        matches!(error, crate::traits::ConsumerError::Connection(_)),
+        "{error}"
+    );
+    drop(source);
+
+    let mut source = FileConsumer::new(&config).await.unwrap();
+    let batch = source.receive_batch(8).await.unwrap();
+    let rows: Vec<_> = batch
+        .messages
+        .iter()
+        .map(|m| String::from_utf8_lossy(&m.payload).into_owned())
+        .collect();
+    assert_eq!(rows, ["{\"x\":1}", "{\"y\":2}", "{\"z\":3}", "{\"w\":4}"]);
+}
+
 #[tokio::test]
 async fn a_byte_order_mark_is_dropped_from_the_first_line_only() {
     for mode in [None, Some(FileConsumerMode::Consume { delete: false })] {
@@ -5128,5 +5187,65 @@ async fn consume_keeps_the_lines_of_a_batch_settled_after_later_acks() {
             let left = tokio::fs::read_to_string(&file_path).await.unwrap();
             assert_eq!(left, "", "{case}");
         }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_tail_reads_what_the_writer_appends_to_a_rotated_file() {
+    use crate::traits::MessageDisposition::Ack;
+    use std::io::Write;
+
+    for mode in [
+        FileConsumerMode::Subscribe { delete: false },
+        FileConsumerMode::GroupSubscribe {
+            group_id: "rotate".into(),
+            read_from_tail: true,
+        },
+    ] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        std::fs::write(&path, "").unwrap();
+        let config = FileConfig {
+            mode: Some(mode.clone()),
+            ..FileConfig::new(path.to_str().unwrap())
+        };
+        let mut source = FileConsumer::new(&config).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        // logrotate's `create`: the writer appends to the renamed file until it reopens.
+        let mut writer = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writer.write_all(b"a1\na2\n").unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        std::fs::rename(&path, dir.path().join("app.log.1")).unwrap();
+        std::fs::write(&path, "a4\n").unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        // A torn line in the rotated file must not send the tail to the new one.
+        writer.write_all(b"a3").unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        writer.write_all(b"\n").unwrap();
+        drop(writer);
+
+        let mut seen = Vec::new();
+        while seen.len() < 4 {
+            let batch =
+                tokio::time::timeout(std::time::Duration::from_secs(3), source.receive_batch(16))
+                    .await
+                    .unwrap_or_else(|_| panic!("{mode:?}: only {seen:?}"))
+                    .unwrap();
+            seen.extend(
+                batch
+                    .messages
+                    .iter()
+                    .map(|m| String::from_utf8_lossy(&m.payload).into_owned()),
+            );
+            (batch.commit)(vec![Ack; batch.messages.len()])
+                .await
+                .unwrap();
+        }
+        assert_eq!(seen, ["a1", "a2", "a3", "a4"], "{mode:?}");
     }
 }

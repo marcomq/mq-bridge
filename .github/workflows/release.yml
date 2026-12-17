@@ -1226,7 +1226,7 @@ jobs:
             | xargs -0 anaconda upload --skip-existing --user marcomq --label main
 
       # Anaconda's storage quota covers the whole account, so only the newest
-      # version stays. Needs a token that may also delete packages.
+      # two versions stay. Needs a token that may also delete packages.
       - name: Remove older versions from Anaconda.org
         if: needs.metadata.outputs.is_prerelease == 'false'
         env:
@@ -1243,11 +1243,15 @@ jobs:
             echo "::warning::${current} has ${platforms} of 3 platforms under the main label; keeping older versions"
             exit 0
           fi
-          for version in $(jq -r '.versions[]' <<<"$info"); do
+          older="$(for version in $(jq -r '.versions[]' <<<"$info"); do
             newest="$(printf '%s\n' "$version" "$current" | sort -V | tail -n 1)"
             if [ "$version" != "$current" ] && [ "$newest" = "$current" ]; then
-              anaconda remove --force "${package}/${version}"
+              echo "$version"
             fi
+          done)"
+          # The newest older version stays, so a pinned install can roll back one release.
+          for version in $(printf '%s\n' "$older" | sort -V | sed '$d'); do
+            anaconda remove --force "${package}/${version}"
           done
 
   # Separate from publish-conda so a failed plugin package never holds back the app.
@@ -1278,7 +1282,7 @@ jobs:
             | xargs -0 -r anaconda upload --skip-existing --user marcomq --label main
 
       # Anaconda's storage quota covers the whole account, so only the newest
-      # version stays. Needs a token that may also delete packages.
+      # two versions stay. Needs a token that may also delete packages.
       - name: Remove older versions from Anaconda.org
         if: needs.metadata.outputs.is_prerelease == 'false'
         env:
@@ -1295,11 +1299,15 @@ jobs:
             echo "::warning::${current} has ${platforms} of 4 platforms under the main label; keeping older versions"
             exit 0
           fi
-          for version in $(jq -r '.versions[]' <<<"$info"); do
+          older="$(for version in $(jq -r '.versions[]' <<<"$info"); do
             newest="$(printf '%s\n' "$version" "$current" | sort -V | tail -n 1)"
             if [ "$version" != "$current" ] && [ "$newest" = "$current" ]; then
-              anaconda remove --force "${package}/${version}"
+              echo "$version"
             fi
+          done)"
+          # The newest older version stays, so a pinned install can roll back one release.
+          for version in $(printf '%s\n' "$older" | sort -V | sed '$d'); do
+            anaconda remove --force "${package}/${version}"
           done
 
   publish-node:

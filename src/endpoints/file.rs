@@ -1981,6 +1981,8 @@ fn run_file_tail_task_sync(
 ) {
     let mut last_position: u64 = initial_offset;
     let mut identity = None;
+    // When the path stopped naming the open file: it is read on for ROTATE_WAIT.
+    let mut rotated_at: Option<std::time::Instant> = None;
     let mut pack: Packing = None;
     let mut reader: Option<std::io::BufReader<std::fs::File>> = None;
     let mut current_sleep = std::time::Duration::from_millis(1);
@@ -2184,7 +2186,9 @@ fn run_file_tail_task_sync(
                         } else {
                             // Live tail: the writer may still close the quote.
                             pending_partial = true;
-                            reader = None;
+                            if !reread_rotated(r, rotated_at, last_position) {
+                                reader = None;
+                            }
                         }
                         break;
                     }
@@ -2198,7 +2202,9 @@ fn run_file_tail_task_sync(
                             // last_position, re-reading the line whole once the writer
                             // finishes it (or the drain flag flips and it is emitted above).
                             pending_partial = true;
-                            reader = None;
+                            if !reread_rotated(r, rotated_at, last_position) {
+                                reader = None;
+                            }
                             break;
                         }
                         // At position 0, the record is the only one in the buffer.
@@ -2273,15 +2279,65 @@ fn run_file_tail_task_sync(
             }
             std::thread::sleep(current_sleep);
             current_sleep = std::cmp::min(current_sleep * 2, MAX_SLEEP);
-            // Invalidate reader to check for file changes (like rotation) on next poll
-            reader = None;
+            if !keep_tailing(reader.as_ref(), &path, last_position, &mut rotated_at) {
+                reader = None;
+            }
         }
     }
+}
+
+/// How long a tail reads a rotated file on, for what its writer still appends before it
+/// reopens the path.
+const ROTATE_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether an idle tail goes on with its open file instead of opening the path again. It does
+/// while the path names that file, and for [`ROTATE_WAIT`] after the file was renamed or
+/// removed. A shorter file, or one whose identity is unknown, is opened again.
+fn keep_tailing(
+    reader: Option<&std::io::BufReader<std::fs::File>>,
+    path: &str,
+    position: u64,
+    rotated_at: &mut Option<std::time::Instant>,
+) -> bool {
+    let Some(open) = reader.and_then(|r| r.get_ref().metadata().ok()) else {
+        return false;
+    };
+    let Some(open_id) = file_identity(&open) else {
+        return false;
+    };
+    if path_identity(path) == Some(open_id) {
+        *rotated_at = None;
+        return open.len() >= position;
+    }
+    let since = *rotated_at.get_or_insert_with(std::time::Instant::now);
+    let keep = since.elapsed() < ROTATE_WAIT;
+    if !keep {
+        *rotated_at = None;
+    }
+    keep
+}
+
+/// Whether a torn record of a rotated file is read again from the open file, which its path no
+/// longer names, by seeking back to `position`.
+fn reread_rotated(
+    reader: &mut std::io::BufReader<std::fs::File>,
+    rotated_at: Option<std::time::Instant>,
+    position: u64,
+) -> bool {
+    rotated_at.is_some() && reader.seek(std::io::SeekFrom::Start(position)).is_ok()
 }
 
 /// Blank lines that precede a queued message in the file, by message id; acking the
 /// message deletes them too.
 type ExtraLines = Arc<StdMutex<HashMap<u128, usize>>>;
+
+/// The [`file_identity`] of the file a queue reads, updated by its own rewrites under the file
+/// lock. A different one at the path means the file was replaced.
+type QueueFileId = Arc<StdMutex<Option<(u64, u64)>>>;
+
+fn path_identity(path: &str) -> Option<(u64, u64)> {
+    std::fs::metadata(path).ok().and_then(|m| file_identity(&m))
+}
 
 /// The served messages of a queue by their place in the file, so a commit deletes only the
 /// acked records at the front: records behind a nacked or unsettled one stay in the file.
@@ -2330,6 +2386,9 @@ struct FileQueueConsumer {
     ledger: Arc<StdMutex<Ledger>>,
     /// 1 once a CSV header was read: it stays at the front of the file for a restart.
     kept_header: Arc<AtomicUsize>,
+    file_id: QueueFileId,
+    /// Set by the reader when the path names another file: the consumer must reconnect.
+    replaced: Arc<AtomicBool>,
     path: String,
     file_lock: Arc<Mutex<()>>,
     buffer: Arc<Mutex<Vec<CanonicalMessage>>>,
@@ -2356,7 +2415,10 @@ fn run_file_queue_task(
     ready: Arc<AtomicBool>,
     extra_lines: ExtraLines,
     kept_header: Arc<AtomicUsize>,
+    file_id: QueueFileId,
+    replaced: Arc<AtomicBool>,
 ) {
+    let mut opened = false;
     let mut current_sleep = std::time::Duration::from_millis(1);
     const MAX_SLEEP: std::time::Duration = std::time::Duration::from_millis(100);
     let mut initialized = false;
@@ -2391,6 +2453,19 @@ fn run_file_queue_task(
                     continue;
                 }
             };
+            // The counts below place records of this file, so another file there must not
+            // be read or rewritten by them.
+            let id = file.metadata().ok().and_then(|m| file_identity(&m));
+            {
+                let mut known = file_id.lock().unwrap_or_else(|e| e.into_inner());
+                if !std::mem::replace(&mut opened, true) {
+                    *known = id;
+                } else if *known != id {
+                    tracing::error!("{} was replaced; the queue reopens it", path);
+                    replaced.store(true, Ordering::SeqCst);
+                    return;
+                }
+            }
 
             let mut reader = std::io::BufReader::new(file);
             let mut skipped = 0;
@@ -2454,14 +2529,18 @@ fn run_file_queue_task(
                                 // remove it now, outside the line accounting.
                                 None if skip_count == 0 && lines_read == 0 && blanks == 0 => {
                                     let keep = kept_header.load(Ordering::SeqCst);
-                                    if let Err(e) = runtime_handle.block_on(remove_lines_from_file(
+                                    match runtime_handle.block_on(remove_lines_from_file(
                                         &path, keep, 1, &delimiter, &format, &csv,
                                     )) {
-                                        tracing::error!(
+                                        Ok(()) => {
+                                            *file_id.lock().unwrap_or_else(|e| e.into_inner()) =
+                                                path_identity(&path)
+                                        }
+                                        Err(e) => tracing::error!(
                                             "Failed to remove blank line from {}: {}",
                                             path,
                                             e
-                                        );
+                                        ),
                                     }
                                 }
                                 // A blank line behind unacked rows is deleted with the next row.
@@ -3193,6 +3272,10 @@ impl FileConsumer {
                 let extra_lines_clone = extra_lines.clone();
                 let kept_header = Arc::new(AtomicUsize::new(0));
                 let kept_header_clone = kept_header.clone();
+                let file_id = QueueFileId::default();
+                let file_id_clone = file_id.clone();
+                let replaced = Arc::new(AtomicBool::new(false));
+                let replaced_clone = replaced.clone();
                 let ready = Arc::new(AtomicBool::new(false));
                 let ready_clone = ready.clone();
                 let lines_clone = lines_in_memory.clone();
@@ -3216,6 +3299,8 @@ impl FileConsumer {
                         ready_clone,
                         extra_lines_clone,
                         kept_header_clone,
+                        file_id_clone,
+                        replaced_clone,
                     );
                 });
 
@@ -3226,6 +3311,8 @@ impl FileConsumer {
                     extra_lines,
                     ledger: Default::default(),
                     kept_header,
+                    file_id,
+                    replaced,
                     path: config.path.clone(),
                     file_lock,
                     buffer: Arc::new(Mutex::new(Vec::new())),
@@ -3700,6 +3787,12 @@ impl FileConsumer {
                             // An empty batch is the watcher's end-of-file marker;
                             // fall through to return it as an empty batch.
                             Ok(b) => c.buffer.lock().await.extend(b),
+                            Err(_) if c.replaced.load(Ordering::SeqCst) => {
+                                return Err(ConsumerError::Connection(anyhow::anyhow!(
+                                    "{} was replaced while it was read",
+                                    c.path
+                                )));
+                            }
                             Err(_) => return Err(ConsumerError::EndOfStream),
                         }
                     }
@@ -3734,6 +3827,7 @@ impl FileConsumer {
                 let lines_mem = c.lines_in_memory.clone();
                 let extra_lines = c.extra_lines.clone();
                 let kept_header = c.kept_header.clone();
+                let file_id = c.file_id.clone();
                 let batch_for_commit = batch.clone();
                 let delimiter = c.delimiter.clone();
                 let format = c.format.clone();
@@ -3800,6 +3894,18 @@ impl FileConsumer {
 
                             if lines > 0 {
                                 let _guard = lock.lock().await;
+                                let known = *file_id.lock().unwrap_or_else(|e| e.into_inner());
+                                if path_identity(&path) != known {
+                                    // Its records are another file's: deleting by count would
+                                    // remove some of them.
+                                    tracing::warn!(
+                                        "{} was replaced; {} acked records are not deleted from it",
+                                        path,
+                                        lines
+                                    );
+                                    ledger.lock().unwrap_or_else(|e| e.into_inner()).owed = 0;
+                                    return Ok(());
+                                }
                                 let keep = kept_header.load(Ordering::SeqCst);
                                 if let Err(e) = remove_lines_from_file(
                                     &path, keep, lines, &delimiter, &format, &csv,
@@ -3810,6 +3916,8 @@ impl FileConsumer {
                                     tracing::error!("Failed to remove lines from {}: {}", path, e);
                                     ledger.lock().unwrap_or_else(|e| e.into_inner()).owed += lines;
                                 } else {
+                                    *file_id.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        path_identity(&path);
                                     lines_mem.fetch_sub(lines, Ordering::SeqCst);
                                 }
                             }

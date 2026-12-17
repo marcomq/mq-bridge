@@ -127,6 +127,18 @@ All notable changes to `mq-bridge`. Newest first.
   it deleted that batch's lines, which were lost on a restart or reconnect, while its own lines
   were read again. A commit now deletes only the acked lines at the front; the lines behind an
   open batch stay until it is acked. Found by the new `out_of_order_commits` contract check.
+- **`file` with `mode: consume` and `delete: true` no longer deletes records of a new file put
+  at its path,** for example by `mv` or `sed -i`. Acked lines, and lines whose deletion had
+  failed, were deleted by count from whatever file the path named then. On Linux and macOS the
+  consumer now leaves the new file alone, reconnects and reads it from the start; on Windows it
+  can't tell the files apart. Appending to the file from another program still loses lines in
+  this mode: tail such a file with `subscribe` or `group_subscribe`, see
+  [File](https://marcomq.github.io/mq-bridge/connectors/file.html).
+- **A `file` source with `subscribe` or `group_subscribe` keeps the lines written to a log just
+  before it was rotated.** After logrotate renamed the file, the lines the program still appended
+  to it before reopening its log were lost: the source switched to the new file at once. It now
+  reads the renamed file on for one second, like Fluent Bit's `rotate_wait`, then the new file
+  from its start. While the file is unchanged, an idle source no longer opens it again every poll.
 - **An `http` or served `grpc` route no longer reports a dropped message as delivered.** When the
   output, a handler or an output middleware such as `transform` failed a message for good, the
   caller got `202 Message processed` (gRPC: an acknowledgement or an empty reply). It now gets

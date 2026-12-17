@@ -76,6 +76,42 @@ mqb copy \
 
 Full field list: [reference/file.md](../reference/file.md).
 
+## Tailing a file another program writes (logs)
+
+To send what a program appends to its log, read it with `subscribe` or `group_subscribe`.
+Neither changes the file:
+
+| `mode` | Starts at | After a restart |
+|---|---|---|
+| `subscribe` | the end of the file | at the end again: lines written while mq-bridge was down are skipped |
+| `group_subscribe` with `group_id` | the start, or the end with `read_from_tail: true` | where it stopped: the position is saved in `<path>.<group_id>.offset` |
+
+```yaml
+input:
+  file:
+    path: /var/log/app/events.log
+    mode: group_subscribe
+    group_id: shipper
+    read_from_tail: true
+```
+
+Log rotation is handled for both modes:
+
+- **Rename and create** (logrotate's default `create`): mq-bridge reads the renamed file
+  on for one second, so the lines the program writes before it reopens its log are kept,
+  then reads the new file from its start.
+- **`copytruncate`**: mq-bridge notices the shorter file and reads it from its start. Lines
+  the program writes between logrotate's copy and its truncation are lost, as with every
+  tool that tails files, so prefer `create` where the program can reopen its log.
+
+On Windows a renamed file can't be told from a new one, so lines appended to it after the
+rename can be lost.
+
+Don't use `consume` with `delete: true` for this. It removes acked lines by writing the rest of
+the file to a new one, so whatever another program appends meanwhile is lost, and a program
+that keeps the file open (`cmd >> file`) writes on into the removed one. It is meant for a
+complete file, or one that only a `file` sink of the same mq-bridge process appends to.
+
 ## CSV
 
 - **Reading:** the first record is the header, and each later record becomes a JSON object
