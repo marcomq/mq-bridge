@@ -1095,6 +1095,7 @@ class ZeroMqConfig(TypedDict, total=False):
     curve: Optional[ZeroMqCurveConfig]
     format: ZeroMqFormat
     internal_buffer_size: Optional[int]
+    linger_ms: Optional[int]
     request_timeout_ms: Optional[int]
     socket_type: Optional[ZeroMqSocketType]
     topic: Optional[str]

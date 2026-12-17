@@ -2004,6 +2004,9 @@ pub struct ZeroMqConfig {
     /// (REQ publisher only) Timeout in ms for one request/reply exchange before it is reported as failed. Defaults to 30000.
     #[serde(default)]
     pub request_timeout_ms: Option<u64>,
+    /// (`omq` backend) On shutdown, wait up to this many ms to hand queued sends to a peer before dropping them. Defaults to 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linger_ms: Option<u64>,
     /// CURVE (CurveZMQ, RFC 26): encrypts the connection and authenticates the peers. Needs the `omq` backend.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub curve: Option<ZeroMqCurveConfig>,

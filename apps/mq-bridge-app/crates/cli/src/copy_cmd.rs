@@ -399,11 +399,30 @@ fn stdout_file_to_append_mode() {
     }
     let fd = stdout.as_raw_fd();
     // SAFETY: `fcntl` with F_GETFL/F_SETFL only reads and sets status flags of fd 1, which
-    // stays open for the whole process; no memory is passed.
+    // stays open for the whole process; no memory is passed. `atexit` registers a plain
+    // function that touches nothing but fd 1 and an atomic.
     unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFL);
         if flags >= 0 && flags & libc::O_APPEND == 0 {
+            ORIGINAL_STDOUT_FLAGS.store(flags, std::sync::atomic::Ordering::Relaxed);
             libc::fcntl(fd, libc::F_SETFL, flags | libc::O_APPEND);
+            libc::atexit(restore_stdout_flags);
+        }
+    }
+}
+
+/// The flags fd 1 had before append mode, or -1. A parent that passed its own file as stdout
+/// shares the open file description, so the flags are put back when `mqb` exits.
+#[cfg(unix)]
+static ORIGINAL_STDOUT_FLAGS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+#[cfg(unix)]
+extern "C" fn restore_stdout_flags() {
+    let flags = ORIGINAL_STDOUT_FLAGS.load(std::sync::atomic::Ordering::Relaxed);
+    if flags >= 0 {
+        // SAFETY: only sets the status flags of fd 1; no memory is passed.
+        unsafe {
+            libc::fcntl(libc::STDOUT_FILENO, libc::F_SETFL, flags);
         }
     }
 }

@@ -53,6 +53,9 @@ async fn parse_endpoint(url: &str) -> anyhow::Result<Endpoint> {
 /// (`server_key` set) or server.
 fn socket_options(config: &ZeroMqConfig) -> anyhow::Result<Options> {
     let mut options = Options::default();
+    if let Some(ms) = config.linger_ms {
+        options.linger = Some(Duration::from_millis(ms));
+    }
     let Some(curve) = &config.curve else {
         return Ok(options);
     };
@@ -207,6 +210,7 @@ pub struct ZeroMqOmqPublisher {
     format: ZeroMqFormat,
     topic: Option<bytes::Bytes>,
     request_timeout: Duration,
+    linger: bool,
 }
 
 impl ZeroMqOmqPublisher {
@@ -247,6 +251,7 @@ impl ZeroMqOmqPublisher {
             format: config.format.clone(),
             topic: codec::pub_topic(config),
             request_timeout: Duration::from_millis(config.request_timeout_ms.unwrap_or(30_000)),
+            linger: config.linger_ms.is_some_and(|ms| ms > 0),
         })
     }
 
@@ -292,6 +297,19 @@ impl ZeroMqOmqPublisher {
 
 #[async_trait]
 impl MessagePublisher for ZeroMqOmqPublisher {
+    /// With `linger_ms`, the route waits for the queued sends to drain (bounded by it)
+    /// instead of the process ending while the socket's actor still lingers.
+    fn on_disconnect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
+        let Sender::OneWay(socket) = &self.sender else {
+            return None;
+        };
+        if !self.linger {
+            return None;
+        }
+        let socket = socket.clone();
+        Some(Box::pin(async move { socket.close().await.map_err(|e| anyhow!(e)) }))
+    }
+
     async fn send_batch(
         &self,
         mut messages: Vec<CanonicalMessage>,
@@ -785,6 +803,56 @@ mod tests {
         let expected: Vec<_> = (0..20).map(|i| format!("m{i}")).collect();
         assert_eq!(received, expected);
         assert!(batches < 20, "every queued message came in its own batch");
+    }
+
+    #[tokio::test]
+    async fn linger_hands_queued_sends_to_a_peer_that_binds_during_shutdown() {
+        let url = next_url();
+        let publisher = ZeroMqOmqPublisher::new(&ZeroMqConfig {
+            url: url.clone(),
+            socket_type: Some(ZeroMqSocketType::Push),
+            linger_ms: Some(5_000),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        publisher
+            .send(CanonicalMessage::from("queued before any peer"))
+            .await
+            .unwrap();
+        let close = tokio::spawn(async move { publisher.on_disconnect_hook().unwrap().await });
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut consumer = ZeroMqOmqConsumer::new(&ZeroMqConfig {
+            url,
+            socket_type: Some(ZeroMqSocketType::Pull),
+            bind: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(3), consumer.receive())
+            .await
+            .expect("lingering close dropped the queued message")
+            .unwrap();
+        assert_eq!(received.message.get_payload_str(), "queued before any peer");
+        tokio::time::timeout(Duration::from_secs(3), close)
+            .await
+            .expect("close did not finish once the queue drained")
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn no_disconnect_hook_without_linger() {
+        let publisher = ZeroMqOmqPublisher::new(&ZeroMqConfig {
+            url: next_url(),
+            socket_type: Some(ZeroMqSocketType::Push),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(publisher.on_disconnect_hook().is_none());
     }
 
     fn keypair_z85() -> (String, String) {

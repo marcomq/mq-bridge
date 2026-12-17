@@ -4290,6 +4290,15 @@
           "minimum": 0,
           "default": null
         },
+        "linger_ms": {
+          "description": "(`omq` backend) On shutdown, wait up to this many ms to hand queued sends to a peer before dropping them. Defaults to 0.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
         "curve": {
           "description": "CURVE (CurveZMQ, RFC 26): encrypts the connection and authenticates the peers. Needs the `omq` backend.",
           "anyOf": [

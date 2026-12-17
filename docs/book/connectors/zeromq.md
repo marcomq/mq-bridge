@@ -63,6 +63,7 @@ mqb copy \
 | `topic` | `sub`: only messages whose topic starts with it are received. `pub`: the topic sent in front of each message. |
 | `format` | Wire format: `raw_framed` (default — payload bytes with a JSON metadata frame in front), `raw` (payload bytes only, no metadata), `json` (wraps the whole message). |
 | `backend` | `try_omq` (default — use `omq` when the `zeromq-omq` feature is compiled in, else `zmq`), or `zmq` / `omq` to require that backend. |
+| `linger_ms` | `omq` only: on shutdown, wait up to this long to hand queued sends to a peer (default `0`, drop them). |
 | `curve` | CURVE keys: encryption and authentication, see [below](#encryption-and-authentication-curve). |
 
 > **Wire format changed in 0.4.0.** `format` used to default to `json`; it is now
@@ -75,6 +76,13 @@ Both backends cover the whole socket set, REQ/REP included. `backend: omq` is th
 when the `zeromq-omq` feature is compiled in; naming `omq` or `zmq` explicitly makes that
 backend a hard requirement rather than a preference. On `omq`, backpressure is applied by the
 socket's high-water mark and `internal_buffer_size` is ignored.
+
+**Sending without a peer.** A `push` socket with no peer cannot deliver: a bound one blocks at
+once, a connecting one queues up to the high-water mark and then blocks. A route that stops
+meanwhile waits for the blocked batch until its shutdown timeout, then gives up; that batch was
+never acknowledged. Messages already queued in the socket are dropped on close, unless
+`linger_ms` gives a peer time to take them; that wait ends after `linger_ms` or at the
+shutdown timeout, whichever comes first.
 
 A `pub` socket sends its `topic` as the first frame (an empty one with `raw_framed` when
 no topic is set), and a `sub` socket drops that frame on receive. A foreign subscriber sees

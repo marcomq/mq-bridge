@@ -356,7 +356,8 @@ Which endpoint has a `tls` block, and how each one authenticates, is in the last
   as the engine's own log lines and errors do. A `custom` endpoint's config is printed as
   it is.
 - `zeromq` is encrypted and authenticated only with a `curve` block (CurveZMQ, `omq` backend);
-  without it, use it on a trusted network only.
+  without it, use it on a trusted network only. A server's `curve` block alone admits any
+  client that knows its public key; only a non-empty `allowed_clients` list restricts clients.
 
 ### HTTP Consumer Fast Path
 

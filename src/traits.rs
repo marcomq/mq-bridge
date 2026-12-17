@@ -1205,9 +1205,9 @@ pub async fn send_batch_helper<P: MessagePublisher + ?Sized>(
         }
     }
 
-    responses.sort_by_key(|(idx, _)| *idx);
+    responses.sort_unstable_by_key(|(idx, _)| *idx);
     let responses: Vec<_> = responses.into_iter().map(|(_, resp)| resp).collect();
-    failed_messages.sort_by_key(|(idx, _, _)| *idx);
+    failed_messages.sort_unstable_by_key(|(idx, _, _)| *idx);
     let failed_messages: Vec<_> = failed_messages
         .into_iter()
         .map(|(_, msg, err)| (msg, err))

@@ -244,7 +244,8 @@ Rust target triple of the platform, such as `x86_64-unknown-linux-gnu`, `aarch64
 holds the library named as in the table above and any helper library. A helper must be named
 after the plugin, such as `libmq_bridge_broker_go.so`; the installer refuses any other library
 name. That name is also the library of a plugin called `broker-go`, so don't install two plugins
-whose names differ only by such a suffix: each would replace the other's file. A library is a
+whose names differ only by such a suffix: the second install fails, because the installer
+refuses to replace a file another plugin installed. A library is a
 regular file, or on Linux and macOS a symlink to another library in the archive, such as
 `libmq_bridge_broker.so -> libmq_bridge_broker.so.1`.
 

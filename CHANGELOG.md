@@ -43,6 +43,8 @@ All notable changes to `mq-bridge`. Newest first.
   `secret_key` and the server's `server_key`. Keys are Z85 as libzmq and pyzmq write them, and
   libzmq peers work on either side. `secret_key` takes `${env:VAR}` and is handled as a secret.
   CURVE needs the `omq` backend: with `curve`, `try_omq` never falls back to `zmq`.
+- **`zeromq` (omq): `linger_ms` hands queued sends to a peer on shutdown** instead of dropping
+  them, for at most that long (and within the shutdown timeout). Default `0`, as before.
 
 ### Changed
 

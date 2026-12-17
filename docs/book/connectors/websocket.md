@@ -49,7 +49,9 @@ may stop reading.
 A listener closes its connections when its route stops. When the output lost its connection,
 or once sends have failed for 5 seconds (at least 10) without a success in between, the route
 connects only its output again: clients stay connected, and what they send meanwhile is
-rejected. A client that does not read its replies for 10 seconds is disconnected. A message
+rejected. On the routed path, a client that does not read its replies for 10 seconds is
+disconnected. On the direct path such a client stays connected and holds up only its own
+connection; once it closes, its last replies get the same 10 seconds. A message
 the route rejects is not signalled to the client; only a reply is. With `error_replies: true`
 it is answered with a text frame `{"error": "Message processing failed", "message_id": "…"}`,
 also on the direct path and while the output reconnects; like HTTP's 500, it names no cause,
