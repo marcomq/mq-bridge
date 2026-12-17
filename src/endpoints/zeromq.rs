@@ -2,7 +2,7 @@
 //! `codec`:
 //!
 //! * `zmq` — the `zeromq` crate (zmq.rs), behind the `zeromq` feature.
-//! * [`omq`] — `omq-tokio` (omq.rs), behind the `zeromq-omq` feature (MSRV 1.93 /
+//! * [`omq`] — `omq-tokio` (omq.rs), behind the `zeromq-omq` feature (MSRV 1.92 /
 //!   edition 2024; in `full` and `portable`). Faster on the per-message
 //!   `raw`/`raw_framed` path.
 //!
@@ -41,15 +41,21 @@ enum Resolved {
 /// compiled in, so the same config runs on a build without `zeromq-omq`. An
 /// explicitly named backend is a hard requirement and is kept as-is, so a
 /// missing feature stays a startup error instead of silently changing backend.
-fn resolve_backend(backend: &ZeroMqBackend) -> Resolved {
-    match backend {
-        ZeroMqBackend::Zmq => Resolved::Zmq,
-        ZeroMqBackend::Omq => Resolved::Omq,
+/// Only omq has CURVE, so `curve` makes omq a requirement: falling back would
+/// connect without encryption or authentication.
+fn resolve_backend(cfg: &ZeroMqConfig) -> Result<Resolved> {
+    let curve = cfg.curve.is_some();
+    match cfg.backend {
+        ZeroMqBackend::Zmq if curve => Err(anyhow::anyhow!(
+            "ZeroMQ `curve` needs the `omq` backend; the `zmq` backend has no CURVE support"
+        )),
+        ZeroMqBackend::Zmq => Ok(Resolved::Zmq),
+        ZeroMqBackend::Omq => Ok(Resolved::Omq),
         ZeroMqBackend::TryOmq => {
-            if cfg!(feature = "zeromq-omq") {
-                Resolved::Omq
+            if cfg!(feature = "zeromq-omq") || curve {
+                Ok(Resolved::Omq)
             } else {
-                Resolved::Zmq
+                Ok(Resolved::Zmq)
             }
         }
     }
@@ -59,7 +65,7 @@ fn resolve_backend(backend: &ZeroMqBackend) -> Resolved {
 /// backend is behind its own build feature; explicitly requesting one that
 /// wasn't compiled in is a clear config error rather than a silent fallback.
 pub(crate) async fn create_consumer(cfg: &ZeroMqConfig) -> Result<Box<dyn MessageConsumer>> {
-    match resolve_backend(&cfg.backend) {
+    match resolve_backend(cfg)? {
         Resolved::Zmq => {
             #[cfg(feature = "zeromq")]
             return Ok(Box::new(zmq::ZeroMqConsumer::new(cfg).await?) as Box<dyn MessageConsumer>);
@@ -83,7 +89,7 @@ pub(crate) async fn create_consumer(cfg: &ZeroMqConfig) -> Result<Box<dyn Messag
 
 /// Publisher counterpart to [`create_consumer`].
 pub(crate) async fn create_publisher(cfg: &ZeroMqConfig) -> Result<Box<dyn MessagePublisher>> {
-    match resolve_backend(&cfg.backend) {
+    match resolve_backend(cfg)? {
         Resolved::Zmq => {
             #[cfg(feature = "zeromq")]
             return Ok(Box::new(zmq::ZeroMqPublisher::new(cfg).await?) as Box<dyn MessagePublisher>);
@@ -113,6 +119,27 @@ mod tests {
     use crate::models::{ZeroMqFormat, ZeroMqSocketType};
     use crate::traits::MessageDisposition;
     use std::time::Duration;
+
+    #[test]
+    fn curve_never_resolves_to_the_zmq_backend() {
+        let curve = |backend| ZeroMqConfig {
+            backend,
+            curve: Some(crate::models::ZeroMqCurveConfig::default()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_backend(&curve(ZeroMqBackend::TryOmq)).unwrap(),
+            Resolved::Omq
+        );
+        assert_eq!(
+            resolve_backend(&curve(ZeroMqBackend::Omq)).unwrap(),
+            Resolved::Omq
+        );
+        let error = resolve_backend(&curve(ZeroMqBackend::Zmq))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("curve"), "{error}");
+    }
 
     fn free_url() -> String {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

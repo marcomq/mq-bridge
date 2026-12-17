@@ -35,8 +35,27 @@ All notable changes to `mq-bridge`. Newest first.
   the first one. `sqlx`, `clickhouse` and `mongodb` have it, per message and with a batched
   `IN (…)` / `$in` query, which groups the records by key. It also applies to
   `Publisher::request`, so a light host with the full plugin can run queries without a route.
+- **`websocket`: `error_replies: true` answers a frame the route failed** with
+  `{"error": "Message processing failed", "message_id": "…"}` instead of nothing, on the direct
+  and the routed path and while the output reconnects. Off by default; the cause stays in the log.
+- **`zeromq`: `curve` encrypts and authenticates a connection (CurveZMQ, RFC 26).** A server
+  has a `secret_key` and, optionally, the `allowed_clients` it admits; a client has its own
+  `secret_key` and the server's `server_key`. Keys are Z85 as libzmq and pyzmq write them, and
+  libzmq peers work on either side. `secret_key` takes `${env:VAR}` and is handled as a secret.
+  CURVE needs the `omq` backend: with `curve`, `try_omq` never falls back to `zmq`.
 
 ### Changed
+
+- **`zeromq` (omq): a `pull` or `sub` socket takes every message already waiting into one
+  batch,** up to `batch_size`, instead of one message per batch. With `raw` and `raw_framed`
+  that is about 6 times the throughput (64-byte messages, PUSH → PULL); `json`, which already
+  carries a batch per frame, is unchanged.
+- **`amqp` publisher: the publishes of a batch are submitted together** instead of one after
+  another, so lapin writes them in fewer socket writes. About 40 % more throughput with
+  publisher confirms on (RabbitMQ 4.1, persistent messages). The order on the wire is
+  unchanged. On a stuck channel every message of the batch now fails with the same
+  "Timed out submitting" error.
+- **`omq-tokio` 0.44** (was 0.42). `zeromq-omq` now needs Rust 1.92 instead of 1.93.
 
 - **`http` server: about 9 % less CPU per request** on a handler route (Linux, `perf`). A reply
   reuses common header names and values instead of parsing and copying them, a request without a
@@ -50,7 +69,8 @@ All notable changes to `mq-bridge`. Newest first.
   (`scripts/security/zap/`).
 - **`nats` is built without `async-nats`' `nkeys` feature.** No configuration used NKey or
   creds-file authentication, and the feature pulled in `curve25519-dalek` 4 with
-  RUSTSEC-2026-0620.
+  RUSTSEC-2026-0620. Code that calls `ConnectOptions::with_nkey` or `credentials_file` on the
+  re-exported `mq_bridge::async_nats` turns on the new `nats-nkeys` feature.
 - **App: times in the web UI, in MCP results and in `mqb checkpoint` end with `Z`** instead of
   `+00:00` (still RFC 3339, same instant). The app no longer uses `chrono`, which is no longer
   maintained (RUSTSEC-2026-0543); it uses `jiff`.

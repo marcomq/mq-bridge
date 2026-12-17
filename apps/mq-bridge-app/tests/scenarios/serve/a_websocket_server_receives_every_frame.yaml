@@ -4,11 +4,12 @@ description: |
 files:
   in.jsonl: {rows: 2000}
   config.yaml: |
+    # Routes start one after the other in name order, so each listener is up before its callers.
     routes:
       server:
         input: {websocket: {url: 'ws://127.0.0.1:39660'}}
         output: {file: {path: '{{dir}}/out.jsonl', format: raw}}
-      client:
+      workers:
         reconnect_interval_ms: 200
         input: {file: {path: '{{dir}}/in.jsonl', format: raw}}
         output: {websocket: {url: 'ws://127.0.0.1:39660'}}

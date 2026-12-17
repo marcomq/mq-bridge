@@ -36,6 +36,8 @@ pub enum Transport {
     Provider,
     /// No encryption is available.
     Unencrypted,
+    /// A `curve` block (CurveZMQ): encrypts and authenticates.
+    CurveBlock,
     /// Nothing leaves the host, or the endpoint only wraps other endpoints.
     Local,
 }
@@ -68,7 +70,7 @@ pub struct EndpointCapabilities {
 }
 
 use Capability::{Depends, No, NotApplicable as Na, Unless, With, Yes};
-use Transport::{Local, Provider, TlsBlock, Unencrypted};
+use Transport::{CurveBlock, Local, Provider, TlsBlock};
 
 const fn row(name: &'static str, transport: Transport) -> EndpointCapabilities {
     EndpointCapabilities {
@@ -365,9 +367,9 @@ const CAPABILITIES: &[EndpointCapabilities] = &[
         ordered_commit: No,
         replies: Depends,
         output_note: "Replies on a `req` socket.",
-        security_note: "No encryption and no authentication. Use it on a trusted network only.",
+        security_note: "The server key authenticates the server; `allowed_clients` also the clients. Needs the `omq` backend. Without `curve` there is no encryption and no authentication.",
         answers: Depends,
-        ..row("zeromq", Unencrypted)
+        ..row("zeromq", CurveBlock)
     },
 ];
 
@@ -414,7 +416,8 @@ mod tests {
             TlsBlock => "`tls` block",
             Transport::Url => "URL",
             Provider => "always (provider)",
-            Unencrypted => "none",
+            Transport::Unencrypted => "none",
+            CurveBlock => "`curve` block",
             Local => "–",
         }
     }

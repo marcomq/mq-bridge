@@ -33,6 +33,7 @@ These rules hold for every table on this page unless a cell says otherwise.
 | Machine | Apple M1, 8 cores, 8 GB RAM, in ordinary desktop use; the M5 table: Apple M5, 10 cores, 16 GB RAM |
 | Dataset | 1,000,000 rows, seed 42, 7 mixed-type columns (scenarios 5–11); padded 256 B / 4 KiB JSON rows (scenarios 1–3) |
 | Throughput | rows ÷ median wall-clock of the whole process, start to exit |
+| MB/s | derived, not measured: input bytes (10⁶) ÷ the same median. CSV: the 121,981,421-byte fixture; Kafka and Postgres: ~187 B per row, the size of the same `bench` row as JSON (the topic is filled from that table) |
 | Runs | one discarded warm-up, then the timed runs; run counts are next to each number |
 | Peak RSS | `/usr/bin/time -l`, measured alongside throughput |
 | Correctness | every timed run must land the full row count or the run fails |
@@ -42,6 +43,10 @@ These rules hold for every table on this page unless a cell says otherwise.
   of a few percent are noise. Ratios against a baseline on the same machine are the
   portable figures.
 - **Never quote a number without its mq-bridge version.**
+- **The MB/s in the [tuning guide](../../../../docs/book/operations/tuning.md) come from a
+  different harness** (`benches/data_path/tools.py`, median of three runs, other route
+  settings). Its CSV → JSONL figures (856–975 MB/s) are not the ~841 MB/s derived here;
+  compare within one source only.
 - **`--concurrency 1` does not mean one thread.** It is one route *worker*. CSV
   decoding is spread across a shared pool, so the untyped CSV run uses ~4.3 cores
   (0.41 s user + 0.11 s sys against 0.12 s wall) and the typed run ~4.8. Any comparison
@@ -63,25 +68,25 @@ concurrency sweep (CSV: 1, 2, 4, 8; Kafka: 1, 4, 8): CSV at 1, where all four la
 Kafka passthrough at 4 and projection at 1, each within ~1 % of the other concurrency.
 Peak RSS of the CSV rows comes from separate `/usr/bin/time -l` runs.
 
-| Job | Tool | Config | rows/s | Median | Runs | Peak RSS |
-| --- | --- | --- | ---: | ---: | ---: | ---: |
-| CSV → JSONL, untyped | mq-bridge-app | no middleware | **6,896,551** | 0.145 s ±0.001 | 5 | ~34 MiB |
-| CSV → JSONL, untyped | DuckDB 2.0.1 | all cores, `all_varchar` | 4,000,000 | 0.250 s ±0.006 | 5 | ~662 MiB |
-| CSV → JSONL, untyped | Redpanda Connect 4.112.0 | `connect/csv_untyped.yaml` | 133,368 | 7.498 s ±0.028 | 2 | — |
-| CSV → JSONL, untyped | mq-bridge-app + Connect plugin 0.3.0 | Connect `file` in and out | 127,258 | 7.858 s ±0.063 | 2 | — |
-| CSV → JSONL, untyped | Meltano 4.4.0 | `tap-csv` → `target-jsonl` | 16,933 | 59.055 s ±0.171 | 2 | ~1,135 MiB |
-| CSV → JSONL, typed | mq-bridge-app | native `transform` | **4,149,377** | 0.241 s ±0.002 | 5 | ~69 MiB |
-| CSV → JSONL, typed | mq-bridge-app + Connect plugin 0.3.0 | native endpoints, `connect_mapping` | 240,096 | 4.165 s ±0.001 | 2 | — |
-| CSV → JSONL, typed | Redpanda Connect 4.112.0 | Bloblang `mapping` | 113,700 | 8.795 s ±0.014 | 2 | — |
-| CSV → JSONL, typed | mq-bridge-app + Connect plugin 0.3.0 | mapping in the Connect input's `pipeline` | 108,330 | 9.231 s ±0.106 | 2 | — |
-| Kafka → file, passthrough | mq-bridge-app | `format=normal`, concurrency 4 | **1,402,688** | 0.713 s ±0.021 | 3 | 116 MiB |
-| Kafka → file, passthrough | Sea Streamer 0.5.2, mimalloc | native `.ss`, `fetch.queue.backoff.ms=10` | 724,480 | 1.380 s ±0.019 | 5 | 1,058 MiB |
-| Kafka → file, passthrough | Sea Streamer 0.5.2, system allocator | native `.ss`, `fetch.queue.backoff.ms=10` | 648,174 | 1.543 s ±0.035 | 5 | 803 MiB |
-| Kafka → file, passthrough | Sea Streamer 0.5.2, system allocator | native `.ss`, librdkafka defaults | 251,565 | 3.1–4.1 s, noisy | 5 | 477 MiB |
-| Kafka → file, passthrough | Redpanda Connect 4.112.0 | `redpanda` input, unordered | 91,250 | 10.959 s ±0.110 | 3 | 274 MiB |
-| Kafka → JSONL, projection | mq-bridge-app | native `transform`, concurrency 1 | **1,407,702** | 0.710 s ±0.017 | 3 | 109 MiB |
-| Kafka → JSONL, projection | mq-bridge-app + Connect plugin 0.3.0 | `connect_mapping` (Bloblang) | 296,173 | 3.376 s ±0.020 | 3 | 287 MiB |
-| Kafka → JSONL, projection | Redpanda Connect 4.112.0 | Bloblang | 60,392 | 16.558 s ±0.053 | 3 | 402 MiB |
+| Job | Tool | Config | rows/s | MB/s in | Median | Runs | Peak RSS |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| CSV → JSONL, untyped | mq-bridge-app | no middleware | **6,896,551** | ~841 | 0.145 s ±0.001 | 5 | ~34 MiB |
+| CSV → JSONL, untyped | DuckDB 2.0.1 | all cores, `all_varchar` | 4,000,000 | ~488 | 0.250 s ±0.006 | 5 | ~662 MiB |
+| CSV → JSONL, untyped | Redpanda Connect 4.112.0 | `connect/csv_untyped.yaml` | 133,368 | ~16 | 7.498 s ±0.028 | 2 | — |
+| CSV → JSONL, untyped | mq-bridge-app + Connect plugin 0.3.0 | Connect `file` in and out | 127,258 | ~16 | 7.858 s ±0.063 | 2 | — |
+| CSV → JSONL, untyped | Meltano 4.4.0 | `tap-csv` → `target-jsonl` | 16,933 | ~2.1 | 59.055 s ±0.171 | 2 | ~1,135 MiB |
+| CSV → JSONL, typed | mq-bridge-app | native `transform` | **4,149,377** | ~506 | 0.241 s ±0.002 | 5 | ~69 MiB |
+| CSV → JSONL, typed | mq-bridge-app + Connect plugin 0.3.0 | native endpoints, `connect_mapping` | 240,096 | ~29 | 4.165 s ±0.001 | 2 | — |
+| CSV → JSONL, typed | Redpanda Connect 4.112.0 | Bloblang `mapping` | 113,700 | ~14 | 8.795 s ±0.014 | 2 | — |
+| CSV → JSONL, typed | mq-bridge-app + Connect plugin 0.3.0 | mapping in the Connect input's `pipeline` | 108,330 | ~13 | 9.231 s ±0.106 | 2 | — |
+| Kafka → file, passthrough | mq-bridge-app | `format=normal`, concurrency 4 | **1,402,688** | ~262 | 0.713 s ±0.021 | 3 | 116 MiB |
+| Kafka → file, passthrough | Sea Streamer 0.5.2, mimalloc | native `.ss`, `fetch.queue.backoff.ms=10` | 724,480 | ~135 | 1.380 s ±0.019 | 5 | 1,058 MiB |
+| Kafka → file, passthrough | Sea Streamer 0.5.2, system allocator | native `.ss`, `fetch.queue.backoff.ms=10` | 648,174 | ~121 | 1.543 s ±0.035 | 5 | 803 MiB |
+| Kafka → file, passthrough | Sea Streamer 0.5.2, system allocator | native `.ss`, librdkafka defaults | 251,565 | ~47 | 3.1–4.1 s, noisy | 5 | 477 MiB |
+| Kafka → file, passthrough | Redpanda Connect 4.112.0 | `redpanda` input, unordered | 91,250 | ~17 | 10.959 s ±0.110 | 3 | 274 MiB |
+| Kafka → JSONL, projection | mq-bridge-app | native `transform`, concurrency 1 | **1,407,702** | ~263 | 0.710 s ±0.017 | 3 | 109 MiB |
+| Kafka → JSONL, projection | mq-bridge-app + Connect plugin 0.3.0 | `connect_mapping` (Bloblang) | 296,173 | ~55 | 3.376 s ±0.020 | 3 | 287 MiB |
+| Kafka → JSONL, projection | Redpanda Connect 4.112.0 | Bloblang | 60,392 | ~11 | 16.558 s ±0.053 | 3 | 402 MiB |
 
 Every run landed all 1M rows. The typed CSV outputs of Redpanda Connect and both plugin
 variants are identical to mq-bridge-app's, and the Kafka projections wrote identical sink
@@ -99,10 +104,10 @@ these M5 figures, as do scenarios 1, 3 and 4. Scenarios 2, 8, 9a and 11 are stil
 <!-- ANCHOR: reference_numbers -->
 | Scenario | Batch | Conc. | Throughput | Peak RSS | Version |
 |---|---|---|---|---|---|
-| CSV → JSONL (strings passthrough, 1M rows ~116 MiB) | 1024 | 1 | **6,896,551 rows/s** | ~34 MiB | 2.0.0, Apple M5 |
-| CSV → JSONL, same job driven through an MCP tool call | 1024 | 1 | **6,179,126 rows/s** | — | 2.0.0, Apple M5 |
-| CSV → JSONL with typing `transform` (id→int, embedded JSON) | 1024 | 1 | **4,149,377 rows/s** | ~69 MiB | 2.0.0, Apple M5 |
-| Postgres → JSONL (1M rows, 7 mixed-type cols) | 1024 | 1 | **1,024,590 rows/s** | ~69–79 MiB | 2.0.0, Apple M5 |
+| CSV → JSONL (strings passthrough, 1M rows, 122 MB) | 1024 | 1 | **6,896,551 rows/s** (~841 MB/s) | ~34 MiB | 2.0.0, Apple M5 |
+| CSV → JSONL, same job driven through an MCP tool call | 1024 | 1 | **6,179,126 rows/s** (~754 MB/s) | — | 2.0.0, Apple M5 |
+| CSV → JSONL with typing `transform` (id→int, embedded JSON) | 1024 | 1 | **4,149,377 rows/s** (~506 MB/s) | ~69 MiB | 2.0.0, Apple M5 |
+| Postgres → JSONL (1M rows, 7 mixed-type cols) | 1024 | 1 | **1,024,590 rows/s** (~192 MB/s as JSON rows) | ~69–79 MiB | 2.0.0, Apple M5 |
 | IPC forward (`static` → `memory`, Unix socket) | 1024 | 1 | **4,224,648 rows/s** | — | 2.0.0, Apple M5 (60 s window) |
 <!-- ANCHOR_END: reference_numbers -->
 

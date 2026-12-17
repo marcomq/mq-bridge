@@ -803,6 +803,33 @@ kafka_to_nats:
     }
 
     #[test]
+    fn zeromq_curve_secret_key_is_extracted_and_hidden_in_debug() {
+        let mut zeromq = ZeroMqConfig {
+            url: "tcp://127.0.0.1:5555".to_string(),
+            curve: Some(ZeroMqCurveConfig {
+                secret_key: "curve-secret-hunter".to_string(),
+                server_key: Some("server-public".to_string()),
+                allowed_clients: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        assert!(!format!("{zeromq:?}").contains("hunter"));
+
+        let mut secrets = HashMap::new();
+        zeromq.extract_secrets("MQB__R__OUTPUT__ZEROMQ", &mut secrets);
+
+        let curve = zeromq.curve.as_ref().unwrap();
+        assert!(curve.secret_key.is_empty());
+        assert_eq!(curve.server_key.as_deref(), Some("server-public"));
+        assert_eq!(
+            secrets
+                .get("MQB__R__OUTPUT__ZEROMQ__CURVE__SECRET_KEY")
+                .map(String::as_str),
+            Some("curve-secret-hunter")
+        );
+    }
+
+    #[test]
     fn grpc_binary_metadata_is_extracted_reversibly() {
         let mut grpc = GrpcConfig::new("https://localhost:50051");
         grpc.binary_metadata

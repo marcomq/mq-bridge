@@ -87,7 +87,10 @@ pub fn check_config_secret_keys(config: &Config) -> anyhow::Result<()> {
 
 /// Fails when a name and its encoded form, as read back from the environment, hold different
 /// values in one map: both are extracted under the same key.
-fn check_string_map_secret_keys(field: &str, values: &HashMap<String, String>) -> anyhow::Result<()> {
+fn check_string_map_secret_keys(
+    field: &str,
+    values: &HashMap<String, String>,
+) -> anyhow::Result<()> {
     let mut seen: HashMap<String, (&str, &str)> = HashMap::new();
     for (key, value) in values {
         let name = decode_sensitive_map_key(key).unwrap_or_else(|| key.clone());
@@ -663,6 +666,14 @@ impl SecretExtractor for WebSocketConfig {
 impl SecretExtractor for ZeroMqConfig {
     fn extract_secrets(&mut self, prefix: &str, secrets: &mut HashMap<String, String>) {
         extract_sensitive_url(&mut self.url, prefix, "URL", secrets);
+        if let Some(curve) = &mut self.curve
+            && !curve.secret_key.is_empty()
+        {
+            secrets.insert(
+                sanitize_secret_key(&format!("{prefix}__CURVE__SECRET_KEY")),
+                std::mem::take(&mut curve.secret_key),
+            );
+        }
     }
 }
 

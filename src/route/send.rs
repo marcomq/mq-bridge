@@ -293,23 +293,30 @@ async fn spawn_commit(
         report_join_result(res, "Commit task");
     }
     let err_tx = context.err_tx.clone();
-    // Only until the first commit is seen: a set flag costs the batches after it nothing.
-    let unseen = (context.sends.as_ref()).filter(|s| !s.committed.load(Ordering::Relaxed));
-    let progress = unseen.cloned();
+    let progress = context.unseen_progress();
     commit_tasks.spawn(async move {
         let _permit = permit;
-        let Some(sends) = progress else {
-            if let Err(e) = commit(dispositions).await {
-                report_commit_failure(&err_tx, e);
-            }
-            return;
-        };
-        match crate::traits::commit_and_see_progress(commit, dispositions).await {
-            (Ok(()), true) => sends.committed.store(true, Ordering::Relaxed),
-            (Ok(()), false) => {}
-            (Err(e), _) => report_commit_failure(&err_tx, e),
+        if let Err(e) = commit_noting_progress(progress, commit, dispositions).await {
+            report_commit_failure(&err_tx, e);
         }
     });
+}
+
+/// Commits, and marks `sends` once a commit moved the source: a reconnect then starts the
+/// failure count again.
+async fn commit_noting_progress(
+    sends: Option<Arc<PendingSends>>,
+    commit: BatchCommitFunc,
+    dispositions: Vec<MessageDisposition>,
+) -> anyhow::Result<()> {
+    let Some(sends) = sends else {
+        return commit(dispositions).await;
+    };
+    let (result, moved) = crate::traits::commit_and_see_progress(commit, dispositions).await;
+    if result.is_ok() && moved {
+        sends.committed.store(true, Ordering::Relaxed);
+    }
+    result
 }
 
 /// Sends one batch and commits it; `slot` is the sender's index in the pending-sends report.
@@ -540,6 +547,14 @@ impl SendContext {
         }
     }
 
+    /// The pending-sends report until the first commit is seen: a set flag costs the batches
+    /// after it nothing.
+    fn unseen_progress(&self) -> Option<Arc<PendingSends>> {
+        (self.sends.as_ref())
+            .filter(|s| !s.committed.load(Ordering::Relaxed))
+            .cloned()
+    }
+
     /// Whether the route goes on after a transient failure. One that a new connection can't fix,
     /// with `still_connected`, doesn't count: clients must not be able to cause a reconnect.
     fn keeps_answering(&self, still_connected: bool) -> bool {
@@ -600,7 +615,7 @@ impl SendContext {
                 route_drops(e, policy.has_dlq_middleware) && acked.contains(&m.message_id)
             })
         };
-        match commit(dispositions).await {
+        match commit_noting_progress(self.unseen_progress(), commit, dispositions).await {
             Ok(()) => record_dropped(
                 self.drops.as_ref(),
                 permanent().map(|(msg, e)| (msg.message_id, e)),

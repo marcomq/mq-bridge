@@ -483,6 +483,10 @@ async fn test_ibm_mq_contract() {
         .skip(
             mq_bridge::test_utils::contract::Check::MixedAcks,
             "a batch is one MQ transaction: a nack backs out its acked messages too",
+        )
+        .skip(
+            mq_bridge::test_utils::contract::Check::OutOfOrderCommits,
+            "one syncpoint per connection: the next batch is read only after this one settled",
         );
     check(compose("ibm_mq"), contract).await;
 }

@@ -27,6 +27,7 @@ const REGISTRY: &str = include_str!("../plugin-registry.json");
 const ASSET_PREFIX: &str = "mq-bridge-";
 /// Stays in the plugin directory: deleting it would let two installs lock different files.
 const LOCK_FILE: &str = ".install.lock";
+const RECORD_SUFFIX: &str = ".files";
 
 /// Which plugin to install, from `name[@version]` or `owner/repo[@version]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -312,6 +313,32 @@ fn unpack_via(staging: &Path, archive: &[u8], name: &str, dir: &Path) -> Result<
         .with_context(|| format!("cannot create {}", lock_path.display()))?;
     lock.lock()
         .with_context(|| format!("cannot lock {}", lock_path.display()))?;
+    let record = format!(".{stem}{RECORD_SUFFIX}");
+    let owners = read_records(dir)?;
+    let mut owned: Vec<String> = owners
+        .iter()
+        .filter(|(_, owner)| **owner == record)
+        .map(|(file, _)| file.clone())
+        .collect();
+    for file in &files {
+        let key = file.to_ascii_lowercase();
+        let free = match owners.get(&key) {
+            Some(owner) => *owner == record,
+            None => *file == library || dir.join(file).symlink_metadata().is_err(),
+        };
+        ensure!(
+            free,
+            "{} was not installed by plugin {name}, so it is left alone; nothing was installed",
+            dir.join(file).display()
+        );
+        if !owned.contains(&key) {
+            owned.push(key);
+        }
+    }
+    let staged_record = staging.join(&record);
+    std::fs::write(&staged_record, owned.join("\n"))?;
+    std::fs::rename(&staged_record, dir.join(&record))
+        .with_context(|| format!("cannot write {}", dir.join(&record).display()))?;
     for file in &files {
         let target = dir.join(file);
         std::fs::rename(staging.join(file), &target).with_context(|| {
@@ -323,6 +350,30 @@ fn unpack_via(staging: &Path, archive: &[u8], name: &str, dir: &Path) -> Result<
         })?;
     }
     Ok(dir.join(library))
+}
+
+/// Maps each file a plugin installed, in lower case, to the name of that plugin's record,
+/// `.<stem>.files`. Helper `<stem>_x` and plugin `x`'s library may share a name, so a file is
+/// replaced only by the plugin that recorded it.
+fn read_records(dir: &Path) -> Result<BTreeMap<String, String>> {
+    let mut owners = BTreeMap::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let Some(record) = entry
+            .file_name()
+            .to_str()
+            .filter(|name| name.starts_with('.') && name.ends_with(RECORD_SUFFIX))
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let files = std::fs::read_to_string(entry.path())
+            .with_context(|| format!("cannot read {}", entry.path().display()))?;
+        for file in files.lines().filter(|file| !file.is_empty()) {
+            owners.insert(file.to_ascii_lowercase(), record.clone());
+        }
+    }
+    Ok(owners)
 }
 
 /// Whether `file_name` is the plugin's own library or one of its helpers, `<stem>_*`. Ignores
@@ -453,8 +504,8 @@ mod tests {
         let installed = unpack(&data, "demo", &dir).unwrap();
         assert_eq!(std::fs::read(installed).unwrap(), b"new");
         assert_eq!(std::fs::read(dir.join(&helper)).unwrap(), b"helper");
-        // Both libraries and the lock file.
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+        // Both libraries, the plugin's record and the lock file.
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
 
         // An archive without the plugin, or a broken one, must not touch what is there.
         let other = archive(&[(&library_file_name("other"), b"x")]);
@@ -469,7 +520,7 @@ mod tests {
         assert!(error.contains("more than once"), "{error}");
         assert_eq!(std::fs::read(dir.join(helper)).unwrap(), b"helper");
         assert_eq!(std::fs::read(dir.join(library)).unwrap(), b"new");
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -511,6 +562,30 @@ mod tests {
         assert_eq!(std::fs::read(dir.join(&foreign)).unwrap(), b"full");
         assert!(!dir.join(library_file_name("demo")).exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_helper_never_replaces_another_plugins_library() {
+        let dir = temp_dir("owner");
+        let demo = library_file_name("demo");
+        let shared = library_file_name("demo_go");
+        let with_helper = |helper: &[u8]| archive(&[(&demo, b"demo"), (&shared, helper)]);
+        unpack(&with_helper(b"v1"), "demo", &dir).unwrap();
+        unpack(&with_helper(b"v2"), "demo", &dir).unwrap();
+        assert_eq!(std::fs::read(dir.join(&shared)).unwrap(), b"v2");
+        let plugin = archive(&[(&shared, b"plugin")]);
+        let error = unpack(&plugin, "demo_go", &dir).unwrap_err().to_string();
+        assert!(error.contains("not installed by plugin"), "{error}");
+        assert_eq!(std::fs::read(dir.join(&shared)).unwrap(), b"v2");
+
+        let dir2 = temp_dir("owner2");
+        unpack(&plugin, "demo_go", &dir2).unwrap();
+        let error = unpack(&with_helper(b"v1"), "demo", &dir2).unwrap_err().to_string();
+        assert!(error.contains("not installed by plugin"), "{error}");
+        assert_eq!(std::fs::read(dir2.join(&shared)).unwrap(), b"plugin");
+        assert!(!dir2.join(&demo).exists());
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir2).unwrap();
     }
 
     #[cfg(unix)]

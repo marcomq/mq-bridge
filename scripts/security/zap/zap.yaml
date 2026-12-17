@@ -38,6 +38,9 @@ jobs:
     parameters: {context: routes, maxScanDurationInMins: 1}
   - type: activeScan
     parameters: {context: fails, maxScanDurationInMins: 1}
+  # The active scans queue more passive work; the report waits until it is done.
+  - type: passiveScan-wait
+    parameters: {maxDuration: 0}
   - type: report
     parameters: {template: traditional-json, reportDir: /zap/wrk/out, reportFile: zap-report.json}
   - type: report

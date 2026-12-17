@@ -1079,6 +1079,7 @@ class WebSocketConfig(TypedDict, total=False):
     """WebSocket connection configuration."""
     backlog: Optional[int]
     basic_auth: Optional[List[Any]]
+    error_replies: bool
     execution_mode: WebSocketExecutionMode
     max_connections: Optional[int]
     message_id_header: Optional[str]
@@ -1091,12 +1092,20 @@ class WebSocketConfig(TypedDict, total=False):
 class ZeroMqConfig(TypedDict, total=False):
     backend: ZeroMqBackend
     bind: bool
+    curve: Optional[ZeroMqCurveConfig]
     format: ZeroMqFormat
     internal_buffer_size: Optional[int]
     request_timeout_ms: Optional[int]
     socket_type: Optional[ZeroMqSocketType]
     topic: Optional[str]
     url: Required[str]
+
+
+class ZeroMqCurveConfig(TypedDict, total=False):
+    """CURVE keys for a ZeroMQ socket, Z85-encoded (40 characters) as libzmq and"""
+    allowed_clients: List[str]
+    secret_key: Required[str]
+    server_key: Optional[str]
 
 
 AggregateConsistency = Literal["shared", "single_writer"]

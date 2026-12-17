@@ -298,6 +298,9 @@ exact `batch_size` / `concurrency` next to every figure.
 
 Measured through `mq-bridge-app`'s `copy` CLI (the zero-code path) on an Apple M5, 10 cores,
 16 GB RAM. **Numbers are hardware-dependent — treat them as shape, not guarantees.**
+MB/s are derived from rows/s and input bytes, not measured separately. They come from a
+different harness than the [file conversion table](#converting-files-csv-jsonl-parquet) above, so the
+two disagree (CSV → JSONL ~841 against 856–975 MB/s); compare within one table only.
 
 <!-- Pulled from the benchmark harness README, which is the single source of truth for
      every measured number. Do not paste a copy here — update it there. -->

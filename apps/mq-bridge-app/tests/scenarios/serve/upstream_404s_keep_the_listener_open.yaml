@@ -5,15 +5,16 @@ description: |
 files:
   in.jsonl: {rows: 140}
   config.yaml: |
+    # Routes start one after the other in name order, so each listener is up before its callers.
     routes:
-      upstream:
+      backend:
         input: {http: {url: '127.0.0.1:39620'}}
         output:
           static: {body: '{"id":%{payload:id}}', raw: true, metadata: {http_status_code: '404'}}
       front:
         input: {http: {url: '127.0.0.1:39621'}}
         output: {http: {url: 'http://127.0.0.1:39620'}}
-      client:
+      workers:
         reconnect_interval_ms: 200
         batch_size: 1
         concurrency: 1

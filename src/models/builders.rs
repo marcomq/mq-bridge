@@ -916,6 +916,12 @@ impl WebSocketConfig {
         self.execution_mode = execution_mode;
         self
     }
+
+    /// Answers a frame the route failed with `{"error": …, "message_id": …}`.
+    pub fn with_error_replies(mut self, error_replies: bool) -> Self {
+        self.error_replies = error_replies;
+        self
+    }
 }
 
 impl IbmMqConfig {
@@ -1156,7 +1162,7 @@ with_optional_string_setters!(MongoDbConfig { with_receive_query => receive_quer
 with_value_setters!(MqttConfig { with_tls => tls: TlsConfig, with_clean_session => clean_session: bool, with_protocol => protocol: MqttProtocol, with_delayed_ack => delayed_ack: bool });
 with_optional_setters!(MqttConfig { with_queue_capacity => queue_capacity: usize, with_max_inflight => max_inflight: u16, with_qos => qos: u8, with_keep_alive_seconds => keep_alive_seconds: u64, with_session_expiry_interval => session_expiry_interval: u32 });
 with_optional_string_setters!(ZeroMqConfig { with_topic => topic });
-with_optional_setters!(ZeroMqConfig { with_internal_buffer_size => internal_buffer_size: usize, with_request_timeout_ms => request_timeout_ms: u64 });
+with_optional_setters!(ZeroMqConfig { with_internal_buffer_size => internal_buffer_size: usize, with_request_timeout_ms => request_timeout_ms: u64, with_curve => curve: ZeroMqCurveConfig });
 with_value_setters!(ZeroMqConfig { with_format => format: ZeroMqFormat, with_backend => backend: ZeroMqBackend });
 with_optional_string_setters!(RedisStreamsConfig { with_consumer_name => consumer_name, with_username => username, with_password => password });
 with_value_setters!(RedisStreamsConfig { with_subscriber_mode => subscriber_mode: bool, with_read_from_start => read_from_start: bool, with_tls => tls: TlsConfig });

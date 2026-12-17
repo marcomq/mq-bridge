@@ -85,6 +85,7 @@ UnpackMiddleware = dict
 WeakJoinMiddleware = dict
 WebSocketConfig = dict
 ZeroMqConfig = dict
+ZeroMqCurveConfig = dict
 AggregateConsistency = str
 AggregateEmit = str
 AggregateOnError = str
@@ -271,6 +272,7 @@ __all__ = [
     "WebSocketExecutionMode",
     "ZeroMqBackend",
     "ZeroMqConfig",
+    "ZeroMqCurveConfig",
     "ZeroMqFormat",
     "ZeroMqSocketType",
 ]

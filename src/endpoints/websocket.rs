@@ -440,6 +440,7 @@ impl WebSocketConsumer {
                 admission.clone(),
                 path.clone(),
                 message_id_header.clone(),
+                config.error_replies,
             );
         }
 
@@ -621,6 +622,7 @@ struct HandshakeMetadata {
     headers: HashMap<String, String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_accept_loop(
     listener: TcpListener,
     request_tx: tokio::sync::mpsc::Sender<WebSocketSourceMessage>,
@@ -629,6 +631,7 @@ fn spawn_accept_loop(
     admission: Admission,
     expected_path: Option<String>,
     message_id_header: String,
+    error_replies: bool,
 ) {
     tokio::spawn(async move {
         loop {
@@ -670,6 +673,7 @@ fn spawn_accept_loop(
                             authorization,
                             expected_path,
                             message_id_header,
+                            error_replies,
                         )
                         .await
                         {
@@ -682,6 +686,7 @@ fn spawn_accept_loop(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_routed_connection(
     stream: TcpStream,
     peer_addr: SocketAddr,
@@ -690,6 +695,7 @@ async fn handle_routed_connection(
     authorization: Option<Arc<str>>,
     expected_path: Option<String>,
     message_id_header: String,
+    error_replies: bool,
 ) -> anyhow::Result<()> {
     let Some((ws_stream, metadata)) =
         accept_websocket_connection(stream, tls, authorization, expected_path, message_id_header)
@@ -741,8 +747,9 @@ async fn handle_routed_connection(
         };
 
         let response_tx = response_tx.clone();
+        let failed_id = error_replies.then_some(message.message_id);
         let commit: CommitFunc =
-            Box::new(move |disposition| websocket_commit(disposition, response_tx));
+            Box::new(move |disposition| websocket_commit(disposition, response_tx, failed_id));
         if request_tx.send((message, commit)).await.is_err() {
             break;
         }
@@ -791,6 +798,7 @@ pub(crate) async fn run_direct_response_route(
         admission,
         expected_path,
         message_id_header,
+        error_replies: config.error_replies,
         handler,
         user_code: Arc::new(runtimes.user_code()),
     });
@@ -824,6 +832,7 @@ struct DirectServer {
     admission: Admission,
     expected_path: Option<String>,
     message_id_header: String,
+    error_replies: bool,
     handler: Option<Arc<dyn Handler>>,
     user_code: Arc<UserCode>,
 }
@@ -964,6 +973,9 @@ async fn answer_frames(
             Ok(Handled::Ack) => {}
             Err(error) => {
                 warn!(error = %error, %peer_addr, "WebSocket direct handler failed");
+                if server.error_replies {
+                    ws_stream.send(error_reply(original_id)).await?;
+                }
             }
         }
     }
@@ -1117,21 +1129,29 @@ fn canonical_from_websocket_frame(
     Some(message)
 }
 
+/// `failed_id` is the frame's id when a failed frame gets an [`error_reply`].
 fn websocket_commit(
     disposition: MessageDisposition,
     response_tx: WebSocketResponseTx,
+    failed_id: Option<u128>,
 ) -> futures::future::BoxFuture<'static, anyhow::Result<()>> {
     Box::pin(async move {
-        match disposition {
-            MessageDisposition::Reply(message) => {
-                let _ = response_tx
-                    .send(canonical_to_websocket_message(&message))
-                    .await;
-            }
-            MessageDisposition::Ack | MessageDisposition::Nack => {}
-        }
+        let frame = match (disposition, failed_id) {
+            (MessageDisposition::Reply(message), _) => canonical_to_websocket_message(&message),
+            (MessageDisposition::Nack, Some(id)) => error_reply(id),
+            (MessageDisposition::Ack | MessageDisposition::Nack, _) => return Ok(()),
+        };
+        let _ = response_tx.send(frame).await;
         Ok(())
     })
+}
+
+/// What `error_replies` answers a failed frame with. Like HTTP's 500, it names no cause.
+fn error_reply(message_id: u128) -> Message {
+    let id = fast_uuid_v7::format_uuid(message_id);
+    let id: &str = id.as_ref();
+    let body = serde_json::json!({ "error": "Message processing failed", "message_id": id });
+    Message::text(body.to_string())
 }
 
 fn normalize_websocket_path(path: &str) -> String {
@@ -1625,6 +1645,67 @@ mod tests {
             let reply = reply.expect("no reply").expect("disconnected").unwrap();
             assert_eq!(reply.as_text(), Some("ok"));
         }
+        handle.stop().await;
+    }
+
+    /// The next data frame, as the JSON object of an error reply.
+    async fn error_frame(client: &mut ClientWebSocketStream) -> serde_json::Value {
+        let wait = std::time::Duration::from_secs(5);
+        let frame = tokio::time::timeout(wait, client.next()).await.expect("no reply");
+        let frame = frame.expect("disconnected").unwrap();
+        let text = frame.as_text().expect("a text frame");
+        serde_json::from_str(text).expect("a JSON error frame")
+    }
+
+    fn failing_route(config: WebSocketConfig) -> crate::Route {
+        let input = crate::models::EndpointType::WebSocket(config.with_error_replies(true));
+        crate::Route::new(input.into(), crate::models::Endpoint::new_response()).with_handler(
+            |msg: CanonicalMessage| async move {
+                match msg.get_payload_str().as_ref() {
+                    "busy" => Err(crate::HandlerError::Retryable(anyhow!("db down"))),
+                    _ => Ok(crate::Handled::Publish(msg)),
+                }
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn error_replies_answer_a_failed_frame_on_both_paths() {
+        use crate::models::WebSocketExecutionMode::{DirectOnly, Routed};
+        for mode in [Routed, DirectOnly] {
+            let addr = format!("127.0.0.1:{}", crate::test_utils::get_free_port());
+            let config = WebSocketConfig::new(addr.clone()).with_execution_mode(mode);
+            let handle = failing_route(config).run("ws_error_replies").await.unwrap();
+            let mut client = raw_client(&format!("ws://{addr}")).await;
+            for _ in 0..2 {
+                client.send(Message::text("busy")).await.unwrap();
+                let error = error_frame(&mut client).await;
+                assert_eq!(error["error"], "Message processing failed", "{mode:?}");
+                assert!(error["message_id"].as_str().is_some(), "{error}");
+                assert!(!error.to_string().contains("db down"), "the cause leaked");
+                client.send(Message::text("ok")).await.unwrap();
+                let reply = tokio::time::timeout(std::time::Duration::from_secs(5), client.next());
+                let reply = reply.await.expect("no reply").expect("disconnected").unwrap();
+                assert_eq!(reply.as_text(), Some("ok"), "{mode:?}");
+            }
+            handle.stop().await;
+        }
+    }
+
+    /// While the output is away, what a client sends is answered too.
+    #[tokio::test]
+    async fn error_replies_answer_frames_while_the_output_reconnects() {
+        use crate::test_utils::{LostOnce, get_free_port};
+        let addr = format!("127.0.0.1:{}", get_free_port());
+        let config = WebSocketConfig::new(addr.clone()).with_error_replies(true);
+        let input = crate::models::EndpointType::WebSocket(config);
+        let (output, handle) = LostOnce::start_route("ws_error_lost", input, 60_000).await;
+        let mut client = raw_client(&format!("ws://{addr}")).await;
+        for _ in 0..3 {
+            client.send(Message::text("x")).await.unwrap();
+            assert_eq!(error_frame(&mut client).await["error"], "Message processing failed");
+        }
+        assert!(output.delivered().is_empty());
         handle.stop().await;
     }
 

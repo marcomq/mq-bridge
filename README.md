@@ -162,12 +162,12 @@ Like-for-like ETL comparisons, measured through the zero-code [`mq-bridge-app`](
 
 | Scenario | mq-bridge | Compared with |
 | :--- | :--- | :--- |
-| CSV → JSONL, 1M mixed-type rows (~116 MiB) | **6,896,551 rows/s**, ~34 MiB RAM | Meltano (`tap-csv` → `target-jsonl`): 16,933 rows/s, ~1.1 GiB RAM — mq-bridge **~407x faster**<br>DuckDB 2.0.1, all cores: 4,000,000 rows/s — mq-bridge **~1.7x faster**, ~19x less memory |
-| CSV → JSONL, 1M rows, typing `transform` | **4,149,377 rows/s** | Redpanda Connect 4.112.0, Bloblang `mapping`: 113,700 rows/s — mq-bridge **~36x faster**, outputs asserted identical |
-| Kafka → file, 1M rows, no transform | **1,402,688 rows/s**, ~116 MiB RAM | Sea Streamer, mimalloc build, same Kafka consumer options: 724,480 rows/s, ~1.0 GiB RAM — mq-bridge **~1.9x faster** (~2.2x vs. its default-allocator build) |
-| Kafka → JSONL, 1M rows, projection | **1,407,702 rows/s** | Redpanda Connect 4.112.0: 60,392 rows/s — mq-bridge **~23x faster**, about a quarter of the memory, identical sink bytes |
+| CSV → JSONL, 1M mixed-type rows (122 MB) | **6,896,551 rows/s** (~841 MB/s), ~34 MiB RAM | Meltano (`tap-csv` → `target-jsonl`): 16,933 rows/s, ~1.1 GiB RAM — mq-bridge **~407x faster**<br>DuckDB 2.0.1, all cores: 4,000,000 rows/s — mq-bridge **~1.7x faster**, ~19x less memory |
+| CSV → JSONL, 1M rows, typing `transform` | **4,149,377 rows/s** (~506 MB/s) | Redpanda Connect 4.112.0, Bloblang `mapping`: 113,700 rows/s — mq-bridge **~36x faster**, outputs asserted identical |
+| Kafka → file, 1M rows, no transform | **1,402,688 rows/s** (~262 MB/s), ~116 MiB RAM | Sea Streamer, mimalloc build, same Kafka consumer options: 724,480 rows/s, ~1.0 GiB RAM — mq-bridge **~1.9x faster** (~2.2x vs. its default-allocator build) |
+| Kafka → JSONL, 1M rows, projection | **1,407,702 rows/s** (~263 MB/s) | Redpanda Connect 4.112.0: 60,392 rows/s — mq-bridge **~23x faster**, about a quarter of the memory, identical sink bytes |
 
-The first CSV row reuses an existing, independently published 1M-row CSV → JSONL workload, on a byte-identical fixture: 7 mixed-type columns, seed 42, 121,981,421 bytes, SHA-256 `a84894e0…0c45b221` ([full definition](apps/mq-bridge-app/benches/etl/README.md#workload-definition)). Whole-process wall-clock, no transformation, Meltano run on the same machine and file.
+The first CSV row reuses an existing, independently published 1M-row CSV → JSONL workload, on a byte-identical fixture: 7 mixed-type columns, seed 42, 121,981,421 bytes, SHA-256 `a84894e0…0c45b221` ([full definition](apps/mq-bridge-app/benches/etl/README.md#workload-definition)). Whole-process wall-clock, no transformation, Meltano run on the same machine and file. MB/s are derived from rows/s and the input bytes (~187 B per Kafka row), not measured separately.
 
 All figures: mq-bridge 2.0.0 and every compared tool, on an Apple M5 (10 cores, 16 GB), every Kafka consumer with the same options ([results](apps/mq-bridge-app/benches/etl/README.md#200-on-apple-m5)). DuckDB is a throughput ceiling for the conversion itself, not an ETL tool.
 
@@ -238,7 +238,7 @@ Since 1.0 the Rust API follows semantic versioning: the crate root and the modul
 
 A minor release may add a configuration field, a variant of a configuration or error enum, and raise the minimum Rust version. Code that writes config structs with `..Default::default()` and gives a `match` on these enums a `_` arm compiles unchanged across such releases.
 
-The minimum Rust version is 1.91. The features `mongodb`, `aws`, `sqlx` and `postgres-cdc` need 1.94.1, `ibm-mq` and so `full` need 1.95; `zeromq-omq` needs 1.93.
+The minimum Rust version is 1.91. The features `mongodb`, `aws`, `sqlx` and `postgres-cdc` need 1.94.1, `ibm-mq` and so `full` need 1.95; `zeromq-omq` needs 1.92.
 
 `default-features = false` leaves only the core: messages, traits, handlers, and `Route` and `Endpoint` with endpoints and middlewares from factories or plugins. Add the feature `config` for typed configurations with the built-in endpoints and middlewares; the features for endpoints and middlewares and `plugin` turn it on themselves. `plugin-host` is `plugin` without it. Without default features the crate pulls 65 crates (67 with `plugin-host`), and with `config` 99 (101 with `plugin`). With `config`, pinning `idna_adapter = "=1.0.0"` in your own `Cargo.toml` drops that to 81 (ASCII-only host names in URLs, and `xn--` Punycode labels are no longer checked against UTS 46, so an invalid internationalized host name is accepted). Endpoints you don't compile in can come from the prebuilt full plugin at runtime, see [PLUGINS.md](docs/PLUGINS.md#all-built-in-endpoints-as-one-plugin).
 

@@ -130,8 +130,19 @@ pub struct ZeroMqPublisher {
     topic: Option<bytes::Bytes>,
 }
 
+/// zmq.rs has no security mechanism: a `curve` config must not run unprotected.
+fn reject_curve(config: &ZeroMqConfig) -> anyhow::Result<()> {
+    if config.curve.is_some() {
+        anyhow::bail!(
+            "ZeroMQ `curve` needs the `omq` backend; the `zmq` backend has no CURVE support"
+        );
+    }
+    Ok(())
+}
+
 impl ZeroMqPublisher {
     pub async fn new(config: &ZeroMqConfig) -> anyhow::Result<Self> {
+        reject_curve(config)?;
         let socket_type = config.socket_type.clone().unwrap_or(ZeroMqSocketType::Push);
         let socket = SenderSocket::open(&socket_type, &config.url, config.bind, false).await?;
 
@@ -513,6 +524,7 @@ pub struct ZeroMqConsumer {
 
 impl ZeroMqConsumer {
     pub async fn new(config: &ZeroMqConfig) -> anyhow::Result<Self> {
+        reject_curve(config)?;
         let socket_type = config.socket_type.clone().unwrap_or(ZeroMqSocketType::Pull);
         let is_sub = matches!(socket_type, ZeroMqSocketType::Sub);
         let format = config.format.clone();

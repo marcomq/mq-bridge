@@ -37,7 +37,8 @@ unless its `forward_to` is `null`. "depends" is not checked at start.
 whatever the route's `concurrency` is.
 
 **TLS.** Where the encryption of a connection is configured. "`tls` block" is the `tls` field
-of the endpoint; the notes say where a URL scheme or parameter does the same. Every input
+of the endpoint, "`curve` block" the `curve` field of a ZeroMQ endpoint (CurveZMQ instead of
+TLS); the notes say where a URL scheme or parameter does the same. Every input
 ends when its source is empty if the route has `exit_on_empty`, so there is no column for it.
 
 <!-- generated: begin -->
@@ -206,6 +207,6 @@ ends when its source is empty if the route has `exit_on_empty`, so there is no c
 | `switch` | – |  |
 | `typesense` | `tls` block | API key. |
 | `websocket` | `tls` block | A listener has `basic_auth`, checks client certificates with `tls.ca_file` and limits connections with `max_connections`. A client sends `basic_auth`. |
-| `zeromq` | none | No encryption and no authentication. Use it on a trusted network only. |
+| `zeromq` | `curve` block | The server key authenticates the server; `allowed_clients` also the clients. Needs the `omq` backend. Without `curve` there is no encryption and no authentication. |
 
 <!-- generated: end -->

@@ -370,20 +370,28 @@ impl MessagePublisher for AmqpPublisher {
         let mut pending_confirms = Vec::with_capacity(messages.len());
         let mut failed_messages = Vec::new();
 
-        let mut messages = messages.into_iter();
-        while let Some(message) = messages.next() {
-            let properties = publish_properties(&message, self.no_persistence);
-            let publish_fut = channel.basic_publish(
-                self.exchange.clone().into(),
-                self.queue.clone().into(),
-                BasicPublishOptions {
-                    mandatory: self.mandatory,
-                    ..Default::default()
-                },
-                &message.payload,
-                properties,
-            );
-            match tokio::time::timeout(CONFIRM_TIMEOUT, publish_fut).await {
+        // All submits are polled together: lapin queues a publish's frames on its first
+        // poll, in poll order, so the batch keeps its order on the wire and the I/O loop
+        // writes many frames per wake-up instead of one per awaited publish.
+        let submits = messages.iter().map(|message| {
+            tokio::time::timeout(
+                CONFIRM_TIMEOUT,
+                channel.basic_publish(
+                    self.exchange.clone().into(),
+                    self.queue.clone().into(),
+                    BasicPublishOptions {
+                        mandatory: self.mandatory,
+                        ..Default::default()
+                    },
+                    &message.payload,
+                    publish_properties(message, self.no_persistence),
+                ),
+            )
+        });
+        let submitted = join_all(submits).await;
+
+        for (message, submit) in messages.into_iter().zip(submitted) {
+            match submit {
                 Ok(Ok(confirmation)) => {
                     pending_messages.push(message);
                     pending_confirms.push(confirmation);
@@ -406,15 +414,6 @@ impl MessagePublisher for AmqpPublisher {
                             "Timed out submitting AMQP publish in batch"
                         )),
                     ));
-                    // The channel is stuck: the rest would wait out the same timeout each.
-                    failed_messages.extend(messages.by_ref().map(|message| {
-                        (
-                            message,
-                            PublisherError::Retryable(anyhow!(
-                                "Not sent: the AMQP channel stopped accepting publishes"
-                            )),
-                        )
-                    }));
                 }
             }
         }

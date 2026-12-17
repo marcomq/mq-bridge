@@ -2004,6 +2004,31 @@ pub struct ZeroMqConfig {
     /// (REQ publisher only) Timeout in ms for one request/reply exchange before it is reported as failed. Defaults to 30000.
     #[serde(default)]
     pub request_timeout_ms: Option<u64>,
+    /// CURVE (CurveZMQ, RFC 26): encrypts the connection and authenticates the peers. Needs the `omq` backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curve: Option<ZeroMqCurveConfig>,
+}
+
+/// CURVE keys for a ZeroMQ socket, Z85-encoded (40 characters) as libzmq and
+/// pyzmq write them (`zmq_curve_keypair`, `zmq.curve_keypair()`).
+///
+/// Which side is the CURVE server is independent of `bind`: with `server_key` set
+/// the socket is a client, without it a server. A server without
+/// `allowed_clients` admits every client that knows its public key, as libzmq
+/// does without a ZAP handler; the connection is still encrypted.
+#[derive(Deserialize, Serialize, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ZeroMqCurveConfig {
+    /// This socket's long-term secret key (Z85); its public key is derived from it. Supports `${env:VAR}`.
+    #[cfg_attr(feature = "schema", schemars(extend("format"="password")))]
+    pub secret_key: String,
+    /// Client side: the server's public key (Z85). Unset makes this socket the CURVE server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_key: Option<String>,
+    /// Server side: public keys (Z85) of the clients allowed to connect. Empty admits any client.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_clients: Vec<String>,
 }
 
 /// ZeroMQ wire format.
@@ -2042,14 +2067,15 @@ pub enum ZeroMqSocketType {
 /// ZeroMQ backend implementation.
 ///
 /// `omq` uses `omq-tokio` (omq.rs) — much faster on the per-message `raw`/`raw_framed`
-/// path and adds CURVE/PLAIN security — and requires the `zeromq-omq` build feature
-/// (MSRV 1.93). `zmq` uses the `zeromq` crate (pure-Rust zmq.rs) and covers every
-/// socket type.
+/// path and the only one with CURVE security — and requires the `zeromq-omq` build
+/// feature (MSRV 1.92). `zmq` uses the `zeromq` crate (pure-Rust zmq.rs), covers every
+/// socket type and has no security mechanism.
 ///
 /// `try_omq` is the default: it picks `omq` when that feature is compiled in and the
 /// configured socket type is supported there, and falls back to `zmq` otherwise, so a
 /// build without `zeromq-omq` still runs. Name a backend explicitly to make the choice
-/// a hard requirement instead — a missing feature is then a startup error.
+/// a hard requirement instead — a missing feature is then a startup error. With
+/// `curve` set, `try_omq` never falls back: without `omq` it is a startup error too.
 #[derive(Debug, Deserialize, Serialize, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
@@ -2400,6 +2426,9 @@ pub struct WebSocketConfig {
     /// (Consumer only) Maximum number of concurrent connections; additional connections receive 503. Unset = no limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_connections: Option<usize>,
+    /// (Consumer only) Answer a frame the route failed with a JSON error frame instead of nothing.
+    #[serde(default)]
+    pub error_replies: bool,
 }
 
 // --- IBM MQ Specific Configuration ---

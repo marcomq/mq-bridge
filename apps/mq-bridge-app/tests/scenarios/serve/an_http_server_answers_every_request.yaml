@@ -5,11 +5,12 @@ description: |
 files:
   in.jsonl: {rows: 2000}
   config.yaml: |
+    # Routes start one after the other in name order, so each listener is up before its callers.
     routes:
       server:
         input: {http: {url: '127.0.0.1:39650'}}
         output: {response: {}}
-      client:
+      workers:
         reconnect_interval_ms: 200
         batch_size: 16
         concurrency: 8
