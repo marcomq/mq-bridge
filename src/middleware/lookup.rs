@@ -53,10 +53,15 @@ fn payload_template(
 
 /// Percent-encodes values in `http_path` and `http_query`, which a `http` sink builds its URL from.
 pub(crate) fn metadata_template(key: &str, template: &str) -> anyhow::Result<CompiledTemplate> {
-    match key {
-        "http_path" | "http_query" => CompiledTemplate::compile_url(template),
-        _ => CompiledTemplate::compile(template, None),
+    let compiled = match key {
+        "http_path" | "http_query" => CompiledTemplate::compile_url(template)?,
+        _ => CompiledTemplate::compile(template, None)?,
+    };
+    // `check_metadata` would refuse every message.
+    if key == "http_path" && compiled.has_escaped_values() && compiled.has_fixed_dot_segment() {
+        anyhow::bail!("`http_path` must not have a `.` or `..` segment: '{template}'");
     }
+    Ok(compiled)
 }
 
 /// Refuses an `http_path` in which a value such as `..` would lead to another path.
@@ -98,11 +103,14 @@ impl Entry {
         if into.iter().any(String::is_empty) {
             anyhow::bail!("lookup: invalid `into` path '{}'", into.join("."));
         }
-        let payload = payload.map(|t| payload_template(t, metadata)).transpose()?;
+        let payload = (payload.map(|t| payload_template(t, metadata)))
+            .transpose()
+            .map_err(InvalidConfig)?;
         let metadata = metadata
             .iter()
             .map(|(k, t)| Ok((k.clone(), metadata_template(k, t)?)))
-            .collect::<anyhow::Result<_>>()?;
+            .collect::<anyhow::Result<_>>()
+            .map_err(InvalidConfig)?;
         if from
             .middlewares
             .iter()
@@ -420,37 +428,35 @@ impl MessagePublisher for LookupPublisher {
         &self,
         messages: Vec<CanonicalMessage>,
     ) -> Result<SentBatch, PublisherError> {
+        let arrived: Vec<Bytes> = messages.iter().map(|m| m.payload.clone()).collect();
         let results = self.lookup.enrich_batch(messages).await;
         let mut enriched = Vec::with_capacity(results.len());
+        let mut originals = Vec::with_capacity(results.len());
         let mut failed = Vec::new();
-        for result in results {
+        for (result, original) in results.into_iter().zip(arrived) {
             match result {
-                Ok(m) => enriched.push(m),
+                Ok(m) => {
+                    originals.push((m.message_id, original, m.payload.clone()));
+                    enriched.push(m);
+                }
                 Err(f) => failed.push(f),
             }
         }
-        if failed.is_empty() {
-            return self.inner.send_batch(enriched).await;
-        }
-        if enriched.is_empty() {
-            return Ok(SentBatch::Partial {
-                responses: None,
-                failed,
-            });
+        if enriched.is_empty() && !failed.is_empty() {
+            return Ok(SentBatch::from_failures(failed));
         }
         match self.inner.send_batch(enriched).await? {
-            SentBatch::Ack => Ok(SentBatch::Partial {
-                responses: None,
-                failed,
-            }),
+            SentBatch::Ack => Ok(SentBatch::from_failures(failed)),
             SentBatch::Partial {
                 responses,
-                failed: mut inner_failed,
+                failed: mut unsent,
             } => {
-                inner_failed.extend(failed);
+                // A `retry` must look up the original, not the previous answer.
+                super::restore_payloads(originals, &mut unsent);
+                unsent.extend(failed);
                 Ok(SentBatch::Partial {
                     responses,
-                    failed: inner_failed,
+                    failed: unsent,
                 })
             }
         }
@@ -1197,18 +1203,40 @@ entries:
             ("/a/.%{payload:id}/b", "."),
             ("/a/%{payload:id}%{payload:id}", "."),
             ("/a/%{payload:id}?q=1", ".."),
+            ("/a/%{payload:id}", "../b"),
+            ("/a/%{payload:id}", "1/../../b"),
+            ("/a/%{payload:id}", "b/."),
+            ("/a%2f%{payload:id}", ".."),
         ] {
             assert!(refused(template, id), "{template} with {id}");
         }
         for (template, id) in [
             ("/a/%{payload:id}", "v1..2"),
-            ("/a/%{payload:id}", "../b"),
+            ("/a/%{payload:id}", "b/c"),
+            ("/a/%{payload:id}", "%2F..%2F"),
             ("/a/%{payload:id}.json", ".."),
             ("/a?p=/%{payload:id}/", ".."),
             ("/a/%{payload:id | raw}", "../b"),
         ] {
             assert!(!refused(template, id), "{template} with {id}");
         }
+    }
+
+    #[test]
+    fn a_fixed_dot_segment_next_to_a_value_fails_at_startup() {
+        for template in ["/a/../%{payload:id}", "./%{payload:id}", "/%{payload:id}/.."] {
+            let err = metadata_template("http_path", template).expect_err(template);
+            assert!(err.to_string().contains(template), "{err}");
+        }
+        for template in [
+            "/a/../b",
+            "/a/../%{payload:id | raw}",
+            "/a/..%{payload:id}",
+            "/%{payload:id}?p=/../",
+        ] {
+            assert!(metadata_template("http_path", template).is_ok(), "{template}");
+        }
+        assert!(metadata_template("http_query", "p=/../%{payload:id}").is_ok());
     }
 
     #[test]
@@ -1228,7 +1256,7 @@ entries:
         let template = r#"{"comment":"%{payload:c}","user":"%{metadata:user}"}"#;
         entry.payload = Some(payload_template(template, &HashMap::new()).unwrap());
         let mut incoming = msg(json!({
-            "id": "1/../admin?x=1#y",
+            "id": "1/admin?x=1#y",
             "q": "a&b=c",
             "c": "x\",\"user\":\"admin",
         }));
@@ -1236,7 +1264,7 @@ entries:
         let request = entry.request(&incoming).unwrap();
         assert_eq!(
             request.get_metadata("http_path"),
-            Some("/users/1%2F..%2Fadmin%3Fx%3D1%23y")
+            Some("/users/1%2Fadmin%3Fx%3D1%23y")
         );
         assert_eq!(
             request.get_metadata("http_query"),
@@ -1268,6 +1296,112 @@ entries:
             matches!(&out[0], Err((_, PublisherError::Retryable(e))) if e.to_string().contains("db down"))
         );
         assert!(matches!(&out[1], Err((_, PublisherError::NonRetryable(_)))));
+    }
+
+    /// Fails the first batch, as a whole or message by message in reverse, then takes every one.
+    struct DownOnce {
+        as_a_whole: bool,
+        batches: std::sync::Mutex<Vec<Vec<CanonicalMessage>>>,
+    }
+
+    #[async_trait]
+    impl MessagePublisher for Arc<DownOnce> {
+        async fn send_batch(&self, m: Vec<CanonicalMessage>) -> Result<SentBatch, PublisherError> {
+            let mut batches = self.batches.lock().unwrap();
+            batches.push(m.clone());
+            let down = || PublisherError::Retryable(anyhow::anyhow!("down"));
+            match (batches.len(), self.as_a_whole) {
+                (1, true) => Err(down()),
+                (1, false) => Ok(SentBatch::from_failures(
+                    m.into_iter().rev().map(|m| (m, down())).collect(),
+                )),
+                _ => Ok(SentBatch::Ack),
+            }
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    /// Replaces the payload with the path it looked up, in front of a `DownOnce`.
+    fn path_lookup(as_a_whole: bool) -> (LookupPublisher, Arc<DownOnce>) {
+        let (mut lookup, _) = batched_lookup(|requests| {
+            let answer = |r: &CanonicalMessage| Some(json!(r.get_metadata("http_path")));
+            Ok(requests.iter().map(answer).collect())
+        });
+        let template = metadata_template("http_path", "/users/%{payload:id}").unwrap();
+        let entry = &mut lookup.entries[0];
+        entry.metadata = vec![("http_path".into(), template)];
+        entry.into = Vec::new();
+        entry.found_key = FOUND.into();
+        let sink = Arc::new(DownOnce {
+            as_a_whole,
+            batches: Default::default(),
+        });
+        let inner = Box::new(sink.clone());
+        (LookupPublisher { inner, lookup }, sink)
+    }
+
+    #[tokio::test]
+    async fn a_retry_looks_up_the_original_messages() {
+        for as_a_whole in [true, false] {
+            for ids in [&["1", "2"][..], &["1", "..", "2"]] {
+                let (publisher, sink) = path_lookup(as_a_whole);
+                let retry = serde_json::from_value(json!({"initial_interval_ms": 1})).unwrap();
+                let publisher =
+                    crate::middleware::retry::RetryPublisher::new(Box::new(publisher), retry);
+                let batch = ids.iter().map(|id| msg(json!({"id": id}))).collect();
+                let refused: Vec<_> = match publisher.send_batch(batch).await.unwrap() {
+                    SentBatch::Ack => Vec::new(),
+                    SentBatch::Partial { failed, .. } => {
+                        failed.iter().map(|(m, _)| payload(m)).collect()
+                    }
+                };
+                let expected: &[_] = match ids.contains(&"..") {
+                    true => &[json!({"id": ".."})],
+                    false => &[],
+                };
+                assert_eq!(refused, expected);
+                let batches = sink.batches.lock().unwrap();
+                assert_eq!(batches.len(), 2);
+                for batch in batches.iter() {
+                    let mut sent: Vec<_> = batch.iter().map(payload).collect();
+                    sent.sort_by_key(|v| v.to_string());
+                    assert_eq!(sent, ["/users/1", "/users/2"], "{as_a_whole} {ids:?}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unsent_messages_with_the_same_id_get_their_own_payload_back() {
+        let (publisher, _) = path_lookup(false);
+        let batch = ["1", "2"].map(|id| {
+            let mut message = msg(json!({"id": id}));
+            message.message_id = 7;
+            message
+        });
+        let sent = publisher.send_batch(batch.to_vec()).await.unwrap();
+        let SentBatch::Partial { failed, .. } = sent else {
+            panic!("every message failed");
+        };
+        let unsent: Vec<_> = failed.iter().map(|(m, _)| payload(m)).collect();
+        assert_eq!(unsent, [json!({"id": "2"}), json!({"id": "1"})]);
+    }
+
+    #[tokio::test]
+    async fn an_invalid_template_stops_the_route() {
+        for (key, template) in [("http_path", "/a/../%{payload:id}"), ("x", "%{gen:bogus}")] {
+            let config = json!({"from": {"null": null}, "into": "a", "metadata": {key: template}});
+            let config = serde_json::from_value(config).unwrap();
+            let error = Lookup::new(&config, "r").await.err().expect(template);
+            assert!(error.is::<InvalidConfig>(), "{error:#}");
+        }
+        let config = json!({"from": {"null": null}, "into": "a", "payload": "%{gen:bogus}"});
+        let config = serde_json::from_value(config).unwrap();
+        let error = Lookup::new(&config, "r").await.err().unwrap();
+        assert!(error.is::<InvalidConfig>(), "{error:#}");
     }
 
     #[tokio::test]

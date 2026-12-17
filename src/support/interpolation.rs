@@ -226,6 +226,17 @@ impl CompiledTemplate {
         })
     }
 
+    /// Whether the template itself has a `.` or `..` path segment, whatever its tokens resolve to.
+    pub(crate) fn has_fixed_dot_segment(&self) -> bool {
+        let path: String = (self.segments.iter())
+            .map(|segment| match segment {
+                Segment::Literal(text) => String::from_utf8_lossy(text),
+                Segment::Token(_) => "x".into(),
+            })
+            .collect();
+        has_dot_segment(&path)
+    }
+
     fn push_base64(&self, bytes: &[u8], out: &mut Vec<u8>) {
         let encoded = BASE64.encode(bytes);
         match self.escape {
@@ -944,10 +955,17 @@ fn json_escape_into(s: &str, out: &mut Vec<u8>) {
 }
 
 /// Whether a URL path has a `.` or `..` segment, which a server may resolve to another path.
-/// Percent-encoding doesn't prevent that: `%2E` means the same as `.`.
+/// Percent-encoding doesn't prevent that: `%2E` means the same as `.`, and some servers decode
+/// `%2F` before they resolve the segments, so it separates them here too.
 pub(crate) fn has_dot_segment(path: &str) -> bool {
     let path = path.split(['?', '#']).next().unwrap_or_default();
-    path.split('/').any(|segment| matches!(segment, "." | ".."))
+    // Most paths have no dot, and this check is much cheaper than the split.
+    path.contains('.')
+        && path
+            .split('/')
+            .flat_map(|part| part.split("%2F"))
+            .flat_map(|part| part.split("%2f"))
+            .any(|segment| matches!(segment, "." | ".."))
 }
 
 fn percent_encode_into(s: &str, out: &mut Vec<u8>) {

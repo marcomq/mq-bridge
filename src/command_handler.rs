@@ -338,7 +338,13 @@ fn same_kind(err: &PublisherError) -> PublisherError {
     match err {
         PublisherError::Retryable(e) => err.reworded(format!("{e:#}")),
         PublisherError::NonRetryable(e) => PublisherError::NonRetryable(anyhow::anyhow!("{e:#}")),
-        PublisherError::Connection(e) => PublisherError::Connection(anyhow::anyhow!("{e:#}")),
+        PublisherError::Connection(e) => {
+            let error = PublisherError::Connection(anyhow::anyhow!("{e:#}"));
+            match err.is_still_connected() {
+                true => error.still_connected(),
+                false => error,
+            }
+        }
     }
 }
 
@@ -367,6 +373,15 @@ mod tests {
         assert_eq!(msg.get_correlation_id().unwrap(), "inbound");
         set_correlation_id(&mut msg, || None, 8);
         assert_eq!(msg.get_correlation_id().unwrap(), "inbound");
+    }
+
+    #[test]
+    fn a_share_of_a_failure_keeps_its_kind_and_connection() {
+        let connection = || PublisherError::Connection(anyhow::anyhow!("down"));
+        let share = same_kind(&connection());
+        assert!(share.is_connection_error() && !share.is_still_connected());
+        let share = same_kind(&connection().still_connected());
+        assert!(share.is_connection_error() && share.is_still_connected());
     }
 
     #[tokio::test]
