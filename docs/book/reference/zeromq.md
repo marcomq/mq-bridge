@@ -4,14 +4,16 @@
 
 Schemes: `zeromq://`, `zmq://`
 
-Query parameters recognised as config fields for this connector. Unrecognised parameters are not forwarded as driver options, so any other `?key=value` pair is rejected rather than silently ignored.
+Query parameters recognised as config fields for this connector. The object-typed `curve` is set with a JSON literal, e.g. `?curve={...}`. Unrecognised parameters are not forwarded as driver options, so any other `?key=value` pair is rejected rather than silently ignored.
 
 | Name | Type | Required | Default | Description |
 |------|------|----------|---------|-------------|
 | `backend` | `zmq` \| `omq` \| `try_omq` | no | `try_omq` | Backend: `try_omq` (default, prefer `omq` and fall back to `zmq`), `zmq` (the `zeromq` crate) or `omq` (the `omq-tokio` backend). `omq` needs the `zeromq-omq` build feature, `zmq` the `zeromq` feature, which `full` leaves out. |
 | `bind` | boolean | no | `false` | If true, bind to the address. If false, connect. |
+| `curve` | object | no | — | CURVE (CurveZMQ, RFC 26): encrypts the connection and authenticates the peers. Needs the `omq` backend. |
 | `format` | `json` \| `raw` \| `raw_framed` | no | `raw_framed` | Wire format: `json` wraps the CanonicalMessage; `raw` sends payload bytes per frame; `raw_framed` adds a JSON metadata frame. Default `raw_framed`. REQ/REP replies are the exception: a REP peer always answers with a JSON array of canonical messages and a REQ publisher always decodes one, whatever `format` is set to. |
 | `internal_buffer_size` | integer | no | `null` | Internal buffer size for the channel. Defaults to 128. `zmq` backend only — `omq` applies HWM backpressure on the socket itself and ignores this. |
+| `linger_ms` | integer | no | — | (`omq` backend) On shutdown, wait up to this many ms to hand queued sends to a peer before dropping them. Defaults to 0. |
 | `request_timeout_ms` | integer | no | `null` | (REQ publisher only) Timeout in ms for one request/reply exchange before it is reported as failed. Defaults to 30000. |
 | `socket_type` | `push` \| `pull` \| `pub` \| `sub` \| `req` \| `rep` | no | `null` | The socket type (PUSH, PULL, PUB, SUB, REQ, REP). |
 | `topic` | string | no | — | Topic: the prefix a SUB socket filters on, or the topic frame a PUB socket sends first. |

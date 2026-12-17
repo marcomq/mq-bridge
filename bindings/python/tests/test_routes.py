@@ -10,11 +10,22 @@ import json
 import threading
 import time
 import uuid
+import weakref
 from pathlib import Path
 
 import pytest
 
-from mq_bridge import Caller, Consumer, MemoryDrainer, NonRetryableError, Publisher, Route
+from mq_bridge import (
+    Caller,
+    Consumer,
+    MemoryDrainer,
+    Message,
+    NonRetryableError,
+    Publisher,
+    RetryableError,
+    Route,
+    StaticFiles,
+)
 
 
 def _unique(prefix: str) -> str:
@@ -410,6 +421,131 @@ def test_from_yaml_str_alias_is_deprecated_but_works() -> None:
     assert reply.payload == b"ping"
 
 
+def _answering_route(prefix: str) -> Route:
+    return Route.from_config(
+        {
+            "input": {"memory": {"topic": _unique(f"pytest.{prefix}")}},
+            "output": {"response": {}},
+        },
+        _unique(prefix),
+    )
+
+
+@pytest.mark.parametrize("executor", ["worker", "direct"])
+def test_async_handler_calls_overlap(monkeypatch: pytest.MonkeyPatch, executor: str) -> None:
+    monkeypatch.setenv("MQ_BRIDGE_PY_HANDLER_EXECUTOR", executor)
+    loops = set()
+
+    async def handler(msg):
+        loops.add(asyncio.get_running_loop())
+        data = msg.json()
+        await asyncio.sleep(0.2)
+        if data["n"] < 0:
+            raise NonRetryableError("negative input")
+        return msg.with_json({"double": data["n"] * 2})
+
+    with Caller.from_route(_answering_route("async").with_handler(handler)) as caller:
+        started = time.monotonic()
+        answers = caller.call_many([{"n": n} for n in range(50)])
+        assert time.monotonic() - started < 2.0  # one after the other would take 10 s
+        assert answers == [{"double": n * 2} for n in range(50)]
+        with pytest.raises(RuntimeError, match="negative input"):
+            caller.call(n=-1)
+    assert len(loops) == 1
+
+
+def test_async_batch_handler_maps_results_and_fails_the_whole_batch() -> None:
+    async def handler(messages):
+        await asyncio.sleep(0.01)
+        numbers = [m.json()["n"] for m in messages]
+        if min(numbers) < 0:
+            raise NonRetryableError("negative input")
+        return [{"double": n * 2} for n in numbers]
+
+    with Caller.from_route(_answering_route("abatch").with_batch_handler(handler)) as caller:
+        assert caller.call_many([{"n": n} for n in range(5)]) == [
+            {"double": n * 2} for n in range(5)
+        ]
+        with pytest.raises(RuntimeError, match="negative input"):
+            caller.call(n=-1)
+
+
+def test_a_handler_may_return_any_awaitable() -> None:
+    class Later:
+        def __init__(self, value):
+            self.value = value
+
+        def __await__(self):
+            yield from asyncio.sleep(0.01).__await__()
+            return self.value
+
+    def done(value):
+        loop = asyncio.new_event_loop()
+        future = loop.create_future()
+        future.set_result(value)
+        loop.close()
+        return future
+
+    for kind, wrap in (("later", Later), ("future", done)):
+        route = _answering_route(f"await_{kind}")
+        with Caller.from_route(route.with_handler(lambda m: wrap(m.json()))) as caller:
+            assert caller.call(n=1) == {"n": 1}
+        route = _answering_route(f"await_batch_{kind}")
+        handler = route.with_batch_handler(lambda ms: wrap([m.json() for m in ms]))
+        with Caller.from_route(handler) as caller:
+            assert caller.call_many([{"n": n} for n in range(3)]) == [{"n": n} for n in range(3)]
+
+
+def test_a_waiting_async_handler_is_not_garbage_collected() -> None:
+    async def handler(msg):
+        loop = asyncio.get_running_loop()
+        answer = loop.create_future()
+        # Nothing but the handler's own task refers to the future it waits for.
+        waiting = weakref.ref(answer)
+
+        def finish():
+            gc.collect()
+            if (future := waiting()) is not None:
+                future.set_result(True)
+
+        loop.call_later(0.05, finish)
+        return msg.with_json({"ok": await answer})
+
+    with Caller.from_route(_answering_route("agc").with_handler(handler)) as caller:
+        assert caller.call(n=1) == {"ok": True}
+
+
+def test_async_handlers_survive_system_exit_in_one_of_them() -> None:
+    async def handler(msg):
+        if msg.json()["n"] < 0:
+            raise SystemExit("bye")
+        return msg.with_json({"ok": True})
+
+    with Caller.from_route(_answering_route("aexit").with_handler(handler)) as caller:
+        with pytest.raises(RuntimeError, match="bye"):
+            caller.call(n=-1)
+        assert caller.call(n=1) == {"ok": True}
+
+
+def test_static_files_follow_the_disk(tmp_path: Path) -> None:
+    (tmp_path / "app.js").write_bytes(b"plain")
+    (tmp_path / "app.js.gz").write_bytes(b"zipped")
+    files = StaticFiles(tmp_path, revalidate_after=0)
+
+    plain = files.serve("app.js")
+    assert plain.payload == b"plain"
+    assert "javascript" in plain.metadata["content-type"]
+    gzip = files.serve("app.js", accepts_gzip=True)
+    assert gzip.payload == b"zipped"
+    assert gzip.metadata["content-encoding"] == "gzip"
+
+    (tmp_path / "app.js").write_bytes(b"replaced")
+    assert files.serve("app.js").payload == b"replaced"
+    assert files.serve("../app.js").metadata["http_status_code"] == "404"
+    with pytest.raises(ValueError, match="revalidate_after"):
+        StaticFiles(tmp_path, revalidate_after=-1)
+
+
 def test_caller_returns_the_answer_and_raises_a_handler_error() -> None:
     def handler(msg):
         data = msg.json()
@@ -477,3 +613,102 @@ def test_acall_answers_after_its_caller_is_gone() -> None:
 
     assert asyncio.run(asyncio.wait_for(call_a_temporary_caller(), 10)) == {"n": 1}
 
+
+
+def _handled_route(name: str, concurrency: int) -> tuple:
+    in_topic = _unique(f"pytest.{name}.in")
+    out_topic = _unique(f"pytest.{name}.out")
+    dlq_topic = _unique(f"pytest.{name}.dlq")
+    config = {
+        "routes": {
+            name: {
+                "concurrency": concurrency,
+                "batch_size": 8,
+                "reconnect_interval_ms": 50,
+                "input": {"memory": {"topic": in_topic, "capacity": 4096}},
+                "output": {
+                    "memory": {"topic": out_topic, "capacity": 4096},
+                    "middlewares": [
+                        {"dlq": {"endpoint": {"memory": {"topic": dlq_topic, "capacity": 4096}}}}
+                    ],
+                },
+            }
+        },
+        "publishers": {"pub": {"memory": {"topic": in_topic, "capacity": 4096}}},
+    }
+    return (
+        Route.from_config(config, name),
+        Publisher.from_config(config, "pub"),
+        Consumer.from_config({"memory": {"topic": out_topic, "capacity": 4096}}),
+        Consumer.from_config({"memory": {"topic": dlq_topic, "capacity": 4096}}),
+    )
+
+
+def _received(consumer: Consumer, count: int, timeout: float = 20.0) -> list:
+    """The `n` of each message the consumer gets, until `count` arrived and a short wait
+    brings no more."""
+    received = []
+    deadline = time.monotonic() + timeout
+    while len(received) < count and time.monotonic() < deadline:
+        batch = consumer.poll(max=count - len(received), timeout_ms=200)
+        received.extend(m.json()["n"] for m in batch)
+    received.extend(m.json()["n"] for m in consumer.poll(max=16, timeout_ms=300))
+    consumer.commit()
+    return sorted(received)
+
+
+@pytest.mark.parametrize("concurrency", [1, 4])
+@pytest.mark.parametrize("kind", ["sync", "async"])
+def test_messages_a_handler_refuses_go_to_the_dlq_and_none_is_lost(kind: str, concurrency: int) -> None:
+    def check(msg):
+        if msg.json()["n"] % 5 == 0:
+            raise NonRetryableError("refused")
+        return msg
+
+    async def check_async(msg):
+        await asyncio.sleep(0)
+        return check(msg)
+
+    route, publisher, out, dlq = _handled_route(f"refuse_{kind}_{concurrency}", concurrency)
+    route = route.with_handler(check if kind == "sync" else check_async)
+    route.start()
+    try:
+        for n in range(100):
+            publisher.send(Message(json.dumps({"n": n}).encode()))
+        assert _received(out, 80) == [n for n in range(100) if n % 5 != 0]
+        assert _received(dlq, 20) == [n for n in range(100) if n % 5 == 0]
+    finally:
+        route.stop()
+        route.join()
+
+
+@pytest.mark.parametrize("concurrency", [1, 4])
+@pytest.mark.parametrize("kind", ["sync", "async"])
+def test_a_retryable_handler_error_brings_the_message_back(kind: str, concurrency: int) -> None:
+    failed_once = set()
+    lock = threading.Lock()
+
+    def check(msg):
+        n = msg.json()["n"]
+        with lock:
+            first = n % 3 == 0 and n not in failed_once
+            failed_once.add(n)
+        if first:
+            raise RetryableError("busy")
+        return msg
+
+    async def check_async(msg):
+        await asyncio.sleep(0)
+        return check(msg)
+
+    route, publisher, out, dlq = _handled_route(f"retry_{kind}_{concurrency}", concurrency)
+    route = route.with_handler(check if kind == "sync" else check_async)
+    route.start()
+    try:
+        for n in range(60):
+            publisher.send(Message(json.dumps({"n": n}).encode()))
+        assert _received(out, 60) == list(range(60))
+        assert _received(dlq, 0, timeout=0) == []
+    finally:
+        route.stop()
+        route.join()

@@ -1,0 +1,9 @@
+{
+  "connect": "marcomq/mq-bridge-connect",
+  "faucet": "marcomq/mq-bridge-faucet",
+  "full": "marcomq/mq-bridge",
+  "meilisearch": "marcomq/mq-bridge-meilisearch",
+  "onnx": "marcomq/mq-bridge-onnx",
+  "pulsar": "marcomq/mq-bridge-pulsar",
+  "ros2": "babeloff/mq-bridge-ros2"
+}

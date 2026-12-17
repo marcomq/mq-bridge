@@ -4,8 +4,8 @@ pub mod copy_pipeline;
 pub mod encrypted_config;
 pub mod endpoint_catalog;
 pub mod endpoint_uri;
-pub mod open_files;
 pub mod env_refs;
+pub mod open_files;
 #[cfg(feature = "otel")]
 pub mod otel_export;
 pub mod plugins;

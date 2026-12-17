@@ -37,7 +37,8 @@ unless its `forward_to` is `null`. "depends" is not checked at start.
 whatever the route's `concurrency` is.
 
 **TLS.** Where the encryption of a connection is configured. "`tls` block" is the `tls` field
-of the endpoint; the notes say where a URL scheme or parameter does the same. Every input
+of the endpoint, "`curve` block" the `curve` field of a ZeroMQ endpoint (CurveZMQ instead of
+TLS); the notes say where a URL scheme or parameter does the same. Every input
 ends when its source is empty if the route has `exit_on_empty`, so there is no column for it.
 
 <!-- generated: begin -->
@@ -126,13 +127,13 @@ ends when its source is empty if the route has `exit_on_empty`, so there is no c
 |---|---|---|---|
 | `amqp` | no | no |  |
 | `aws` | no | no |  |
-| `clickhouse` | with `lookup_query` | no | The reply is the first row; `clickhouse.found` says whether there was one. |
+| `clickhouse` | with `lookup_query` | no | The reply is the first row, or all with `lookup_result: all`; `clickhouse.found` says whether there was one. |
 | `custom` | depends | depends | Decided by the registered factory. |
 | `dir_spool` | no | yes |  |
 | `elasticsearch` | no | with `operation` |  |
 | `fanout` | depends | depends | Replies when one of its endpoints does; the first in list order wins. Ordered when one of them is. |
 | `file` | no | yes |  |
-| `grpc` | depends | no | The dynamic client returns the RPC's reply. |
+| `grpc` | depends | no | A Bridge client returns the remote route's reply, if it has one; the dynamic client returns the RPC's reply. |
 | `http` | yes | no | The reply is the HTTP response, with the status in `http_status_code`. |
 | `http_bulk` | depends | with `operation` | Replies with `query` set; with `query.stream_to` each token is sent there first. |
 | `ibmmq` | no | no |  |
@@ -155,7 +156,7 @@ ends when its source is empty if the route has `exit_on_empty`, so there is no c
 | `request` | depends | depends | Passes up what its `forward_to` returns. Ordered when `to` or `forward_to` is. |
 | `response` | yes | no | The message itself, as the reply to the route's caller. |
 | `sled` | no | no |  |
-| `sqlx` | with `lookup_query` | no | The reply is the first row; `sqlx.found` says whether there was one. |
+| `sqlx` | with `lookup_query` | no | The reply is the first row, or all with `lookup_result: all`; `sqlx.found` says whether there was one. |
 | `static` | yes | no | The reply is the configured body. |
 | `stream_buffer` | no | no |  |
 | `switch` | depends | depends | Replies when the chosen destination does. Ordered when one of them is. |
@@ -206,6 +207,6 @@ ends when its source is empty if the route has `exit_on_empty`, so there is no c
 | `switch` | – |  |
 | `typesense` | `tls` block | API key. |
 | `websocket` | `tls` block | A listener has `basic_auth`, checks client certificates with `tls.ca_file` and limits connections with `max_connections`. A client sends `basic_auth`. |
-| `zeromq` | none | No encryption and no authentication. Use it on a trusted network only. |
+| `zeromq` | `curve` block | The server key authenticates the server; `allowed_clients` also the clients. Needs the `omq` backend. Without `curve` there is no encryption and no authentication. |
 
 <!-- generated: end -->

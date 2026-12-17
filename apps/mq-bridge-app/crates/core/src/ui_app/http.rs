@@ -43,6 +43,44 @@ pub(super) fn sanitize_relative_path(request_path: &str) -> Option<PathBuf> {
 #[folder = "static/"]
 pub(super) struct StaticAssets;
 
+/// Headers on every UI response: no framing by other sites, no MIME sniffing, and a CSP that
+/// allows the bundle's own files and its inline scripts by hash.
+pub fn ui_security_headers() -> HashMap<String, String> {
+    use base64::Engine as _;
+    use sha2::{Digest, Sha256};
+    let index = StaticAssets::get("index.html")
+        .map(|asset| asset.data)
+        .unwrap_or_default();
+    let hashes: String = inline_scripts(&String::from_utf8_lossy(&index))
+        .map(|script| {
+            let digest = Sha256::digest(script.as_bytes());
+            format!(
+                " 'sha256-{}'",
+                base64::engine::general_purpose::STANDARD.encode(digest)
+            )
+        })
+        .collect();
+    let csp = format!(
+        "default-src 'self'; connect-src 'self' data:; img-src 'self' blob: data:; \
+         style-src 'self' 'unsafe-inline'; script-src 'self'{hashes}; \
+         object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+    );
+    HashMap::from([
+        ("Content-Security-Policy".to_string(), csp),
+        ("X-Frame-Options".to_string(), "DENY".to_string()),
+        ("X-Content-Type-Options".to_string(), "nosniff".to_string()),
+    ])
+}
+
+/// The bodies of the `<script>` elements without `src`, exactly as a CSP hash covers them.
+fn inline_scripts(html: &str) -> impl Iterator<Item = &str> {
+    html.split("<script").skip(1).filter_map(|rest| {
+        let (tag, after) = rest.split_once('>')?;
+        let body = after.split_once("</script>")?.0;
+        (!tag.contains("src=")).then_some(body)
+    })
+}
+
 /// Maps an HTTP request path to a key inside the embedded [`StaticAssets`]
 /// bundle. Returns `None` for paths that try to escape the asset root.
 pub(super) fn embedded_asset_key(request_path: &str) -> Option<String> {
@@ -188,5 +226,26 @@ impl UiApp {
             )),
             None => Ok(Handled::Publish(msg!("Not Found").with_status_code("404"))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_csp_allows_exactly_the_inline_scripts_of_the_page() {
+        let html = "<script>a()</script><script type=\"module\" src=\"/x.js\"></script><script>\n b()\n</script>";
+        assert_eq!(
+            inline_scripts(html).collect::<Vec<_>>(),
+            ["a()", "\n b()\n"]
+        );
+
+        let index = StaticAssets::get("index.html").expect("index.html is embedded");
+        let inline = inline_scripts(&String::from_utf8_lossy(&index.data)).count();
+        let csp = &ui_security_headers()["Content-Security-Policy"];
+        assert!(inline > 0);
+        assert_eq!(csp.matches("'sha256-").count(), inline, "{csp}");
+        assert!(csp.contains("frame-ancestors 'none'"));
     }
 }

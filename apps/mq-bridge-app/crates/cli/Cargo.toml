@@ -48,7 +48,7 @@ pkg-fmt = "zip"
 [dependencies]
 mq_bridge_app = { workspace = true }
 anyhow = { workspace = true }
-chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+jiff = { version = "1.1", default-features = false, features = ["std"] }
 uuid = { version = "1.24", features = ["v4"] }
 metrics = "0.25.1"
 # `http-listener` serves the `--metrics-addr` endpoint; this crate is the only
@@ -72,10 +72,21 @@ url = "2.5.8"
 
 clap = { version = "4.6.5", features = ["derive"] }
 
+# `mqb plugin install`; the engine's `full` set already builds all but `tar`.
+flate2 = { version = "1.1", optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"], optional = true }
+sha2 = { version = "0.11", optional = true }
+tar = { version = "0.4", default-features = false, optional = true }
+
 # MCP server mode (`mqb mcp`). Streamable-HTTP is served over hyper (no axum).
 rmcp = { version = "3.12", features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
 hyper = { version = "1", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["server", "server-auto", "tokio", "service"] }
+
+# For `fcntl`, to put a regular-file stdout in append mode for `copy --to -`.
+# Already in the graph via tokio; std exposes no equivalent.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [features]
 default = ["full"]
@@ -93,8 +104,10 @@ arm64-cross-compile = ["mq_bridge_app/arm64-cross-compile"]
 # The extension features are named again rather than left to `mq_bridge_app/full`:
 # that enables them on the core crate, but this crate's own `cfg` — the scheme
 # list in an unsupported-scheme error — reads the flags declared here.
-full = ["mq_bridge_app/full", "otel", "mimalloc", "rustls-aws-lc", "http-bulk"]
-full-dynamic = ["mq_bridge_app/full-dynamic", "otel", "mimalloc", "rustls-aws-lc", "http-bulk"]
+full = ["mq_bridge_app/full", "otel", "mimalloc", "rustls-aws-lc", "http-bulk", "plugin-install"]
+full-dynamic = ["mq_bridge_app/full-dynamic", "otel", "mimalloc", "rustls-aws-lc", "http-bulk", "plugin-install"]
+# `mqb plugin install`: downloads a plugin library from a GitHub release.
+plugin-install = ["dep:flate2", "dep:reqwest", "dep:sha2", "dep:tar", "rustls-aws-lc"]
 middleware = ["mq_bridge_app/middleware"]
 otel = ["mq_bridge_app/otel"]
 compression = ["mq_bridge_app/compression"]

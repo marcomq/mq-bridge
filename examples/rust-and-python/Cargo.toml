@@ -1,0 +1,10 @@
+[package]
+name = "rust-and-python"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+mq-bridge = { version = "2", default-features = false, features = ["plugin", "yaml"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }

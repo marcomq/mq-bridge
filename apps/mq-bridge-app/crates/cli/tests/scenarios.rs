@@ -4,17 +4,18 @@
 //!
 //! `MQB_TEST_BIN` and `MQB_TEST_PLUGIN` work as in the other CLI tests. `MQB_SCENARIO_KEEP=1`
 //! keeps every scenario's directory; a failing one is always kept, and its report names it.
-//! A scenario with `since` is ignored when the binary's `--version` is older.
+//! A scenario with `since` is ignored when `MQB_TEST_BIN`'s `--version` is older, one with
+//! `requires` when Docker is not running.
 mod common;
 
 use common::{TestDir, cli, exit_within};
 use libtest_mimic::{Arguments, Completion, Failed, Trial};
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ExitStatus, Stdio};
-use std::sync::OnceLock;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 const FIXTURE_PLUGIN: &str = "{{fixture_plugin}}";
@@ -27,6 +28,9 @@ struct Scenario {
     description: String,
     /// The first release with what the scenario needs; older binaries skip it.
     since: Option<String>,
+    /// Services to start in Docker, by the name of their Compose file.
+    #[serde(default)]
+    requires: Vec<String>,
     /// Set for every command.
     #[serde(default)]
     env: BTreeMap<String, String>,
@@ -75,6 +79,9 @@ struct WaitRows {
     /// Lines counted across these files together.
     files: Vec<String>,
     at_least: usize,
+    /// Count distinct row ids instead of lines, so duplicates don't end the wait early.
+    #[serde(default)]
+    distinct: bool,
     #[serde(default = "default_within")]
     within: u64,
 }
@@ -173,7 +180,11 @@ fn main() {
             Trial::ignorable_test(name, move || run_file(&path))
         })
         .collect();
-    libtest_mimic::run(&args, trials).exit();
+    let conclusion = libtest_mimic::run(&args, trials);
+    if let Err(error) = services().keep_only(&[]) {
+        eprintln!("{error}");
+    }
+    conclusion.exit();
 }
 
 fn collect(dir: &Path, files: &mut Vec<PathBuf>) {
@@ -195,7 +206,8 @@ fn run_file(path: &Path) -> Result<Completion, Failed> {
     if !cfg!(unix) {
         return Ok(Completion::ignored_with("the scenarios run on Unix"));
     }
-    if let Some(since) = &scenario.since {
+    // The binary built here has what its tree has, even before the version is bumped.
+    if let Some(since) = scenario.since.as_ref().filter(|_| tests_another_binary()) {
         let needed = version(since).ok_or_else(|| format!("since: {since:?} is no version"))?;
         let binary = binary_version()?;
         if binary < needed {
@@ -211,10 +223,16 @@ fn run_file(path: &Path) -> Result<Completion, Failed> {
             "{} is not built: cargo build -p mq-bridge-plugin-fixture",
             plugin.display()
         );
-        if std::env::var_os("MQB_SCENARIO_REQUIRE_ALL").is_some() {
-            return Err(missing.into());
+        return ignored_or_failed(missing);
+    }
+    // Held until the scenario is over: one that needs services has them to itself.
+    let mut running = None;
+    if !scenario.requires.is_empty() {
+        if !docker_runs() {
+            let needed = scenario.requires.join(", ");
+            return ignored_or_failed(format!("needs Docker for {needed}"));
         }
-        return Ok(Completion::ignored_with(missing));
+        running.insert(services()).provide(&scenario.requires)?;
     }
 
     let mut runner = Runner {
@@ -238,6 +256,79 @@ fn run_file(path: &Path) -> Result<Completion, Failed> {
         eprintln!("kept {}", dir.display());
     }
     report.map(|()| Completion::Completed).map_err(Failed::from)
+}
+
+/// Something the scenario needs is not there: ignored, or failed where CI wants every file run.
+fn ignored_or_failed(missing: String) -> Result<Completion, Failed> {
+    match std::env::var_os("MQB_SCENARIO_REQUIRE_ALL") {
+        Some(_) => Err(missing.into()),
+        None => Ok(Completion::ignored_with(missing)),
+    }
+}
+
+/// The services this run started, by name. One that already ran is used and left alone.
+struct Services(Vec<String>);
+
+fn services() -> MutexGuard<'static, Services> {
+    static SERVICES: Mutex<Services> = Mutex::new(Services(Vec::new()));
+    SERVICES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Services {
+    /// Starts what is missing. What only earlier scenarios needed stops first, to save memory.
+    fn provide(&mut self, names: &[String]) -> Result<(), String> {
+        self.keep_only(names)?;
+        for name in names {
+            // The stacks share one Compose project, so another file's services count as orphans.
+            let running = compose(name, &["ps", "--orphans=false", "-q"])?;
+            if self.0.contains(name) || !running.is_empty() {
+                continue;
+            }
+            // Before the start, so that a half-started service is removed too.
+            self.0.push(name.clone());
+            compose(name, &["up", "-d", "--wait", "--wait-timeout", "300"])?;
+        }
+        Ok(())
+    }
+
+    fn keep_only(&mut self, names: &[String]) -> Result<(), String> {
+        // Tracked until it is down, so that the final cleanup tries again after a failure.
+        while let Some(at) = self.0.iter().position(|name| !names.contains(name)) {
+            compose(&self.0[at], &["down", "-v"])?;
+            self.0.remove(at);
+        }
+        Ok(())
+    }
+}
+
+fn docker_runs() -> bool {
+    static RUNS: OnceLock<bool> = OnceLock::new();
+    *RUNS.get_or_init(|| {
+        let info = Command::new("docker").arg("info").output();
+        info.is_ok_and(|output| output.status.success())
+    })
+}
+
+/// Runs `docker compose` on the engine's stack of that name and returns its stdout.
+fn compose(name: &str, args: &[&str]) -> Result<Vec<u8>, String> {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../../tests/integration/docker-compose")
+        .join(format!("{name}.yml"));
+    let output = Command::new("docker")
+        .args(["compose", "-f"])
+        .arg(&file)
+        .args(args)
+        .output()
+        .map_err(|e| format!("docker compose: {e}"))?;
+    if output.status.success() {
+        return Ok(output.stdout);
+    }
+    let error = String::from_utf8_lossy(&output.stderr);
+    Err(format!("docker compose {} for {name}: {error}", args[0]))
+}
+
+fn tests_another_binary() -> bool {
+    std::env::var_os("MQB_TEST_BIN").is_some()
 }
 
 /// `major.minor.patch` of a version, without a pre-release or build suffix.
@@ -385,7 +476,14 @@ impl Runner {
     fn wait_rows(&mut self, wait: &WaitRows) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(wait.within);
         loop {
-            let count: usize = wait.files.iter().map(|f| self.lines(f).len()).sum();
+            let lines = wait.files.iter().flat_map(|f| self.lines(f));
+            let count = match wait.distinct {
+                true => lines
+                    .filter_map(|line| row_id(&line))
+                    .collect::<HashSet<_>>()
+                    .len(),
+                false => lines.count(),
+            };
             if count >= wait.at_least {
                 return Ok(());
             }

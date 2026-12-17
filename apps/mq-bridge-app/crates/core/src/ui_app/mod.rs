@@ -9,7 +9,6 @@ use crate::status_registry::{
     StatusSnapshot, StatusSummary, endpoint_type_label, list_off_thread,
 };
 use anyhow::{Result, anyhow};
-use chrono;
 use metrics_exporter_prometheus::PrometheusHandle;
 use mq_bridge::models::{Endpoint, EndpointType, Route, StaticConfig};
 use mq_bridge::route::{RouteHandle, RouteOutcome};
@@ -38,8 +37,8 @@ mod tests;
 pub use api::*;
 use consumers::*;
 pub use consumers::{collector_consumer_key, collector_route_name, consumer_runtime_key};
-pub use http::UI_ALLOWED_HOSTS_ENV;
 use http::*;
+pub use http::{UI_ALLOWED_HOSTS_ENV, ui_security_headers};
 use storage_security::*;
 pub use storage_security::{ephemeral_message_key, storage_security_for_cli};
 

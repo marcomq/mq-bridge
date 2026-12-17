@@ -1,0 +1,13 @@
+# What run.sh starts for ZAP: the web UI and two HTTP routes, all on loopback.
+ui_addr: "127.0.0.1:19081"
+routes:
+  answers:
+    input: {http: {url: "127.0.0.1:19082"}}
+    output: {static: {body: '{"ok":true}'}}
+  fails:
+    allow_fault_injection: true
+    input: {http: {url: "127.0.0.1:19083"}}
+    output:
+      "null": null
+      middlewares:
+        - random_panic: {mode: json_format_error}

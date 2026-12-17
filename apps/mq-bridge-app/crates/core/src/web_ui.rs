@@ -67,6 +67,7 @@ pub async fn start_web_server(
         endpoint_type: EndpointType::Http(HttpConfig {
             url: bind_addr,
             workers: Some(100),
+            custom_headers: crate::ui_app::ui_security_headers(),
             ..Default::default()
         }),
         ..Default::default()

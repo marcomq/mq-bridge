@@ -107,7 +107,9 @@ curl -X POST http://localhost:8080/hooks/github \
 ```
 
 - **The caller gets its answer when the output has accepted the message**: `202` after the
-  Kafka broker confirmed it. If the output fails, the caller gets an error and can send again.
+  Kafka broker confirmed it. If the output fails, the caller gets a `500` and can send again.
+  A message that a middleware on the **input** rejects is dropped with a `202`; put `transform`
+  and `lookup` on the output if the caller should see their errors.
   With `fire_and_forget: true` the answer is `202` at once, and a failure after that is only
   in the log.
 - **The request body is the payload; headers are metadata.** The listener adds `http_method`,

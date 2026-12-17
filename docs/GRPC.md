@@ -275,6 +275,10 @@ An acknowledgement without a reply returns the default output message, a failed 
 `INTERNAL`, and a request that does not decode returns `INVALID_ARGUMENT`. Streaming methods, and a
 method name without a service name or descriptor, are rejected at construction.
 
+With default route options and no middleware, each call goes straight to the route's output, so
+handler calls run at the same time. With `concurrency` or `batch_size` set, or with a middleware,
+calls go through the route's read loop in batches.
+
 Any caller the listener admits can invoke the method; there is no per-call authorization. Incoming
 call metadata is not passed to the route, so it cannot carry a caller identity downstream. Restrict
 who may call with TLS client certificates on the listener.

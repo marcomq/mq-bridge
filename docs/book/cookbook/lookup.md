@@ -36,6 +36,36 @@ Because the key sits inside `IN (…)`, one query answers the whole batch and ro
 back to messages by `id`. Write `WHERE id = %{payload:customer_id}` instead for one query per
 message. A failed lookup fails only its message; list `retry` / `dlq` after `lookup` to handle it.
 
+## Attach all matching records as an array
+
+`lookup_result: all` answers with every row instead of the first, as a JSON array. It works
+the same on `sqlx`, `clickhouse` and `mongodb`:
+
+```yaml
+input:
+  kafka: { topic: "tickets", url: "localhost:9092" }
+  middlewares:
+    - lookup:
+        from:
+          sqlx:
+            url: "postgres://localhost/crm"
+            table: "orders"
+            lookup_query: "SELECT id, customer_id, status FROM orders WHERE customer_id IN (%{payload:customer_id}::int) ORDER BY id"
+            lookup_result: all
+        into: orders
+```
+
+`{"customer_id": 7}` becomes
+`{"customer_id": 7, "orders": [{"id": 1, "customer_id": 7, "status": "open"}, …]}`. A customer
+without orders gets `[]`, and `lookup.found` is `false`. Nothing limits the number of rows;
+see [All records](../engine/reference.md#all-records-lookup_result-all) for how to cap them.
+
+An `http` lookup needs no setting: a response that is an array is written as an array.
+
+An array that a SQL query builds itself, with `json_agg(…)::text` (Postgres) or
+`json_group_array(…)` (SQLite), arrives as a string. Decode it with
+[`transform`](transform.md#decode-an-embedded-json-string).
+
 ## Several lookups, before the handler
 
 On an input, the handler already sees the enriched message. Lookups in `entries` run in
@@ -100,8 +130,8 @@ at a time; see [`parallel` on an output](../engine/reference.md#on-an-output).
   missing from the payload, e.g. on a CDC delete, is otherwise bound as text and fails.
 - Cast `NUMERIC`, `TIMESTAMPTZ` and similar result columns to `::text`. They arrive as JSON
   strings.
-- A per-message `lookup_query` returns the first row only; use `ORDER BY … LIMIT 1` for
-  "the latest". A batched (`IN`) query takes no plain `LIMIT`.
+- A `lookup_query` answers with the first row only, unless `lookup_result` is `all`; use
+  `ORDER BY … LIMIT 1` for "the latest". A batched (`IN`) query takes no plain `LIMIT`.
 
 A `lookup` combined with per-key totals from `aggregate`, as a runnable example:
 [Enrich events and add per-key totals](../use-cases/enrich-and-aggregate-orders.md).

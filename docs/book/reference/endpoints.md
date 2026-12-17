@@ -56,28 +56,29 @@ workers). To get **Subscriber** (pub/sub) behaviour, per-backend config is requi
 
 | Backend | Subscriber Config (Pub/Sub) | Request-Reply | Nack Support |
 | :--- | :--- | :--- | :--- |
-| **AMQP** | Set `subscribe_mode: true` | Emulated (Property) | **Yes** (Basic.nack) |
+| **AMQP** | Set `subscribe_mode: true` | Input only, emulated (Property) | **Yes** (Basic.nack) |
 | **AWS** | N/A (Use SNS) | No | **Yes** (Visibility Timeout) |
 | **File** | Set `mode: subscribe` | No | Simulated (In-Memory) |
-| **gRPC** | N/A | No | No |
+| **gRPC** | Bridge client input: each `consumer_id` gets every message. Dynamic client: the remote service decides | **Native** (same call) | **Yes** (server: failure sent to the caller; Bridge client: NACK). Dynamic client: No |
 | **HTTP** | N/A | **Native** (Implicit) | **Yes** (HTTP 500) |
 | **IBM MQ** | Set `topic` | No | **Yes** (Tx Rollback) |
-| **Kafka** | Omit `group_id` | Emulated (Header) | Eventual (Skip Offset) |
-| **Memory** (in-process) | Set `subscribe_mode: true` | Emulated (Metadata) | **Yes** (Re-queue), by default **disabled** |
+| **Kafka** | Omit `group_id` | Input only, emulated (Header) | Eventual (Skip Offset) |
+| **Memory** (in-process) | Set `subscribe_mode: true` | Emulated (Metadata) | **Yes** (Re-queue), by default **enabled** |
 | **Memory** (IPC: `ipc://`, `unix://`, `pipe://`) | Not supported | Not supported | **Yes** (Re-queue), by default **enabled**, consumer-local |
 | **MongoDB** | Set `consume: capture_new` (replica set) | Emulated (Metadata) | **Yes** (Unlock) |
-| **MQTT** | Set `clean_session: true` | Emulated (Property) | Eventual (Skip Ack) |
-| **NATS** | Set `subscriber_mode: true` | **Native** (Inbox) | **Yes** (JetStream Nak) |
+| **MQTT** | Set `clean_session: true` | Input only, emulated (Property) | Eventual (Skip Ack) |
+| **NATS** | Set `subscriber_mode: true` | **Native** (Inbox) | **Yes** (JetStream Nak); Core NATS: No |
 | **Postgres CDC** | N/A (streams committed changes) | No | **Yes** (confirmed LSN not advanced) |
 | **Redis Streams** | Set `subscriber_mode: true` | No | Eventual (PEL, un-acked) |
 | **Sled** | Set `delete_after_read: false` | No | **Yes** (Tx Rollback) |
 | **SQLx** | Not supported | No | Eventual (Skip Delete) |
-| **WebSocket** | N/A | No | No |
+| **WebSocket** | N/A | Input only (same connection) | No |
 | **ZeroMQ** | Set `socket_type: "sub"` | **Native** (REQ/REP) | No |
 
 - **Request-Reply** — *Native* uses protocol-level correlation (HTTP connection, NATS reply
   subject). *Emulated* publishes a new message to a reply destination (the `reply_to`
-  metadata field) carrying a `correlation_id`.
+  metadata field) carrying a `correlation_id`. *Input only* means a route can answer a request
+  that arrives there, but an output to this endpoint does not wait for an answer.
 - **Nack** — *Yes* is explicit negative acknowledgement triggering redelivery. *Eventual*
   means redelivery depends on timeout or a connection drop. *Simulated* is handled in-memory.
   *Consumer-local* means the nacked message is retried inside the consumer process and is lost

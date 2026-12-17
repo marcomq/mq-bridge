@@ -1,0 +1,24 @@
+# yaml-language-server: $schema=../scenario.schema.json
+description: |
+  2000 rows over a WebSocket between two routes: each one arrives once, in order.
+files:
+  in.jsonl: {rows: 2000}
+  config.yaml: |
+    # Routes start one after the other in name order, so each listener is up before its callers.
+    routes:
+      server:
+        input: {websocket: {url: 'ws://127.0.0.1:39660'}}
+        output: {file: {path: '{{dir}}/out.jsonl', format: raw}}
+      workers:
+        reconnect_interval_ms: 200
+        input: {file: {path: '{{dir}}/in.jsonl', format: raw}}
+        output: {websocket: {url: 'ws://127.0.0.1:39660'}}
+steps:
+  - spawn: [--no-ui, --no-metrics, --config, config.yaml]
+  - wait_rows: {files: [out.jsonl], at_least: 2000}
+  - signal: TERM
+  - exit: {within: 10, output_not: ["Route 'server' failed"]}
+expect:
+  - files: [out.jsonl]
+    ids: 2000
+    ordered: true

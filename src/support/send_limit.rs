@@ -147,6 +147,10 @@ impl MessagePublisher for SendLimit {
         self.inner.takes_publish_turn()
     }
 
+    fn answers_requests(&self) -> bool {
+        self.inner.answers_requests()
+    }
+
     fn as_any(&self) -> &dyn Any {
         self.inner.as_any()
     }

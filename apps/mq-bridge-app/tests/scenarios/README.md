@@ -17,7 +17,8 @@ or an older version; `MQB_TEST_PLUGIN` loads plugins as in the other CLI tests.
 
 Comparing releases: run the files against the old binary and read the failures. A
 scenario that needs a config key, flag or syntax the old release lacks carries `since`, so
-it is reported as ignored there; a scenario without it that fails on the old release shows
+it is reported as ignored there (`since` applies only with `MQB_TEST_BIN`: the binary built
+here has everything its tree has); a scenario without it that fails on the old release shows
 behaviour that changed since.
 
 ```sh
@@ -27,6 +28,13 @@ MQB_TEST_BIN=/path/to/mq-bridge-app-1.7.0 cargo test --manifest-path apps/mq-bri
 Scenarios using `{{fixture_plugin}}` need `cargo build -p mq-bridge-plugin-fixture` (from
 the repository root) first; without it they are ignored, or fail with
 `MQB_SCENARIO_REQUIRE_ALL=1`, as CI sets.
+
+Scenarios with `requires` need Docker; without it they are ignored, or fail with
+`MQB_SCENARIO_REQUIRE_ALL=1`. The runner starts each service from
+`tests/integration/docker-compose/<name>.yml` and stops it again. Such scenarios run one at a
+time. A service that is already running is used and left running, so write tables with
+`--load-mode replace` (rows of an earlier run may still be there) and don't expect a generated
+`id`, which goes on counting.
 
 To turn a bug report into a test, write it down here first, see it fail, then fix it.
 
@@ -43,6 +51,7 @@ instead of one they would guess from the folder name.
 description: |            # what the scenario proves; printed when it fails
   ...
 since: "2.0.0"            # first release with what it needs; older binaries skip it
+requires: [postgres]      # services to start in Docker, named like their Compose files
 env:                      # set for every command
   MQB_PLUGIN_CALL_TIMEOUT_SECS: "1"
 files:                    # written into the scenario's directory before the first step
@@ -54,7 +63,7 @@ steps:                    # each step is one of:
   - run: [copy, --from, ..., --drain]   # start the binary, wait for it to exit
     exit: {code: 0}                     # optional, the default
   - spawn: [--no-ui, --config, config.yaml]   # start it and go on
-  - wait_rows: {files: [out.jsonl], at_least: 300, within: 60}
+  - wait_rows: {files: [out.jsonl], at_least: 300, within: 60}   # distinct: true counts ids, not lines
   - sleep_ms: 500
   - signal: TERM          # TERM, INT or KILL, to the spawned process
   - exit:                 # wait for the spawned process

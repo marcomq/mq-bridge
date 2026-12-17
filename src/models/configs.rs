@@ -519,6 +519,21 @@ pub struct CookieJarMiddleware {
     pub max_cookies: usize,
 }
 
+/// Metadata middleware configuration.
+///
+/// Sets and removes metadata of each message. `set` reads the message before anything changes.
+#[derive(Debug, Default, Deserialize, Serialize, Clone)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct MetadataMiddleware {
+    /// Metadata keys to set. Values may use `%{payload:…}`, `%{metadata:…}`, `%{message:…}` and `%{gen:…}`.
+    #[serde(default)]
+    pub set: HashMap<String, String>,
+    /// Metadata keys to remove, e.g. `correlation_id`. Names must match exactly.
+    #[serde(default)]
+    pub remove: Vec<String>,
+}
+
 /// Weak Join middleware configuration.
 ///
 /// Correlates messages by a metadata key and joins them within a timeout window.
@@ -901,6 +916,24 @@ pub enum SqlTimestamps {
 impl SqlTimestamps {
     fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+}
+
+/// What a database lookup answers with.
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum LookupResult {
+    /// The first record.
+    #[default]
+    First,
+    /// An array of every record, `[]` when there is none.
+    All,
+}
+
+impl LookupResult {
+    fn is_first(&self) -> bool {
+        *self == Self::First
     }
 }
 
@@ -1849,6 +1882,10 @@ pub struct MongoDbConfig {
     /// (Publisher only) Extended-JSON aggregation pipeline template for `lookup`; answers with the first result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aggregate_query: Option<String>,
+    /// (Publisher only, with `find` or `aggregate_query`) `first` (default): a lookup answers with the first document.
+    /// `all`: with an array of every document, `[]` when there is none; a batched query groups them by key.
+    #[serde(default, skip_serializing_if = "LookupResult::is_first")]
+    pub lookup_result: LookupResult,
     /// Internal: Extended-JSON update (document or pipeline) upserted on the `find` match;
     /// the lookup then answers with the updated document. Opt-in write for keyed counters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1967,6 +2004,34 @@ pub struct ZeroMqConfig {
     /// (REQ publisher only) Timeout in ms for one request/reply exchange before it is reported as failed. Defaults to 30000.
     #[serde(default)]
     pub request_timeout_ms: Option<u64>,
+    /// (`omq` backend) On shutdown, wait up to this many ms to hand queued sends to a peer before dropping them. Defaults to 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linger_ms: Option<u64>,
+    /// CURVE (CurveZMQ, RFC 26): encrypts the connection and authenticates the peers. Needs the `omq` backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curve: Option<ZeroMqCurveConfig>,
+}
+
+/// CURVE keys for a ZeroMQ socket, Z85-encoded (40 characters) as libzmq and
+/// pyzmq write them (`zmq_curve_keypair`, `zmq.curve_keypair()`).
+///
+/// Which side is the CURVE server is independent of `bind`: with `server_key` set
+/// the socket is a client, without it a server. A server without
+/// `allowed_clients` admits every client that knows its public key, as libzmq
+/// does without a ZAP handler; the connection is still encrypted.
+#[derive(Deserialize, Serialize, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ZeroMqCurveConfig {
+    /// This socket's long-term secret key (Z85); its public key is derived from it. Supports `${env:VAR}`.
+    #[cfg_attr(feature = "schema", schemars(extend("format"="password")))]
+    pub secret_key: String,
+    /// Client side: the server's public key (Z85). Unset makes this socket the CURVE server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_key: Option<String>,
+    /// Server side: public keys (Z85) of the clients allowed to connect. Empty admits any client.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_clients: Vec<String>,
 }
 
 /// ZeroMQ wire format.
@@ -2005,14 +2070,15 @@ pub enum ZeroMqSocketType {
 /// ZeroMQ backend implementation.
 ///
 /// `omq` uses `omq-tokio` (omq.rs) — much faster on the per-message `raw`/`raw_framed`
-/// path and adds CURVE/PLAIN security — and requires the `zeromq-omq` build feature
-/// (MSRV 1.93). `zmq` uses the `zeromq` crate (pure-Rust zmq.rs) and covers every
-/// socket type.
+/// path and the only one with CURVE security — and requires the `zeromq-omq` build
+/// feature (MSRV 1.92). `zmq` uses the `zeromq` crate (pure-Rust zmq.rs), covers every
+/// socket type and has no security mechanism.
 ///
 /// `try_omq` is the default: it picks `omq` when that feature is compiled in and the
 /// configured socket type is supported there, and falls back to `zmq` otherwise, so a
 /// build without `zeromq-omq` still runs. Name a backend explicitly to make the choice
-/// a hard requirement instead — a missing feature is then a startup error.
+/// a hard requirement instead — a missing feature is then a startup error. With
+/// `curve` set, `try_omq` never falls back: without `omq` it is a startup error too.
 #[derive(Debug, Deserialize, Serialize, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
@@ -2363,6 +2429,9 @@ pub struct WebSocketConfig {
     /// (Consumer only) Maximum number of concurrent connections; additional connections receive 503. Unset = no limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_connections: Option<usize>,
+    /// (Consumer only) Answer a frame the route failed with a JSON error frame instead of nothing.
+    #[serde(default)]
+    pub error_replies: bool,
 }
 
 // --- IBM MQ Specific Configuration ---
@@ -2666,6 +2735,10 @@ pub struct SqlxConfig {
     /// (%{payload:id})` to answer a whole batch in one query, matching rows by `id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lookup_query: Option<String>,
+    /// (Publisher only, with `lookup_query`) `first` (default): a lookup answers with the first row.
+    /// `all`: with an array of every row, `[]` when there is none; a batched query groups them by key.
+    #[serde(default, skip_serializing_if = "LookupResult::is_first")]
+    pub lookup_result: LookupResult,
     /// (Consumer only) Optional. A custom SQL SELECT query to fetch messages. This is only supported for PostgreSQL and Microsoft SQL Server.
     /// The query must include a placeholder for the batch size (`$1` for PostgreSQL, `@p1` for SQL Server).
     /// The bridge will bind the route's `batch_size` to this placeholder.
@@ -2806,6 +2879,10 @@ pub struct ClickHouseConfig {
     /// (%{payload:id})` to answer a whole batch in one query, matching rows by `id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lookup_query: Option<String>,
+    /// (Publisher only, with `lookup_query`) `first` (default): a lookup answers with the first row.
+    /// `all`: with an array of every row, `[]` when there is none; a batched query groups them by key.
+    #[serde(default, skip_serializing_if = "LookupResult::is_first")]
+    pub lookup_result: LookupResult,
     /// (Consumer only) Read an existing table **non-destructively** and resumably, paging by this
     /// monotonic column (`SELECT … WHERE {cursor_column} > {last} ORDER BY {cursor_column} ASC LIMIT n`)
     /// and persisting the last read value under `cursor_id`.

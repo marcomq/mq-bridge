@@ -6,7 +6,7 @@
 use super::*;
 use crate::endpoints::{create_consumer_from_route, create_publisher_from_route};
 use crate::models::{Config, Endpoint, EndpointType, StreamBufferConfig};
-use crate::test_utils::get_free_port;
+use crate::test_utils::{LostOnce, get_free_port};
 use hyper::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_TYPE};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1347,6 +1347,41 @@ async fn test_http_route_inline_response_does_not_echo_unchanged_request_headers
     assert!(response.headers().get("x-request-id").is_none());
     let body = response.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(body, Bytes::from_static(br#"{"value":1}"#));
+
+    handle.stop().await;
+    let _ = handle.join().await;
+}
+
+#[tokio::test]
+async fn an_inline_response_keeps_headers_that_equal_the_requests_but_are_its_own() {
+    init_crypto();
+    let addr = format!("127.0.0.1:{}", get_free_port());
+    let input = Endpoint::new(EndpointType::Http(HttpConfig::new(addr.clone())));
+    let mut output = Endpoint::new_response();
+    output.middlewares = serde_json::from_value(serde_json::json!([
+        { "metadata": { "set": { "x-tenant": "acme" } } }
+    ]))
+    .unwrap();
+    output.handler = Some(std::sync::Arc::new(|msg: CanonicalMessage| async move {
+        let msg = msg.with_metadata_kv("vary", "accept-encoding");
+        Ok(crate::traits::Handled::Publish(msg))
+    }));
+    let route = crate::Route::new(input, output);
+    let handle = route.run("http_inline_own_headers").await.unwrap();
+
+    let client = hyper_util::client::legacy::Client::builder(TokioExecutor::new())
+        .build(HttpConnector::new());
+    let request = Request::builder()
+        .uri(format!("http://{addr}/"))
+        .header("x-tenant", "acme")
+        .header("vary", "accept-encoding")
+        .header("x-request-id", "req-123")
+        .body(http_body_util::Full::<Bytes>::default())
+        .unwrap();
+    let response = client.request(request).await.unwrap();
+    assert_eq!(response.headers().get("x-tenant").unwrap(), "acme");
+    assert_eq!(response.headers().get("vary").unwrap(), "accept-encoding");
+    assert!(response.headers().get("x-request-id").is_none());
 
     handle.stop().await;
     let _ = handle.join().await;
@@ -3058,4 +3093,377 @@ async fn a_pooled_connection_the_server_closed_is_replaced() {
         assert!(sent.is_ok(), "{sent:?}");
     }
     assert_eq!(accepted.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn a_secret_header_name_is_decoded_after_the_env_round_trip() {
+    // `Authorization` as `extract_secrets` encodes it.
+    let encoded = "417574686F72697A6174696F6E";
+    let headers = [
+        (encoded, "new"),
+        ("Authorization", "old"),
+        ("authorization", "old"),
+        ("X-Trace", "t"),
+    ];
+    let config = HttpConfig {
+        url: "127.0.0.1:0".to_string(),
+        custom_headers: headers
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .into(),
+        ..Default::default()
+    };
+    let (_rx, state, _) = setup_http_state_and_channel(&config, None, Vec::new()).unwrap();
+    assert_eq!(state.custom_headers.len(), 2);
+    assert_eq!(state.custom_headers["Authorization"], "new");
+    assert_eq!(state.custom_headers["X-Trace"], "t");
+}
+
+/// What callers see when the output fails: an error status for every failed message, and a
+/// listener that stays open. Only failures without any success in between reconnect the route.
+#[tokio::test]
+async fn failed_sends_answer_500_and_keep_the_listener_open() {
+    init_crypto();
+    let addr = format!("127.0.0.1:{}", get_free_port());
+    let input = Endpoint::new(EndpointType::Http(HttpConfig {
+        url: addr.clone(),
+        ..Default::default()
+    }));
+    let output = Endpoint::new(EndpointType::Null);
+    let mut route =
+        crate::Route::new(input, output).with_handler(|msg: CanonicalMessage| async move {
+            match msg.get_payload_str().as_ref() {
+                "refused" => Err(crate::HandlerError::NonRetryable(anyhow::anyhow!(
+                    "refused"
+                ))),
+                "busy" => Err(crate::HandlerError::Retryable(anyhow::anyhow!("busy"))),
+                _ => Ok(crate::Handled::Ack),
+            }
+        });
+    // Longer than the test: a reconnect would leave the port closed.
+    route.options.reconnect_interval_ms = 60_000;
+    let handle = route.run("http_failed_sends").await.unwrap();
+
+    let client = reqwest::Client::new();
+    let post = |body: &'static str| client.post(format!("http://{addr}")).body(body).send();
+    let cases = [("refused", 500), ("ok", 202), ("busy", 500), ("ok", 202)];
+    for round in 0..6 {
+        for (body, expected) in cases {
+            let status = post(body).await.unwrap().status().as_u16();
+            assert_eq!(status, expected, "{body} in round {round}");
+        }
+    }
+
+    // In one batch, each caller gets the answer to its own message.
+    let mixed = (0..60).map(|i| cases[i % 2]).map(|(body, expected)| {
+        let sent = post(body);
+        async move { assert_eq!(sent.await.unwrap().status().as_u16(), expected, "{body}") }
+    });
+    futures::future::join_all(mixed).await;
+
+    // A short outage under load stays below the time limit.
+    for _ in 0..30 {
+        assert_eq!(post("busy").await.unwrap().status().as_u16(), 500);
+    }
+    assert_eq!(post("ok").await.unwrap().status().as_u16(), 202);
+    handle.stop().await;
+}
+
+/// A request the output refuses is answered 500 and nacked, so the route counts no drop, alone
+/// in a batch or next to a retryable failure.
+#[tokio::test]
+async fn refused_requests_are_not_counted_as_dropped() {
+    init_crypto();
+    let (addr, handle) = start_fault_route(AnsweredBy::ReadLoop, "").await;
+    let client = reqwest::Client::new();
+    for _ in 0..3 {
+        assert_eq!(post(&client, &addr, "refused").await, 500);
+    }
+    let mixed = (0..40).map(|i| {
+        let (body, expected) = [("refused", 500), ("busy", 500), ("ok", 200)][i % 3];
+        let (client, addr) = (client.clone(), addr.clone());
+        async move { assert_eq!(post(&client, &addr, body).await, expected, "{body}") }
+    });
+    futures::future::join_all(mixed).await;
+    assert_eq!(handle.dropped().total, 0);
+    handle.stop().await;
+}
+
+/// Fails or answers as the request body says; a number is the status of the reply.
+async fn fault_handler(msg: CanonicalMessage) -> Result<crate::Handled, crate::HandlerError> {
+    let body = msg.get_payload_str().into_owned();
+    match body.as_str() {
+        "refused" => Err(crate::HandlerError::NonRetryable(anyhow::anyhow!(
+            "refused"
+        ))),
+        "busy" => Err(crate::HandlerError::Retryable(anyhow::anyhow!("busy"))),
+        "lost" => Err(crate::HandlerError::Connection(anyhow::anyhow!("lost"))),
+        "ok" => Ok(crate::Handled::Publish(msg)),
+        status => Ok(crate::Handled::Publish(
+            CanonicalMessage::from("reply").with_metadata_kv(HTTP_STATUS_CODE, status),
+        )),
+    }
+}
+
+/// How a request gets from the listener to what answers it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AnsweredBy {
+    /// The handler, from the connection's task.
+    Inline,
+    /// The handler, behind the route's read loop.
+    ReadLoop,
+    /// Another HTTP server that runs the handler.
+    Upstream,
+}
+
+async fn start_fault_route(
+    answered_by: AnsweredBy,
+    upstream: &str,
+) -> (String, crate::route::RouteHandle) {
+    let addr = format!("127.0.0.1:{}", get_free_port());
+    let input = Endpoint::new(EndpointType::Http(HttpConfig {
+        url: addr.clone(),
+        inline_response_fast_path: Some(answered_by == AnsweredBy::Inline),
+        ..Default::default()
+    }));
+    let mut route = match answered_by {
+        AnsweredBy::Upstream => crate::Route::new(
+            input,
+            Endpoint::new(EndpointType::Http(HttpConfig {
+                url: format!("http://{upstream}"),
+                ..Default::default()
+            })),
+        ),
+        _ => crate::Route::new(input, Endpoint::new_response()).with_handler(fault_handler),
+    };
+    // Longer than any test: a route that reconnects stays away.
+    route.options.reconnect_interval_ms = 60_000;
+    let handle = route.run(&format!("http_fault_{addr}")).await.unwrap();
+    (addr, handle)
+}
+
+async fn post(client: &reqwest::Client, addr: &str, body: &'static str) -> u16 {
+    let sent = client.post(format!("http://{addr}")).body(body).send();
+    sent.await.unwrap().status().as_u16()
+}
+
+/// Sends nothing but `body` for longer than a route tolerates failures, then checks that the
+/// route never went away. `between` is sent after each one, if set.
+async fn assert_stays_up(cases: &[(AnsweredBy, &'static str, u16, Option<&'static str>)]) {
+    init_crypto();
+    let (upstream, upstream_handle) = start_fault_route(AnsweredBy::Inline, "").await;
+    let runs = cases.iter().map(|&(answered_by, body, expected, between)| {
+        let upstream = upstream.clone();
+        async move {
+            let case = format!("{answered_by:?} {body}, then {between:?}");
+            let (addr, handle) = start_fault_route(answered_by, &upstream).await;
+            let client = reqwest::Client::new();
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(6) {
+                assert_eq!(post(&client, &addr, body).await, expected, "{case}");
+                if let Some(between) = between {
+                    assert_eq!(post(&client, &addr, between).await, 200, "{case}");
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(handle.status().healthy, "{case}: {:?}", handle.status());
+            assert_eq!(post(&client, &addr, "ok").await, 200, "{case}");
+            handle.stop().await;
+        }
+    });
+    futures::future::join_all(runs).await;
+    upstream_handle.stop().await;
+}
+
+/// What a client can cause by itself must not take the route away from the others.
+#[tokio::test]
+async fn error_answers_do_not_restart_the_route() {
+    use AnsweredBy::*;
+    assert_stays_up(&[
+        (Inline, "400", 400, None),
+        (Inline, "500", 500, None),
+        (Inline, "refused", 500, None),
+        (Inline, "busy", 500, None),
+        (Inline, "lost", 500, None),
+        (ReadLoop, "400", 400, None),
+        (ReadLoop, "500", 500, None),
+        (ReadLoop, "refused", 500, None),
+        (Upstream, "400", 500, None),
+        // One success in between is enough, however many requests fail.
+        (ReadLoop, "busy", 500, Some("ok")),
+        (Upstream, "500", 500, Some("ok")),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn retryable_failures_do_not_restart_the_route() {
+    use AnsweredBy::*;
+    assert_stays_up(&[
+        (ReadLoop, "busy", 500, None),
+        (ReadLoop, "lost", 500, Some("ok")),
+        (Upstream, "429", 500, None),
+        (Upstream, "500", 500, None),
+        (Upstream, "503", 500, None),
+    ])
+    .await;
+}
+
+/// 404 would tell a client not to try again, but the route may be back soon.
+#[tokio::test]
+async fn an_open_connection_gets_503_once_the_last_route_is_gone() {
+    init_crypto();
+    let (addr, handle) = start_fault_route(AnsweredBy::ReadLoop, "").await;
+    let client = reqwest::Client::new();
+    assert_eq!(post(&client, &addr, "ok").await, 200);
+    handle.stop().await;
+    handle.join().await.unwrap();
+    assert_eq!(post(&client, &addr, "ok").await, 503);
+}
+
+/// A new output doesn't need a new listener: clients get 500 meanwhile, never a closed port.
+#[tokio::test]
+async fn a_lost_output_is_replaced_behind_the_open_listener() {
+    init_crypto();
+    let addr = format!("127.0.0.1:{}", get_free_port());
+    let input = EndpointType::Http(HttpConfig::new(addr.clone()));
+    let (output, handle) = LostOnce::start_route("http_lost_once", input, 200).await;
+    let mut refused = 0;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            // A client of its own, so that each request needs the port to be open.
+            match post(&reqwest::Client::new(), &addr, "x").await {
+                500 => refused += 1,
+                status => break assert_eq!(status, 202),
+            }
+            if refused == 6 {
+                output.recover();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the output must come back");
+    assert!(
+        refused > 5,
+        "only {refused} requests while the output was away"
+    );
+    assert_eq!(output.connects(), 3);
+
+    handle.stop().await;
+}
+
+/// Stopped while the output is away, the route still closes its port.
+#[tokio::test]
+async fn a_route_stopped_without_an_output_closes_its_port() {
+    init_crypto();
+    let addr = format!("127.0.0.1:{}", get_free_port());
+    let input = EndpointType::Http(HttpConfig::new(addr.clone()));
+    let (_, handle) = LostOnce::start_route("http_lost_stop", input, 60_000).await;
+    let client = reqwest::Client::new();
+    for _ in 0..3 {
+        assert_eq!(post(&client, &addr, "x").await, 500);
+    }
+    handle.stop().await;
+    tokio::time::timeout(Duration::from_secs(5), handle.join())
+        .await
+        .expect("the stop must not wait for the output")
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(tokio::net::TcpStream::connect(&addr).await.is_err());
+}
+
+/// Requests of different clients share a batch in the read loop, but not their failures.
+#[tokio::test]
+async fn a_retryable_failure_fails_only_its_own_caller() {
+    init_crypto();
+    let addr = format!("127.0.0.1:{}", get_free_port());
+    let input = Endpoint::new(EndpointType::Http(HttpConfig::new(addr.clone())));
+    let route = crate::Route::new(input, Endpoint::new(EndpointType::Null)).with_handler(
+        |msg: CanonicalMessage| async move {
+            // Long enough for the other requests to queue up behind the first one.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            fault_handler(msg).await
+        },
+    );
+    let handle = route.run("http_shared_batch").await.unwrap();
+    let client = reqwest::Client::new();
+    let sent = (0..60).map(|i| {
+        let (body, expected) = [("busy", 500), ("ok", 202)][usize::from(i % 10 != 0)];
+        let status = post(&client, &addr, body);
+        async move { (body, status.await, expected) }
+    });
+    let wrong: Vec<_> = (futures::future::join_all(sent).await.into_iter())
+        .filter(|(_, status, expected)| status != expected)
+        .collect();
+    assert!(wrong.is_empty(), "{} of 60: {wrong:?}", wrong.len());
+    handle.stop().await;
+}
+
+/// What an output or one of its middlewares does with a message reaches the caller: a failure
+/// is a 500, a `dlq` that takes it is a delivery, and a message an input middleware drops is
+/// acknowledged. The same on the inline path, behind the read loop and in batches.
+#[cfg(feature = "filter")]
+#[tokio::test]
+async fn output_failures_reach_the_caller_on_every_path() {
+    init_crypto();
+    let fault = |mode: &str| serde_json::json!({ "random_panic": { "mode": mode } });
+    let dlq = serde_json::json!({ "dlq": { "endpoint": { "null": null } } });
+    let keep = serde_json::json!({ "filter": "keep" });
+    let cases = [
+        ("refused", vec![], vec![fault("json_format_error")], 500),
+        ("retryable", vec![], vec![fault("timeout")], 500),
+        ("disconnected", vec![], vec![fault("disconnect")], 500),
+        ("panicked", vec![], vec![fault("panic")], 500),
+        (
+            "refused into a dlq",
+            vec![],
+            vec![fault("json_format_error"), dlq],
+            202,
+        ),
+        ("dropped by the input", vec![keep], vec![], 202),
+    ];
+    let paths = [
+        ("inline", None, None),
+        ("read loop", Some(4), None),
+        ("batched", Some(2), Some(8)),
+    ];
+    let mut wrong = Vec::new();
+    for (case, input_middlewares, output_middlewares, expected) in &cases {
+        for (path, concurrency, batch_size) in paths {
+            let addr = format!("127.0.0.1:{}", get_free_port());
+            let input: Endpoint = serde_json::from_value(serde_json::json!({
+                "http": { "url": addr, "inline_response_fast_path": concurrency.is_none() },
+                "middlewares": input_middlewares,
+            }))
+            .unwrap();
+            let output: Endpoint = serde_json::from_value(serde_json::json!({
+                "null": null, "middlewares": output_middlewares,
+            }))
+            .unwrap();
+            let mut route = crate::Route::new(input, output);
+            route.options.allow_fault_injection = true;
+            route.options.reconnect_interval_ms = 60_000;
+            if let Some(concurrency) = concurrency {
+                route.options.concurrency = concurrency;
+            }
+            if let Some(batch_size) = batch_size {
+                route.options.batch_size = batch_size;
+            }
+            let handle = route.run(&format!("http_matrix_{addr}")).await.unwrap();
+            let client = reqwest::Client::new();
+            let sends = (0..12).map(|_| async {
+                let sent = client
+                    .post(format!("http://{addr}"))
+                    .body(r#"{"keep":false}"#);
+                sent.send().await.map(|r| r.status().as_u16()).unwrap_or(0)
+            });
+            let statuses = futures::future::join_all(sends).await;
+            let after = post(&client, &addr, r#"{"keep":false}"#).await;
+            if statuses.iter().any(|status| status != expected) || after != *expected {
+                wrong.push(format!("{case} on the {path}: {statuses:?} then {after}"));
+            }
+            handle.stop().await;
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

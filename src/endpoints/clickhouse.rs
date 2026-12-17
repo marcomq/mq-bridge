@@ -19,7 +19,7 @@
 use super::poll::PollBackoff;
 use crate::CanonicalMessage;
 use crate::checkpoint::{self, CheckpointBackend, CheckpointStore, VersionedCheckpoint};
-use crate::models::{ClickHouseConfig, Compression};
+use crate::models::{ClickHouseConfig, Compression, LookupResult};
 use crate::support::cursor_batch::{CursorPosition, Unsettled};
 use crate::support::interpolation::{Piece, pick_fields, pieces};
 use crate::support::lookup_batch::{self, ListQuery};
@@ -129,7 +129,7 @@ struct LookupQuery {
 
 impl LookupQuery {
     fn parse(sql: &str) -> anyhow::Result<Self> {
-        let list = lookup_batch::parse_sql(sql)?;
+        let list = lookup_batch::parse_sql(sql, true)?;
         let mut parts = Vec::new();
         let mut tokens = Vec::new();
         let mut part = String::new();
@@ -479,6 +479,16 @@ pub struct ClickHousePublisher {
     wait_for_async_insert: bool,
     /// Set by `lookup_query`: a read-only lookup publisher.
     lookup: Option<LookupQuery>,
+    lookup_result: LookupResult,
+}
+
+/// The rows of a `JSONEachRow` answer.
+fn json_rows(body: &str) -> impl Iterator<Item = Result<serde_json::Value, PublisherError>> + '_ {
+    body.lines().filter(|l| !l.trim().is_empty()).map(|line| {
+        serde_json::from_str(line).map_err(|e| {
+            PublisherError::NonRetryable(anyhow!("ClickHouse returned a non-JSON row: {e}"))
+        })
+    })
 }
 
 /// Metadata key telling whether a `lookup_query` returned a row.
@@ -499,6 +509,9 @@ impl ClickHousePublisher {
                 }
             }
         }
+        if config.lookup_result != LookupResult::First && config.lookup_query.is_none() {
+            bail!("`lookup_result` needs a `lookup_query`");
+        }
         let client = ChClient::from_config(config)?;
         client
             .run("SELECT 1", &[], false)
@@ -516,10 +529,12 @@ impl ClickHousePublisher {
                 .as_deref()
                 .map(LookupQuery::parse)
                 .transpose()?,
+            lookup_result: config.lookup_result,
         })
     }
 
-    /// Runs `lookup_query` and answers with its first row, or an empty payload.
+    /// Runs `lookup_query` and answers with its first row (an empty payload without one), or
+    /// with all of them.
     async fn lookup_one(&self, message: &CanonicalMessage) -> Result<Sent, PublisherError> {
         let Some(query) = &self.lookup else {
             return Err(PublisherError::NonRetryable(anyhow!(
@@ -527,15 +542,23 @@ impl ClickHousePublisher {
             )));
         };
         let row = match &query.list {
-            Some(list) => self
-                .lookup_list(list, std::slice::from_ref(message))
-                .await?
-                .pop()
-                .flatten()
-                .map(|v| v.to_string().into_bytes()),
+            Some(list) => {
+                let answer = self
+                    .lookup_list(list, std::slice::from_ref(message))
+                    .await?
+                    .pop()
+                    .flatten();
+                return lookup_batch::response(answer.as_ref(), message.message_id, FOUND_KEY)
+                    .map(Sent::Response);
+            }
             None => {
                 let (sql, params) = query.render(message);
                 let body = self.select(&sql, &params).await?;
+                if self.lookup_result == LookupResult::All {
+                    let rows = json_rows(&body).collect::<Result<Vec<_>, _>>()?.into();
+                    return lookup_batch::response(Some(&rows), message.message_id, FOUND_KEY)
+                        .map(Sent::Response);
+                }
                 body.lines()
                     .find(|l| !l.trim().is_empty())
                     .map(|r| r.as_bytes().to_vec())
@@ -573,13 +596,14 @@ impl ClickHousePublisher {
                 format!("{{p{i}:{ty}}}")
             });
             let body = self.select(&sql, &params).await?;
-            for line in body.lines().filter(|l| !l.trim().is_empty()) {
-                records.push(serde_json::from_str(line).map_err(|e| {
-                    PublisherError::NonRetryable(anyhow!("ClickHouse returned a non-JSON row: {e}"))
-                })?);
+            let from = records.len();
+            for row in json_rows(&body) {
+                records.push(row?);
             }
+            lookup_batch::keep_chunk(&mut records, from, &keys, chunk, &list.key);
         }
-        lookup_batch::answer(&keys, records, &list.key).map_err(PublisherError::NonRetryable)
+        lookup_batch::answer(&keys, records, &list.key, self.lookup_result)
+            .map_err(PublisherError::NonRetryable)
     }
 
     fn insert_settings(&self) -> &'static [(&'static str, &'static str)] {
@@ -662,6 +686,10 @@ impl ClickHousePublisher {
             ("default_format", "JSONEachRow"),
             ("output_format_json_quote_64bit_integers", "0"),
         ];
+        // Otherwise an error after the first rows arrives as another row, under HTTP 200.
+        if self.lookup_result == LookupResult::All {
+            extra.push(("wait_end_of_query", "1"));
+        }
         extra.extend(params.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         self.client.run(sql, &extra, false).await.map_err(|e| {
             match e.downcast_ref::<ChHttpError>() {
@@ -684,6 +712,12 @@ impl MessagePublisher for ClickHousePublisher {
     ) -> Result<SentBatch, PublisherError> {
         if messages.is_empty() {
             return Ok(SentBatch::Ack);
+        }
+        if let Some(list) = self.lookup.as_ref().and_then(|q| q.list.as_ref()) {
+            let answers = self.lookup_list(list, &messages).await;
+            if let Some(sent) = lookup_batch::sent_batch(&messages, answers, FOUND_KEY) {
+                return sent;
+            }
         }
         if self.lookup.is_some() {
             return crate::traits::send_batch_helper(self, messages, |p, m| {
@@ -827,6 +861,13 @@ fn arrow_rows(
 }
 
 // --- Consumer (cursor source) ---
+
+/// Commits come in order here, so settled batches need no order: they are matched exactly.
+impl crate::support::cursor_batch::CursorOrder for ChCursor {
+    fn before(&self, _other: &Self) -> Option<bool> {
+        None
+    }
+}
 
 /// A resume cursor value; encodes losslessly to/from the checkpoint store's opaque string.
 #[derive(Debug, Clone, PartialEq)]
@@ -1030,10 +1071,7 @@ impl ClickHouseCursorReader {
                 config.max_polling_interval_ms.map(Duration::from_millis),
             ),
             checkpoint,
-            position: Arc::new(Mutex::new(CursorPosition {
-                last: last_value,
-                epoch: 0,
-            })),
+            position: Arc::new(Mutex::new(CursorPosition::new(last_value, Vec::new()))),
         })
     }
 }
@@ -1048,7 +1086,7 @@ impl MessageConsumer for ClickHouseCursorReader {
             });
         }
 
-        let (messages, cursors, last, epoch) = loop {
+        let (messages, cursors, last, batch) = loop {
             let (last, epoch) = {
                 let position = self.position.lock().unwrap();
                 (position.last.clone(), position.epoch)
@@ -1162,7 +1200,7 @@ impl MessageConsumer for ClickHouseCursorReader {
             }
             // Advance optimistically; rolled back in commit if a row is not acked.
             position.last = cursors.last().cloned();
-            break (messages, cursors, last, epoch);
+            break (messages, cursors, last, position.hand_out());
         };
         trace!(
             count = messages.len(),
@@ -1173,7 +1211,7 @@ impl MessageConsumer for ClickHouseCursorReader {
         let mut unsettled = Unsettled {
             position: self.position.clone(),
             resume_from: last,
-            epoch,
+            batch,
             settled: false,
         };
         let commit = Box::new(move |dispositions: Vec<MessageDisposition>| {
@@ -1336,6 +1374,25 @@ mod tests {
                 (String::from_utf8_lossy(&m.payload).into_owned(), retryable)
             })
             .collect()
+    }
+
+    /// The server matches loosely: each of the two chunk queries returns both rows of `a`.
+    #[tokio::test]
+    async fn a_row_returned_for_two_lookup_chunks_is_collected_once() {
+        let row = r#"{"id":"a","n":1}"#;
+        let url = serve(move |_| (200, format!("{row}\n{row}\n"))).await;
+        let mut config = config(&url);
+        config.lookup_query = Some("SELECT id, n FROM t WHERE id IN (%{payload:id})".into());
+        config.lookup_result = LookupResult::All;
+        let publisher = ClickHousePublisher::new(&config).await.unwrap();
+        let ask = |id: &str| msg(&serde_json::json!({ "id": id }), &[]);
+        let mut requests = vec![ask("A")];
+        requests.extend((1..lookup_batch::MAX_KEYS_PER_QUERY).map(|i| ask(&format!("k{i}"))));
+        requests.push(ask("a"));
+        let answers = publisher.lookup_batch(&requests).await.unwrap().unwrap();
+        assert_eq!(answers[0], Some(serde_json::json!([])));
+        let row = serde_json::json!({"id": "a", "n": 1});
+        assert_eq!(answers.last(), Some(&Some(serde_json::json!([row, row]))));
     }
 
     #[tokio::test]

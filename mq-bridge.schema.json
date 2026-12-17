@@ -81,7 +81,7 @@
           "default": false
         },
         "exit_on_empty": {
-          "description": "If true, the route exits gracefully once the source yields an empty batch\n(drain-then-exit). Off by default — routes normally poll indefinitely.\nA drain that fails before it delivered anything ends at once; later it gives up after ten reconnects.",
+          "description": "If true, the route exits gracefully once the source yields an empty batch\n(drain-then-exit). Off by default — routes normally poll indefinitely.\nA drain that fails before it delivered anything ends at once; later after ten reconnects without a commit between.",
           "type": "boolean"
         },
         "required_delivery": {
@@ -767,6 +767,19 @@
           },
           "required": [
             "cookie_jar"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "Sets and removes message metadata. Input and output.",
+          "type": "object",
+          "properties": {
+            "metadata": {
+              "$ref": "#/$defs/MetadataMiddleware"
+            }
+          },
+          "required": [
+            "metadata"
           ],
           "additionalProperties": false
         },
@@ -1532,6 +1545,29 @@
           "format": "uint",
           "minimum": 0,
           "default": 256
+        }
+      },
+      "additionalProperties": false
+    },
+    "MetadataMiddleware": {
+      "description": "Metadata middleware configuration.\n\nSets and removes metadata of each message. `set` reads the message before anything changes.",
+      "type": "object",
+      "properties": {
+        "set": {
+          "description": "Metadata keys to set. Values may use `%{payload:…}`, `%{metadata:…}`, `%{message:…}` and `%{gen:…}`.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "remove": {
+          "description": "Metadata keys to remove, e.g. `correlation_id`. Names must match exactly.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
         }
       },
       "additionalProperties": false
@@ -3420,6 +3456,10 @@
             "null"
           ]
         },
+        "lookup_result": {
+          "description": "(Publisher only, with `find` or `aggregate_query`) `first` (default): a lookup answers with the first document.\n`all`: with an array of every document, `[]` when there is none; a batched query groups them by key.",
+          "$ref": "#/$defs/LookupResult"
+        },
         "load_mode": {
           "description": "(Publisher only, drain routes) `replace`: load into a staging collection that replaces this one when the drain completes; indexes and options carry over.",
           "anyOf": [
@@ -3528,6 +3568,21 @@
           "type": "string",
           "const": "payload",
           "x-alias-of": "raw"
+        }
+      ]
+    },
+    "LookupResult": {
+      "description": "What a database lookup answers with.",
+      "oneOf": [
+        {
+          "description": "The first record.",
+          "type": "string",
+          "const": "first"
+        },
+        {
+          "description": "An array of every record, `[]` when there is none.",
+          "type": "string",
+          "const": "all"
         }
       ]
     },
@@ -3994,6 +4049,11 @@
           ],
           "format": "uint",
           "minimum": 0
+        },
+        "error_replies": {
+          "description": "(Consumer only) Answer a frame the route failed with a JSON error frame instead of nothing.",
+          "type": "boolean",
+          "default": false
         }
       },
       "additionalProperties": false,
@@ -4229,6 +4289,26 @@
           "format": "uint64",
           "minimum": 0,
           "default": null
+        },
+        "linger_ms": {
+          "description": "(`omq` backend) On shutdown, wait up to this many ms to hand queued sends to a peer before dropping them. Defaults to 0.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "curve": {
+          "description": "CURVE (CurveZMQ, RFC 26): encrypts the connection and authenticates the peers. Needs the `omq` backend.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ZeroMqCurveConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false,
@@ -4258,7 +4338,7 @@
       ]
     },
     "ZeroMqBackend": {
-      "description": "ZeroMQ backend implementation.\n\n`omq` uses `omq-tokio` (omq.rs) — much faster on the per-message `raw`/`raw_framed`\npath and adds CURVE/PLAIN security — and requires the `zeromq-omq` build feature\n(MSRV 1.93). `zmq` uses the `zeromq` crate (pure-Rust zmq.rs) and covers every\nsocket type.\n\n`try_omq` is the default: it picks `omq` when that feature is compiled in and the\nconfigured socket type is supported there, and falls back to `zmq` otherwise, so a\nbuild without `zeromq-omq` still runs. Name a backend explicitly to make the choice\na hard requirement instead — a missing feature is then a startup error.",
+      "description": "ZeroMQ backend implementation.\n\n`omq` uses `omq-tokio` (omq.rs) — much faster on the per-message `raw`/`raw_framed`\npath and the only one with CURVE security — and requires the `zeromq-omq` build\nfeature (MSRV 1.92). `zmq` uses the `zeromq` crate (pure-Rust zmq.rs), covers every\nsocket type and has no security mechanism.\n\n`try_omq` is the default: it picks `omq` when that feature is compiled in and the\nconfigured socket type is supported there, and falls back to `zmq` otherwise, so a\nbuild without `zeromq-omq` still runs. Name a backend explicitly to make the choice\na hard requirement instead — a missing feature is then a startup error. With\n`curve` set, `try_omq` never falls back: without `omq` it is a startup error too.",
       "oneOf": [
         {
           "type": "string",
@@ -4272,6 +4352,35 @@
           "type": "string",
           "const": "try_omq"
         }
+      ]
+    },
+    "ZeroMqCurveConfig": {
+      "description": "CURVE keys for a ZeroMQ socket, Z85-encoded (40 characters) as libzmq and\npyzmq write them (`zmq_curve_keypair`, `zmq.curve_keypair()`).\n\nWhich side is the CURVE server is independent of `bind`: with `server_key` set\nthe socket is a client, without it a server. A server without\n`allowed_clients` admits every client that knows its public key, as libzmq\ndoes without a ZAP handler; the connection is still encrypted.",
+      "type": "object",
+      "properties": {
+        "secret_key": {
+          "description": "This socket's long-term secret key (Z85); its public key is derived from it. Supports `${env:VAR}`.",
+          "type": "string",
+          "format": "password"
+        },
+        "server_key": {
+          "description": "Client side: the server's public key (Z85). Unset makes this socket the CURVE server.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "allowed_clients": {
+          "description": "Server side: public keys (Z85) of the clients allowed to connect. Empty admits any client.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "secret_key"
       ]
     },
     "RedisStreamsConfig": {
@@ -4710,6 +4819,10 @@
             "null"
           ]
         },
+        "lookup_result": {
+          "description": "(Publisher only, with `lookup_query`) `first` (default): a lookup answers with the first row.\n`all`: with an array of every row, `[]` when there is none; a batched query groups them by key.",
+          "$ref": "#/$defs/LookupResult"
+        },
         "select_query": {
           "description": "(Consumer only) Optional. A custom SQL SELECT query to fetch messages. This is only supported for PostgreSQL and Microsoft SQL Server.\nThe query must include a placeholder for the batch size (`$1` for PostgreSQL, `@p1` for SQL Server).\nThe bridge will bind the route's `batch_size` to this placeholder.",
           "type": [
@@ -5035,6 +5148,10 @@
             "string",
             "null"
           ]
+        },
+        "lookup_result": {
+          "description": "(Publisher only, with `lookup_query`) `first` (default): a lookup answers with the first row.\n`all`: with an array of every row, `[]` when there is none; a batched query groups them by key.",
+          "$ref": "#/$defs/LookupResult"
         },
         "cursor_column": {
           "description": "(Consumer only) Read an existing table **non-destructively** and resumably, paging by this\nmonotonic column (`SELECT … WHERE {cursor_column} > {last} ORDER BY {cursor_column} ASC LIMIT n`)\nand persisting the last read value under `cursor_id`.",

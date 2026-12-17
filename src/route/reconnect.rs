@@ -9,10 +9,11 @@
 use super::*;
 
 /// How many reconnects in a row a route with `exit_on_empty` may make before it is
-/// declared failed, once it has delivered something. A drain job that keeps failing on
-/// the same pass never reaches the empty batch it exits on. A drain that has delivered
-/// nothing does not reconnect at all: see [`drain_gives_up`]. A continuous route has no
-/// bound: coming back after an outage is the whole point.
+/// declared failed, once it has delivered something. A source commit between two failures
+/// starts the count again, as Kafka Connect counts its retry budget per stuck record. A drain
+/// job that keeps failing on the same pass never reaches the empty batch it exits on. A drain
+/// that has delivered nothing does not reconnect at all: see [`drain_gives_up`]. A continuous
+/// route has no bound: coming back after an outage is the whole point.
 pub(super) const DRAIN_MAX_RECONNECT_ATTEMPTS: usize = 10;
 
 /// How long a connection has to stay up before the route counts as recovered: the flap
@@ -61,6 +62,7 @@ where
                 publisher,
                 consumer,
                 policy,
+                kept_listener: false,
             };
             parts.run(&name, &options, signals).await
         }
@@ -121,6 +123,7 @@ impl RouteOptions {
             exit_on_empty: self.exit_on_empty,
             is_authentication_failure,
             reconnect_interval: tokio::time::Duration::from_millis(self.reconnect_interval_ms),
+            listener: Arc::default(),
         };
         let handle = tokio::spawn(reconnects.run(shutdown_rx, attempt));
 
@@ -219,6 +222,7 @@ struct Reconnects {
     exit_on_empty: bool,
     is_authentication_failure: fn(&anyhow::Error) -> bool,
     reconnect_interval: tokio::time::Duration,
+    listener: Arc<KeptListener>,
 }
 
 /// What the reconnect loop does once a connection's run ended.
@@ -247,6 +251,7 @@ impl Reconnects {
                 ready_tx: Some(ready_tx),
                 drops: Some(Arc::clone(&self.drops)),
                 sends: Some(Arc::clone(&self.sends)),
+                listener: Some(Arc::clone(&self.listener)),
             });
             let run_task = tokio::spawn(RUN_POSITIONS.scope(Arc::clone(&run_positions), run));
             match self
@@ -254,6 +259,7 @@ impl Reconnects {
                 .await
             {
                 Next::Stop(outcome) => {
+                    self.listener.close(&self.name).await;
                     self.outcome.set(outcome);
                     return;
                 }
@@ -265,6 +271,7 @@ impl Reconnects {
                 _ = tokio::time::sleep(self.reconnect_interval) => {}
                 _ = shutdown_rx.recv() => {
                     info!("Shutdown signal received for route '{}'.", self.shown);
+                    self.listener.close(&self.name).await;
                     self.outcome.set(RouteOutcome::Stopped);
                     return;
                 }
@@ -359,6 +366,12 @@ impl Reconnects {
         // A drain that can't get past the same failure never reaches its
         // empty batch; a continuous route reconnects indefinitely.
         let delivered_anything = self.sends.delivered.load(Ordering::Relaxed);
+        let committed = self.sends.committed.swap(false, Ordering::Relaxed);
+        let failed_again = if committed {
+            1
+        } else {
+            self.consecutive_failures + 1
+        };
         match pass {
             Pass::Completed { end_of_stream } => {
                 let how = match end_of_stream {
@@ -378,8 +391,8 @@ impl Reconnects {
             Pass::Failed { why, permanent } => {
                 let why = self.show(why);
                 set_health(&self.status, Some(why.clone()));
-                self.consecutive_failures += 1;
-                let failures = self.consecutive_failures;
+                self.consecutive_failures = failed_again;
+                let failures = failed_again;
                 let permanent = permanent || self.single_attempt;
                 if !permanent && self.exit_on_empty && drain_gives_up(delivered_anything, failures)
                 {
@@ -403,8 +416,8 @@ impl Reconnects {
             }
             Pass::Died { why, .. } => {
                 set_health(&self.status, Some(format!("route task panicked: {why}")));
-                self.consecutive_failures += 1;
-                let failures = self.consecutive_failures;
+                self.consecutive_failures = failed_again;
+                let failures = failed_again;
                 if self.single_attempt {
                     error!(
                         "Route '{shown}' task panicked; a `load_mode` output does not reconnect, its load was rolled back. Error: {why}"

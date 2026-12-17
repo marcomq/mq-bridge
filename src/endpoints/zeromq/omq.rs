@@ -19,7 +19,10 @@ use crate::traits::{
 };
 use anyhow::anyhow;
 use async_trait::async_trait;
-use omq_tokio::{Endpoint, Message, Options, Socket, SocketType};
+use omq_tokio::{
+    CurveKeypair, CurvePublicKey, CurveSecretKey, CurveServerOptions, Endpoint, MechanismSetup,
+    Message, Options, Socket, SocketType,
+};
 use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -46,6 +49,67 @@ async fn parse_endpoint(url: &str) -> anyhow::Result<Endpoint> {
     Err(anyhow!("invalid ZeroMQ endpoint {url:?}: {error}"))
 }
 
+/// Socket options for `config`: NULL without `curve`, otherwise a CURVE client
+/// (`server_key` set) or server.
+fn socket_options(config: &ZeroMqConfig) -> anyhow::Result<Options> {
+    let mut options = Options::default();
+    if let Some(ms) = config.linger_ms {
+        options.linger = Some(Duration::from_millis(ms));
+    }
+    let Some(curve) = &config.curve else {
+        return Ok(options);
+    };
+    let secret = curve_secret_key(&curve.secret_key)?;
+    let our_keypair = CurveKeypair {
+        public: secret.derive_public(),
+        secret,
+    };
+    options.mechanism = match &curve.server_key {
+        Some(server_key) => MechanismSetup::CurveClient {
+            our_keypair,
+            server_public: curve_public_key("curve.server_key", server_key)?,
+        },
+        None => {
+            let mut server = CurveServerOptions::new();
+            if !curve.allowed_clients.is_empty() {
+                let allowed = curve
+                    .allowed_clients
+                    .iter()
+                    .map(|key| curve_public_key("curve.allowed_clients", key).map(|k| k.0))
+                    .collect::<anyhow::Result<Vec<[u8; 32]>>>()?;
+                server = server.authenticator(move |peer| allowed.contains(&peer.public_key));
+            }
+            MechanismSetup::CurveServer {
+                our_keypair,
+                options: server,
+            }
+        }
+    };
+    Ok(options)
+}
+
+/// `${env:VAR}` reads the key from that variable, as the encryption key does.
+fn curve_secret_key(configured: &str) -> anyhow::Result<CurveSecretKey> {
+    let from_env = configured
+        .strip_prefix("${env:")
+        .and_then(|rest| rest.strip_suffix('}'));
+    let z85 = match from_env {
+        Some(var) => std::env::var(var)
+            .map_err(|_| anyhow!("environment variable '{var}' for curve.secret_key is not set"))?,
+        None => configured.to_string(),
+    };
+    if z85.is_empty() {
+        return Err(anyhow!("curve.secret_key is empty"));
+    }
+    CurveSecretKey::from_z85(z85.trim())
+        .map_err(|_| anyhow!("curve.secret_key is not a Z85-encoded key (40 characters)"))
+}
+
+fn curve_public_key(field: &str, z85: &str) -> anyhow::Result<CurvePublicKey> {
+    CurvePublicKey::from_z85(z85.trim())
+        .map_err(|_| anyhow!("{field} is not a Z85-encoded key (40 characters): {z85:?}"))
+}
+
 /// Collect every frame of a received omq `Message` into a plain `Vec<Bytes>` for
 /// the shared codec.
 ///
@@ -58,6 +122,15 @@ fn message_frames(msg: &Message) -> anyhow::Result<Vec<bytes::Bytes>> {
                 .ok_or_else(|| anyhow!("ZeroMQ message part {i} of {} is missing", msg.len()))
         })
         .collect()
+}
+
+/// A closed socket is end-of-stream, not a connection fault, mirroring the
+/// closed-channel handling in the zmq.rs backend.
+fn recv_error(error: omq_tokio::Error) -> ConsumerError {
+    match error {
+        omq_tokio::Error::Closed => ConsumerError::EndOfStream,
+        other => ConsumerError::Connection(anyhow!(other)),
+    }
 }
 
 /// Build an omq `Message` from codec frames (always at least one).
@@ -78,11 +151,13 @@ struct ReqSocket {
     socket: Option<Socket>,
     url: String,
     bind: bool,
+    /// Boxed: kept only to rebuild the socket, and large.
+    options: Box<Options>,
 }
 
 impl ReqSocket {
-    async fn connect(url: &str, bind: bool) -> anyhow::Result<Socket> {
-        let socket = Socket::new(SocketType::Req, Options::default());
+    async fn connect(url: &str, bind: bool, options: Options) -> anyhow::Result<Socket> {
+        let socket = Socket::new(SocketType::Req, options);
         let endpoint = parse_endpoint(url).await?;
         if bind {
             socket.bind(endpoint).await?;
@@ -96,7 +171,7 @@ impl ReqSocket {
     /// stall the publisher indefinitely.
     async fn exchange(&mut self, msg: Message, timeout: Duration) -> anyhow::Result<Message> {
         if self.socket.is_none() {
-            self.socket = Some(Self::connect(&self.url, self.bind).await?);
+            self.socket = Some(Self::connect(&self.url, self.bind, (*self.options).clone()).await?);
         }
         // Scope the borrow so the socket can be dropped in the timeout arm.
         let result = {
@@ -135,16 +210,19 @@ pub struct ZeroMqOmqPublisher {
     format: ZeroMqFormat,
     topic: Option<bytes::Bytes>,
     request_timeout: Duration,
+    linger: bool,
 }
 
 impl ZeroMqOmqPublisher {
     pub async fn new(config: &ZeroMqConfig) -> anyhow::Result<Self> {
         let socket_type = config.socket_type.clone().unwrap_or(ZeroMqSocketType::Push);
+        let options = socket_options(config)?;
         let sender = match socket_type {
             ZeroMqSocketType::Req => Sender::Request(tokio::sync::Mutex::new(ReqSocket {
-                socket: Some(ReqSocket::connect(&config.url, config.bind).await?),
+                socket: Some(ReqSocket::connect(&config.url, config.bind, options.clone()).await?),
                 url: config.url.clone(),
                 bind: config.bind,
+                options: Box::new(options),
             })),
             other => {
                 let omq_type = match other {
@@ -157,7 +235,7 @@ impl ZeroMqOmqPublisher {
                         ));
                     }
                 };
-                let socket = Socket::new(omq_type, Options::default());
+                let socket = Socket::new(omq_type, options);
                 let endpoint = parse_endpoint(&config.url).await?;
                 if config.bind {
                     socket.bind(endpoint).await?;
@@ -173,6 +251,7 @@ impl ZeroMqOmqPublisher {
             format: config.format.clone(),
             topic: codec::pub_topic(config),
             request_timeout: Duration::from_millis(config.request_timeout_ms.unwrap_or(30_000)),
+            linger: config.linger_ms.is_some_and(|ms| ms > 0),
         })
     }
 
@@ -218,6 +297,19 @@ impl ZeroMqOmqPublisher {
 
 #[async_trait]
 impl MessagePublisher for ZeroMqOmqPublisher {
+    /// With `linger_ms`, the route waits for the queued sends to drain (bounded by it)
+    /// instead of the process ending while the socket's actor still lingers.
+    fn on_disconnect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
+        let Sender::OneWay(socket) = &self.sender else {
+            return None;
+        };
+        if !self.linger {
+            return None;
+        }
+        let socket = socket.clone();
+        Some(Box::pin(async move { socket.close().await.map_err(|e| anyhow!(e)) }))
+    }
+
     async fn send_batch(
         &self,
         mut messages: Vec<CanonicalMessage>,
@@ -337,6 +429,8 @@ struct RepReplyState {
 pub struct ZeroMqOmqConsumer {
     socket: Socket,
     buffer: VecDeque<BufferedMessage>,
+    /// PULL/SUB: received omq messages not yet decoded into `buffer`.
+    recv_buf: Vec<Message>,
     // Only SUB sockets prepend a subscription-topic frame; for PULL/REP a leading
     // frame is payload, not a topic.
     is_sub: bool,
@@ -366,7 +460,7 @@ impl ZeroMqOmqConsumer {
             }
         };
 
-        let socket = Socket::new(omq_type, Options::default());
+        let socket = Socket::new(omq_type, socket_options(config)?);
         // Subscribe before connecting so early PUB traffic isn't missed.
         if is_sub {
             let topic = config.topic.as_deref().unwrap_or("");
@@ -384,6 +478,7 @@ impl ZeroMqOmqConsumer {
         Ok(Self {
             socket,
             buffer: VecDeque::new(),
+            recv_buf: Vec::new(),
             is_sub,
             is_rep,
             format: config.format.clone(),
@@ -400,7 +495,47 @@ impl ZeroMqOmqConsumer {
         }
     }
 
-    async fn fill_buffer(&mut self) -> Result<(), ConsumerError> {
+    /// PULL/SUB: waits for the first message only and takes what else is already
+    /// queued, up to `max_messages`. Cancel safe: omq's `recv_many_into` consumes
+    /// nothing while it waits. Decodes only until `max_messages` are buffered (a
+    /// `json` frame holds a whole batch); the rest, and whatever follows a message
+    /// that fails to decode, stays in `recv_buf` for the next call.
+    async fn fill_buffer_one_way(&mut self, max_messages: usize) -> Result<(), ConsumerError> {
+        if self.recv_buf.is_empty() {
+            let receive = self.socket.recv_many_into(max_messages, &mut self.recv_buf);
+            let Some(res) = crate::traits::drain_gated(self.exit_on_empty, receive).await else {
+                return Ok(());
+            };
+            res.map_err(recv_error)?;
+        }
+        let mut decoded = 0;
+        let mut failed = None;
+        for msg in &self.recv_buf {
+            if self.buffer.len() >= max_messages {
+                break;
+            }
+            decoded += 1;
+            match message_frames(msg)
+                .and_then(|frames| codec::decode_frames(frames, self.is_sub, &self.format))
+            {
+                Ok(msgs) => self.buffer.extend(
+                    msgs.into_iter()
+                        .map(|msg| BufferedMessage { msg, reply: None }),
+                ),
+                Err(error) => {
+                    failed = Some(error);
+                    break;
+                }
+            }
+        }
+        self.recv_buf.drain(..decoded);
+        match failed {
+            None => Ok(()),
+            Some(error) => Err(ConsumerError::Connection(error)),
+        }
+    }
+
+    async fn fill_buffer(&mut self, max_messages: usize) -> Result<(), ConsumerError> {
         // REP alternates strictly, so the previous reply must be on the wire before
         // another request is received. A dropped sender means the batch was never
         // committed and nothing replied, so answer here to keep the socket usable.
@@ -417,28 +552,19 @@ impl ZeroMqOmqConsumer {
             }
         }
 
+        if !self.is_rep {
+            return self.fill_buffer_one_way(max_messages).await;
+        }
+
         // Drain mode: a brief idle timeout returns empty-handed so --drain can fire.
         let Some(res) = crate::traits::drain_gated(self.exit_on_empty, self.socket.recv()).await
         else {
             return Ok(());
         };
-        // A closed socket is end-of-stream, not a connection fault, mirroring the
-        // closed-channel handling in the zmq.rs backend.
-        let msg = res.map_err(|e| match e {
-            omq_tokio::Error::Closed => ConsumerError::EndOfStream,
-            other => ConsumerError::Connection(anyhow!(other)),
-        })?;
+        let msg = res.map_err(recv_error)?;
         let frames = message_frames(&msg).map_err(|e| ConsumerError::Connection(anyhow!(e)))?;
         let msgs = codec::decode_frames(frames, self.is_sub, &self.format)
             .map_err(|e| ConsumerError::Connection(anyhow!(e)))?;
-
-        if !self.is_rep {
-            self.buffer.extend(
-                msgs.into_iter()
-                    .map(|msg| BufferedMessage { msg, reply: None }),
-            );
-            return Ok(());
-        }
 
         if msgs.is_empty() {
             // No decoded messages means no commit will ever fire to resolve the reply.
@@ -485,7 +611,7 @@ impl MessageConsumer for ZeroMqOmqConsumer {
         }
 
         if self.buffer.is_empty() {
-            self.fill_buffer().await?;
+            self.fill_buffer(max_messages).await?;
         }
 
         let mut messages = Vec::with_capacity(max_messages.min(self.buffer.len()));
@@ -565,7 +691,7 @@ impl MessageConsumer for ZeroMqOmqConsumer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::ZeroMqBackend;
+    use crate::models::{ZeroMqBackend, ZeroMqCurveConfig};
     use crate::traits::MessageConsumer;
     use std::sync::atomic::{AtomicU16, Ordering};
     use tokio::time::Duration;
@@ -630,6 +756,225 @@ mod tests {
             .expect("Timed out waiting for message")
             .unwrap();
         assert_eq!(received.message.get_payload_str(), "hello omq");
+    }
+
+    #[tokio::test]
+    async fn omq_pull_batches_queued_raw_messages() {
+        let url = next_url();
+        let mut consumer = ZeroMqOmqConsumer::new(&ZeroMqConfig {
+            url: url.clone(),
+            socket_type: Some(ZeroMqSocketType::Pull),
+            bind: true,
+            format: ZeroMqFormat::Raw,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let publisher = ZeroMqOmqPublisher::new(&ZeroMqConfig {
+            url,
+            socket_type: Some(ZeroMqSocketType::Push),
+            format: ZeroMqFormat::Raw,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let sent: Vec<_> = (0..20)
+            .map(|i| CanonicalMessage::from(format!("m{i}")))
+            .collect();
+        publisher.send_batch(sent).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let mut received = Vec::new();
+        let mut batches = 0;
+        while received.len() < 20 {
+            let batch = tokio::time::timeout(Duration::from_secs(2), consumer.receive_batch(64))
+                .await
+                .expect("Timed out waiting for queued messages")
+                .unwrap();
+            batches += 1;
+            received.extend(
+                batch
+                    .messages
+                    .iter()
+                    .map(|m| m.get_payload_str().to_string()),
+            );
+        }
+        let expected: Vec<_> = (0..20).map(|i| format!("m{i}")).collect();
+        assert_eq!(received, expected);
+        assert!(batches < 20, "every queued message came in its own batch");
+    }
+
+    #[tokio::test]
+    async fn linger_hands_queued_sends_to_a_peer_that_binds_during_shutdown() {
+        let url = next_url();
+        let publisher = ZeroMqOmqPublisher::new(&ZeroMqConfig {
+            url: url.clone(),
+            socket_type: Some(ZeroMqSocketType::Push),
+            linger_ms: Some(5_000),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        publisher
+            .send(CanonicalMessage::from("queued before any peer"))
+            .await
+            .unwrap();
+        let close = tokio::spawn(async move { publisher.on_disconnect_hook().unwrap().await });
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut consumer = ZeroMqOmqConsumer::new(&ZeroMqConfig {
+            url,
+            socket_type: Some(ZeroMqSocketType::Pull),
+            bind: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(3), consumer.receive())
+            .await
+            .expect("lingering close dropped the queued message")
+            .unwrap();
+        assert_eq!(received.message.get_payload_str(), "queued before any peer");
+        tokio::time::timeout(Duration::from_secs(3), close)
+            .await
+            .expect("close did not finish once the queue drained")
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn no_disconnect_hook_without_linger() {
+        let publisher = ZeroMqOmqPublisher::new(&ZeroMqConfig {
+            url: next_url(),
+            socket_type: Some(ZeroMqSocketType::Push),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(publisher.on_disconnect_hook().is_none());
+    }
+
+    fn keypair_z85() -> (String, String) {
+        let pair = CurveKeypair::generate();
+        (pair.public.to_z85(), pair.secret.to_z85())
+    }
+
+    /// A CURVE server PULL bound on a fresh port, and a PUSH client for it.
+    async fn curve_pair(
+        allowed_clients: Vec<String>,
+        client_secret: String,
+        server_key_for_client: Option<String>,
+    ) -> (ZeroMqOmqConsumer, ZeroMqOmqPublisher) {
+        let url = next_url();
+        let (server_public, server_secret) = keypair_z85();
+        let consumer = ZeroMqOmqConsumer::new(&ZeroMqConfig {
+            url: url.clone(),
+            socket_type: Some(ZeroMqSocketType::Pull),
+            bind: true,
+            curve: Some(ZeroMqCurveConfig {
+                secret_key: server_secret,
+                server_key: None,
+                allowed_clients,
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let publisher = ZeroMqOmqPublisher::new(&ZeroMqConfig {
+            url,
+            socket_type: Some(ZeroMqSocketType::Push),
+            curve: Some(ZeroMqCurveConfig {
+                secret_key: client_secret,
+                server_key: Some(server_key_for_client.unwrap_or(server_public)),
+                allowed_clients: Vec::new(),
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        (consumer, publisher)
+    }
+
+    async fn delivered(consumer: &mut ZeroMqOmqConsumer, publisher: &ZeroMqOmqPublisher) -> bool {
+        // PUSH queues until the handshake completes, so a rejected peer just never delivers.
+        let _ = tokio::time::timeout(
+            Duration::from_millis(500),
+            publisher.send(CanonicalMessage::from("secret payload")),
+        )
+        .await;
+        match tokio::time::timeout(Duration::from_millis(1500), consumer.receive()).await {
+            Ok(Ok(received)) => {
+                assert_eq!(received.message.get_payload_str(), "secret payload");
+                true
+            }
+            _ => false,
+        }
+    }
+
+    #[tokio::test]
+    async fn curve_client_in_allowed_clients_delivers() {
+        let (client_public, client_secret) = keypair_z85();
+        let (mut consumer, publisher) = curve_pair(vec![client_public], client_secret, None).await;
+        assert!(delivered(&mut consumer, &publisher).await);
+    }
+
+    #[tokio::test]
+    async fn curve_server_without_allowed_clients_admits_any_client() {
+        let (_, client_secret) = keypair_z85();
+        let (mut consumer, publisher) = curve_pair(Vec::new(), client_secret, None).await;
+        assert!(delivered(&mut consumer, &publisher).await);
+    }
+
+    #[tokio::test]
+    async fn curve_rejects_a_client_not_in_allowed_clients() {
+        let (other_public, _) = keypair_z85();
+        let (_, client_secret) = keypair_z85();
+        let (mut consumer, publisher) = curve_pair(vec![other_public], client_secret, None).await;
+        assert!(!delivered(&mut consumer, &publisher).await);
+    }
+
+    #[tokio::test]
+    async fn curve_client_with_the_wrong_server_key_delivers_nothing() {
+        let (_, client_secret) = keypair_z85();
+        let (wrong_server_public, _) = keypair_z85();
+        let (mut consumer, publisher) =
+            curve_pair(Vec::new(), client_secret, Some(wrong_server_public)).await;
+        assert!(!delivered(&mut consumer, &publisher).await);
+    }
+
+    #[tokio::test]
+    async fn curve_rejects_malformed_keys_at_startup() {
+        let (server_public, _) = keypair_z85();
+        let config = |secret_key: &str, server_key: &str| ZeroMqConfig {
+            url: next_url(),
+            socket_type: Some(ZeroMqSocketType::Push),
+            curve: Some(ZeroMqCurveConfig {
+                secret_key: secret_key.to_string(),
+                server_key: Some(server_key.to_string()),
+                allowed_clients: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        let (_, good_secret) = keypair_z85();
+        let short = ZeroMqOmqPublisher::new(&config("tooshort", &server_public)).await;
+        let message = short
+            .err()
+            .expect("a short secret key is an error")
+            .to_string();
+        assert!(message.contains("curve.secret_key"), "{message}");
+        assert!(
+            !message.contains("tooshort"),
+            "the secret leaked: {message}"
+        );
+        let bad_server = ZeroMqOmqPublisher::new(&config(&good_secret, "nope")).await;
+        assert!(
+            bad_server
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("curve.server_key")
+        );
     }
 
     #[tokio::test]

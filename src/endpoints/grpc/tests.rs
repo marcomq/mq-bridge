@@ -743,6 +743,391 @@ mod dynamic {
         handle.stop().await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn a_waiting_or_failing_request_holds_up_no_other() {
+        use crate::models::{Endpoint, EndpointType, Route};
+        use crate::outcomes::Handled;
+        let mut config = served_config("Unary");
+        config.url = format!("127.0.0.1:{}", crate::test_utils::get_free_port());
+        let address = config.url.parse().unwrap();
+        let (started, starts) = tokio::sync::oneshot::channel();
+        let started = std::sync::Arc::new(std::sync::Mutex::new(Some(started)));
+        let route = Route::new(
+            Endpoint::new(EndpointType::Grpc(config)),
+            Endpoint::new_response(),
+        )
+        .with_handler(move |msg: CanonicalMessage| {
+            let started = started.clone();
+            async move {
+                let request: serde_json::Value = serde_json::from_slice(&msg.payload).unwrap();
+                match request["sequence"].as_str() {
+                    Some("1") => {
+                        let started = started.lock().unwrap().take();
+                        started.expect("called once").send(()).unwrap();
+                        std::future::pending().await
+                    }
+                    Some("2") => Err(crate::HandlerError::Retryable(anyhow::anyhow!(
+                        "not this one"
+                    ))),
+                    _ => Ok(Handled::Publish(msg)),
+                }
+            }
+        });
+        let handle = route.run("grpc-direct-independent").await.unwrap();
+
+        let client_config = dynamic_config(address, "Unary").with_request(serde_json::Value::Null);
+        let publisher = DynamicPublisher::new(&client_config, &client_config.url)
+            .await
+            .unwrap();
+        let request = |sequence: u32| {
+            let payload = format!(r#"{{"sequence":"{sequence}"}}"#);
+            publisher.send_batch(vec![CanonicalMessage::new(payload.into_bytes(), None)])
+        };
+        let mut waiting = Box::pin(request(1));
+        tokio::select! {
+            _ = &mut waiting => panic!("its handler never answers"),
+            _ = async {
+                starts.await.unwrap();
+                let failed = request(2).await;
+                let error = match failed {
+                    Err(error) => error.to_string(),
+                    Ok(SentBatch::Partial { failed, .. }) => failed[0].1.to_string(),
+                    Ok(sent) => panic!("a failed handler is an error: {sent:?}"),
+                };
+                assert!(error.contains("the route failed the request"), "{error}");
+                let answered = request(3).await.unwrap();
+                assert!(matches!(answered, SentBatch::Partial { responses: Some(r), .. } if r.len() == 1));
+            } => {}
+            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("held up"),
+        }
+        // Its handler is cancelled, so the route can stop.
+        drop(waiting);
+        handle.stop().await;
+        handle.join().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_whose_body_never_ends_does_not_hold_up_the_stop() {
+        use super::super::RawProtobufCodec;
+        use crate::models::{Endpoint, EndpointType, Route};
+        let mut config = served_config("Unary");
+        config.url = format!("127.0.0.1:{}", crate::test_utils::get_free_port());
+        let url = format!("http://{}", config.url);
+        let route = Route::new(
+            Endpoint::new(EndpointType::Grpc(config)),
+            Endpoint::new_response(),
+        );
+        let handle = route.run("grpc-unfinished-body").await.unwrap();
+
+        let channel = tonic::transport::Endpoint::from_shared(url).unwrap();
+        let mut client = tonic::client::Grpc::new(channel.connect().await.unwrap());
+        let path = || "/mqbridge.test.v1.DynamicFixture/Unary".parse().unwrap();
+        let mut unfinished_client = client.clone();
+        unfinished_client.ready().await.unwrap();
+        let body = tonic::Request::new(futures::stream::pending::<Vec<u8>>());
+        let mut unfinished =
+            Box::pin(unfinished_client.client_streaming(body, path(), RawProtobufCodec));
+        assert!(futures::poll!(&mut unfinished).is_pending());
+        // On the same connection, so the server has seen the unfinished call when this is answered.
+        client.ready().await.unwrap();
+        let request = tonic::Request::new(Vec::new());
+        let answered = client.unary(request, path(), RawProtobufCodec).await;
+        let _: tonic::Response<Vec<u8>> = answered.unwrap();
+
+        handle.stop().await;
+        tokio::time::timeout(Duration::from_secs(5), handle.join())
+            .await
+            .expect("the unfinished request holds up the stop")
+            .unwrap();
+    }
+
+    /// A subscriber gets each request once, whether it was a unary call or a `Publish`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_subscriber_sees_the_requests_of_a_served_method() {
+        use super::super::proto::{BridgeMessage, SubscribeRequest, bridge_client::BridgeClient};
+        use crate::models::{Endpoint, EndpointType, Route};
+        use crate::outcomes::Handled;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let topic = "/mqbridge.test.v1.DynamicFixture/Unary".to_string();
+        let mut config = served_config("Unary");
+        config.url = format!("127.0.0.1:{}", crate::test_utils::get_free_port());
+        let address = config.url.parse().unwrap();
+        let url = format!("http://{}", config.url);
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let handler_calls = calls.clone();
+        let route = Route::new(
+            Endpoint::new(EndpointType::Grpc(config)),
+            Endpoint::new_response(),
+        )
+        .with_handler(move |msg: CanonicalMessage| {
+            handler_calls.fetch_add(1, Ordering::SeqCst);
+            async move { Ok(Handled::Publish(msg)) }
+        });
+        let handle = route.run("grpc-direct-subscribe").await.unwrap();
+
+        let mut client = BridgeClient::connect(url).await.unwrap();
+        let subscribe = || SubscribeRequest {
+            topic: topic.clone(),
+            consumer_id: "durable".to_string(),
+        };
+        let mut requests = client.subscribe(subscribe()).await.unwrap().into_inner();
+
+        let client_config = dynamic_config(address, "Unary").with_request(serde_json::Value::Null);
+        let publisher = DynamicPublisher::new(&client_config, &client_config.url)
+            .await
+            .unwrap();
+        let request = CanonicalMessage::new(br#"{"sequence":"1"}"#.to_vec(), None);
+        let answered = publisher.send_batch(vec![request]).await.unwrap();
+        assert!(matches!(answered, SentBatch::Partial { responses: Some(r), .. } if r.len() == 1));
+        let published = BridgeMessage {
+            payload: b"published".to_vec(),
+            id: "p1".to_string(),
+            metadata: HashMap::from([("mq_bridge.topic".to_string(), topic.clone())]),
+        };
+        client.publish(published).await.unwrap();
+
+        let within = Duration::from_secs(5);
+        let next = tokio::time::timeout(within, requests.message()).await;
+        let unary = next.expect("the unary call").unwrap().unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&unary.payload).unwrap();
+        assert_eq!(json["sequence"], "1");
+        let next = tokio::time::timeout(within, requests.message()).await;
+        assert_eq!(next.expect("the publish").unwrap().unwrap().id, "p1");
+        let more = tokio::time::timeout(Duration::from_millis(100), requests.message()).await;
+        assert!(more.is_err(), "each request comes once");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Unacknowledged, so the same consumer gets it again.
+        drop(requests);
+        let mut replayed = loop {
+            match client.subscribe(subscribe()).await {
+                Ok(stream) => break stream.into_inner(),
+                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        };
+        let next = tokio::time::timeout(within, replayed.message()).await;
+        assert_eq!(next.expect("the replay").unwrap().unwrap().id, unary.id);
+        drop(replayed);
+        handle.stop().await;
+        handle.join().await.unwrap();
+    }
+
+    /// The other listener keeps the shared runtimes, and so the old connection, alive.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_reaches_the_restarted_route_beside_another_listener() {
+        use super::super::RawProtobufCodec;
+        use crate::models::{Endpoint, EndpointType, Route};
+        let route = |url: &str| {
+            let mut config = served_config("Unary");
+            config.url = url.to_string();
+            Route::new(
+                Endpoint::new(EndpointType::Grpc(config)),
+                Endpoint::new_response(),
+            )
+        };
+        let address = || format!("127.0.0.1:{}", crate::test_utils::get_free_port());
+        let url = address();
+        let other = route(&address()).run("grpc-other").await.unwrap();
+        let handle = route(&url).run("grpc-restarted").await.unwrap();
+
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{url}")).unwrap();
+        let mut client = tonic::client::Grpc::new(channel.connect().await.unwrap());
+        let path = || "/mqbridge.test.v1.DynamicFixture/Unary".parse().unwrap();
+        client.ready().await.unwrap();
+        let request = tonic::Request::new(Vec::new());
+        let answered = client.unary(request, path(), RawProtobufCodec).await;
+        let _: tonic::Response<Vec<u8>> = answered.unwrap();
+
+        handle.stop().await;
+        handle.join().await.unwrap();
+        let handle = route(&url).run("grpc-restarted").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        client.ready().await.unwrap();
+        let request = tonic::Request::new(Vec::new());
+        let answered = client.unary(request, path(), RawProtobufCodec).await;
+        let _: tonic::Response<Vec<u8>> = answered.unwrap();
+
+        for handle in [handle, other] {
+            handle.stop().await;
+            handle.join().await.unwrap();
+        }
+    }
+
+    /// The `Subscribe` stream ends with its route, so the client can subscribe to the next one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_subscription_ends_with_its_route_beside_another_listener() {
+        use super::super::proto::{SubscribeRequest, bridge_client::BridgeClient};
+        use crate::models::{Endpoint, EndpointType, Route};
+        let route = |url: &str| {
+            let mut config = served_config("Unary");
+            config.url = url.to_string();
+            Route::new(
+                Endpoint::new(EndpointType::Grpc(config)),
+                Endpoint::new_response(),
+            )
+        };
+        let address = || format!("127.0.0.1:{}", crate::test_utils::get_free_port());
+        let url = address();
+        let other = route(&address()).run("grpc-sub-other").await.unwrap();
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{url}")).unwrap();
+        let mut client = BridgeClient::new(channel.connect_lazy());
+        for _ in 0..2 {
+            let handle = route(&url).run("grpc-sub-stopped").await.unwrap();
+            let request = SubscribeRequest {
+                topic: "/mqbridge.test.v1.DynamicFixture/Unary".to_string(),
+                consumer_id: "c".to_string(),
+            };
+            let mut requests = client.subscribe(request).await.unwrap().into_inner();
+            handle.stop().await;
+            handle.join().await.unwrap();
+            let end = tokio::time::timeout(Duration::from_secs(5), requests.message()).await;
+            let end = end.expect("the stream stays open");
+            assert!(matches!(end, Ok(None) | Err(_)), "{end:?}");
+        }
+        other.stop().await;
+        other.join().await.unwrap();
+    }
+
+    #[test]
+    fn a_secret_metadata_name_is_decoded_after_the_env_round_trip() {
+        let mut config = dynamic_config("127.0.0.1:1".parse().unwrap(), "Unary");
+        config.url = "https://localhost:1".to_string();
+        // `authorization` as `extract_secrets` encodes it.
+        let name = "617574686F72697A6174696F6E".to_string();
+        config.metadata = HashMap::from([(name, "Bearer x".to_string())]);
+        let mut metadata = tonic::metadata::MetadataMap::new();
+        super::super::dynamic::apply_call_metadata(&config, &mut metadata).unwrap();
+        assert_eq!(metadata.get("authorization").unwrap(), "Bearer x");
+        assert_eq!(metadata.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_full_queue_passes_its_turn_to_the_next() {
+        use super::super::server::hand_over;
+        let (first, mut first_rx) = tokio::sync::mpsc::channel(1);
+        let (second, mut second_rx) = tokio::sync::mpsc::channel(1);
+        let queues = [first, second];
+        assert!(hand_over(1, &queues, 0).await);
+        assert!(hand_over(2, &queues, 0).await);
+        assert_eq!(second_rx.recv().await, Some(2));
+        assert!(hand_over(3, &queues, 1).await);
+
+        let mut waiting = Box::pin(hand_over(4, &queues, 1));
+        assert!(futures::poll!(&mut waiting).is_pending(), "both are full");
+        assert_eq!(first_rx.recv().await, Some(1));
+        assert!(waiting.await, "any of them will do");
+        assert_eq!(first_rx.recv().await, Some(4));
+        drop(first_rx);
+        assert!(!hand_over(5, &queues, 0).await);
+    }
+
+    /// Stopping waits for the call that runs, whether the route reads in a loop or not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stopping_route_answers_the_running_call() {
+        use crate::models::{Endpoint, EndpointType, Route};
+        use crate::outcomes::Handled;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for concurrency in [1, 2] {
+            let mut config = served_config("Unary");
+            config.url = format!("127.0.0.1:{}", crate::test_utils::get_free_port());
+            let address = config.url.parse().unwrap();
+            let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+            let done = std::sync::Arc::new(AtomicBool::new(false));
+            let handler_done = done.clone();
+            let mut route = Route::new(
+                Endpoint::new(EndpointType::Grpc(config)),
+                Endpoint::new_response(),
+            )
+            .with_handler(move |msg: CanonicalMessage| {
+                let (started, done) = (started.clone(), handler_done.clone());
+                async move {
+                    started.send(()).unwrap();
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    done.store(true, Ordering::SeqCst);
+                    Ok(Handled::Publish(msg))
+                }
+            });
+            route.options.concurrency = concurrency;
+            let name = format!("grpc-stop-{concurrency}");
+            let handle = route.run(&name).await.unwrap();
+
+            let client_config =
+                dynamic_config(address, "Unary").with_request(serde_json::Value::Null);
+            let publisher = DynamicPublisher::new(&client_config, &client_config.url)
+                .await
+                .unwrap();
+            let request = CanonicalMessage::new(br#"{"sequence":"1"}"#.to_vec(), None);
+            let call = tokio::spawn(async move { publisher.send_batch(vec![request]).await });
+            starts.recv().await.unwrap();
+            handle.stop().await;
+            handle.join().await.unwrap();
+            assert!(done.load(Ordering::SeqCst), "concurrency {concurrency}");
+            let answered = call.await.unwrap().unwrap();
+            assert!(
+                matches!(answered, SentBatch::Partial { responses: Some(r), .. } if r.len() == 1)
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_panicking_or_waiting_publish_holds_up_no_other() {
+        use super::super::proto::{BridgeMessage, bridge_client::BridgeClient};
+        use crate::models::{Endpoint, EndpointType, Route};
+        use crate::outcomes::Handled;
+        let mut config = served_config("Unary");
+        config.url = format!("127.0.0.1:{}", crate::test_utils::get_free_port());
+        let url = format!("http://{}", config.url);
+        let route = Route::new(
+            Endpoint::new(EndpointType::Grpc(config)),
+            Endpoint::new_response(),
+        )
+        .with_handler(|msg: CanonicalMessage| async move {
+            match &msg.payload[..] {
+                b"panic" => panic!("expected by the test"),
+                b"wait" => std::future::pending().await,
+                _ => Ok(Handled::Publish(msg)),
+            }
+        });
+        let handle = route.run("grpc-direct-publish").await.unwrap();
+
+        let client = BridgeClient::connect(url).await.unwrap();
+        let publish = |payload: &str| {
+            let mut client = client.clone();
+            let topic = "/mqbridge.test.v1.DynamicFixture/Unary".to_string();
+            let message = BridgeMessage {
+                payload: payload.as_bytes().to_vec(),
+                id: String::new(),
+                metadata: HashMap::from([("mq_bridge.topic".to_string(), topic)]),
+            };
+            async move {
+                let published =
+                    tokio::time::timeout(Duration::from_secs(5), client.publish(message));
+                let response = published.await.expect("held up");
+                let result = response.map(|response| response.into_inner().result);
+                matches!(
+                    result,
+                    Ok(Some(super::super::proto::publish_response::Result::Reply(
+                        _
+                    )))
+                )
+            }
+        };
+        let waiting = tokio::spawn(publish("wait"));
+        // More than there are queues, so that each one gets some of both.
+        for _ in 0..20 {
+            assert!(!publish("panic").await);
+        }
+        for _ in 0..20 {
+            assert!(publish("fine").await);
+        }
+        waiting.abort();
+        handle.stop().await;
+        let joined = tokio::time::timeout(Duration::from_secs(5), handle.join()).await;
+        joined
+            .expect("a call without a caller is cancelled")
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn server_mode_rejects_unservable_method_configs() {
         let err = ServerModeConsumer::new(&served_config("Stream"), "127.0.0.1:0")
@@ -1175,6 +1560,12 @@ mod dynamic {
         api_key_metadata
             .metadata
             .insert("x-api-key".to_string(), "key".to_string());
+        // `authorization` as `extract_secrets` encodes it.
+        let mut encoded_authorization = GrpcConfig::new("http://localhost:50051");
+        encoded_authorization.metadata.insert(
+            "617574686F72697A6174696F6E".to_string(),
+            "Bearer token".to_string(),
+        );
         let mut authorization_bin = GrpcConfig::new("http://localhost:50051");
         authorization_bin
             .binary_metadata
@@ -1190,6 +1581,7 @@ mod dynamic {
             GrpcConfig::new("http://localhost:50051").with_api_key("key"),
             authorization_metadata,
             api_key_metadata,
+            encoded_authorization,
             authorization_bin,
             binary_api_key_name,
         ] {
@@ -1302,9 +1694,10 @@ mod server {
     async fn server_mode_partial_batch_does_not_linger_before_commit() {
         let (tx, rx) = mpsc::channel(1);
         let shared_server = Arc::new(SharedGrpcServer {
-            router: Arc::new(SharedGrpcRouter::new()),
+            router: Arc::new(SharedGrpcRouter::new(1)),
             handle: tokio::spawn(std::future::pending()),
             bound_addr: "127.0.0.1:0".parse().unwrap(),
+            runtimes: crate::support::io_runtimes::IoRuntimes::caller_only(),
         });
         let mut consumer = ServerModeConsumer {
             route_id: GRPC_ROUTE_ID.fetch_add(1, Ordering::Relaxed),
@@ -1314,6 +1707,7 @@ mod server {
             drain_start: 0,
             exit_on_empty: false,
             served_path: None,
+            direct: None,
         };
         let (completion, receipt) = oneshot::channel();
         tx.send(InboundDelivery {
@@ -1383,7 +1777,7 @@ mod server {
     }
 
     fn service_with_topic(topic: &str) -> BridgeService {
-        let router = Arc::new(SharedGrpcRouter::new());
+        let router = Arc::new(SharedGrpcRouter::new(1));
         let (tx, _rx) = mpsc::channel::<InboundDelivery>(8);
         router
             .register_route(1, topic.to_string(), vec![tx])
@@ -1423,7 +1817,7 @@ mod server {
 
     #[tokio::test]
     async fn subscriber_lag_closes_the_stream_and_reconnect_replays_retained_messages() {
-        let router = Arc::new(SharedGrpcRouter::new());
+        let router = Arc::new(SharedGrpcRouter::new(1));
         let (tx, _rx) = mpsc::channel::<InboundDelivery>(8);
         let (broadcast_tx, _) = broadcast::channel(2);
         router.routes.write().unwrap().insert(
@@ -1435,6 +1829,7 @@ mod server {
                 broadcast_tx,
                 subscriber_pending: Arc::new(Mutex::new(SubscriberPending::default())),
                 active_subscribers: Arc::new(Mutex::new(HashSet::new())),
+                subscribers: Arc::default(),
             },
         );
         let service = BridgeService {
@@ -1907,5 +2302,175 @@ mod server {
         let first = first.expect("first route");
         let second = second.expect("the second route joins the listener the first one opened");
         assert_eq!(first.bound_addr, second.bound_addr);
+    }
+
+    /// Publishes over a connection of its own, so that each call needs the port to be open.
+    /// False if the route failed the message.
+    async fn publish_anew(url: &str) -> bool {
+        let client = proto::bridge_client::BridgeClient::connect(url.to_string()).await;
+        let message = BridgeMessage {
+            payload: b"x".to_vec(),
+            id: fast_uuid_v7::gen_id().to_string(),
+            metadata: Default::default(),
+        };
+        let response = client.expect("the port is open").publish(message).await;
+        match response.expect("an answer").into_inner().result {
+            Some(proto::publish_response::Result::Ack(ack)) => {
+                let failed = ack.status() == proto::ack::Status::Nack;
+                // Any other reason means that the message never got to the route.
+                assert!(
+                    !failed || ack.reason == "Downstream processing failed",
+                    "{ack:?}"
+                );
+                !failed
+            }
+            other => panic!("no ack: {other:?}"),
+        }
+    }
+
+    /// What an output or one of its middlewares does with a message reaches the Bridge client:
+    /// a failure is a NACK, a `dlq` that takes it is an ACK, and so is a message an input
+    /// middleware drops. The same with the default options, behind workers and in batches.
+    #[cfg(feature = "filter")]
+    #[tokio::test]
+    async fn output_failures_reach_the_client_on_every_path() {
+        use crate::models::{Endpoint, Middleware, Route};
+        let fault = |mode: &str| serde_json::json!({ "random_panic": { "mode": mode } });
+        let dlq = serde_json::json!({ "dlq": { "endpoint": { "null": null } } });
+        let keep = serde_json::json!({ "filter": "keep" });
+        let cases = [
+            ("refused", vec![], vec![fault("json_format_error")], false),
+            ("retryable", vec![], vec![fault("timeout")], false),
+            ("disconnected", vec![], vec![fault("disconnect")], false),
+            ("panicked", vec![], vec![fault("panic")], false),
+            (
+                "refused into a dlq",
+                vec![],
+                vec![fault("json_format_error"), dlq],
+                true,
+            ),
+            ("dropped by the input", vec![keep], vec![], true),
+        ];
+        let paths = [
+            ("default", None, None),
+            ("workers", Some(4), None),
+            ("batched", Some(2), Some(8)),
+        ];
+        let mut wrong = Vec::new();
+        for (case, input_middlewares, output_middlewares, acked) in &cases {
+            for (path, concurrency, batch_size) in paths {
+                let url = free_server_url().await;
+                let mut input = Endpoint::new(served(&url));
+                input.middlewares =
+                    serde_json::from_value::<Vec<Middleware>>(input_middlewares.clone().into())
+                        .unwrap();
+                let mut output = Endpoint::new(crate::models::EndpointType::Null);
+                output.middlewares =
+                    serde_json::from_value::<Vec<Middleware>>(output_middlewares.clone().into())
+                        .unwrap();
+                let mut route = Route::new(input, output);
+                route.options.allow_fault_injection = true;
+                route.options.reconnect_interval_ms = 60_000;
+                if let Some(concurrency) = concurrency {
+                    route.options.concurrency = concurrency;
+                }
+                if let Some(batch_size) = batch_size {
+                    route.options.batch_size = batch_size;
+                }
+                let handle = route.run(&format!("grpc_matrix_{url}")).await.unwrap();
+                let publish = || async {
+                    let client = proto::bridge_client::BridgeClient::connect(url.clone()).await;
+                    let message = BridgeMessage {
+                        payload: br#"{"keep":false}"#.to_vec(),
+                        id: fast_uuid_v7::gen_id().to_string(),
+                        metadata: Default::default(),
+                    };
+                    let response = client.expect("the port is open").publish(message).await;
+                    match response.map(|r| r.into_inner().result) {
+                        Ok(Some(proto::publish_response::Result::Ack(ack))) => {
+                            Ok(ack.status() != proto::ack::Status::Nack)
+                        }
+                        other => Err(format!("{case} with {path}: {other:?}")),
+                    }
+                };
+                // Batched: sent at once, so the route gets more than one in a batch.
+                let results = if batch_size.is_some() {
+                    futures::future::join_all((0..6).map(|_| publish())).await
+                } else {
+                    let mut results = Vec::new();
+                    for _ in 0..6 {
+                        results.push(publish().await);
+                    }
+                    results
+                };
+                let mut answers = Vec::new();
+                for result in results {
+                    match result {
+                        Ok(answer) => answers.push(answer),
+                        Err(e) => wrong.push(e),
+                    }
+                }
+                if answers.iter().any(|answer| answer != acked) {
+                    wrong.push(format!("{case} with {path}: acked {answers:?}"));
+                }
+                handle.stop().await;
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    fn served(url: &str) -> crate::models::EndpointType {
+        crate::models::EndpointType::Grpc(GrpcConfig {
+            url: url.to_string(),
+            topic: Some("default".to_string()),
+            server_mode: true,
+            ..Default::default()
+        })
+    }
+
+    /// A new output needs no new listener: clients get a NACK meanwhile, never a closed port.
+    #[tokio::test]
+    async fn a_lost_output_is_replaced_behind_the_open_listener() {
+        use crate::test_utils::LostOnce;
+        let url = free_server_url().await;
+        let (output, handle) = LostOnce::start_route("grpc_lost_once", served(&url), 200).await;
+        let mut refused = 0;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !publish_anew(&url).await {
+                refused += 1;
+                if refused == 6 {
+                    output.recover();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the output must come back");
+        assert!(
+            refused > 5,
+            "only {refused} calls while the output was away"
+        );
+        assert_eq!(output.connects(), 3);
+        assert_eq!(output.delivered(), ["x"]);
+        handle.stop().await;
+    }
+
+    /// Stopped while the output is away, the route still closes its port.
+    #[tokio::test]
+    async fn a_route_stopped_without_an_output_closes_its_port() {
+        use crate::test_utils::LostOnce;
+        let url = free_server_url().await;
+        let (_, handle) = LostOnce::start_route("grpc_lost_stop", served(&url), 60_000).await;
+        for _ in 0..3 {
+            assert!(!publish_anew(&url).await);
+        }
+        handle.stop().await;
+        tokio::time::timeout(Duration::from_secs(5), handle.join())
+            .await
+            .expect("the stop must not wait for the output")
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let addr = url.trim_start_matches("http://");
+        assert!(tokio::net::TcpStream::connect(addr).await.is_err());
     }
 }

@@ -25,8 +25,8 @@ use crate::extensions::register_endpoint_factory;
 use crate::models::Endpoint;
 use crate::route::RouteHandle;
 use crate::traits::{
-    CustomEndpointFactory, MessageConsumer, MessageDisposition, MessagePublisher, PublisherError,
-    SentBatch,
+    BatchCommitFunc, CustomEndpointFactory, MessageConsumer, MessageDisposition, MessagePublisher,
+    PublisherError, SentBatch,
 };
 use crate::{CanonicalMessage, Route};
 use anyhow::{Result, anyhow, bail, ensure};
@@ -45,6 +45,8 @@ const CONNECT: Duration = Duration::from_secs(20);
 const BACKLOG: usize = 1000;
 const CONCURRENT: usize = 200;
 const REJECTED_OUT_OF: usize = 10;
+const OPEN_BATCH: usize = 8;
+const OPEN_BATCHES: usize = 3;
 const LARGE_PAYLOAD: usize = 128 * 1024;
 const QUEUE_MARKER: &str = "$ID";
 
@@ -76,6 +78,9 @@ pub enum Check {
     ParallelWithRejects,
     /// Rejected messages come back to a consumer that reconnected.
     RejectsThroughReconnect,
+    /// With several batches open, as with route `concurrency`, a failed one in the middle
+    /// comes back after the later ones were acked.
+    OutOfOrderCommits,
     /// Batches of different sizes arrive whole, and a read respects its maximum.
     BatchSizes,
     /// Messages written while no consumer runs are there when one starts.
@@ -87,7 +92,7 @@ pub enum Check {
 }
 
 impl Check {
-    pub const ALL: [Check; 16] = [
+    pub const ALL: [Check; 17] = [
         Check::OpenClose,
         Check::Nack,
         Check::Crash,
@@ -100,6 +105,7 @@ impl Check {
         Check::Parallel,
         Check::ParallelWithRejects,
         Check::RejectsThroughReconnect,
+        Check::OutOfOrderCommits,
         Check::BatchSizes,
         Check::WriteBeforeConsumer,
         Check::PayloadFidelity,
@@ -120,6 +126,7 @@ impl Check {
             Check::Parallel => "parallel",
             Check::ParallelWithRejects => "parallel_with_rejects",
             Check::RejectsThroughReconnect => "rejects_through_reconnect",
+            Check::OutOfOrderCommits => "out_of_order_commits",
             Check::BatchSizes => "batch_sizes",
             Check::WriteBeforeConsumer => "write_before_consumer",
             Check::PayloadFidelity => "payload_fidelity",
@@ -502,6 +509,7 @@ async fn run_body(check: Check, ctx: &mut Ctx) -> Result<()> {
         Check::Parallel => check_parallel(ctx).await,
         Check::ParallelWithRejects => check_parallel_with_rejects(ctx).await,
         Check::RejectsThroughReconnect => check_rejects_through_reconnect(ctx).await,
+        Check::OutOfOrderCommits => check_out_of_order_commits(ctx).await,
         Check::BatchSizes => check_batch_sizes(ctx).await,
         Check::WriteBeforeConsumer => check_write_before_consumer(ctx).await,
         Check::PayloadFidelity => check_payload_fidelity(ctx).await,
@@ -1454,6 +1462,121 @@ async fn check_rejects_through_reconnect(ctx: &mut Ctx) -> Result<()> {
         .cloned()
         .collect();
     ctx.collect("after the reconnect", &remaining, 32).await
+}
+
+/// How the check settles the failed batch in the middle.
+#[derive(Clone, Copy, Debug)]
+enum Failed {
+    Nacked,
+    Dropped,
+}
+
+/// Holds [`OPEN_BATCHES`] batches open, as a route with `concurrency` does, and fails the
+/// middle one: nacked, or dropped unsettled as after a failed send. A source that wants its
+/// commits in order gets them so, and the batches behind a dropped one stay unsettled, as the
+/// route's sequencer leaves them. The others are acked from the last batch back, before the
+/// middle one. After a reconnect the failed batch, and all that was not acked, comes back.
+async fn check_out_of_order_commits(ctx: &mut Ctx) -> Result<()> {
+    for failed in [Failed::Nacked, Failed::Dropped] {
+        let label = format!("open-{failed:?}").to_lowercase();
+        let payloads = ctx.labels(&label, OPEN_BATCHES * OPEN_BATCH);
+        ctx.send_in_order(&payloads).await?;
+        let acked = settle_open_batches(ctx, &payloads, failed)
+            .await
+            .map_err(|error| anyhow!("{failed:?}: {error:#}"))?;
+        if matches!(failed, Failed::Dropped) {
+            if let Some(expire_locks) = ctx.target.expire_locks.clone() {
+                expire_locks(ctx.id.clone()).await;
+            }
+        }
+        let remaining: Vec<String> = payloads
+            .iter()
+            .filter(|payload| !acked.contains(*payload))
+            .cloned()
+            .collect();
+        ctx.collect(
+            &format!("{failed:?} batch after the reconnect"),
+            &remaining,
+            32,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Reads until [`OPEN_BATCHES`] batches with `payloads` are open, settles them and closes the
+/// consumer. Returns the payloads that were acked.
+async fn settle_open_batches(
+    ctx: &mut Ctx,
+    payloads: &[String],
+    failed: Failed,
+) -> Result<HashSet<String>> {
+    let ours: HashSet<&str> = payloads.iter().map(String::as_str).collect();
+    let source = ctx.source();
+    let deadline = Instant::now() + source.limits.wait;
+    let idle_limit = source.limits.idle;
+    let mut open: Vec<(Vec<String>, BatchCommitFunc)> = Vec::new();
+    let mut with_ours = Vec::new();
+    while with_ours.len() < OPEN_BATCHES {
+        ensure!(
+            Instant::now() < deadline,
+            "{} of {OPEN_BATCHES} batches arrived while the earlier ones were open",
+            with_ours.len()
+        );
+        let consumer = source.open().await?;
+        let batch = match tokio::time::timeout(idle_limit, consumer.receive_batch(OPEN_BATCH)).await
+        {
+            Ok(Ok(batch)) => batch,
+            // What a route does with a failed read, as long as none of ours is open.
+            Ok(Err(_)) if with_ours.is_empty() => {
+                open.clear();
+                source.reconnect().await;
+                continue;
+            }
+            Ok(Err(error)) => bail!("a read with batches open failed: {error:#}"),
+            Err(_) => continue,
+        };
+        let texts: Vec<String> = batch.messages.iter().map(text).collect();
+        if texts.iter().any(|payload| ours.contains(payload.as_str())) {
+            with_ours.push(open.len());
+        }
+        open.push((texts, batch.commit));
+    }
+    let ordered = source.open().await?.commit_requires_order();
+    let middle = with_ours[1];
+    let mut acked = HashSet::new();
+    let mut commits: Vec<(usize, Vec<MessageDisposition>, BatchCommitFunc)> = Vec::new();
+    // Unordered, the dropped batch stays open while the later ones are acked, as in a route.
+    let mut dropped_last = None;
+    for (index, (texts, commit)) in open.into_iter().enumerate() {
+        let behind_a_gap = ordered && index > middle && matches!(failed, Failed::Dropped);
+        if index == middle && matches!(failed, Failed::Dropped) && !ordered {
+            dropped_last = Some(commit);
+            continue;
+        }
+        if index == middle && matches!(failed, Failed::Dropped) || behind_a_gap {
+            drop(commit);
+            continue;
+        }
+        let disposition = if index == middle {
+            MessageDisposition::Nack
+        } else {
+            acked.extend(texts.iter().cloned());
+            MessageDisposition::Ack
+        };
+        commits.push((index, vec![disposition; texts.len()], commit));
+    }
+    if !ordered {
+        commits.sort_by_key(|(index, _, _)| (*index == middle, std::cmp::Reverse(*index)));
+    }
+    for (index, dispositions, commit) in commits {
+        commit(dispositions)
+            .await
+            .map_err(|error| anyhow!("commit of batch {index}: {error:#}"))?;
+    }
+    drop(dropped_last);
+    source.reconnect().await;
+    Ok(acked)
 }
 
 /// Each batch size arrives whole, read with a maximum below, at and above it.

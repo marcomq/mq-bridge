@@ -2206,6 +2206,104 @@ pub mod bench {
     }
 }
 
+/// An output that fails over: the first publisher has lost its connection for good, the second
+/// attempt does not connect, every later one delivers once [`LostOnce::recover`] was called.
+#[cfg(test)]
+#[allow(dead_code)] // which endpoints use it depends on the features
+#[derive(Debug)]
+pub(crate) struct LostOnce {
+    connects: AtomicUsize,
+    delivered: Arc<Mutex<Vec<String>>>,
+    /// Closed by `recover`: a closed semaphore lets every waiter through at once.
+    recovery: tokio::sync::Semaphore,
+}
+
+#[cfg(test)]
+impl Default for LostOnce {
+    fn default() -> Self {
+        Self {
+            connects: AtomicUsize::default(),
+            delivered: Arc::default(),
+            recovery: tokio::sync::Semaphore::new(0),
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+impl LostOnce {
+    /// Runs a route from `input` to such an output.
+    pub(crate) async fn start_route(
+        name: &str,
+        input: crate::models::EndpointType,
+        reconnect_interval_ms: u64,
+    ) -> (Arc<Self>, crate::route::RouteHandle) {
+        let output = Arc::new(Self::default());
+        crate::extensions::register_endpoint_factory(name, output.clone()).unwrap();
+        let endpoint = crate::models::EndpointType::Custom {
+            name: name.into(),
+            config: json!({}),
+        };
+        let mut route = Route::new(input.into(), endpoint.into());
+        route.options.reconnect_interval_ms = reconnect_interval_ms;
+        (output, route.run(name).await.unwrap())
+    }
+
+    pub(crate) fn connects(&self) -> usize {
+        self.connects.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn delivered(&self) -> Vec<String> {
+        self.delivered.lock().unwrap().clone()
+    }
+
+    /// Lets the next connect deliver, so a test sees the output away for as long as it needs.
+    pub(crate) fn recover(&self) {
+        self.recovery.close();
+    }
+}
+
+#[cfg(test)]
+#[async_trait::async_trait]
+impl crate::traits::CustomEndpointFactory for LostOnce {
+    async fn create_publisher(
+        &self,
+        _: &str,
+        _: &serde_json::Value,
+    ) -> anyhow::Result<Box<dyn MessagePublisher>> {
+        let order = std::sync::atomic::Ordering::Relaxed;
+        match self.connects.fetch_add(1, order) {
+            0 => Ok(Box::new(LostOutput(None))),
+            1 => anyhow::bail!("still down"),
+            _ => {
+                let _ = self.recovery.acquire().await;
+                Ok(Box::new(LostOutput(Some(self.delivered.clone()))))
+            }
+        }
+    }
+}
+
+/// Takes what it is sent, or has lost its connection.
+#[cfg(test)]
+struct LostOutput(Option<Arc<Mutex<Vec<String>>>>);
+
+#[cfg(test)]
+#[async_trait::async_trait]
+impl MessagePublisher for LostOutput {
+    async fn send_batch(&self, batch: Vec<CanonicalMessage>) -> Result<SentBatch, PublisherError> {
+        let Some(delivered) = &self.0 else {
+            return Err(PublisherError::Connection(anyhow::anyhow!("lost")));
+        };
+        let payloads = batch.iter().map(|m| m.get_payload_str().into_owned());
+        delivered.lock().unwrap().extend(payloads);
+        Ok(SentBatch::Ack)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{should_skip_subbench, with_subbench_timeout_configured};

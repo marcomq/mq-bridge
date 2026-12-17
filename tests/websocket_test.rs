@@ -388,3 +388,78 @@ async fn websocket_direct_response_route_rejects_wrong_path_with_404() {
     handle.stop().await;
     handle.join().await.expect("route task should finish");
 }
+
+/// Sends `frames` in one write, then returns the text replies until `count` arrived.
+async fn burst(port: u16, frames: Vec<Message>, count: usize) -> Vec<String> {
+    let mut stream = connect(format!("ws://127.0.0.1:{port}/burst")).await;
+    for frame in frames {
+        stream.feed(frame).await.expect("client should queue");
+    }
+    stream.flush().await.expect("client should send");
+    let mut replies = Vec::new();
+    while replies.len() < count {
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+            .await
+            .expect("every reply should arrive")
+            .expect("the connection should stay open until then")
+            .expect("response frame should be valid");
+        replies.extend(reply.as_text().map(str::to_owned));
+    }
+    replies
+}
+
+fn burst_route(port: u16) -> Route {
+    Route::new(
+        Endpoint::new(EndpointType::WebSocket(
+            WebSocketConfig::new(format!("127.0.0.1:{port}"))
+                .with_path("/burst")
+                .with_execution_mode(WebSocketExecutionMode::DirectOnly),
+        )),
+        Endpoint::new_response(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn websocket_direct_route_answers_a_burst_and_its_close() {
+    for with_handler in [false, true] {
+        let port = get_free_port();
+        let route = match with_handler {
+            true => burst_route(port).with_handler(echo),
+            false => burst_route(port),
+        };
+        let handle = route
+            .run(&format!("websocket-direct-burst-{port}"))
+            .await
+            .expect("route should start");
+        let expected: Vec<String> = (0..100).map(|i| i.to_string()).collect();
+        let mut frames: Vec<Message> = expected.iter().cloned().map(Message::text).collect();
+        frames.push(Message::close(None, ""));
+
+        assert_eq!(burst(port, frames, 100).await, expected);
+
+        handle.stop().await;
+        handle.join().await.expect("route task should finish");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn websocket_direct_route_sends_replies_before_a_handler_waits() {
+    async fn wait_on_request(msg: CanonicalMessage) -> Result<Handled, HandlerError> {
+        if msg.get_payload_str() == "wait" {
+            std::future::pending::<()>().await;
+        }
+        Ok(Handled::Publish(msg))
+    }
+    let port = get_free_port();
+    let handle = burst_route(port)
+        .with_handler(wait_on_request)
+        .run(&format!("websocket-direct-waiting-{port}"))
+        .await
+        .expect("route should start");
+
+    let frames = vec![Message::text("first"), Message::text("wait")];
+    assert_eq!(burst(port, frames, 1).await, ["first"]);
+
+    handle.stop().await;
+    handle.join().await.expect("route task should finish");
+}

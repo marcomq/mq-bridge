@@ -1385,9 +1385,7 @@ fn websocket_direct_route_support(route: &crate::models::Route) -> WebSocketDire
 
 #[cfg(feature = "websocket")]
 fn websocket_direct_route_options_allowed(options: &crate::models::RouteOptions) -> bool {
-    let mut defaults = crate::models::RouteOptions::default();
-    defaults.description.clone_from(&options.description);
-    options == &defaults
+    options.are_default()
 }
 
 #[cfg(feature = "http")]
@@ -1398,6 +1396,7 @@ fn output_middlewares_allow_http_inline_fast_path(middlewares: &[Middleware]) ->
             Middleware::Buffer(_)
                 | Middleware::Delay(_)
                 | Middleware::Limiter(_)
+                | Middleware::Metadata(_)
                 | Middleware::Metrics(_)
         )
     })
@@ -1422,8 +1421,15 @@ async fn run_http_inline_response_fast_path(
     } else {
         publisher
     };
+    let route_headers = (route.output.middlewares.iter())
+        .filter_map(|middleware| match middleware {
+            Middleware::Metadata(config) => Some(config.set_names()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
     let consumer =
-        http::HttpConsumer::new_with_inline_publisher(&http_config, Some(publisher.clone()))
+        http::HttpConsumer::new_inline(&http_config, Some(publisher.clone()), route_headers)
             .await?;
 
     if let Err(err) = crate::route::run_publisher_connect_hook(name, &publisher).await {
@@ -1454,7 +1460,7 @@ async fn run_http_inline_response_fast_path(
     );
     tracing::debug!(
         route = name,
-        "HTTP inline response fast path differences: no input middlewares, no fire-and-forget, only buffer/delay/limiter/metrics output middlewares allowed, and unchanged request metadata is not echoed back as response headers"
+        "HTTP inline response fast path differences: no input middlewares, no fire-and-forget, only buffer/delay/limiter/metadata/metrics output middlewares allowed, and unchanged request metadata is not echoed back as response headers"
     );
     if let Some(tx) = ready_tx {
         let _ = tx.send(()).await;
@@ -2904,6 +2910,7 @@ mod tests {
             Middleware::Limiter(crate::models::LimiterMiddleware {
                 messages_per_second: 1_000_000.0,
             }),
+            Middleware::Metadata(Default::default()),
         ]));
 
         assert!(!output_middlewares_allow_http_inline_fast_path(&[

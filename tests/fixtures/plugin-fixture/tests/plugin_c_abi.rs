@@ -77,8 +77,8 @@ fn assert_every_entry_is_set(library: &Path) {
             .expect("the entry symbol");
         let table = entry();
         let words = (*table).struct_size / size_of::<usize>();
-        // The last six entries, from `middleware_apply_async` on, may be null.
-        let words = std::slice::from_raw_parts(table.cast::<usize>(), words - 6);
+        // The last seven entries, from `middleware_apply_async` on, may be null.
+        let words = std::slice::from_raw_parts(table.cast::<usize>(), words - 7);
         for (index, word) in words.iter().enumerate().skip(HEADER_WORDS) {
             assert_ne!(*word, 0, "function entry {} is null", index - HEADER_WORDS);
         }

@@ -215,6 +215,49 @@ endpoint — the brewed CLI, the desktop app, a Python or Node process in a
 virtualenv that calls `load_installed_plugin` — which is why the search covers `HOMEBREW_PREFIX` and
 `CONDA_PREFIX` rather than only the running binary's own prefix.
 
+### Installing one with `mqb`
+
+`mqb plugin install` needs no package manager:
+
+```console
+mqb plugin install pulsar          # the latest release
+mqb plugin install pulsar@0.3.0
+```
+
+It downloads the archive for this platform and puts its libraries into the user's plugin
+directory, number 6 in the list above. Installing again replaces them; to uninstall, delete
+the files. If a directory searched earlier holds the same plugin, for example from Homebrew,
+that copy still wins and the command says so.
+
+Short names come from a list built into `mqb`,
+[`plugin-registry.json`](https://github.com/marcomq/mq-bridge/blob/main/apps/mq-bridge-app/crates/cli/plugin-registry.json).
+Any other plugin on GitHub is installed by its repository:
+
+```console
+mqb plugin install acme/mq-bridge-broker
+```
+
+The plugin is then called `broker`: the repository name without `mq-bridge-`. Its release needs
+an asset `mq-bridge-broker-<version>-<target>.tar.gz` for each platform, where `<target>` is the
+Rust target triple of the platform, such as `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin` or
+`x86_64-pc-windows-msvc` (not `linux-x86_64`). The archive
+holds the library named as in the table above and any helper library. A helper must be named
+after the plugin, such as `libmq_bridge_broker_go.so`; the installer refuses any other library
+name. That name is also the library of a plugin called `broker-go`, so don't install two plugins
+whose names differ only by such a suffix: the second install fails, because the installer
+refuses to replace a file another plugin installed. A library is a
+regular file, or on Linux and macOS a symlink to another library in the archive, such as
+`libmq_bridge_broker.so -> libmq_bridge_broker.so.1`.
+
+The files are replaced one by one once all are unpacked. A program that loads the plugin while
+an install runs may see the old library next to a new helper, so stop the programs that use a
+plugin with helper libraries before you update it.
+
+**What is checked:** the archive must match the SHA-256 that GitHub lists for the asset.
+That detects a damaged download. It does not prove who built the archive: someone who can
+change the release can change both. A plugin runs with all rights of the process that loads it,
+so install only from owners you trust.
+
 ### Replacing an endpoint `mqb` already has
 
 Some endpoints are compiled into `mqb` itself — `meilisearch`, `typesense`, `elasticsearch`,
@@ -804,6 +847,12 @@ Since **ABI 1.6** this works in a loaded plugin too: the host calls
 entry. The offer is valid only during that call and on its thread. A plugin built
 before 1.6 has no entry and is never asked, so it sends one message per record.
 
+A sink in a plugin takes such blocks by overriding `MessagePublisher::accepts_packed`, which
+the route asks at start; after `Accept` the sink may get blocks of that format.
+Since **ABI 1.7** the host asks through `publisher_accepts_packed`, which answers with the
+same `MQB_PACK_*` codes; the SDK fills it in. A plugin built before 1.7, or one leaving it
+null, takes one message per record.
+
 ### Learning how the route ended
 
 A publisher's `on_disconnect_hook` can read `mq_bridge::traits::disconnect_outcome()`
@@ -1213,6 +1262,7 @@ Minor versions so far:
 | 1.4 | `publisher_deferred_commit_interval_ms`, with which a publisher asks the route to commit the source only after its next successful flush; `factory_delivery` bits `MQB_DELIVERY_REQUIRES_FULL_REPLAY` and `MQB_DELIVERY_REPLAYS_FROM_START`, checked at route start. |
 | 1.5 | `middleware_wrap_consumer` / `middleware_wrap_publisher` with `MQB_CAP_MIDDLEWARE_WRAP`: the host lends a middleware the inner endpoint through its own function table, so a plugin middleware can do anything a built-in one does. |
 | 1.6 | `middleware_delivery`, nullable, with the bits `MQB_MIDDLEWARE_RETRIES` and `MQB_MIDDLEWARE_DEAD_LETTERS`: a middleware says that it retries or dead-letters failed sends, so the route handles a failure behind it as it does behind `retry` or `dlq`. `publisher_takes_publish_turn` and `publisher_send_batch_in_turn`, both nullable, with `MqbPublishTurn`: a send carries its batch's turn, so a `parallel` marker inside a plugin waits where it sits. `consumer_offer_packed`, nullable, with `MqbPackOffer`: a source learns which packed formats the sink takes. `publisher_max_concurrent_sends`, nullable: a publisher says how many sends it takes at once, and the host holds further sends back until one completes. |
+| 1.7 | `publisher_accepts_packed`, nullable: a sink says whether it takes packed messages of a format, the counterpart of `consumer_offer_packed`. |
 
 Publish the supported ABI range in your package metadata, and test each packaged
 plugin against the oldest and newest mq-bridge you claim to support.

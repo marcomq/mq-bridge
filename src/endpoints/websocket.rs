@@ -6,6 +6,7 @@
 use crate::CanonicalMessage;
 use crate::canonical_message::parse_message_id;
 use crate::models::{TlsConfig, WebSocketConfig};
+use crate::support::io_runtimes::{IoRuntimes, UserCode};
 use crate::support::redact::url_password;
 use crate::traits::{
     BoxFuture, CommitFunc, ConsumerError, Handled, Handler, MessageConsumer, MessageDisposition,
@@ -27,8 +28,12 @@ use tokio_rustls::TlsAcceptor;
 use tokio_websockets::{ClientBuilder, Connector, Message, ServerBuilder, WebSocketStream};
 use tracing::{debug, trace, warn};
 
+mod reply_buffer;
+use reply_buffer::ReplyBuffer;
+
 type WebSocketSourceMessage = (CanonicalMessage, CommitFunc);
 type WebSocketResponseTx = tokio::sync::mpsc::Sender<Message>;
+type ServerWebSocketStream = WebSocketStream<ReplyBuffer<ServerStream>>;
 type ClientWebSocketStream = WebSocketStream<tokio_websockets::MaybeTlsStream<TcpStream>>;
 
 const DEFAULT_WEBSOCKET_LISTEN_BACKLOG: u32 = 4096;
@@ -371,10 +376,20 @@ async fn authenticate(
     }))
 }
 
-/// The acceptor of a listener with `tls.required`, built from its certificate and key.
+/// The listen address, with or without a `ws://` or `wss://` in front.
+fn listen_addr(config: &WebSocketConfig) -> anyhow::Result<SocketAddr> {
+    let url = config.url.as_str();
+    let address = url.strip_prefix("ws://").or(url.strip_prefix("wss://"));
+    (address.map_or(url, |a| a.trim_end_matches('/')).parse())
+        .with_context(|| format!("Invalid listen address: {url}"))
+}
+
+/// The acceptor of a listener with `tls.required` or a `wss://` URL, built from its certificate
+/// and key.
 fn tls_acceptor(config: &WebSocketConfig) -> anyhow::Result<Option<TlsAcceptor>> {
+    let tls_required = config.tls.required || config.url.starts_with("wss://");
     crate::support::tls_check::warn_listener_cert_unused("WebSocket listener", &config.tls);
-    if !config.tls.required
+    if !tls_required
         && authorization_value(config).is_some()
         && !crate::support::tls_check::is_loopback(&config.url)
     {
@@ -382,11 +397,11 @@ fn tls_acceptor(config: &WebSocketConfig) -> anyhow::Result<Option<TlsAcceptor>>
             "WebSocket listener has basic_auth but tls.required is off: clients send the credentials unencrypted."
         );
     }
-    if !config.tls.required {
+    if !tls_required {
         return Ok(None);
     }
     let mut server = crate::support::tls::server_config(&config.tls)
-        .context("WebSocket listener has tls.required set but its TLS config is not usable")?;
+        .context("WebSocket listener needs TLS but its TLS config is not usable")?;
     server.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Some(TlsAcceptor::from(Arc::new(server))))
 }
@@ -404,10 +419,7 @@ pub struct WebSocketConsumer {
 impl WebSocketConsumer {
     pub async fn new(config: &WebSocketConfig) -> anyhow::Result<Self> {
         let queue_capacity = config.routed_queue_capacity.unwrap_or(100).max(1);
-        let listen_addr: SocketAddr = config
-            .url
-            .parse()
-            .with_context(|| format!("Invalid listen address: {}", config.url))?;
+        let listen_addr = listen_addr(config)?;
         let tls = tls_acceptor(config)?;
         let (listeners, bound_addr) = bind_websocket_listeners(listen_addr, config.backlog)?;
         let path = config.path.as_deref().map(normalize_websocket_path);
@@ -428,6 +440,7 @@ impl WebSocketConsumer {
                 admission.clone(),
                 path.clone(),
                 message_id_header.clone(),
+                config.error_replies,
             );
         }
 
@@ -609,6 +622,7 @@ struct HandshakeMetadata {
     headers: HashMap<String, String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_accept_loop(
     listener: TcpListener,
     request_tx: tokio::sync::mpsc::Sender<WebSocketSourceMessage>,
@@ -617,6 +631,7 @@ fn spawn_accept_loop(
     admission: Admission,
     expected_path: Option<String>,
     message_id_header: String,
+    error_replies: bool,
 ) {
     tokio::spawn(async move {
         loop {
@@ -658,6 +673,7 @@ fn spawn_accept_loop(
                             authorization,
                             expected_path,
                             message_id_header,
+                            error_replies,
                         )
                         .await
                         {
@@ -670,6 +686,7 @@ fn spawn_accept_loop(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_routed_connection(
     stream: TcpStream,
     peer_addr: SocketAddr,
@@ -678,6 +695,7 @@ async fn handle_routed_connection(
     authorization: Option<Arc<str>>,
     expected_path: Option<String>,
     message_id_header: String,
+    error_replies: bool,
 ) -> anyhow::Result<()> {
     let Some((ws_stream, metadata)) =
         accept_websocket_connection(stream, tls, authorization, expected_path, message_id_header)
@@ -729,8 +747,9 @@ async fn handle_routed_connection(
         };
 
         let response_tx = response_tx.clone();
+        let failed_id = error_replies.then_some(message.message_id);
         let commit: CommitFunc =
-            Box::new(move |disposition| websocket_commit(disposition, response_tx));
+            Box::new(move |disposition| websocket_commit(disposition, response_tx, failed_id));
         if request_tx.send((message, commit)).await.is_err() {
             break;
         }
@@ -753,10 +772,7 @@ pub(crate) async fn run_direct_response_route(
     shutdown_rx: async_channel::Receiver<()>,
     ready_tx: Option<async_channel::Sender<()>>,
 ) -> anyhow::Result<bool> {
-    let listen_addr: SocketAddr = config
-        .url
-        .parse()
-        .with_context(|| format!("Invalid listen address: {}", config.url))?;
+    let listen_addr = listen_addr(&config)?;
     let tls = tls_acceptor(&config)?;
     let admission = Admission::new(&config);
     let (listeners, _) = bind_websocket_listeners(listen_addr, config.backlog)?;
@@ -771,181 +787,196 @@ pub(crate) async fn run_direct_response_route(
         has_output_handler = handler.is_some(),
         "Running WebSocket direct response route"
     );
+    // Only Linux spreads connections evenly over SO_REUSEPORT listeners.
+    let runtimes = match cfg!(any(target_os = "linux", test)) {
+        true => IoRuntimes::for_current()?,
+        false => IoRuntimes::caller_only(),
+    };
+    let server = Arc::new(DirectServer {
+        route: name.to_string(),
+        tls,
+        admission,
+        expected_path,
+        message_id_header,
+        error_replies: config.error_replies,
+        handler,
+        user_code: Arc::new(runtimes.user_code()),
+    });
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut accepting = tokio::task::JoinSet::new();
+    for (index, listener) in listeners.into_iter().enumerate() {
+        let (runtime, listener) = runtimes.place(index, listener)?;
+        accepting.spawn_on(
+            accept_direct_connections(listener, server.clone(), stop_rx.clone()),
+            &runtime,
+        );
+    }
     if let Some(tx) = ready_tx {
         let _ = tx.send(()).await;
     }
 
-    let (accepted_tx, accepted_rx) = async_channel::bounded(listeners.len().max(1) * 1024);
-    let (accept_shutdown_tx, accept_shutdown_rx) = watch::channel(false);
-    for listener in listeners {
-        let accepted_tx = accepted_tx.clone();
-        let mut accept_shutdown_rx = accept_shutdown_rx.clone();
-        let route_name = name.to_string();
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    changed = accept_shutdown_rx.changed() => {
-                        if changed.is_err() || *accept_shutdown_rx.borrow() {
-                            break;
-                        }
-                    }
-                    accept_result = listener.accept() => {
-                        let (stream, peer_addr) = match accept_result {
-                            Ok(parts) => parts,
-                            Err(error) => {
-                                warn!(error = %error, route = %route_name, "WebSocket direct accept failed");
-                                continue;
-                            }
-                        };
-                        let _ = stream.set_nodelay(true);
-                        if accepted_tx.send((stream, peer_addr)).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-        });
-    }
-    drop(accepted_tx);
+    let _ = shutdown_rx.recv().await;
+    tracing::info!(
+        "Shutdown signal received in WebSocket direct response runner for route '{}'.",
+        name
+    );
+    let _ = stop_tx.send(true);
+    while accepting.join_next().await.is_some() {}
+    Ok(true)
+}
 
+/// What the connections of a direct response route share.
+struct DirectServer {
+    route: String,
+    tls: Option<TlsAcceptor>,
+    admission: Admission,
+    expected_path: Option<String>,
+    message_id_header: String,
+    error_replies: bool,
+    handler: Option<Arc<dyn Handler>>,
+    user_code: Arc<UserCode>,
+}
+
+/// Accepts and serves connections on the current runtime until the route stops.
+async fn accept_direct_connections(
+    listener: TcpListener,
+    server: Arc<DirectServer>,
+    mut stop_rx: watch::Receiver<bool>,
+) {
     let mut connections = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
-            _ = shutdown_rx.recv() => {
-                tracing::info!(
-                    "Shutdown signal received in WebSocket direct response runner for route '{}'.",
-                    name
-                );
-                let _ = accept_shutdown_tx.send(true);
-                break;
-            }
-            accepted = accepted_rx.recv() => {
+            // The route stopped, or its task is gone.
+            _ = stop_rx.changed() => break,
+            accepted = listener.accept() => {
                 let (stream, peer_addr) = match accepted {
                     Ok(parts) => parts,
-                    Err(_) => break,
-                };
-                let (stream, slot) = match admission.slot(stream) {
-                    Ok(admitted) => admitted,
-                    Err(stream) => {
-                        admission.refuse(stream, tls.is_some());
+                    Err(error) => {
+                        warn!(error = %error, route = %server.route, "WebSocket direct accept failed");
+                        // Out of file descriptors, for example: give connections time to end.
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                         continue;
                     }
                 };
-                let tls = tls.clone();
-                let authorization = admission.authorization.clone();
-                let expected_path = expected_path.clone();
-                let message_id_header = message_id_header.clone();
-                let handler = handler.clone();
-                let route_name = name.to_string();
+                let _ = stream.set_nodelay(true);
+                let (stream, slot) = match server.admission.slot(stream) {
+                    Ok(admitted) => admitted,
+                    Err(stream) => {
+                        server.admission.refuse(stream, server.tls.is_some());
+                        continue;
+                    }
+                };
+                let server = server.clone();
                 connections.spawn(async move {
                     let _slot = slot;
-                    if let Err(error) = handle_direct_connection(
-                        stream,
-                        peer_addr,
-                        tls,
-                        authorization,
-                        expected_path,
-                        message_id_header,
-                        handler,
-                    )
-                    .await
-                    {
-                        debug!(error = %error, %peer_addr, route = %route_name, "WebSocket direct connection closed with error");
+                    if let Err(error) = handle_direct_connection(stream, peer_addr, &server).await {
+                        debug!(error = %error, %peer_addr, route = %server.route, "WebSocket direct connection closed with error");
                     }
                 });
             }
             Some(join_result) = connections.join_next(), if !connections.is_empty() => {
                 if let Err(error) = join_result {
-                    warn!(error = %error, route = name, "WebSocket direct connection task failed");
+                    warn!(error = %error, route = %server.route, "WebSocket direct connection task failed");
                 }
             }
         }
     }
-
-    connections.abort_all();
-    while connections.join_next().await.is_some() {}
-    Ok(true)
+    connections.shutdown().await;
 }
 
 async fn handle_direct_connection(
     stream: TcpStream,
     peer_addr: SocketAddr,
-    tls: Option<TlsAcceptor>,
-    authorization: Option<Arc<str>>,
-    expected_path: Option<String>,
-    message_id_header: String,
-    handler: Option<Arc<dyn Handler>>,
+    server: &DirectServer,
 ) -> anyhow::Result<()> {
-    let Some((mut ws_stream, metadata)) =
-        accept_websocket_connection(stream, tls, authorization, expected_path, message_id_header)
-            .await?
+    let Some((mut ws_stream, metadata)) = accept_websocket_connection(
+        stream,
+        server.tls.clone(),
+        server.admission.authorization.clone(),
+        server.expected_path.clone(),
+        server.message_id_header.clone(),
+    )
+    .await?
     else {
         return Ok(());
     };
 
-    if handler.is_none() {
-        while let Some(frame) = ws_stream.next().await {
-            let frame = frame?;
-            if frame.is_close() {
-                let _ = ws_stream.flush().await;
-                break;
-            }
-            if frame.is_ping() {
-                ws_stream.flush().await?;
-                continue;
-            }
-            if frame.is_pong() {
-                continue;
-            }
-            if frame.as_text().is_some() || frame.is_binary() {
-                ws_stream.send(frame).await?;
-            }
-        }
+    ws_stream.get_mut().hold(true);
+    let answered = answer_frames(&mut ws_stream, &metadata, peer_addr, server).await;
+    let released = tokio::time::timeout(REPLY_WRITE_TIMEOUT, release_replies(&mut ws_stream)).await;
+    answered?;
+    released.context("WebSocket client does not read its replies")?
+}
 
-        return Ok(());
-    }
+/// Writes the replies held back for the next read.
+async fn release_replies(ws_stream: &mut ServerWebSocketStream) -> anyhow::Result<()> {
+    ws_stream.get_mut().hold(false);
+    let flushed = ws_stream.flush().await;
+    ws_stream.get_mut().hold(true);
+    Ok(flushed?)
+}
 
-    let handler = handler.expect("handler was checked above");
+/// Answers each frame until the connection ends. The caller releases the last replies.
+async fn answer_frames(
+    ws_stream: &mut ServerWebSocketStream,
+    metadata: &HandshakeMetadata,
+    peer_addr: SocketAddr,
+    server: &DirectServer,
+) -> anyhow::Result<()> {
+    // Cloned for each message, so count on a line that no other thread uses.
+    let handler = server.handler.clone().map(Arc::new);
     while let Some(frame) = ws_stream.next().await {
         let frame = frame?;
         if frame.is_close() {
-            let _ = ws_stream.flush().await;
             break;
         }
         if frame.is_ping() {
             ws_stream.flush().await?;
             continue;
         }
-        if frame.is_pong() {
+        let Some(handler) = &handler else {
+            if frame.is_text() || frame.is_binary() {
+                ws_stream.send(frame).await?;
+            }
             continue;
-        }
-        let Some(message) = canonical_from_websocket_frame(frame, &metadata, peer_addr) else {
+        };
+        let Some(message) = canonical_from_websocket_frame(frame, metadata, peer_addr) else {
             continue;
         };
 
         let original_id = message.message_id;
         let inbound_correlation_id = message.get_metadata("correlation_id").map(str::to_owned);
-        let handled = match handler.handle(message).await {
-            Ok(Handled::Publish(mut response_msg)) => {
-                response_msg.message_id = original_id;
+        let handler = handler.clone();
+        let handling = (server.user_code).run(async move { handler.handle(message).await });
+        let mut handling = std::pin::pin!(handling);
+        let handled = match futures::poll!(&mut handling) {
+            Poll::Ready(handled) => handled,
+            // The handler waits, so the replies before it must not.
+            Poll::Pending => {
+                // A client that is gone cancels it.
+                let handling = async { Ok(handling.await) };
+                tokio::try_join!(handling, release_replies(ws_stream))?.0
+            }
+        };
+        match handled {
+            Ok(Handled::Publish(mut reply)) => {
+                reply.message_id = original_id;
                 crate::command_handler::set_correlation_id(
-                    &mut response_msg,
+                    &mut reply,
                     || inbound_correlation_id.as_deref(),
                     original_id,
                 );
-                Handled::Publish(response_msg)
+                ws_stream
+                    .send(canonical_to_websocket_message(&reply))
+                    .await?;
             }
-            Ok(Handled::Ack) => Handled::Ack,
+            Ok(Handled::Ack) => {}
             Err(error) => {
                 warn!(error = %error, %peer_addr, "WebSocket direct handler failed");
-                continue;
+                if server.error_replies {
+                    ws_stream.send(error_reply(original_id)).await?;
+                }
             }
-        };
-
-        if let Handled::Publish(reply) = handled {
-            ws_stream
-                .send(canonical_to_websocket_message(&reply))
-                .await?;
         }
     }
 
@@ -986,7 +1017,7 @@ async fn accept_websocket_connection(
     authorization: Option<Arc<str>>,
     expected_path: Option<String>,
     message_id_header: String,
-) -> anyhow::Result<Option<(WebSocketStream<ServerStream>, HandshakeMetadata)>> {
+) -> anyhow::Result<Option<(ServerWebSocketStream, HandshakeMetadata)>> {
     tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
         accept_websocket_handshake(stream, tls, authorization, expected_path, message_id_header),
@@ -1001,7 +1032,7 @@ async fn accept_websocket_handshake(
     authorization: Option<Arc<str>>,
     expected_path: Option<String>,
     message_id_header: String,
-) -> anyhow::Result<Option<(WebSocketStream<ServerStream>, HandshakeMetadata)>> {
+) -> anyhow::Result<Option<(ServerWebSocketStream, HandshakeMetadata)>> {
     let stream = if let Some(acceptor) = tls {
         // The request line is encrypted, so a wrong path is closed after the upgrade.
         let stream = acceptor.accept(stream).await.context("TLS handshake")?;
@@ -1028,7 +1059,9 @@ async fn accept_websocket_handshake(
         None => stream,
     };
 
-    let (request, mut ws_stream) = ServerBuilder::new().accept(stream).await?;
+    let (request, mut ws_stream) = ServerBuilder::new()
+        .accept(ReplyBuffer::new(stream))
+        .await?;
     let actual_path = normalize_websocket_path(request.uri().path());
     if let Some(expected_path) = expected_path.as_deref() {
         // Fallback for the rare case where the request line was not fully
@@ -1096,21 +1129,29 @@ fn canonical_from_websocket_frame(
     Some(message)
 }
 
+/// `failed_id` is the frame's id when a failed frame gets an [`error_reply`].
 fn websocket_commit(
     disposition: MessageDisposition,
     response_tx: WebSocketResponseTx,
+    failed_id: Option<u128>,
 ) -> futures::future::BoxFuture<'static, anyhow::Result<()>> {
     Box::pin(async move {
-        match disposition {
-            MessageDisposition::Reply(message) => {
-                let _ = response_tx
-                    .send(canonical_to_websocket_message(&message))
-                    .await;
-            }
-            MessageDisposition::Ack | MessageDisposition::Nack => {}
-        }
+        let frame = match (disposition, failed_id) {
+            (MessageDisposition::Reply(message), _) => canonical_to_websocket_message(&message),
+            (MessageDisposition::Nack, Some(id)) => error_reply(id),
+            (MessageDisposition::Ack | MessageDisposition::Nack, _) => return Ok(()),
+        };
+        let _ = response_tx.send(frame).await;
         Ok(())
     })
+}
+
+/// What `error_replies` answers a failed frame with. Like HTTP's 500, it names no cause.
+fn error_reply(message_id: u128) -> Message {
+    let id = fast_uuid_v7::format_uuid(message_id);
+    let id: &str = id.as_ref();
+    let body = serde_json::json!({ "error": "Message processing failed", "message_id": id });
+    Message::text(body.to_string())
 }
 
 fn normalize_websocket_path(path: &str) -> String {
@@ -1274,6 +1315,18 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn a_listen_address_may_carry_its_scheme() {
+        for url in ["127.0.0.1:0", "ws://127.0.0.1:0", "ws://127.0.0.1:0/"] {
+            WebSocketConsumer::new(&WebSocketConfig::new(url))
+                .await
+                .unwrap_or_else(|e| panic!("{url}: {e:#}"));
+        }
+        // Never plain text behind a `wss://` URL.
+        let untrusted = WebSocketConsumer::new(&WebSocketConfig::new("wss://127.0.0.1:0")).await;
+        assert!(format!("{:#}", untrusted.err().unwrap()).contains("needs TLS"));
+    }
+
     fn tls_listener_config(cert: &str, key: &str) -> WebSocketConfig {
         WebSocketConfig::new("127.0.0.1:0")
             .with_path("/secure")
@@ -1386,6 +1439,42 @@ mod tests {
 
         let batch = consumer.receive_batch(1).await.expect("receives");
         assert_eq!(batch.messages[0].get_payload_str(), "secret");
+    }
+
+    /// TLS keeps what is written until a flush, so a reply held back too long would hang here.
+    #[tokio::test]
+    async fn a_direct_route_answers_a_burst_over_tls_in_order() {
+        let (_dir, cert, key) = localhost_certificate();
+        let mut config = tls_listener_config(&cert, &key);
+        let port = crate::test_utils::get_free_port();
+        config.url = format!("127.0.0.1:{port}");
+        let input = crate::models::EndpointType::WebSocket(config);
+        let route = crate::Route::new(input.into(), crate::models::Endpoint::new_response());
+        let handle = route.run("ws-tls-burst").await.unwrap();
+
+        let url = format!("wss://127.0.0.1:{port}/secure");
+        let trust = TlsConfig::new().with_ca_file(cert.clone());
+        let trust = crate::support::tls::client_config(&trust).unwrap();
+        let connector = Connector::Rustls(tokio_rustls::TlsConnector::from(Arc::new(trust)));
+        let (mut client, _) = ClientBuilder::from_uri(url.parse().unwrap())
+            .connector(&connector)
+            .connect()
+            .await
+            .unwrap();
+        let mut sent: Vec<String> = (0..300).map(|i| format!("m{i}")).collect();
+        // Larger than the reply buffer, behind small replies that are still held.
+        sent.push("L".repeat(100_000));
+        sent.push("last".to_string());
+        for text in &sent {
+            client.feed(Message::text(text.clone())).await.unwrap();
+        }
+        client.flush().await.unwrap();
+        for text in &sent {
+            let reply = tokio::time::timeout(std::time::Duration::from_secs(10), client.next());
+            let reply = reply.await.expect("a reply is stuck").unwrap().unwrap();
+            assert_eq!(reply.as_text(), Some(text.as_str()));
+        }
+        handle.stop().await;
     }
 
     #[tokio::test]
@@ -1534,6 +1623,144 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_send_keeps_the_clients_connected() {
+        let mut config = WebSocketConfig::new("127.0.0.1:0");
+        config.url = format!("127.0.0.1:{}", crate::test_utils::get_free_port());
+        let url = format!("ws://{}", config.url);
+        let input = crate::models::EndpointType::WebSocket(config);
+        let route = crate::Route::new(input.into(), crate::models::Endpoint::new_response())
+            .with_batch_size(1) // not the direct path; a retryable error aborts the rest of its batch
+            .with_handler(|msg: CanonicalMessage| async move {
+                match msg.get_payload_str().as_ref() {
+                    "busy" => Err(crate::HandlerError::Retryable(anyhow!("busy"))),
+                    _ => Ok(crate::Handled::Publish(msg)),
+                }
+            });
+        let handle = route.run("websocket_failed_send").await.unwrap();
+        let mut client = raw_client(&url).await;
+        for _ in 0..3 {
+            client.send(Message::text("busy")).await.unwrap();
+            client.send(Message::text("ok")).await.unwrap();
+            let reply = tokio::time::timeout(std::time::Duration::from_secs(5), client.next()).await;
+            let reply = reply.expect("no reply").expect("disconnected").unwrap();
+            assert_eq!(reply.as_text(), Some("ok"));
+        }
+        handle.stop().await;
+    }
+
+    /// The next data frame, as the JSON object of an error reply.
+    async fn error_frame(client: &mut ClientWebSocketStream) -> serde_json::Value {
+        let wait = std::time::Duration::from_secs(5);
+        let frame = tokio::time::timeout(wait, client.next()).await.expect("no reply");
+        let frame = frame.expect("disconnected").unwrap();
+        let text = frame.as_text().expect("a text frame");
+        serde_json::from_str(text).expect("a JSON error frame")
+    }
+
+    fn failing_route(config: WebSocketConfig) -> crate::Route {
+        let input = crate::models::EndpointType::WebSocket(config.with_error_replies(true));
+        crate::Route::new(input.into(), crate::models::Endpoint::new_response()).with_handler(
+            |msg: CanonicalMessage| async move {
+                match msg.get_payload_str().as_ref() {
+                    "busy" => Err(crate::HandlerError::Retryable(anyhow!("db down"))),
+                    _ => Ok(crate::Handled::Publish(msg)),
+                }
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn error_replies_answer_a_failed_frame_on_both_paths() {
+        use crate::models::WebSocketExecutionMode::{DirectOnly, Routed};
+        for mode in [Routed, DirectOnly] {
+            let addr = format!("127.0.0.1:{}", crate::test_utils::get_free_port());
+            let config = WebSocketConfig::new(addr.clone()).with_execution_mode(mode);
+            let handle = failing_route(config).run("ws_error_replies").await.unwrap();
+            let mut client = raw_client(&format!("ws://{addr}")).await;
+            for _ in 0..2 {
+                client.send(Message::text("busy")).await.unwrap();
+                let error = error_frame(&mut client).await;
+                assert_eq!(error["error"], "Message processing failed", "{mode:?}");
+                assert!(error["message_id"].as_str().is_some(), "{error}");
+                assert!(!error.to_string().contains("db down"), "the cause leaked");
+                client.send(Message::text("ok")).await.unwrap();
+                let reply = tokio::time::timeout(std::time::Duration::from_secs(5), client.next());
+                let reply = reply.await.expect("no reply").expect("disconnected").unwrap();
+                assert_eq!(reply.as_text(), Some("ok"), "{mode:?}");
+            }
+            handle.stop().await;
+        }
+    }
+
+    /// While the output is away, what a client sends is answered too.
+    #[tokio::test]
+    async fn error_replies_answer_frames_while_the_output_reconnects() {
+        use crate::test_utils::{LostOnce, get_free_port};
+        let addr = format!("127.0.0.1:{}", get_free_port());
+        let config = WebSocketConfig::new(addr.clone()).with_error_replies(true);
+        let input = crate::models::EndpointType::WebSocket(config);
+        let (output, handle) = LostOnce::start_route("ws_error_lost", input, 60_000).await;
+        let mut client = raw_client(&format!("ws://{addr}")).await;
+        for _ in 0..3 {
+            client.send(Message::text("x")).await.unwrap();
+            assert_eq!(error_frame(&mut client).await["error"], "Message processing failed");
+        }
+        assert!(output.delivered().is_empty());
+        handle.stop().await;
+    }
+
+    /// A new output needs no new listener: clients stay connected, and new ones get in.
+    #[tokio::test]
+    async fn a_lost_output_is_replaced_behind_the_open_listener() {
+        use crate::test_utils::{LostOnce, get_free_port};
+        let addr = format!("127.0.0.1:{}", get_free_port());
+        let url = format!("ws://{addr}");
+        let input = crate::models::EndpointType::WebSocket(WebSocketConfig::new(addr));
+        let (output, handle) = LostOnce::start_route("ws_lost_once", input, 200).await;
+        let mut client = raw_client(&url).await;
+        let mut newcomers = 0;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while output.delivered().is_empty() {
+                client.send(Message::text("x")).await.expect("disconnected");
+                raw_client(&url).await;
+                newcomers += 1;
+                if newcomers == 6 {
+                    output.recover();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the output must come back");
+        assert!(newcomers > 5, "only {newcomers} while the output was away");
+        assert_eq!(output.connects(), 3);
+        handle.stop().await;
+    }
+
+    /// Stopped while the output is away, the route still closes its port and its connections.
+    #[tokio::test]
+    async fn a_route_stopped_without_an_output_closes_its_port() {
+        use crate::test_utils::{LostOnce, get_free_port};
+        let limit = std::time::Duration::from_secs(5);
+        let addr = format!("127.0.0.1:{}", get_free_port());
+        let url = format!("ws://{addr}");
+        let input = crate::models::EndpointType::WebSocket(WebSocketConfig::new(addr.clone()));
+        let (_, handle) = LostOnce::start_route("ws_lost_stop", input, 60_000).await;
+        let mut client = raw_client(&url).await;
+        client.send(Message::text("x")).await.unwrap();
+        // A failed message gets no reply, so nothing tells when the output is gone.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        raw_client(&url).await;
+        handle.stop().await;
+        let joined = tokio::time::timeout(limit, handle.join()).await;
+        joined.expect("the stop must not wait for the output").unwrap();
+        let closed = tokio::time::timeout(limit, client.next()).await;
+        let frame = closed.expect("still connected");
+        assert!(!matches!(frame, Some(Ok(frame)) if !frame.is_close()));
+        assert!(TcpStream::connect(&addr).await.is_err());
+    }
+
+    #[tokio::test]
     async fn a_dropped_listener_closes_its_idle_connections() {
         let consumer = listener_with(WebSocketConfig::new("127.0.0.1:0")).await;
         let mut client = raw_client(consumer.url()).await;
@@ -1543,6 +1770,78 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), client.next())
             .await
             .expect("the client is told that the listener is gone");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn a_direct_route_on_a_large_runtime_answers_and_stops() {
+        use crate::{Route, models::Endpoint, models::EndpointType};
+        async fn runtime_id(_: CanonicalMessage) -> Result<Handled, crate::HandlerError> {
+            let id = tokio::spawn(async { tokio::runtime::Handle::current().id() });
+            Ok(Handled::Publish(CanonicalMessage::from_vec(
+                id.await.unwrap().to_string(),
+            )))
+        }
+        let port = crate::test_utils::get_free_port();
+        let input = EndpointType::WebSocket(WebSocketConfig::new(format!("127.0.0.1:{port}")));
+        let route = Route::new(Endpoint::new(input), Endpoint::new_response());
+        let handle = (route.with_handler(runtime_id).run("ws-large-runtime").await).unwrap();
+
+        let mut client = raw_client(&format!("ws://127.0.0.1:{port}")).await;
+        client.send(Message::text("ask")).await.unwrap();
+        let reply = client.next().await.unwrap().unwrap();
+        let caller = tokio::runtime::Handle::current().id().to_string();
+        assert_eq!(reply.as_text(), Some(caller.as_str()));
+
+        handle.stop().await;
+        handle.join().await.unwrap();
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(5), client.next()).await;
+        assert!(!matches!(closed.unwrap(), Some(Ok(_))));
+        TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    }
+
+    /// On one thread, so that both frames are there before the route reads.
+    #[tokio::test]
+    async fn a_failed_write_cancels_the_waiting_handler() {
+        use crate::{Route, models::Endpoint, models::EndpointType};
+        // However slow the machine is, the first reply is still held when the client resets.
+        let hold_time = reply_buffer::TEST_HOLD_TIME.replace(std::time::Duration::MAX);
+        let port = crate::test_utils::get_free_port();
+        let client = Arc::new(std::sync::Mutex::new(None::<ClientWebSocketStream>));
+        let (alive, cancelled) = tokio::sync::oneshot::channel::<()>();
+        let alive = Arc::new(std::sync::Mutex::new(Some(alive)));
+        let handler_client = client.clone();
+        let handler = move |message: CanonicalMessage| {
+            let (client, alive) = (handler_client.clone(), alive.clone());
+            async move {
+                if message.get_payload_str() == "answer" {
+                    return Ok(Handled::Publish(message));
+                }
+                let _alive = alive.lock().unwrap().take();
+                // Closed with a reset, so that writing the held reply fails.
+                drop(client.lock().unwrap().take());
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                std::future::pending().await
+            }
+        };
+        let input = EndpointType::WebSocket(WebSocketConfig::new(format!("127.0.0.1:{port}")));
+        let route = Route::new(Endpoint::new(input), Endpoint::new_response());
+        let handle = (route.with_handler(handler).run("ws-failed-write").await).unwrap();
+
+        let mut stream = raw_client(&format!("ws://127.0.0.1:{port}")).await;
+        let tokio_websockets::MaybeTlsStream::Plain(tcp) = stream.get_ref() else {
+            panic!("a plain connection");
+        };
+        tcp.set_zero_linger().unwrap();
+        stream.feed(Message::text("answer")).await.unwrap();
+        stream.feed(Message::text("wait")).await.unwrap();
+        stream.flush().await.unwrap();
+        *client.lock().unwrap() = Some(stream);
+
+        let cancelled = tokio::time::timeout(std::time::Duration::from_secs(5), cancelled).await;
+        assert!(cancelled.expect("the handler is still running").is_err());
+        handle.stop().await;
+        handle.join().await.unwrap();
+        reply_buffer::TEST_HOLD_TIME.set(hold_time);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

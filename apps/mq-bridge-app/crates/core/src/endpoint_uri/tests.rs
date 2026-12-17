@@ -534,6 +534,18 @@ fn middleware_dash_alias_and_json_field() {
     assert_eq!(wj["required"], serde_json::json!(["a", "b"]));
 }
 
+#[test]
+fn metadata_takes_its_keys_as_json_literals() {
+    let ep = endpoint_from_uri(
+        "null:|metadata?set={\"order\":\"%{payload:id}\"}&remove=[\"correlation_id\"]",
+    )
+    .expect("uri should parse");
+    let v = serde_json::to_value(&ep).unwrap();
+    let metadata = &v["middlewares"][0]["metadata"];
+    assert_eq!(metadata["set"]["order"], "%{payload:id}");
+    assert_eq!(metadata["remove"], serde_json::json!(["correlation_id"]));
+}
+
 // `transform`'s `schema` is an untyped `serde_json::Value`, so it must still
 // be read as a JSON literal rather than handed through as a string (which
 // `transform` rejects with "schema must be a JSON object").

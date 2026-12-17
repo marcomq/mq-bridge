@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use std::any::Any;
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::traits::{PublisherError, Sent, SentBatch};
 
@@ -22,13 +23,12 @@ pub(crate) fn set_correlation_id<'a>(
     original_id: u128,
 ) {
     if response.get_correlation_id().is_none() {
-        let id = match inbound() {
-            Some(id) => id.to_owned(),
-            None => fast_uuid_v7::format_uuid_hex(original_id)
-                .as_str()
-                .to_owned(),
-        };
-        response.set_correlation_id(id);
+        match inbound() {
+            Some(id) => response.set_correlation_id(id),
+            None => {
+                response.set_correlation_id(fast_uuid_v7::format_uuid_hex(original_id).as_str())
+            }
+        }
     }
 }
 
@@ -68,6 +68,8 @@ pub struct CommandPublisher {
     inner: Box<dyn MessagePublisher>,
     handler: Arc<dyn Handler>,
     rejects: Option<Rejects>,
+    /// Set by a route whose callers wait for an answer; read only after a failure.
+    serves_clients: AtomicBool,
 }
 
 /// Where a handler's permanent rejections go, on an output that dead-letters.
@@ -113,7 +115,29 @@ impl CommandPublisher {
             inner: Box::new(inner),
             handler: Arc::new(handler),
             rejects: None,
+            serves_clients: AtomicBool::new(false),
         }
+    }
+
+    /// Tells the handler of a route's output that nobody redelivers what fails: one failure
+    /// doesn't abort the rest of the batch, and is no reason to reconnect the output.
+    #[cfg_attr(not(feature = "config"), allow(dead_code))]
+    pub(crate) fn serve_clients(output: &dyn MessagePublisher) {
+        if let Some(handler) = output.as_any().downcast_ref::<Self>() {
+            handler.serves_clients.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn handler_failure(&self, error: PublisherError) -> PublisherError {
+        match self.serves_clients.load(Ordering::Relaxed) {
+            true => error.still_connected(),
+            false => error,
+        }
+    }
+
+    fn aborted_for_others(&self, result: &Result<Handled, HandlerError>) -> bool {
+        matches!(result, Err(HandlerError::Retryable(e)) if e.is::<crate::errors::BatchAborted>())
+            && self.serves_clients.load(Ordering::Relaxed)
     }
 
     /// Hands what the handler rejects with `NonRetryable` to `rejects` rather than the route.
@@ -175,7 +199,7 @@ impl MessagePublisher for CommandPublisher {
                 None if self.rejects.is_some() => Err(unclaimed(HandlerError::NonRetryable(err))),
                 None => Err(HandlerError::NonRetryable(err)),
             },
-            Err(e) => Err(e),
+            Err(e) => Err(self.handler_failure(e)),
         }
     }
 
@@ -217,6 +241,10 @@ impl MessagePublisher for CommandPublisher {
 
         for (message, result) in messages.into_iter().zip(handler_results) {
             let original_id = message.message_id;
+            let result = match self.aborted_for_others(&result) {
+                true => self.handler.handle(message.clone()).await,
+                false => result,
+            };
             match result {
                 Ok(Handled::Ack) => {}
                 Ok(Handled::Publish(mut response_msg)) => {
@@ -232,12 +260,7 @@ impl MessagePublisher for CommandPublisher {
                 Err(HandlerError::NonRetryable(err)) => {
                     failed.push((message, PublisherError::NonRetryable(err)));
                 }
-                Err(HandlerError::Retryable(err)) => {
-                    failed.push((message, PublisherError::Retryable(err)));
-                }
-                Err(HandlerError::Connection(err)) => {
-                    failed.push((message, PublisherError::Connection(err)));
-                }
+                Err(err) => failed.push((message, self.handler_failure(err))),
             }
         }
 
@@ -293,6 +316,10 @@ impl MessagePublisher for CommandPublisher {
         self.inner.takes_publish_turn()
     }
 
+    fn answers_requests(&self) -> bool {
+        self.inner.answers_requests() && !self.handler.prefers_batches()
+    }
+
     /// The handler is asked only once the sink accepts: an `Accept` from it means blocks come.
     fn accepts_packed(&self, format: &str) -> crate::traits::PackSupport {
         match self.inner.accepts_packed(format) {
@@ -309,7 +336,7 @@ impl MessagePublisher for CommandPublisher {
 /// One message's share of a whole batch's failure.
 fn same_kind(err: &PublisherError) -> PublisherError {
     match err {
-        PublisherError::Retryable(e) => PublisherError::Retryable(anyhow::anyhow!("{e:#}")),
+        PublisherError::Retryable(e) => err.reworded(format!("{e:#}")),
         PublisherError::NonRetryable(e) => PublisherError::NonRetryable(anyhow::anyhow!("{e:#}")),
         PublisherError::Connection(e) => PublisherError::Connection(anyhow::anyhow!("{e:#}")),
     }
@@ -317,7 +344,7 @@ fn same_kind(err: &PublisherError) -> PublisherError {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     use super::*;
     use crate::endpoints::memory::MemoryPublisher;

@@ -1,6 +1,7 @@
 import asyncio
+import os
 from types import TracebackType
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Type, Union
+from typing import Any, Awaitable, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Type, Union
 
 __version__: str
 
@@ -141,6 +142,28 @@ class Message:
     def with_payload(self, payload: bytes) -> "Message": ...
 
 
+class StaticFiles:
+    """Serves the files of a directory from a handler, with an in-memory cache.
+
+    A cached file is compared with the one on disk at most once per
+    ``revalidate_after`` seconds (default 1), so a replaced or deleted file may
+    still be served for that long. ``max_cache_bytes`` defaults to 64 MiB; ``0``
+    turns the cache off."""
+
+    def __init__(
+        self,
+        root: Union[str, "os.PathLike[str]"],
+        *,
+        revalidate_after: Optional[float] = ...,
+        max_cache_bytes: Optional[int] = ...,
+    ) -> None: ...
+
+    def serve(self, path: str, accepts_gzip: bool = ...) -> Message:
+        """Return the reply for the file at ``path``, relative to the root, or a
+        404. With ``accepts_gzip``, an existing ``<path>.gz`` is sent instead."""
+        ...
+
+
 class Route:
     @classmethod
     def from_file(cls, path: str, name: Optional[str] = ...) -> "Route": ...
@@ -161,10 +184,19 @@ class Route:
     @classmethod
     def from_yaml_str(cls, text: str, name: Optional[str] = ...) -> "Route": ...
 
-    def with_handler(self, handler: Callable[[Message], HandlerResult]) -> "Route": ...
+    def with_handler(
+        self, handler: Callable[[Message], Union[HandlerResult, Awaitable[HandlerResult]]]
+    ) -> "Route":
+        """Attach a handler that gets one message. An ``async def`` handler runs
+        on an asyncio loop that all routes of the process share, so calls that
+        wait overlap."""
+        ...
 
     def with_batch_handler(
-        self, handler: Callable[[List[Message]], Iterable[HandlerResult]]
+        self,
+        handler: Callable[
+            [List[Message]], Union[Iterable[HandlerResult], Awaitable[Iterable[HandlerResult]]]
+        ],
     ) -> "Route":
         """Attach a handler that gets a whole batch and returns one result per
         message, in order. Use it for work that is cheaper per batch, such as one
@@ -177,7 +209,7 @@ class Route:
     def add_handler(
         self,
         kind: str,
-        handler: Callable[[JsonValue], HandlerResult],
+        handler: Callable[[JsonValue], Union[HandlerResult, Awaitable[HandlerResult]]],
     ) -> "Route": ...
 
     def run(self) -> None:

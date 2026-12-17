@@ -367,6 +367,17 @@ pub(crate) fn load_mode(endpoint: &Endpoint) -> Option<crate::models::SqlLoadMod
     }
 }
 
+/// Whether `input` is a server whose clients wait on an open port and resend what failed; the
+/// input itself redelivers nothing.
+pub(crate) fn serves_clients(input: &Endpoint) -> bool {
+    match resolve_endpoint(input, "").map(|input| input.endpoint_type) {
+        Ok(EndpointType::Http(cfg)) => !cfg.fire_and_forget && !cfg.receive_streamable,
+        Ok(EndpointType::Grpc(cfg)) => cfg.server_mode,
+        Ok(EndpointType::WebSocket(_)) => true,
+        _ => false,
+    }
+}
+
 /// What a route from `input` does when a send fails and could be retried. Only these inputs can
 /// reply, because someone waits for an answer.
 pub(crate) fn transient_publish_failure_policy(

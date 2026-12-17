@@ -51,6 +51,7 @@ LookupEntry = dict
 LookupMiddleware = dict
 MeilisearchConfig = dict
 MemoryConfig = dict
+MetadataMiddleware = dict
 MetricsMiddleware = dict
 Middleware = dict
 MongoDbConfig = dict
@@ -84,6 +85,7 @@ UnpackMiddleware = dict
 WeakJoinMiddleware = dict
 WebSocketConfig = dict
 ZeroMqConfig = dict
+ZeroMqCurveConfig = dict
 AggregateConsistency = str
 AggregateEmit = str
 AggregateOnError = str
@@ -108,6 +110,7 @@ InputErrorPolicy = str
 LlmAnswer = str
 LlmHostedProvider = str
 LlmProvider = str
+LookupResult = str
 MappingRule = str
 MongoConsume = str
 MongoDbFormat = str
@@ -209,9 +212,11 @@ __all__ = [
     "LlmTool",
     "LookupEntry",
     "LookupMiddleware",
+    "LookupResult",
     "MappingRule",
     "MeilisearchConfig",
     "MemoryConfig",
+    "MetadataMiddleware",
     "MetricsMiddleware",
     "Middleware",
     "MongoConsume",
@@ -267,6 +272,7 @@ __all__ = [
     "WebSocketExecutionMode",
     "ZeroMqBackend",
     "ZeroMqConfig",
+    "ZeroMqCurveConfig",
     "ZeroMqFormat",
     "ZeroMqSocketType",
 ]

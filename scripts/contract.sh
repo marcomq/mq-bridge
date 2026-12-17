@@ -8,7 +8,7 @@
 set -u
 cd "$(dirname "$0")/.." || exit 1
 
-ALL="dir_spool sqlite sled file nats amqp kafka redis_streams mongodb mqtt mysql mariadb aws postgres postgres_cdc clickhouse object_store ibm_mq"
+ALL="dir_spool sqlite sqlite_cursor sled file file_group_subscribe nats amqp kafka redis_streams mongodb mqtt mysql mariadb aws postgres postgres_cdc clickhouse object_store ibm_mq"
 LIMIT_SECONDS=${MQB_CONTRACT_LIMIT:-600}
 prune=false
 brokers=""
@@ -31,7 +31,7 @@ brokers=${brokers:-$ALL}
 
 compose_file() {
   case "$1" in
-    dir_spool | sqlite | sled | file) echo "" ;;
+    dir_spool | sqlite | sqlite_cursor | sled | file | file_group_subscribe) echo "" ;;
     redis_streams) echo "tests/integration/docker-compose/redis.yml" ;;
     *) echo "tests/integration/docker-compose/$1.yml" ;;
   esac

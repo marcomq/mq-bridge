@@ -36,6 +36,8 @@ pub enum Transport {
     Provider,
     /// No encryption is available.
     Unencrypted,
+    /// A `curve` block (CurveZMQ): encrypts and authenticates.
+    CurveBlock,
     /// Nothing leaves the host, or the endpoint only wraps other endpoints.
     Local,
 }
@@ -68,7 +70,7 @@ pub struct EndpointCapabilities {
 }
 
 use Capability::{Depends, No, NotApplicable as Na, Unless, With, Yes};
-use Transport::{Local, Provider, TlsBlock, Unencrypted};
+use Transport::{CurveBlock, Local, Provider, TlsBlock};
 
 const fn row(name: &'static str, transport: Transport) -> EndpointCapabilities {
     EndpointCapabilities {
@@ -123,7 +125,7 @@ const CAPABILITIES: &[EndpointCapabilities] = &[
     EndpointCapabilities {
         replies: With("lookup_query"),
         input_note: "A cursor source; needs `cursor_column`.",
-        output_note: "The reply is the first row; `clickhouse.found` says whether there was one.",
+        output_note: "The reply is the first row, or all with `lookup_result: all`; `clickhouse.found` says whether there was one.",
         security_note: "User and password.",
         ..row("clickhouse", TlsBlock)
     },
@@ -166,7 +168,7 @@ const CAPABILITIES: &[EndpointCapabilities] = &[
         ordered_commit: No,
         replies: Depends,
         input_note: "A server answers the caller, who resends on failure. A Bridge client acknowledges; a dynamic client (descriptor set or reflection) does not.",
-        output_note: "The dynamic client returns the RPC's reply.",
+        output_note: "A Bridge client returns the remote route's reply, if it has one; the dynamic client returns the RPC's reply.",
         security_note: "A server checks client certificates with `tls.ca_file` and has no other authentication; reflection is always on. A client sends `api_key` or `bearer_token`.",
         answers: Depends,
         ..row("grpc", TlsBlock)
@@ -327,7 +329,7 @@ const CAPABILITIES: &[EndpointCapabilities] = &[
         ordered_commit: Depends,
         replies: With("lookup_query"),
         input_note: "A queue table commits in any order; a `cursor_column` or `publication` source in order.",
-        output_note: "The reply is the first row; `sqlx.found` says whether there was one.",
+        output_note: "The reply is the first row, or all with `lookup_result: all`; `sqlx.found` says whether there was one.",
         security_note: "TLS can also be set in the URL (`sslmode=`, `ssl-mode=`). On MySQL an `ssl-mode` in the URL wins over the `tls` block only when it enforces TLS (`REQUIRED` or stricter).",
         ..row("sqlx", TlsBlock)
     },
@@ -365,9 +367,9 @@ const CAPABILITIES: &[EndpointCapabilities] = &[
         ordered_commit: No,
         replies: Depends,
         output_note: "Replies on a `req` socket.",
-        security_note: "No encryption and no authentication. Use it on a trusted network only.",
+        security_note: "The server key authenticates the server; `allowed_clients` also the clients. Needs the `omq` backend. Without `curve` there is no encryption and no authentication.",
         answers: Depends,
-        ..row("zeromq", Unencrypted)
+        ..row("zeromq", CurveBlock)
     },
 ];
 
@@ -414,7 +416,8 @@ mod tests {
             TlsBlock => "`tls` block",
             Transport::Url => "URL",
             Provider => "always (provider)",
-            Unencrypted => "none",
+            Transport::Unencrypted => "none",
+            CurveBlock => "`curve` block",
             Local => "–",
         }
     }

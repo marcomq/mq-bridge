@@ -329,6 +329,52 @@ async fn test_file_contract() {
     check("", Contract::new("file", file.clone(), file)).await;
 }
 
+/// A file read with a saved offset: nothing is removed, a new consumer resumes at the offset.
+#[cfg(feature = "file")]
+#[tokio::test]
+#[ignore = "delivery contract, run with the broker contracts"]
+async fn test_file_group_subscribe_contract() {
+    let dir = tempfile::tempdir().expect("file dir");
+    let path = dir.path().to_str().expect("utf-8 path");
+    let output = json!({ "file": { "path": format!("{path}/$ID.jsonl") } });
+    let mut input = output.clone();
+    input["file"]["mode"] = json!("group_subscribe");
+    input["file"]["group_id"] = json!("contract");
+    check("", Contract::new("file_group_subscribe", input, output)).await;
+}
+
+/// A table read by `cursor_column`, with the position saved under `cursor_id`.
+#[cfg(feature = "sqlx")]
+#[tokio::test]
+#[ignore = "delivery contract, run with the broker contracts"]
+async fn test_sqlite_cursor_contract() {
+    let dir = tempfile::tempdir().expect("database dir");
+    let path = dir.path().to_str().expect("utf-8 path").to_string();
+    let url = format!("sqlite://{path}/$ID.db?mode=rwc");
+    let input = json!({ "sqlx": {
+        "url": url, "table": "contract", "cursor_column": "id", "cursor_id": "contract",
+        "polling_interval_ms": 50,
+    } });
+    let output = json!({ "sqlx": { "url": url, "table": "contract", "columns": "auto" } });
+    let contract = Contract::new("sqlite_cursor", input, output)
+        .unstable_id()
+        .id_not_kept()
+        .no_metadata()
+        .json_payloads()
+        .setup(move |id| {
+            // The cursor reads plain tables: the queue table's DATETIME columns don't decode.
+            let url = format!("sqlite://{path}/{id}.db?mode=rwc");
+            async move {
+                let pool = sqlx::SqlitePool::connect(&url).await.expect("sqlite pool");
+                sqlx::query("CREATE TABLE contract (id INTEGER PRIMARY KEY AUTOINCREMENT, payload TEXT NOT NULL)")
+                    .execute(&pool)
+                    .await
+                    .expect("create table");
+            }
+        });
+    check("", contract).await;
+}
+
 /// ClickHouse as a sink: its cursor source is non-destructive, so rows are read back with SQL.
 #[cfg(feature = "clickhouse")]
 #[tokio::test]
@@ -437,6 +483,10 @@ async fn test_ibm_mq_contract() {
         .skip(
             mq_bridge::test_utils::contract::Check::MixedAcks,
             "a batch is one MQ transaction: a nack backs out its acked messages too",
+        )
+        .skip(
+            mq_bridge::test_utils::contract::Check::OutOfOrderCommits,
+            "one syncpoint per connection: the next batch is read only after this one settled",
         );
     check(compose("ibm_mq"), contract).await;
 }

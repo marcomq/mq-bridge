@@ -3,10 +3,10 @@
 
 use mq_bridge::CanonicalMessage;
 use mq_bridge::endpoints::clickhouse::{ClickHouseCursorReader, ClickHousePublisher};
-use mq_bridge::models::ClickHouseConfig;
+use mq_bridge::models::{ClickHouseConfig, LookupResult};
 use mq_bridge::test_utils::{run_test_with_docker, setup_logging};
 use mq_bridge::traits::{
-    MessageConsumer, MessageDisposition, MessagePublisher, PublisherError, Sent,
+    MessageConsumer, MessageDisposition, MessagePublisher, PublisherError, Sent, SentBatch,
 };
 
 const DOCKER_COMPOSE_FILE: &str = "tests/integration/docker-compose/clickhouse.yml";
@@ -180,6 +180,37 @@ pub async fn test_clickhouse_roundtrip() {
             names,
             vec![Some("msg-7".into()), None, Some("msg-3".into()), Some("msg-7".into())]
         );
+
+        for condition in ["= ${payload:id}", "IN (${payload:id})"] {
+            let all_cfg = ClickHouseConfig {
+                lookup_query: Some(format!("SELECT id, name FROM ch_events WHERE id {condition}")),
+                lookup_result: LookupResult::All,
+                ..sel_cfg.clone()
+            };
+            let all_pub = ClickHousePublisher::new(&all_cfg).await.unwrap();
+            let sent = all_pub.send_batch(vec![ask(7), ask(999)]).await.unwrap();
+            let SentBatch::Partial { responses, .. } = sent else {
+                panic!("lookup_query must answer with responses")
+            };
+            let answers: Vec<serde_json::Value> = responses
+                .iter()
+                .flatten()
+                .map(|r| serde_json::from_slice(&r.payload).unwrap())
+                .collect();
+            let hit = serde_json::json!([{"id": 7, "name": "msg-7"}]);
+            assert_eq!(answers, [hit, serde_json::json!([])], "{condition}");
+        }
+
+        // Fails long after the first rows: an error, not an array that ends in an error row.
+        let late_cfg = ClickHouseConfig {
+            lookup_query: Some(
+                "SELECT number, throwIf(number = 2000000 + ${payload:id}) AS x FROM numbers(3000000)".into(),
+            ),
+            lookup_result: LookupResult::All,
+            ..sel_cfg.clone()
+        };
+        let late = ClickHousePublisher::new(&late_cfg).await.unwrap().send(ask(1)).await;
+        assert!(late.is_err(), "a late query error must fail the lookup");
 
         let bad_cfg = ClickHouseConfig {
             lookup_query: Some("SELECT nope FROM ch_events WHERE id = ${payload:id}".into()),

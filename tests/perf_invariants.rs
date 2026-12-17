@@ -348,6 +348,10 @@ fn passthrough_output_middlewares() -> Vec<(&'static str, serde_json::Value)> {
         ("timeout", json!({"timeout": {"timeout_ms": 5000}})),
         ("cookie_jar", json!({"cookie_jar": {}})),
         (
+            "metadata",
+            json!({"metadata": {"remove": ["correlation_id"]}}),
+        ),
+        (
             "lookup",
             json!({"lookup": {"from": {"static": {"body": "{\"tier\":\"gold\"}", "raw": true}}, "into": "customer"}}),
         ),

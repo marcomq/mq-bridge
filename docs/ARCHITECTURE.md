@@ -60,7 +60,7 @@ readable as "input → output", with the middleware lists in between.
 
 Middleware comes in three kinds:
 
-- **Shaping the message:** `transform`, `lookup`, `aggregate`, `id`, `cookie_jar`,
+- **Shaping the message:** `transform`, `lookup`, `aggregate`, `id`, `metadata`, `cookie_jar`,
   `compression`, `encryption`, `pack` / `unpack`. Each turns one message into another.
   Conceptually that is a request/reply call placed inline: `lookup` literally is one, it asks
   an endpoint and writes the answer into the message (or, with `into: $`, makes the answer
@@ -491,6 +491,7 @@ src/
 │   ├── id.rs            # Replay-stable business identity into `mqb.id`
 │   ├── limiter.rs       # Throughput limiting (msg/s)
 │   ├── lookup.rs        # Enrich from another endpoint's response
+│   ├── metadata.rs      # Set and remove message metadata
 │   ├── metrics.rs       # Metrics collection
 │   ├── otel.rs          # OpenTelemetry spans + traceparent propagation
 │   ├── pack.rs          # pack / unpack: one transport message per batch

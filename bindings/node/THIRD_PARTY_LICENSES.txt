@@ -860,6 +860,11 @@ fastrand@2.5.0
 License: Apache-2.0 OR MIT
 Source: https://github.com/smol-rs/fastrand
 
+fearless_simd@1.3.0
+License: Apache-2.0 OR MIT
+Source: https://github.com/linebender/fearless_simd
+Copyright/attribution: Copyright (c) 2018 Raph Levien
+
 fiat-crypto@0.2.9
 License: MIT OR Apache-2.0 OR BSD-1-Clause
 Source: https://github.com/mit-plv/fiat-crypto
@@ -2304,6 +2309,11 @@ Source: https://github.com/RustCrypto/stream-ciphers
 Copyright/attribution: Copyright (c) 2019-2026 The RustCrypto Project Developers
 Copyright/attribution: Copyright (c) 2019 Eric McCorkle
 
+salsabox@0.1.1
+License: MIT OR Apache-2.0
+Source: https://github.com/paddor/salsabox
+Copyright/attribution: Copyright (c) 2026 Patrik Wenger
+
 same-file@1.0.6
 License: Unlicense/MIT
 Source: https://github.com/BurntSushi/same-file
@@ -3217,6 +3227,12 @@ License: MIT
 Source: https://github.com/myrrlyn/wyz
 Copyright/attribution: Copyright (c) 2018 myrrlyn (Alexander Payne)
 
+x25519-dalek@3.0.0
+License: BSD-3-Clause
+Source: https://github.com/dalek-cryptography/curve25519-dalek/tree/main/x25519-dalek
+Copyright/attribution: Copyright (c) 2017-2021 isis agora lovecruft. All rights reserved.
+Copyright/attribution: Copyright (c) 2019-2021 DebugSteven. All rights reserved.
+
 x509-cert@0.2.5
 License: Apache-2.0 OR MIT
 Source: https://github.com/RustCrypto/formats/tree/master/x509-cert
@@ -3301,6 +3317,11 @@ zeroize@1.9.1
 License: Apache-2.0 OR MIT
 Source: https://github.com/RustCrypto/utils
 Copyright/attribution: Copyright (c) 2018-2026 The RustCrypto Project Developers
+
+zeroize_derive@1.5.0
+License: Apache-2.0 OR MIT
+Source: https://github.com/RustCrypto/utils
+Copyright/attribution: Copyright (c) 2019-2026 The RustCrypto Project Developers
 
 zeromq@0.6.0
 License: MIT
@@ -4492,6 +4513,39 @@ license. In each case, the license info is at the top of the file.
 
 See src/polyfill/once_cell/LICENSE-APACHE and src/polyfill/once_cell/LICENSE-MIT
 for the license to code that was sourced from the once_cell project.
+
+----- Additional text f7183775eea5 -----
+Applies to: x25519-dalek@3.0.0
+
+Copyright (c) 2017-2021 isis agora lovecruft. All rights reserved.
+Copyright (c) 2019-2021 DebugSteven. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+1. Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
+IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED
+TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
+PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED
+TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ================================================================================
 STANDARD LICENSE TEXTS

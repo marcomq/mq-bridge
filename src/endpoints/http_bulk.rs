@@ -75,7 +75,7 @@ impl Connection {
             bail!("http_bulk tls.required needs an https URL");
         }
         let mut headers = HeaderMap::new();
-        for (name, value) in &config.headers {
+        for (name, value) in &crate::models::decode_header_map_keys(&config.headers) {
             headers.insert(
                 HeaderName::from_bytes(name.as_bytes())
                     .with_context(|| format!("http_bulk header name '{name}' is not valid"))?,
@@ -294,7 +294,10 @@ mod tests {
         std::fs::write(&ca, generated.cert.pem()).unwrap();
         let key =
             rustls::pki_types::PrivateKeyDer::Pkcs8(generated.signing_key.serialize_der().into());
-        let server = rustls::ServerConfig::builder()
+        let provider = crate::endpoints::get_crypto_provider().unwrap();
+        let server = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(vec![generated.cert.der().clone()], key)
             .unwrap();

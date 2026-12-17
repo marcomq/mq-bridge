@@ -1,0 +1,39 @@
+# yaml-language-server: $schema=../scenario.schema.json
+description: |
+  A table read by `cursor_column` with eight workers, into the fixture plugin that fails a
+  few batches retryably, without `retry`. Each failure reconnects the route; the
+  saved cursor must not pass the failed batch, so every row arrives. What other workers
+  delivered behind it is skipped after the reconnect: about 3,500 duplicates before, now
+  a few hundred, from the batches in flight when the route failed.
+files:
+  in.jsonl: {rows: 3000}
+  config.yaml: |
+    routes:
+      load:
+        exit_on_empty: true
+        concurrency: 8
+        batch_size: 16
+        reconnect_interval_ms: 20
+        input:
+          sqlx: {url: 'sqlite://{{dir}}/src.db', table: rows, cursor_column: id, cursor_id: load}
+        output:
+          custom:
+            name: fixture
+            config: {queue: q, chaos: {seed: 13, fault_percent: 3, faults: [retryable], max_delay_ms: 2}}
+      unload:
+        input: {custom: {name: fixture, config: {queue: q}}}
+        output:
+          file: {path: '{{dir}}/out.jsonl', format: raw}
+          # The table counts from 1, the rows of in.jsonl from 0.
+          middlewares: [{transform: {expression: "{ id: id - 1 }"}}]
+steps:
+  - run: [copy, --from, "file://{{dir}}/in.jsonl?format=raw",
+          --to, "sqlite://{{dir}}/src.db?table=rows&auto_create_table=true", --drain]
+  - spawn: [--no-ui, --no-metrics, --plugin, "{{fixture_plugin}}", --config, config.yaml]
+  - wait_rows: {files: [out.jsonl], at_least: 3000, distinct: true, within: 60}
+  - signal: TERM
+  - exit: {within: 10, output_contains: [chaos]}
+expect:
+  - files: [out.jsonl]
+    ids: 3000
+    max_duplicates: 2000

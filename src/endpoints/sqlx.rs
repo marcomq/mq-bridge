@@ -6,7 +6,7 @@
 use super::poll::PollBackoff;
 use crate::CanonicalMessage;
 use crate::canonical_message::tracing_support::LazyMessageIds;
-use crate::models::{CaRoots, SqlxConfig};
+use crate::models::{CaRoots, LookupResult, SqlxConfig};
 use crate::support::cursor_batch::{CursorPosition, Unsettled};
 use crate::support::interpolation::{Piece, pick_fields, pieces};
 use crate::support::lookup_batch::{self, ListQuery};
@@ -334,6 +334,7 @@ pub struct SqlxPublisher {
     copy: Option<PgCopySink>,
     /// Set by `lookup_query`: a read-only lookup publisher.
     lookup: Option<SqlLookup>,
+    lookup_result: LookupResult,
     /// PostgreSQL with a writing `lookup_query`: a batch runs as one call to a generated function.
     pg_batch: Option<PgBatchLookup>,
     /// Set by `columns: auto`: rows are built from the record's fields, not from `insert_query`.
@@ -784,6 +785,7 @@ impl SqlxPublisher {
             table: config.table.clone(),
             copy: None,
             lookup: None,
+            lookup_result: config.lookup_result,
             pg_batch: None,
             auto: None,
             load: None,
@@ -809,6 +811,9 @@ impl SqlxPublisher {
             });
         }
 
+        if config.lookup_result != LookupResult::First {
+            return Err(invalid("`lookup_result` needs a `lookup_query`"));
+        }
         if config.key.is_some() && config.columns.is_none() {
             return Err(invalid(
                 "`key` needs `columns: auto`; with an `insert_query`, write the ON CONFLICT clause into the query",
@@ -1063,6 +1068,18 @@ impl MessagePublisher for SqlxPublisher {
             return Ok(SentBatch::Ack);
         }
 
+        // A writing query runs per message: asking again after an error could write twice.
+        if let Some(SqlLookup::List {
+            query,
+            source,
+            writes: false,
+        }) = &self.lookup
+        {
+            let answers = self.lookup_list(query, source, false, &messages).await;
+            if let Some(sent) = lookup_batch::sent_batch(&messages, answers, FOUND_KEY) {
+                return sent;
+            }
+        }
         if self.lookup.is_some() {
             return crate::traits::send_batch_helper(self, messages, |p, m| Box::pin(p.send(m)))
                 .await;
@@ -1105,8 +1122,8 @@ impl MessagePublisher for SqlxPublisher {
         requests: &[CanonicalMessage],
     ) -> Option<Result<Vec<Option<serde_json::Value>>, PublisherError>> {
         match &self.lookup {
-            Some(SqlLookup::List { query, source }) => {
-                Some(self.lookup_list(query, source, requests).await)
+            Some(SqlLookup::List { query, source, writes }) => {
+                Some(self.lookup_list(query, source, *writes, requests).await)
             }
             Some(SqlLookup::Single(sql, sources)) => {
                 self.lookup_writing_batch(sql, sources, requests).await

@@ -26,6 +26,8 @@ pub(crate) mod cursor_batch;
 pub(crate) mod deferred_commit;
 pub mod http_status;
 pub mod interpolation;
+#[cfg(any(feature = "grpc", feature = "websocket"))]
+pub(crate) mod io_runtimes;
 pub(crate) mod json_schema;
 #[cfg(feature = "file")]
 pub(crate) mod local_staging;

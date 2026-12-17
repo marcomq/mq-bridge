@@ -12,6 +12,11 @@
       "pattern": "^\\d+\\.\\d+\\.\\d+",
       "description": "First release with what the scenario needs; older binaries skip it."
     },
+    "requires": {
+      "type": "array",
+      "items": {"type": "string"},
+      "description": "Services to start in Docker, by the name of their file in tests/integration/docker-compose, e.g. postgres."
+    },
     "env": {
       "type": "object",
       "additionalProperties": {"type": "string"},
@@ -66,6 +71,7 @@
               "description": "Lines counted across these files together."
             },
             "at_least": {"type": "integer", "minimum": 0},
+            "distinct": {"type": "boolean", "description": "Count distinct row ids instead of lines."},
             "within": {"$ref": "#/definitions/within"}
           }
         },

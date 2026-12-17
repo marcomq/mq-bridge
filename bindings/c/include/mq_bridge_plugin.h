@@ -10,10 +10,11 @@
  *  - Every function pointer in the table must be non-null, including ones the
  *    plugin does not support: point those at a stub returning
  *    MQB_ERR_UNSUPPORTED (or doing nothing, for the *_free entries).
- *    The exceptions are the last six, middleware_apply_async,
+ *    The exceptions are the last seven, middleware_apply_async,
  *    middleware_delivery, publisher_takes_publish_turn,
- *    publisher_send_batch_in_turn, consumer_offer_packed and
- *    publisher_max_concurrent_sends, which may be NULL.
+ *    publisher_send_batch_in_turn, consumer_offer_packed,
+ *    publisher_max_concurrent_sends and publisher_accepts_packed, which may
+ *    be NULL.
  *  - Host -> plugin data (arguments) is borrowed for the call only; copy what
  *    you keep. Plugin -> host data stays valid until its handle is freed.
  *    middleware_apply's output may point into its input.
@@ -70,7 +71,9 @@ struct MqbPluginVTable;
 //   sink takes packed messages (`MqbPackOffer`), and
 //   `MqbPluginVTable::publisher_max_concurrent_sends`, with which a publisher says how
 //   many sends it takes at once.
-#define MQB_PLUGIN_ABI_MINOR 6
+// * **1.7** appended `MqbPluginVTable::publisher_accepts_packed`, with which a sink says
+//   whether it takes packed messages of a format, the other half of `consumer_offer_packed`.
+#define MQB_PLUGIN_ABI_MINOR 7
 
 // The route pass drained its input to the end.
 #define MQB_DISCONNECT_COMPLETED 0
@@ -482,6 +485,9 @@ typedef void (*MqbConsumerOfferPacked)(MqbConsumerHandle consumer, const struct 
 // Signature of `MqbPluginVTable::publisher_max_concurrent_sends`, a nullable pointer.
 typedef size_t (*MqbPublisherMaxConcurrentSends)(MqbPublisherHandle publisher);
 
+// Signature of `MqbPluginVTable::publisher_accepts_packed`, a nullable pointer.
+typedef uint8_t (*MqbPublisherAcceptsPacked)(MqbPublisherHandle publisher, struct MqbSlice format);
+
 // The function table a plugin exports through `MQB_PLUGIN_ENTRY_SYMBOL`.
 //
 // Every fallible function takes an `err` out-parameter. On a non-`MQB_OK`
@@ -748,6 +754,10 @@ typedef struct MqbPluginVTable {
   // How many sends the publisher takes at once; the host holds further sends back until
   // one completes. May be null, and 0 means no limit.
   MqbPublisherMaxConcurrentSends publisher_max_concurrent_sends;
+  // Whether the publisher takes packed messages of `format`, a media type such as
+  // `application/vnd.apache.arrow.stream`: an `MQB_PACK_*` answer. Asked at
+  // route start. May be null, which means `MQB_PACK_UNSUPPORTED`.
+  MqbPublisherAcceptsPacked publisher_accepts_packed;
 } MqbPluginVTable;
 
 // Signature of the exported discovery symbol.
@@ -802,6 +812,7 @@ typedef const struct MqbPluginVTable *(*MqbPluginListEntry)(size_t index);
 #define MQB_VTABLE_SIZE_V1_4 (MQB_VTABLE_SIZE_V1_3 + sizeof(size_t))
 #define MQB_VTABLE_SIZE_V1_5 (MQB_VTABLE_SIZE_V1_4 + 3 * sizeof(size_t))
 #define MQB_VTABLE_SIZE_V1_6 (MQB_VTABLE_SIZE_V1_5 + 5 * sizeof(size_t))
+#define MQB_VTABLE_SIZE_V1_7 (MQB_VTABLE_SIZE_V1_6 + sizeof(size_t))
 #define MQB_HOST_VTABLE_SIZE_V1_2 (5 * sizeof(size_t))
 
 #if defined(_WIN32)
@@ -827,7 +838,7 @@ MQB_PLUGIN_EXPORT const MqbPluginVTable *mq_bridge_plugin_v1(void);
 MQB_STATIC_ASSERT(sizeof(size_t) == 8, "the plugin ABI layout is defined for 64-bit targets");
 MQB_STATIC_ASSERT(sizeof(MqbMessage) == 16 + 4 * sizeof(size_t), "MqbMessage layout");
 MQB_STATIC_ASSERT(sizeof(MqbHostVTable) == MQB_HOST_VTABLE_SIZE_V1_2, "MqbHostVTable layout");
-MQB_STATIC_ASSERT(sizeof(MqbPluginVTable) == MQB_VTABLE_SIZE_V1_6,
+MQB_STATIC_ASSERT(sizeof(MqbPluginVTable) == MQB_VTABLE_SIZE_V1_7,
                   "MqbPluginVTable grew: add the new MQB_VTABLE_SIZE_* to bindings/c/include/cbindgen.toml");
 
 #endif /* MQ_BRIDGE_PLUGIN_H */

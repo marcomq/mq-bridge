@@ -1,0 +1,15 @@
+# Read by both services. The addresses are the contract between them, not the language.
+routes:
+  # client -> orders -> pricing, and the answer goes back the same way
+  orders:
+    input:
+      http: { url: "127.0.0.1:8080" }
+    output:
+      grpc: { url: "http://127.0.0.1:50051", topic: "pricing" }
+
+  # Adds the price. `response` answers the caller.
+  pricing:
+    input:
+      grpc: { url: "127.0.0.1:50051", server_mode: true, topic: "pricing" }
+    output:
+      response: {}

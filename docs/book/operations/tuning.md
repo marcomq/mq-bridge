@@ -111,9 +111,12 @@ against a serial source just adds idle workers.
 through ordered sequencing or run concurrently for independent-ack transports. Once that many
 batches wait for their commit, the route stops reading until one finishes. It is also what a
 crash can replay: the batches sent but not yet committed come again on the next run, so a
-source whose commit is slow (an fsynced offset file, a remote ack) can replay up to that many
+source whose commit is slow (a remote ack, a checkpoint in a database) can replay up to that many
 batches waiting for their commit, plus the batch being sent. Lower it to bound the duplicates after a crash; throughput drops only once
-commits, not sends, are the slow part.
+commits, not sends, are the slow part. The limit covers a crash of the process. After a power
+loss, a `file` source with `group_subscribe` can replay more: its commits return once the offset
+is written, and the sync to disk follows in the background, so batches whose commit finished
+after the last sync come again as well.
 
 ## `parallel` — input middlewares on several batches
 
@@ -295,6 +298,9 @@ exact `batch_size` / `concurrency` next to every figure.
 
 Measured through `mq-bridge-app`'s `copy` CLI (the zero-code path) on an Apple M5, 10 cores,
 16 GB RAM. **Numbers are hardware-dependent — treat them as shape, not guarantees.**
+MB/s are derived from rows/s and input bytes, not measured separately. They come from a
+different harness than the [file conversion table](#converting-files-csv-jsonl-parquet) above, so the
+two disagree (CSV → JSONL ~841 against 856–975 MB/s); compare within one table only.
 
 <!-- Pulled from the benchmark harness README, which is the single source of truth for
      every measured number. Do not paste a copy here — update it there. -->

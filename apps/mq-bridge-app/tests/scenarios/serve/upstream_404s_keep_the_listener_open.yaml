@@ -1,0 +1,36 @@
+# yaml-language-server: $schema=../scenario.schema.json
+description: |
+  An upstream that answers 404 for seven seconds fails each caller's request, and only
+  that: the route in between never reconnects.
+files:
+  in.jsonl: {rows: 140}
+  config.yaml: |
+    # Routes start one after the other in name order, so each listener is up before its callers.
+    routes:
+      backend:
+        input: {http: {url: '127.0.0.1:39620'}}
+        output:
+          static: {body: '{"id":%{payload:id}}', raw: true, metadata: {http_status_code: '404'}}
+      front:
+        input: {http: {url: '127.0.0.1:39621'}}
+        output: {http: {url: 'http://127.0.0.1:39620'}}
+      workers:
+        reconnect_interval_ms: 200
+        batch_size: 1
+        concurrency: 1
+        input:
+          file: {path: '{{dir}}/in.jsonl', format: raw}
+        output:
+          http: {url: 'http://127.0.0.1:39621'}
+          middlewares:
+            - retry: {max_attempts: 1}
+            - dlq: {endpoint: {file: {path: '{{dir}}/dlq.jsonl', format: raw}}}
+            - delay: {delay_ms: 50}
+steps:
+  - spawn: [--no-ui, --no-metrics, --config, config.yaml]
+  - wait_rows: {files: [dlq.jsonl], at_least: 140}
+  - signal: TERM
+  - exit: {within: 10, output_not: ["Route 'front' failed"]}
+expect:
+  - files: [dlq.jsonl]
+    ids: 140

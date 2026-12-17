@@ -10,16 +10,13 @@
     "response": true
   },
   "engine": "mq-bridge",
-  "description": "mq-bridge async message-bridging library run as an HTTP server. A single catch-all http->response route dispatches on request metadata and replies through mq-bridge's inline-response fast path; hyper-util's auto connection builder serves HTTP/1.1 and HTTP/2 prior-knowledge (h2c) on the cleartext port (8080) and HTTP/2-over-TLS (ALPN h2) on 8443. Postgres via the library's re-exported sqlx for async-db and crud (in-process cache-aside, one-second TTL), fortunes rendered per request with the Askama template engine, dataset read from /data/dataset.json, static assets from /data/static, response compression negotiated per request by the library from Accept-Encoding (zstd > gzip > lz4).",
+  "description": "mq-bridge async message-bridging library run as an HTTP server. A catch-all http->response route dispatches on request metadata (POST /echo and /spec/headers are their own routes on the same listeners) and replies through mq-bridge's inline-response fast path; hyper-util's auto connection builder serves HTTP/1.1 and HTTP/2 prior-knowledge (h2c) on the cleartext port (8080) and HTTP/2-over-TLS (ALPN h2) on 8443. Postgres via the library's re-exported sqlx for async-db, fortunes rendered per request with the Askama template engine, dataset read from /data/dataset.json, POST /json documents parsed into serde_json::Value and serialized back, static assets from /data/static, response compression negotiated per request by the library from Accept-Encoding (zstd > gzip > lz4).",
   "repo": "https://github.com/marcomq/mq-bridge",
   "enabled": true,
   "tests": [
-    "baseline",
-    "async",
-    "latency-1m",
-    "latency-10k",
-    "latency-500k-8cpu",
-    "pipelined",
+    "baseline", "async", "latency-1m", "latency-10k",
+    "connections-1m", "uneven-con",
+    "json",
     "limited-conn",
     "json-comp",
     "json-tls",
@@ -30,9 +27,8 @@
     "baseline-h2",
     "static-h2",
     "baseline-h2c",
-    "json-h2c",
-    "unary-grpc",
-    "unary-grpc-tls"
+    "json-h2c"
   ],
+  "spec": ["h1", "h2"],
   "maintainers": []
 }

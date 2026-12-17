@@ -355,7 +355,9 @@ Which endpoint has a `tls` block, and how each one authenticates, is in the last
   passwords, tokens, keys and sensitive headers as `***` and blanks the password of a URL,
   as the engine's own log lines and errors do. A `custom` endpoint's config is printed as
   it is.
-- `zeromq` has no encryption and no authentication. Use it on a trusted network only.
+- `zeromq` is encrypted and authenticated only with a `curve` block (CurveZMQ, `omq` backend);
+  without it, use it on a trusted network only. A server's `curve` block alone admits any
+  client that knows its public key; only a non-empty `allowed_clients` list restricts clients.
 
 ### HTTP Consumer Fast Path
 
@@ -379,11 +381,20 @@ input:
 
 This is useful when you want stable, explicit semantics regardless of future optimizations, or when you want to avoid the inline path's response behavior differences. In particular, the inline path does not automatically echo unchanged request metadata back as HTTP response headers.
 
+When the output fails a request, an HTTP route answers it with `500` and keeps listening. When the
+output lost its connection, or once sends have failed for 5 seconds (at least 10) without a success
+in between, the route connects its output again after `reconnect_interval_ms`. The port stays open
+meanwhile, and requests get `500` at once. Errors of the route's own handler don't count, nor do
+error statuses an HTTP target answers with, because a new connection can't fix them. Served `grpc`
+and `websocket` routes behave the same way, except that a failed WebSocket message gets no reply
+unless the input sets `error_replies: true`.
+If the input itself fails, for example an input `lookup` whose database is down, the port does close.
+
 For HTTP publishers, `pass_through_status: true` treats non-2xx response statuses as response
 data instead of publisher errors. On a non-streaming HTTP request/reply route, it also keeps the
-listener running after a transient sink failure and returns HTTP 502 to the request. For composite
-outputs such as `fanout`, every leaf sink must opt in; mixed outputs retain the normal
-stop-and-reconnect policy. Streamable HTTP inputs retain their protocol-specific error frames;
+listener running after every transient sink failure and returns HTTP 502 to the request. For
+composite outputs such as `fanout`, every leaf sink must opt in; mixed outputs retain the policy
+above. Streamable HTTP inputs retain their protocol-specific error frames;
 neither they nor `fire_and_forget` consumers use this 502 behavior.
 
 ### Connection Sharing

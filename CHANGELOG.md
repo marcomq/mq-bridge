@@ -2,6 +2,189 @@
 
 All notable changes to `mq-bridge`. Newest first.
 
+## 2.1.0 (2026-12-17)
+
+### Added
+
+- **`mqb plugin install pulsar` or `… owner/repo[@version]` installs a native plugin** from its
+  GitHub release into the user's plugin directory, where `mqb` finds it without further setup.
+  Short names come from a list built into `mqb`. An archive that does not match the SHA-256
+  GitHub lists is refused, and so is a library not named after the plugin, so that one plugin
+  cannot replace another's files. New in the library: `plugin::user_plugin_dir()`.
+- **New middleware `metadata` sets and removes message metadata,** on inputs and outputs:
+  `metadata: { set: { tenant: "acme", order_id: "%{payload:id}" }, remove: ["correlation_id"] }`.
+  On an output it keeps the `correlation_id` that every handler output gets out of the response,
+  for example out of the HTTP headers.
+- **A plugin sink can take packed messages (plugin ABI 1.7).** The new nullable
+  `publisher_accepts_packed` entry passes `MessagePublisher::accepts_packed` across the ABI, so a
+  source such as a CSV file or a Postgres cursor sends one message per block to a sink in a
+  plugin, as it does to a built-in one. Until now only a plugin source could pack; a plugin sink
+  always took one message per record. The SDK fills the entry in; a plugin without it keeps
+  taking one message per record.
+- **`endpoints::http::StaticFiles` serves a directory from a handler.** It keeps the files in
+  memory (up to 64 MiB), compares them with the disk at most once per second and sends an
+  existing `.gz` file to clients that accept gzip. Python has it as `mq_bridge.StaticFiles`.
+- **Python: handlers can be `async def`.** This works for `with_handler`, `with_batch_handler` and
+  `add_handler`. The calls run on one asyncio loop per process, so calls that wait overlap.
+- **A source can answer requests without the route's read loop.** New provided trait methods
+  `MessageConsumer::offer_direct` and `MessagePublisher::answers_requests`: a route with default
+  options whose output answers on its own (`response`, `static`, with or without a handler) offers
+  that output to its source, which may then call it from each connection. Custom endpoints can
+  implement both; the defaults keep the read loop. Plugins don't see the offer yet.
+- **`lookup_result: all` answers a database lookup with every record,** as an array, instead of
+  the first one. `sqlx`, `clickhouse` and `mongodb` have it, per message and with a batched
+  `IN (…)` / `$in` query, which groups the records by key. It also applies to
+  `Publisher::request`, so a light host with the full plugin can run queries without a route.
+- **`websocket`: `error_replies: true` answers a frame the route failed** with
+  `{"error": "Message processing failed", "message_id": "…"}` instead of nothing, on the direct
+  and the routed path and while the output reconnects. Off by default; the cause stays in the log.
+- **`zeromq`: `curve` encrypts and authenticates a connection (CurveZMQ, RFC 26).** A server
+  has a `secret_key` and, optionally, the `allowed_clients` it admits; a client has its own
+  `secret_key` and the server's `server_key`. Keys are Z85 as libzmq and pyzmq write them, and
+  libzmq peers work on either side. `secret_key` takes `${env:VAR}` and is handled as a secret.
+  CURVE needs the `omq` backend: with `curve`, `try_omq` never falls back to `zmq`.
+- **`zeromq` (omq): `linger_ms` hands queued sends to a peer on shutdown** instead of dropping
+  them, for at most that long (and within the shutdown timeout). Default `0`, as before.
+
+### Changed
+
+- **`zeromq` (omq): a `pull` or `sub` socket takes every message already waiting into one
+  batch,** up to `batch_size`, instead of one message per batch. With `raw` and `raw_framed`
+  that is about 6 times the throughput (64-byte messages, PUSH → PULL); `json`, which already
+  carries a batch per frame, is unchanged.
+- **`amqp` publisher: the publishes of a batch are submitted together** instead of one after
+  another, so lapin writes them in fewer socket writes. About 40 % more throughput with
+  publisher confirms on (RabbitMQ 4.1, persistent messages). The order on the wire is
+  unchanged. On a stuck channel every message of the batch now fails with the same
+  "Timed out submitting" error.
+- **`omq-tokio` 0.44** (was 0.42). `zeromq-omq` now needs Rust 1.92 instead of 1.93.
+
+- **`http` server: about 9 % less CPU per request** on a handler route (Linux, `perf`). A reply
+  reuses common header names and values instead of parsing and copying them, a request without a
+  body skips collecting it, and metadata is read without checking its UTF-8 again.
+- **A publisher or handler behind an `Arc` or `Box` no longer boxes each call a second time.**
+  This saves an allocation per `send`, `send_batch`, `handle` and `handle_many` on every route
+  that reaches its output or handler through one.
+- **App: the web UI sends `Content-Security-Policy`, `X-Frame-Options: DENY` and
+  `X-Content-Type-Options: nosniff`**, so another site can't frame it and inline scripts run
+  only if they are the UI's own; `eval` is not allowed. Found by the new ZAP scan
+  (`scripts/security/zap/`).
+- **`nats` is built without `async-nats`' `nkeys` feature.** No configuration used NKey or
+  creds-file authentication, and the feature pulled in `curve25519-dalek` 4 with
+  RUSTSEC-2026-0620. Code that calls `ConnectOptions::with_nkey` or `credentials_file` on the
+  re-exported `mq_bridge::async_nats` turns on the new `nats-nkeys` feature.
+- **App: times in the web UI, in MCP results and in `mqb checkpoint` end with `Z`** instead of
+  `+00:00` (still RFC 3339, same instant). The app no longer uses `chrono`, which is no longer
+  maintained (RUSTSEC-2026-0543); it uses `jiff`.
+- **`websocket`: a direct route answers all frames of one read with one write.** Clients that send
+  several messages without waiting get about 4 to 6 times the throughput (16 in flight, 64
+  connections, local test). A reply is not held back while a handler waits, nor for longer than
+  1 ms plus the running handler call.
+- **`grpc`: a served unary method calls the route's output directly** when the route has default
+  options and no middleware. Its requests now run at the same time instead of one after the other,
+  a failed one returns `INTERNAL` without affecting the others, and a handler stops when its client
+  cancels the call. Set `concurrency` or `batch_size` to keep the read loop. The listener also
+  sets `TCP_NODELAY`.
+- **`grpc` servers, and direct `websocket` routes on Linux, serve each connection on one thread.**
+  They start one single-threaded runtime per tokio worker (threads named `mqb-io`). A gRPC
+  connection with 100 calls in flight needs about a quarter of the CPU time per call (local test).
+  Handlers that wait, spawn tasks or compute for long run on the application's runtime; only those
+  that answer at once stay on the connection's thread.
+- **`grpc`: served unary methods scale with the number of threads.** All threads shared one
+  protobuf descriptor and one method table, whose reference counts capped a server at about 0.5M
+  calls/s however many cores it had. Each I/O thread now has its own (0.5M to 2.8M calls/s on 8
+  threads, measured without the network).
+- **Python: a `Message` no longer copies its metadata entry by entry.** Passing a message to a
+  handler and taking its reply each copy one buffer; `Message.metadata` builds the dict when read.
+- **`Publisher::request_batch` and lookups through a plugin run one query per batch** when the
+  `sqlx`, `clickhouse` or `mongodb` query has its token inside `IN (…)` / `$in`. They ran one
+  query per message before.
+- **`lookup`: an empty array counts as not found.** `lookup.found` is `false` for `[]` from any
+  source, for example `http`; the `[]` is still written into the payload. It was `true` before.
+- **A drained route fails when its `file` source with `group_subscribe` can't save the offset** at
+  the end. It only logged a warning and ended as completed. Any source can do the same: return
+  `ConsumerError::Permanent` from `on_disconnect_hook`. Other errors there are still only logged.
+  The sink sees the run as failed, so a `load_mode` load is rolled back.
+
+### Fixed
+
+- **A drain (`exit_on_empty`) no longer gives up while it makes progress.** It stopped after
+  ten failed passes in a row, counted as long as no pass stayed up for 30 s, so a long drain
+  against a sink with an error every few seconds failed although every pass delivered rows. A
+  source commit between two failures now starts the count again, like Kafka Connect's retry
+  budget per stuck record. A pass that only replays what is behind a gap commits nothing, so it
+  is still bounded.
+- **The `sqlx` source with `cursor_column` reads far less twice after a reconnect.** With
+  several workers, it resumed at the last batch committed in order and read again everything
+  the other workers had delivered past it: about 3,500 duplicates for 3,000 rows at 3 % failed
+  batches. Commits are now taken in any order, the batches delivered behind an open one are
+  remembered for the run and skipped after a reconnect, and the checkpoint still only moves up
+  to the first open batch. The same test now gives a few hundred.
+- **An `http` input's 500 answer no longer carries the internal error text**; it is logged.
+- **`file` with `mode: consume` and `delete: true` no longer deletes the wrong lines when
+  several batches are open** (route `concurrency` above 1). An ack deleted as many lines from
+  the front of the file as it acked, also when an earlier batch was nacked or not yet settled:
+  it deleted that batch's lines, which were lost on a restart or reconnect, while its own lines
+  were read again. A commit now deletes only the acked lines at the front; the lines behind an
+  open batch stay until it is acked. Found by the new `out_of_order_commits` contract check.
+- **`file` with `mode: consume` and `delete: true` no longer deletes records of a new file put
+  at its path,** for example by `mv` or `sed -i`. Acked lines, and lines whose deletion had
+  failed, were deleted by count from whatever file the path named then. On Linux and macOS the
+  consumer now leaves the new file alone, reconnects and reads it from the start; on Windows it
+  can't tell the files apart. Appending to the file from another program still loses lines in
+  this mode: tail such a file with `subscribe` or `group_subscribe`, see
+  [File](https://marcomq.github.io/mq-bridge/connectors/file.html).
+- **A `file` source with `subscribe` or `group_subscribe` keeps the lines written to a log just
+  before it was rotated.** After logrotate renamed the file, the lines the program still appended
+  to it before reopening its log were lost: the source switched to the new file at once. It now
+  reads the renamed file on for one second, like Fluent Bit's `rotate_wait`, then the new file
+  from its start. While the file is unchanged, an idle source no longer opens it again every poll.
+- **An `http` or served `grpc` route no longer reports a dropped message as delivered.** When the
+  output, a handler or an output middleware such as `transform` failed a message for good, the
+  caller got `202 Message processed` (gRPC: an acknowledgement or an empty reply). It now gets
+  `500` (gRPC: `INTERNAL`, or a NACK for a Bridge client), as routes on the inline path already
+  answered. The caller may therefore resend it; a `dlq` on the output still turns it into a
+  success. Messages that an input middleware drops are still acknowledged.
+- **A failed send no longer closes the port of an `http`, `websocket` or served `grpc` route for
+  `reconnect_interval_ms`.** One failed database `lookup` made the listener unreachable for 5
+  seconds and disconnected every WebSocket client. Now only the message concerned fails, also
+  when a handler reports a retryable error for one message of a batch. After a lost connection, or
+  once sends have failed for 5 seconds (at least 10) without a success in between, the route
+  replaces its output only: the port stays open, and requests fail until the new output is there.
+  Failures of the route's own handler and error statuses an HTTP target answers with never cause
+  that, so a client can't trigger it.
+- **An open HTTP connection gets `503` instead of `404` once the last route of its port is gone,**
+  for good or until it reconnects.
+- **A `websocket` input takes a `url` with `ws://` or `wss://` in a config file too,** as
+  documented. `wss://` needs a certificate in `tls`, as with `tls.required`.
+- **A `file` source with `group_subscribe` no longer loses a batch that failed while other workers
+  delivered later ones.** With `concurrency` above 1 and a failed send, the saved offset moved on
+  past the failed batch, so the reconnect skipped it and the route still ended as completed. The
+  offset now stays in front of the first batch that was not delivered.
+- **After a reconnect, a `file` source reads again only what was not delivered.** It went back to
+  the first failed batch and repeated everything other workers had delivered behind it (19,000
+  duplicates for 200,000 lines with `concurrency: 10`). It now keeps those ranges for the route's
+  run and leaves them out. A send whose outcome is unknown can still repeat, and so can delivered
+  rows read together with a blank line, which hides their place in the file.
+- **A killed `group_subscribe` route repeats far fewer rows.** Every commit waited for its own sync
+  of the offset file, so up to `commit_concurrency_limit` batches queued up behind it. A commit now
+  writes the offset and one sync at a time follows in the background. After a power loss the
+  offset can be as old as the last finished sync, which repeats rows but loses none. An offset
+  that could not be written is written with the next commit or when the route stops.
+- **A `file` source with `subscribe` or `read_from_tail` no longer skips a batch that failed before
+  anything was committed.** The reconnect started at the end of the file again. It now goes on
+  where the route started, and reads a file that was replaced meanwhile from its beginning.
+- **After a log rotation, a reconnect keeps the progress in the new file.** It was saved under the
+  old file, so `consume` repeated the new file and `subscribe` jumped to its end. A file replaced
+  while the route reconnects is read from its beginning, also with `group_subscribe`.
+- **Secrets in a map keep their names when they come back from the environment.** A header such as
+  `Authorization` in the `custom_headers` of `http` or the `headers` of `http_bulk`, gRPC
+  `metadata` and the `env` of an MCP server were used under their encoded name.
+- **A stopped `grpc` server closes its connections.** Some stayed open and answered every call
+  with `UNIMPLEMENTED`, also after the route had started again on the same address.
+- **A direct `websocket` route no longer loops at full CPU while `accept` fails,** for example
+  without free file descriptors.
+
 ## 2.0.0 (2026-12-11)
 
 See [Migrating to 2.0](docs/MIGRATING_TO_2.0.md).

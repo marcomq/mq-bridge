@@ -1,0 +1,46 @@
+# yaml-language-server: $schema=../scenario.schema.json
+description: |
+  An upstream that answers 503 for seven seconds is an answer for a route with
+  `pass_through_status`: every caller gets it, and the route never reconnects.
+files:
+  in.jsonl: {rows: 140}
+  config.yaml: |
+    # Routes start one after the other in name order, so each listener is up before its callers.
+    routes:
+      backend:
+        input: {http: {url: '127.0.0.1:39610'}}
+        output:
+          static: {body: '{"id":%{payload:id}}', raw: true, metadata: {http_status_code: '503'}}
+      front:
+        input: {http: {url: '127.0.0.1:39611'}}
+        output: {http: {url: 'http://127.0.0.1:39610', pass_through_status: true}}
+      workers:
+        reconnect_interval_ms: 200
+        batch_size: 1
+        concurrency: 1
+        input:
+          file: {path: '{{dir}}/in.jsonl', format: raw}
+        output:
+          request:
+            to: {http: {url: 'http://127.0.0.1:39611', pass_through_status: true}}
+            forward_to:
+              switch:
+                metadata_key: http_status_code
+                cases:
+                  '503': {file: {path: '{{dir}}/out.jsonl', format: raw}}
+                default: {file: {path: '{{dir}}/other.jsonl', format: raw}}
+          middlewares:
+            - delay: {delay_ms: 50}
+steps:
+  - spawn: [--no-ui, --no-metrics, --config, config.yaml]
+  - wait_rows: {files: [out.jsonl, other.jsonl], at_least: 140}
+  - signal: TERM
+  - exit:
+      within: 10
+      output_not: ["Route 'front' failed", "inner send failed, forwarding original message"]
+expect:
+  - files: [out.jsonl]
+    ids: 140
+  # Any other status, or a request forwarded without a response.
+  - files: [other.jsonl]
+    ids: 0

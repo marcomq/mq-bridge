@@ -4,7 +4,7 @@
 //  git clone https://github.com/marcomq/mq-bridge
 
 use super::*;
-use crate::models::SqlLoadMode;
+use crate::models::{LookupResult, SqlLoadMode};
 use crate::support::interpolation::has_token;
 use crate::support::lookup_batch::{self, ListQuery};
 use mongodb::options::UpdateModifications;
@@ -28,6 +28,7 @@ pub struct MongoDbPublisher {
     aggregate_query: Option<CompiledTemplate>,
     /// Set when `aggregate_query` holds `"field": {"$in": [${…}]}`: one aggregation answers a batch.
     aggregate_list: Option<(ListQuery, CompiledTemplate)>,
+    lookup_result: LookupResult,
     /// Opt-in write: upsert this update on the `find` match and answer with the result.
     update: Option<CompiledTemplate>,
     /// Set by `update_batch_field`: a key's messages share one `update` call.
@@ -109,6 +110,13 @@ impl MongoDbPublisher {
         if update.is_some() && find_list.is_some() {
             anyhow::bail!("MongoDB `update` needs one key per message; `find` must not use `$in`");
         }
+        if config.lookup_result != LookupResult::First
+            && (update.is_some() || (find.is_none() && aggregate_query.is_none()))
+        {
+            anyhow::bail!(
+                "MongoDB `lookup_result` needs `find` or `aggregate_query`, without `update`"
+            );
+        }
         let update_batch_field = config.update_batch_field.clone();
         if let Some(field) = &update_batch_field {
             if update.is_none() {
@@ -165,6 +173,7 @@ impl MongoDbPublisher {
                 find_list,
                 aggregate_query,
                 aggregate_list,
+                lookup_result: config.lookup_result,
                 update,
                 update_batch_field,
                 load: None,
@@ -243,13 +252,15 @@ impl MongoDbPublisher {
             find_list: None,
             aggregate_query: None,
             aggregate_list: None,
+            lookup_result: LookupResult::First,
             update: None,
             update_batch_field: None,
             load,
         })
     }
 
-    /// Runs the rendered `find` filter and answers with the first match, or an empty payload.
+    /// Runs the rendered `find` filter and answers with the first match (an empty payload
+    /// without one), or with all of them.
     async fn find_one(
         &self,
         template: &CompiledTemplate,
@@ -261,15 +272,22 @@ impl MongoDbPublisher {
                 .await?
                 .pop()
                 .flatten();
-            let payload = match &found {
-                Some(doc) => {
-                    serde_json::to_vec(doc).map_err(|e| PublisherError::NonRetryable(e.into()))?
-                }
-                None => Vec::new(),
-            };
-            let mut response = CanonicalMessage::new(payload, Some(message.message_id));
-            response.set_metadata(FOUND_KEY, found.is_some().to_string());
-            return Ok(Sent::Response(response));
+            return lookup_batch::response(found.as_ref(), message.message_id, FOUND_KEY)
+                .map(Sent::Response);
+        }
+        if self.lookup_result == LookupResult::All {
+            let mut cursor = self
+                .collection
+                .find(find_filter(&template.render(Some(message)))?)
+                .await
+                .map_err(|e| PublisherError::Retryable(e.into()))?;
+            let mut records = Vec::new();
+            while let Some(doc) = cursor.next().await {
+                let doc = doc.map_err(|e| PublisherError::Retryable(e.into()))?;
+                records.push(Bson::Document(doc).into_relaxed_extjson());
+            }
+            return lookup_batch::response(Some(&records.into()), message.message_id, FOUND_KEY)
+                .map(Sent::Response);
         }
         let found = match &self.update {
             // A message without a key writes nothing: it would share one counter with all such.
@@ -512,7 +530,8 @@ impl MongoDbPublisher {
             let wanted: std::collections::HashSet<&str> =
                 chunk.iter().filter_map(|&i| keys[i].as_deref()).collect();
             let mut matched = std::collections::HashSet::with_capacity(wanted.len());
-            // Keep the first document per key and stop once every key has one.
+            let all = self.lookup_result == LookupResult::All;
+            // `first` keeps the first document per key and stops once every key has one.
             while let Some(doc) = cursor.next().await {
                 let doc = doc.map_err(|e| PublisherError::Retryable(e.into()))?;
                 let record = Bson::Document(doc).into_relaxed_extjson();
@@ -521,21 +540,23 @@ impl MongoDbPublisher {
                     None => records.push(record),
                     Some(v) => {
                         if let Some(k) = lookup_batch::key_of(v) {
-                            if wanted.contains(k.as_str()) && matched.insert(k) {
+                            if wanted.contains(k.as_str()) && (matched.insert(k) || all) {
                                 records.push(record);
                             }
                         }
                     }
                 }
-                if matched.len() == wanted.len() {
+                if !all && matched.len() == wanted.len() {
                     break;
                 }
             }
         }
-        lookup_batch::answer(&keys, records, &list.key).map_err(PublisherError::NonRetryable)
+        lookup_batch::answer(&keys, records, &list.key, self.lookup_result)
+            .map_err(PublisherError::NonRetryable)
     }
 
-    /// Runs the rendered `aggregate_query` and answers with its first result, or an empty payload.
+    /// Runs the rendered `aggregate_query` and answers with its first result (an empty payload
+    /// without one), or with all of them.
     async fn aggregate_one(
         &self,
         template: &CompiledTemplate,
@@ -549,29 +570,28 @@ impl MongoDbPublisher {
                 .flatten(),
             None => {
                 let stages = pipeline_stages(&template.render(Some(message)))?;
-                let mut cursor = self
-                    .collection
-                    .aggregate(stages)
-                    .batch_size(1)
-                    .await
-                    .map_err(query_error)?;
-                match cursor.next().await {
-                    Some(doc) => {
-                        Some(Bson::Document(doc.map_err(query_error)?).into_relaxed_extjson())
+                let all = self.lookup_result == LookupResult::All;
+                let aggregate = self.collection.aggregate(stages);
+                let aggregate = match all {
+                    true => aggregate,
+                    false => aggregate.batch_size(1),
+                };
+                let mut cursor = aggregate.await.map_err(query_error)?;
+                let mut records = Vec::new();
+                while let Some(doc) = cursor.next().await {
+                    let doc = doc.map_err(query_error)?;
+                    records.push(Bson::Document(doc).into_relaxed_extjson());
+                    if !all {
+                        break;
                     }
-                    None => None,
+                }
+                match all {
+                    true => Some(records.into()),
+                    false => records.pop(),
                 }
             }
         };
-        let payload = match &found {
-            Some(doc) => {
-                serde_json::to_vec(doc).map_err(|e| PublisherError::NonRetryable(e.into()))?
-            }
-            None => Vec::new(),
-        };
-        let mut response = CanonicalMessage::new(payload, Some(message.message_id));
-        response.set_metadata(FOUND_KEY, found.is_some().to_string());
-        Ok(Sent::Response(response))
+        lookup_batch::response(found.as_ref(), message.message_id, FOUND_KEY).map(Sent::Response)
     }
 
     /// Answers every message with one aggregation per chunk of distinct keys. A result is
@@ -583,7 +603,7 @@ impl MongoDbPublisher {
         messages: &[CanonicalMessage],
     ) -> Result<Vec<Option<serde_json::Value>>, PublisherError> {
         let (elements, keys) = list_keys(element, messages);
-        let mut by_key: HashMap<String, serde_json::Value> = HashMap::new();
+        let mut answers = lookup_batch::Answers::new(self.lookup_result);
         for chunk in lookup_batch::distinct(&keys).chunks(lookup_batch::MAX_KEYS_PER_QUERY) {
             let listed: Vec<&str> = chunk
                 .iter()
@@ -609,20 +629,16 @@ impl MongoDbPublisher {
                         ))
                     })?;
                 if let Some(k) = lookup_batch::key_of(key) {
-                    if wanted.contains(k.as_str()) && !by_key.contains_key(&k) {
-                        by_key.insert(k, record);
+                    if wanted.contains(k.as_str()) && answers.insert(k, record) {
                         matched += 1;
                     }
                 }
-                if matched == wanted.len() {
+                if self.lookup_result == LookupResult::First && matched == wanted.len() {
                     break;
                 }
             }
         }
-        Ok(keys
-            .iter()
-            .map(|k| k.as_ref().and_then(|k| by_key.get(k).cloned()))
-            .collect())
+        Ok(answers.for_keys(&keys))
     }
 
     async fn recover_correlation_id_from_duplicate(
@@ -1357,6 +1373,16 @@ impl MessagePublisher for MongoDbPublisher {
             return Ok(SentBatch::Ack);
         }
 
+        let batched = match (&self.aggregate_list, &self.find_list) {
+            (Some((list, element)), _) => Some(self.aggregate_many(list, element, &messages).await),
+            (None, Some((list, element))) => Some(self.find_many(list, element, &messages).await),
+            (None, None) => None,
+        };
+        if let Some(sent) =
+            batched.and_then(|answers| lookup_batch::sent_batch(&messages, answers, FOUND_KEY))
+        {
+            return sent;
+        }
         if self.request_reply
             || self.report_outcome
             || self.find.is_some()

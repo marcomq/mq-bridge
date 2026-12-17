@@ -2,24 +2,23 @@
 //!
 //! One catch-all `http -> response` route per listener, dispatching on the
 //! request's `http_method` / `http_path` / `http_query` metadata and replying
-//! through mq-bridge's inline-response fast path.
+//! through mq-bridge's inline-response fast path. `/echo` is its own route on the
+//! same listener, answered without a handler; `/spec/headers` is its own route
+//! because it needs every request header, not only `accept-encoding`.
 //!
 //! | Endpoint | Reply | Profiles |
 //! |---|---|---|
-//! | `GET  /pipeline`                | `ok`                  | baseline, pipelined, limited-conn |
 //! | `GET  /delay/{ms}`              | `ms`, after `ms` ms   | async |
 //! | `GET  /baseline11?a=&b=`        | `a+b`                 | baseline |
 //! | `POST /baseline11?a=&b=` + body | `a+b+body`            | baseline |
 //! | `GET  /baseline2?a=&b=`         | `a+b`                 | baseline-h2, baseline-h2c |
-//! | `GET  /json/{count}?m=`         | processed dataset     | json, json-comp, json-tls, json-h2c |
-//! | `POST /echo` + body             | the body, unchanged   | in-out |
+//! | `GET  /json/{count}?m=`         | processed dataset     | json-comp, json-tls, json-h2c |
+//! | `POST /json?k=` + JSON          | the document, arrays reordered | json |
+//! | `POST /echo` + body             | the body, unchanged   | 8gbit |
 //! | `GET  /async-db?min=&max=&limit=` | `items` rows        | async-db |
-//! | `GET  /static/{file}`           | cached asset          | static, static-tls, static-h2 |
-//! | `GET  /crud/items?category=&page=&limit=` | paginated list | crud |
-//! | `GET  /crud/items/{id}`         | cached item           | crud |
-//! | `POST /crud/items` + JSON       | 201 + upserted item   | crud |
-//! | `PUT  /crud/items/{id}` + JSON  | updated item          | crud |
+//! | `GET  /static/{file}`           | file from `StaticFiles` | static-tls, static-h2 |
 //! | `GET  /fortunes`                | rendered HTML table   | fortunes |
+//! | `/spec`, `/spec/headers`        | compliance contract   | spec h1, h2 |
 //!
 //! Listeners: 8080 HTTP/1.1 + h2c (auto), 8082 h2c-only, 8443 h2-over-TLS,
 //! 8081 HTTP/1.1-over-TLS. TLS ports bind only when certs are mounted.
@@ -30,20 +29,25 @@
 
 use askama::Template;
 use bytes::Bytes;
-use dashmap::DashMap;
 use mq_bridge::endpoints::http::{
-    guess_content_type, HttpRequestExt, HTTP_STATUS_CODE, HTTP_TRAILER_PREFIX,
+    HttpRequestExt, StaticFiles, HTTP_STATUS_CODE, SENSITIVE_HEADER_METADATA_PREFIX,
 };
-use mq_bridge::models::{Endpoint, EndpointType, HttpConfig, HttpServerProtocol, TlsConfig};
+use mq_bridge::models::{
+    Endpoint, EndpointType, HttpConfig, HttpServerProtocol, MetadataMiddleware, Middleware,
+    TlsConfig,
+};
 use mq_bridge::sqlx::postgres::{PgPoolOptions, PgRow};
 use mq_bridge::sqlx::types::Json;
 use mq_bridge::sqlx::{self, PgPool, Row};
 use mq_bridge::{CanonicalMessage, Handled, HandlerError, Route};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
-use std::path::{Component, Path, PathBuf};
+use serde_json::Value;
+use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const SERVER: &str = "mq-bridge";
 
@@ -93,7 +97,7 @@ struct JsonResponse<'a> {
 }
 
 /// One `items` row, borrowed from the sqlx row buffer for the duration of the
-/// response. `/async-db` and `/crud` specify the same item shape.
+/// response, in the item shape `/async-db` specifies.
 #[derive(Serialize)]
 struct DbItem<'a> {
     id: i32,
@@ -112,69 +116,10 @@ struct DbResponse<'a> {
     items: Vec<DbItem<'a>>,
 }
 
-#[derive(Serialize)]
-struct CrudListResponse<'a> {
-    items: Vec<DbItem<'a>>,
-    total: usize,
-    page: i64,
-    limit: i64,
-}
-
-#[derive(Deserialize)]
-struct CrudCreate {
-    id: i32,
-    name: String,
-    category: String,
-    price: i32,
-    quantity: i32,
-}
-
-/// Optional fields so a partial `PUT` leaves the rest of the row alone; the SQL
-/// COALESCEs each bind against the current value.
-#[derive(Deserialize)]
-struct CrudUpdate {
-    name: Option<String>,
-    category: Option<String>,
-    price: Option<i32>,
-    quantity: Option<i32>,
-}
-
 struct AppState {
     dataset: Vec<DatasetItem>,
-    static_dir: PathBuf,
-    crud_cache: CrudCache,
+    static_files: StaticFiles,
     pool: Option<PgPool>,
-}
-
-// ---------- caches ----------
-
-/// Cache-aside store behind `GET /crud/items/{id}`, holding the rendered body
-/// so a hit skips both the query and the serialization.
-///
-/// Expiry is lazy and absolute: an entry is tested only when read, and the next
-/// miss overwrites it. Nothing sweeps or refreshes in the background — which is
-/// what the profile asks for — and the key space is bounded by the id range.
-#[derive(Default)]
-struct CrudCache {
-    entries: DashMap<i32, (Instant, Bytes)>,
-}
-
-const CRUD_TTL: Duration = Duration::from_secs(1);
-
-impl CrudCache {
-    fn get(&self, id: i32) -> Option<Bytes> {
-        let entry = self.entries.get(&id)?;
-        let (stored_at, body) = entry.value();
-        (stored_at.elapsed() < CRUD_TTL).then(|| body.clone())
-    }
-
-    fn put(&self, id: i32, body: Bytes) {
-        self.entries.insert(id, (Instant::now(), body));
-    }
-
-    fn invalidate(&self, id: i32) {
-        self.entries.remove(&id);
-    }
 }
 
 fn load_dataset() -> Vec<DatasetItem> {
@@ -188,9 +133,7 @@ fn load_dataset() -> Vec<DatasetItem> {
 // ---------- replies ----------
 
 fn reply_bytes(body: Bytes, content_type: &str) -> CanonicalMessage {
-    CanonicalMessage::new_bytes(body, None)
-        .with_metadata_kv("content-type", content_type)
-        .with_metadata_kv("Server", SERVER)
+    CanonicalMessage::new_bytes(body, None).with_metadata_kv("content-type", content_type)
 }
 
 fn text(body: String) -> CanonicalMessage {
@@ -238,6 +181,68 @@ fn serve_json(state: &AppState, count: usize, m: i64) -> CanonicalMessage {
         })
         .collect();
     json(serde_json::to_vec(&JsonResponse { count, items }).unwrap_or_default())
+}
+
+/// `POST /json?k=`: every array, at every depth, reversed and then rotated right by `k`.
+fn json_round_trip(msg: &CanonicalMessage) -> CanonicalMessage {
+    let Ok(mut doc) = serde_json::from_slice::<Value>(&msg.payload) else {
+        return status(400, "Bad Request");
+    };
+    reorder_arrays(&mut doc, msg.query_int("k").unwrap_or(0).max(0) as u64);
+    json(serde_json::to_vec(&doc).unwrap_or_default())
+}
+
+fn reorder_arrays(value: &mut Value, k: u64) {
+    match value {
+        Value::Array(items) => {
+            items.reverse();
+            let len = items.len() as u64;
+            if len > 0 {
+                items.rotate_right((k % len) as usize);
+            }
+            items.iter_mut().for_each(|item| reorder_arrays(item, k));
+        }
+        Value::Object(members) => members.values_mut().for_each(|v| reorder_arrays(v, k)),
+        _ => {}
+    }
+}
+
+// ---------- compliance (/spec) ----------
+
+const SPEC_ALLOW: &str = "GET, HEAD, POST, OPTIONS";
+
+fn spec(msg: &CanonicalMessage) -> CanonicalMessage {
+    match msg.http_method() {
+        "GET" | "HEAD" => text("spec ok".to_string()),
+        "POST" => reply_bytes(msg.payload.clone(), "application/octet-stream"),
+        "OPTIONS" => text(String::new()).with_metadata_kv("Allow", SPEC_ALLOW),
+        "PUT" | "DELETE" | "PATCH" | "TRACE" | "CONNECT" => {
+            status(405, "Method Not Allowed").with_metadata_kv("Allow", SPEC_ALLOW)
+        }
+        _ => status(501, "Not Implemented"),
+    }
+}
+
+/// The request headers, one `Name: Value` per line, without the request line the library adds.
+fn spec_headers(msg: &CanonicalMessage) -> CanonicalMessage {
+    let mut out = String::new();
+    for (key, value) in msg.metadata.iter() {
+        let name = match key.strip_prefix(SENSITIVE_HEADER_METADATA_PREFIX) {
+            Some(name) => name,
+            None if key.starts_with("http_")
+                || key.starts_with("tls_")
+                || key.starts_with("mqb.") =>
+            {
+                continue;
+            }
+            None => key,
+        };
+        out.push_str(name);
+        out.push_str(": ");
+        out.push_str(value);
+        out.push('\n');
+    }
+    text(out)
 }
 
 // ---------- database ----------
@@ -297,153 +302,6 @@ async fn async_db(state: &AppState, msg: &CanonicalMessage) -> CanonicalMessage 
         })
         .unwrap_or_default(),
     )
-}
-
-// ---------- crud profile ----------
-//
-// The harness also offers a Redis sidecar, but that is for multi-process
-// runtimes; this server is one tokio runtime sharing a heap, so the cache-aside
-// above is in-process.
-
-const CRUD_ITEM: &str = "/crud/items/";
-
-fn crud_id(path: &str) -> Option<i32> {
-    path[CRUD_ITEM.len()..].parse().ok()
-}
-
-/// One query, no `SELECT COUNT(*)`: `total` reports the rows in this response,
-/// which is what the profile asks for — the full-filter count was dropped from
-/// the spec because it dominated Postgres CPU under concurrent writes.
-async fn crud_list(state: &AppState, msg: &CanonicalMessage) -> CanonicalMessage {
-    const SQL: &str = concat!(
-        "SELECT ",
-        item_cols!(),
-        " FROM items WHERE category = $1 ORDER BY id LIMIT $2 OFFSET $3"
-    );
-
-    let Some(pool) = state.pool.as_ref() else {
-        return unavailable();
-    };
-    let page = msg.query_int("page").unwrap_or(1).max(1);
-    let limit = msg.query_int("limit").unwrap_or(10).clamp(1, 50);
-    // `page` is unbounded client input: the product overflows before the cast.
-    let Some(offset) = (page - 1)
-        .checked_mul(limit)
-        .and_then(|o| i32::try_from(o).ok())
-    else {
-        return status(400, "Bad Request");
-    };
-    let rows = match sqlx::query(SQL)
-        .bind(msg.query_param("category").unwrap_or("electronics"))
-        .bind(limit as i32)
-        .bind(offset)
-        .fetch_all(pool)
-        .await
-    {
-        Ok(rows) => rows,
-        Err(_) => return status(500, "Internal Server Error"),
-    };
-
-    let items: Vec<DbItem> = rows.iter().map(row_to_item).collect();
-    json(
-        serde_json::to_vec(&CrudListResponse {
-            total: items.len(),
-            items,
-            page,
-            limit,
-        })
-        .unwrap_or_default(),
-    )
-}
-
-async fn crud_get(state: &AppState, id: i32) -> CanonicalMessage {
-    const SQL: &str = concat!("SELECT ", item_cols!(), " FROM items WHERE id = $1");
-
-    if let Some(body) = state.crud_cache.get(id) {
-        return reply_bytes(body, "application/json").with_metadata_kv("X-Cache", "HIT");
-    }
-    let Some(pool) = state.pool.as_ref() else {
-        return unavailable();
-    };
-    let row = match sqlx::query(SQL).bind(id).fetch_optional(pool).await {
-        Ok(Some(row)) => row,
-        Ok(None) => return not_found(),
-        Err(_) => return status(500, "Internal Server Error"),
-    };
-    let body = Bytes::from(serde_json::to_vec(&row_to_item(&row)).unwrap_or_default());
-    state.crud_cache.put(id, body.clone());
-    reply_bytes(body, "application/json").with_metadata_kv("X-Cache", "MISS")
-}
-
-/// `active` / `tags` / `rating_*` are NOT NULL with no default and the create
-/// body carries none of them, so a new row seeds them; a conflict updates only
-/// the four fields the body actually sends.
-async fn crud_create(state: &AppState, payload: &[u8]) -> CanonicalMessage {
-    const SQL: &str = concat!(
-        "INSERT INTO items (",
-        item_cols!(),
-        ") \
-         VALUES ($1, $2, $3, $4, $5, true, '[]'::jsonb, 0, 0) \
-         ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, category = EXCLUDED.category, \
-         price = EXCLUDED.price, quantity = EXCLUDED.quantity RETURNING ",
-        item_cols!()
-    );
-
-    let Some(pool) = state.pool.as_ref() else {
-        return unavailable();
-    };
-    let Ok(item) = serde_json::from_slice::<CrudCreate>(payload) else {
-        return status(400, "Bad Request");
-    };
-    let row = sqlx::query(SQL)
-        .bind(item.id)
-        .bind(&item.name)
-        .bind(&item.category)
-        .bind(item.price)
-        .bind(item.quantity)
-        .fetch_one(pool)
-        .await;
-    match row {
-        Ok(row) => {
-            // The upsert may have replaced a row someone already read.
-            state.crud_cache.invalidate(item.id);
-            json(serde_json::to_vec(&row_to_item(&row)).unwrap_or_default())
-                .with_metadata_kv(HTTP_STATUS_CODE, "201")
-        }
-        Err(_) => status(500, "Internal Server Error"),
-    }
-}
-
-async fn crud_update(state: &AppState, id: i32, payload: &[u8]) -> CanonicalMessage {
-    const SQL: &str = concat!(
-        "UPDATE items SET name = COALESCE($2, name), category = COALESCE($3, category), \
-         price = COALESCE($4, price), quantity = COALESCE($5, quantity) \
-         WHERE id = $1 RETURNING ",
-        item_cols!()
-    );
-
-    let Some(pool) = state.pool.as_ref() else {
-        return unavailable();
-    };
-    let Ok(update) = serde_json::from_slice::<CrudUpdate>(payload) else {
-        return status(400, "Bad Request");
-    };
-    let row = sqlx::query(SQL)
-        .bind(id)
-        .bind(update.name.as_deref())
-        .bind(update.category.as_deref())
-        .bind(update.price)
-        .bind(update.quantity)
-        .fetch_optional(pool)
-        .await;
-    match row {
-        Ok(Some(row)) => {
-            state.crud_cache.invalidate(id);
-            json(serde_json::to_vec(&row_to_item(&row)).unwrap_or_default())
-        }
-        Ok(None) => not_found(),
-        Err(_) => status(500, "Internal Server Error"),
-    }
 }
 
 // ---------- fortunes profile ----------
@@ -521,101 +379,10 @@ async fn fortunes(state: &AppState) -> CanonicalMessage {
     }
 }
 
-// ---------- static ----------
-
-async fn serve_static(state: &AppState, name: &str, want_gzip: bool) -> CanonicalMessage {
-    // Reject traversal: the filename must be a single normal component.
-    let mut comps = Path::new(name).components();
-    let safe = matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none();
-    if !safe {
-        return not_found();
-    }
-    let path = state.static_dir.join(name);
-    let content_type = guess_content_type(name);
-    if want_gzip {
-        let mut gzip_path = path.as_os_str().to_os_string();
-        gzip_path.push(".gz");
-        if let Ok(bytes) = tokio::fs::read(gzip_path).await {
-            return reply_bytes(Bytes::from(bytes), content_type)
-                .with_metadata_kv("content-encoding", "gzip");
-        }
-    }
-    match tokio::fs::read(path).await {
-        Ok(bytes) => reply_bytes(Bytes::from(bytes), content_type),
-        Err(_) => not_found(),
-    }
-}
-
-// ---------- unary gRPC ----------
-
-/// Reads a protobuf varint at `*pos`, advancing it.
-fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
-    let mut value = 0u64;
-    for shift in (0..64).step_by(7) {
-        let byte = *buf.get(*pos)?;
-        *pos += 1;
-        value |= u64::from(byte & 0x7f) << shift;
-        if byte & 0x80 == 0 {
-            return Some(value);
-        }
-    }
-    None
-}
-
-/// Decodes a `SumRequest { int32 a = 1; int32 b = 2; }` gRPC frame.
-fn decode_sum_request(frame: &[u8]) -> Option<(i32, i32)> {
-    let (&[0, l0, l1, l2, l3], msg) = frame.split_first_chunk::<5>()? else {
-        return None; // compressed frames are not negotiated
-    };
-    let msg = msg.get(..u32::from_be_bytes([l0, l1, l2, l3]) as usize)?;
-    let (mut a, mut b, mut pos) = (0, 0, 0);
-    while pos < msg.len() {
-        let key = read_varint(msg, &mut pos)?;
-        if key & 7 != 0 {
-            return None;
-        }
-        let value = read_varint(msg, &mut pos)? as i32;
-        match key >> 3 {
-            1 => a = value,
-            2 => b = value,
-            _ => {}
-        }
-    }
-    Some((a, b))
-}
-
-/// `benchmark.BenchmarkService/GetSum`: replies a `SumReply { int32 result = 1; }`
-/// frame with `grpc-status` as a trailer (3 = INVALID_ARGUMENT on a bad frame).
-fn grpc_get_sum(frame: &[u8]) -> CanonicalMessage {
-    let trailer = format!("{HTTP_TRAILER_PREFIX}grpc-status");
-    let Some((a, b)) = decode_sum_request(frame) else {
-        return CanonicalMessage::new(Vec::new(), None)
-            .with_metadata_kv("content-type", "application/grpc")
-            .with_metadata_kv(&trailer, "3");
-    };
-    let mut msg = Vec::with_capacity(11);
-    let result = a.wrapping_add(b);
-    if result != 0 {
-        msg.push(0x08);
-        let mut v = result as i64 as u64; // negative int32 is a 10-byte varint
-        while v >= 0x80 {
-            msg.push(v as u8 | 0x80);
-            v >>= 7;
-        }
-        msg.push(v as u8);
-    }
-    let mut out = Vec::with_capacity(5 + msg.len());
-    out.push(0);
-    out.extend_from_slice(&(msg.len() as u32).to_be_bytes());
-    out.extend_from_slice(&msg);
-    reply_bytes(Bytes::from(out), "application/grpc").with_metadata_kv(&trailer, "0")
-}
-
 // ---------- dispatch ----------
 
 async fn handle(state: Arc<AppState>, msg: CanonicalMessage) -> Result<Handled, HandlerError> {
     let out = match (msg.http_method(), msg.http_path()) {
-        ("GET", "/pipeline") => text("ok".to_string()),
         ("GET", "/baseline11") | ("GET", "/baseline2") => {
             text((msg.query_int("a").unwrap_or(0) + msg.query_int("b").unwrap_or(0)).to_string())
         }
@@ -627,20 +394,11 @@ async fn handle(state: Arc<AppState>, msg: CanonicalMessage) -> Result<Handled, 
             let sum = msg.query_int("a").unwrap_or(0) + msg.query_int("b").unwrap_or(0) + body;
             text(sum.to_string())
         }
-        ("POST", "/echo") => reply_bytes(msg.payload.clone(), "application/octet-stream"),
-        ("POST", "/benchmark.BenchmarkService/GetSum") => grpc_get_sum(&msg.payload),
         ("GET", "/async-db") => async_db(&state, &msg).await,
         ("GET", "/fortunes") => fortunes(&state).await,
-        ("GET", "/crud/items") => crud_list(&state, &msg).await,
-        ("POST", "/crud/items") => crud_create(&state, &msg.payload).await,
-        ("GET", p) if p.starts_with(CRUD_ITEM) => match crud_id(p) {
-            Some(id) => crud_get(&state, id).await,
-            None => not_found(),
-        },
-        ("PUT", p) if p.starts_with(CRUD_ITEM) => match crud_id(p) {
-            Some(id) => crud_update(&state, id, &msg.payload).await,
-            None => not_found(),
-        },
+        ("POST", "/json") => json_round_trip(&msg),
+        (_, "/spec") => spec(&msg),
+        ("GET" | "POST", "/spec/headers") => spec_headers(&msg),
         ("GET", p) if p.starts_with("/delay/") => {
             let ms: u64 = p["/delay/".len()..].parse().unwrap_or(0);
             // A runtime timer rather than a blocked task, so the bridge keeps draining the queue
@@ -655,7 +413,9 @@ async fn handle(state: Arc<AppState>, msg: CanonicalMessage) -> Result<Handled, 
             serve_json(&state, count, msg.query_int("m").unwrap_or(1))
         }
         ("GET", p) if p.starts_with("/static/") => {
-            serve_static(&state, &p["/static/".len()..], msg.accepts_gzip()).await
+            (state.static_files)
+                .serve(&p["/static/".len()..], msg.accepts_gzip())
+                .await
         }
         _ => not_found(),
     };
@@ -668,35 +428,31 @@ async fn handle(state: Arc<AppState>, msg: CanonicalMessage) -> Result<Handled, 
 async fn main() -> anyhow::Result<()> {
     let state = Arc::new(AppState {
         dataset: load_dataset(),
-        static_dir: PathBuf::from(
+        static_files: StaticFiles::new(
             std::env::var("STATIC_DIR").unwrap_or_else(|_| "/data/static".to_string()),
         ),
-        crud_cache: CrudCache::default(),
         pool: connect_pool().await,
     });
 
     let listen = env_addr("MQB_LISTEN", 8080);
-    let mut handles = vec![
-        route(make_http(listen, None), &state)
-            .run("httparena")
-            .await?,
-    ];
+    let mut handles = Vec::new();
+    serve(make_http(listen, None), &state, "httparena", &mut handles).await?;
 
     // `Http2Only` makes 8082 refuse HTTP/1.1, satisfying the h2c-only
     // anti-cheat — a dual-serving port is rejected.
     let h2c = make_http(env_addr("MQB_H2C_LISTEN", 8082), None)
         .with_server_protocol(HttpServerProtocol::Http2Only);
-    handles.push(route(h2c, &state).run("httparena-h2c").await?);
+    serve(h2c, &state, "httparena-h2c", &mut handles).await?;
 
     if let Some(tls) = tls_config() {
         let h2 = make_http(env_addr("MQB_TLS_LISTEN", 8443), Some(tls.clone()));
-        handles.push(route(h2, &state).run("httparena-tls").await?);
+        serve(h2, &state, "httparena-tls", &mut handles).await?;
 
         // ALPN `http/1.1` only, so the json-tls load generator negotiates
         // HTTP/1.1 rather than upgrading to h2.
         let h1 = make_http(env_addr("MQB_H1TLS_LISTEN", 8081), Some(tls))
             .with_server_protocol(HttpServerProtocol::Http1Only);
-        handles.push(route(h1, &state).run("httparena-json-tls").await?);
+        serve(h1, &state, "httparena-json-tls", &mut handles).await?;
     }
 
     for handle in handles {
@@ -762,17 +518,48 @@ fn make_http(listen: String, tls: Option<TlsConfig>) -> HttpConfig {
     http.compression_threshold_bytes = Some(256);
     // The handler reads only `accept-encoding`; the other headers would be copied for nothing.
     http.forward_headers = Some(vec!["accept-encoding".to_string()]);
+    http.custom_headers
+        .insert("Server".to_string(), SERVER.to_string());
     if let Some(tls) = tls {
         http.tls = tls;
     }
     http
 }
 
-fn route(http: HttpConfig, state: &Arc<AppState>) -> Route {
-    let state = state.clone();
-    Route::new(
-        Endpoint::new(EndpointType::Http(http)),
+/// Runs the routes of one listener: `/echo` without a handler, `/spec/headers` with every
+/// request header, the rest through [`handle`]. A route with a path wins over the catch-all.
+async fn serve(
+    http: HttpConfig,
+    state: &Arc<AppState>,
+    name: &str,
+    handles: &mut Vec<mq_bridge::route::RouteHandle>,
+) -> anyhow::Result<()> {
+    let echo = Route::new(
+        Endpoint::new(EndpointType::Http(
+            http.clone().with_path("/echo").with_method("POST"),
+        )),
         Endpoint::new_response(),
-    )
-    .with_handler(move |msg| handle(state.clone(), msg))
+    );
+
+    // A handler's reply always carries a `correlation_id`; the profiles have no use for it.
+    let output =
+        Endpoint::new_response().add_middleware(Middleware::Metadata(MetadataMiddleware {
+            remove: vec!["correlation_id".to_string()],
+            ..Default::default()
+        }));
+    let mut all_headers = http.clone().with_path("/spec/headers");
+    all_headers.forward_headers = None;
+    let routes = [
+        (format!("{name}-spec-headers"), all_headers),
+        (name.to_string(), http),
+    ];
+
+    handles.push(echo.run(&format!("{name}-echo")).await?);
+    for (route_name, http) in routes {
+        let state = state.clone();
+        let route = Route::new(Endpoint::new(EndpointType::Http(http)), output.clone())
+            .with_handler(move |msg| handle(state.clone(), msg));
+        handles.push(route.run(&route_name).await?);
+    }
+    Ok(())
 }

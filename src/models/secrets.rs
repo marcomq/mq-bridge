@@ -23,12 +23,14 @@ fn extract_sensitive_string_map_entries(
 ) {
     let secret_keys = values
         .keys()
-        .filter(|key| is_sensitive_map_key(key))
+        .filter(|key| is_sensitive_map_key(key) || decode_sensitive_map_key(key).is_some())
         .cloned()
         .collect::<Vec<_>>();
 
     for key in secret_keys {
         if let Some(value) = values.remove(&key) {
+            // A key that came back from the environment is encoded already.
+            let key = decode_sensitive_map_key(&key).unwrap_or(key);
             secrets.insert(
                 sanitize_secret_key(&format!(
                     "{}__{}__{}",
@@ -73,8 +75,8 @@ pub fn check_secret_key_names<'a>(
     Ok(())
 }
 
-/// Checks the route names of `config` and the `switch` cases inside every route with
-/// [`check_secret_key_names`]. Call it before [`extract_config_secrets`].
+/// Checks the route names of `config` with [`check_secret_key_names`], and every route with
+/// [`Route::check_secret_keys`]. Call it before [`extract_config_secrets`].
 pub fn check_config_secret_keys(config: &Config) -> anyhow::Result<()> {
     check_secret_key_names("route", config.keys().map(String::as_str))?;
     for route in config.values() {
@@ -83,8 +85,29 @@ pub fn check_config_secret_keys(config: &Config) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Fails when a name and its encoded form, as read back from the environment, hold different
+/// values in one map: both are extracted under the same key.
+fn check_string_map_secret_keys(
+    field: &str,
+    values: &HashMap<String, String>,
+) -> anyhow::Result<()> {
+    let mut seen: HashMap<String, (&str, &str)> = HashMap::new();
+    for (key, value) in values {
+        let name = decode_sensitive_map_key(key).unwrap_or_else(|| key.clone());
+        if let Some((other, other_value)) = seen.insert(name, (key, value)) {
+            if other_value != value {
+                anyhow::bail!(
+                    "{field} names '{other}' and '{key}' map to the same secret key. \
+                     Remove one of them."
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Route {
-    /// Checks the `switch` cases of this route with [`check_secret_key_names`].
+    /// Checks this route with [`Endpoint::check_secret_keys`].
     pub fn check_secret_keys(&self) -> anyhow::Result<()> {
         self.input.check_secret_keys()?;
         self.output.check_secret_keys()
@@ -92,10 +115,27 @@ impl Route {
 }
 
 impl Endpoint {
-    /// Checks the `switch` cases of this endpoint tree with [`check_secret_key_names`].
+    /// Fails when two secrets of this endpoint tree would be extracted under one key: `switch`
+    /// cases such as `a-b` and `a_b`, or a header and its encoded form.
     pub fn check_secret_keys(&self) -> anyhow::Result<()> {
-        if let EndpointType::Switch(cfg) = &self.endpoint_type {
-            check_secret_key_names("switch case", cfg.cases.keys().map(String::as_str))?;
+        for middleware in &self.middlewares {
+            if let Middleware::Metadata(cfg) = middleware {
+                check_string_map_secret_keys("metadata", &cfg.set)?;
+            }
+        }
+        match &self.endpoint_type {
+            EndpointType::Switch(cfg) => {
+                check_secret_key_names("switch case", cfg.cases.keys().map(String::as_str))?
+            }
+            EndpointType::Http(cfg) => check_string_map_secret_keys("header", &cfg.custom_headers)?,
+            EndpointType::HttpBulk(cfg) => check_string_map_secret_keys("header", &cfg.headers)?,
+            EndpointType::Grpc(cfg) => check_string_map_secret_keys("metadata", &cfg.metadata)?,
+            EndpointType::LlmAgent(cfg) => {
+                for server in &cfg.mcp_servers {
+                    check_string_map_secret_keys("env", &server.env)?;
+                }
+            }
+            _ => {}
         }
         (self.nested().into_iter()).try_for_each(Endpoint::check_secret_keys)
     }
@@ -147,7 +187,6 @@ fn sanitize_secret_key(key: &str) -> String {
 /// Reverses [`encode_secret_map_key`]. A map key that round-tripped through
 /// `extract_secrets` and back in from the environment arrives hex-encoded, so a
 /// consumer has to decode it before using it as the original name.
-#[cfg(feature = "grpc")]
 pub(crate) fn decode_secret_map_key(key: &str) -> Option<String> {
     if key.is_empty() || !key.len().is_multiple_of(2) {
         return None;
@@ -162,6 +201,44 @@ pub(crate) fn decode_secret_map_key(key: &str) -> Option<String> {
         })
         .collect();
     String::from_utf8(bytes?).ok()
+}
+
+/// The name of a string map key that `extract_sensitive_string_map_entries` encoded, if it is one.
+pub(crate) fn decode_sensitive_map_key(key: &str) -> Option<String> {
+    decode_secret_map_key(key).filter(|key| is_sensitive_map_key(key))
+}
+
+/// `values` under the names they were configured with, see [`decode_sensitive_map_key`]. A
+/// value that came back from the environment wins over one under the plain name.
+#[cfg_attr(
+    not(any(feature = "http", feature = "http-bulk", feature = "grpc")),
+    allow(dead_code)
+)]
+pub(crate) fn decode_string_map_keys(values: &HashMap<String, String>) -> HashMap<String, String> {
+    let mut decoded = values.clone();
+    for (key, value) in values {
+        if let Some(name) = decode_sensitive_map_key(key) {
+            decoded.remove(key);
+            decoded.insert(name, value.clone());
+        }
+    }
+    decoded
+}
+
+/// [`decode_string_map_keys`] for header names, which are the same in any case.
+#[cfg_attr(
+    not(any(feature = "http", feature = "http-bulk", feature = "grpc")),
+    allow(dead_code)
+)]
+pub(crate) fn decode_header_map_keys(values: &HashMap<String, String>) -> HashMap<String, String> {
+    let names: Vec<String> = (values.keys())
+        .filter_map(|key| decode_sensitive_map_key(key))
+        .collect();
+    let mut decoded = decode_string_map_keys(values);
+    decoded.retain(|key, _| {
+        names.contains(key) || !names.iter().any(|name| name.eq_ignore_ascii_case(key))
+    });
+    decoded
 }
 
 fn encode_secret_map_key(key: &str) -> String {
@@ -488,6 +565,12 @@ impl SecretExtractor for Middleware {
                 "STORE",
                 secrets,
             ),
+            Middleware::Metadata(cfg) => extract_sensitive_string_map_entries(
+                &mut cfg.set,
+                &format!("{}__{}", prefix, "METADATA"),
+                "SET",
+                secrets,
+            ),
             Middleware::Custom { config, .. } => extract_custom_config_secrets(
                 config,
                 &format!("{}__{}", prefix, "CUSTOM__CONFIG"),
@@ -583,6 +666,14 @@ impl SecretExtractor for WebSocketConfig {
 impl SecretExtractor for ZeroMqConfig {
     fn extract_secrets(&mut self, prefix: &str, secrets: &mut HashMap<String, String>) {
         extract_sensitive_url(&mut self.url, prefix, "URL", secrets);
+        if let Some(curve) = &mut self.curve
+            && !curve.secret_key.is_empty()
+        {
+            secrets.insert(
+                sanitize_secret_key(&format!("{prefix}__CURVE__SECRET_KEY")),
+                std::mem::take(&mut curve.secret_key),
+            );
+        }
     }
 }
 

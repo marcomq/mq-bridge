@@ -321,6 +321,7 @@ kafka_to_nats:
                 Middleware::Limiter(_) => {}
                 Middleware::Buffer(_) => {}
                 Middleware::CookieJar(_) => {}
+                Middleware::Metadata(_) => {}
                 Middleware::Transform(_) => {}
                 Middleware::Encryption(_) => {}
                 Middleware::Compression(_) => {}
@@ -660,6 +661,20 @@ kafka_to_nats:
     }
 
     #[test]
+    fn a_secret_map_key_that_came_back_encoded_is_extracted_under_the_same_name() {
+        let mut middleware: Middleware =
+            serde_json::from_value(serde_json::json!({"metadata": {"set": {
+                "617574686f72697a6174696f6e": "Bearer t",
+                "cafe": "kept",
+            }}}))
+            .unwrap();
+        let mut secrets = HashMap::new();
+        middleware.extract_secrets("M", &mut secrets);
+        let name = "M__METADATA__SET__617574686F72697A6174696F6E".to_string();
+        assert_eq!(secrets, HashMap::from([(name, "Bearer t".to_string())]));
+    }
+
+    #[test]
     fn custom_config_secrets_are_extracted_by_field_name_and_url() {
         let mut endpoint = Endpoint {
             endpoint_type: EndpointType::Custom {
@@ -784,6 +799,33 @@ kafka_to_nats:
                 .get("P__AUTH__OAUTH2__CLIENT_SECRET")
                 .map(String::as_str),
             Some("cs")
+        );
+    }
+
+    #[test]
+    fn zeromq_curve_secret_key_is_extracted_and_hidden_in_debug() {
+        let mut zeromq = ZeroMqConfig {
+            url: "tcp://127.0.0.1:5555".to_string(),
+            curve: Some(ZeroMqCurveConfig {
+                secret_key: "curve-secret-hunter".to_string(),
+                server_key: Some("server-public".to_string()),
+                allowed_clients: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        assert!(!format!("{zeromq:?}").contains("hunter"));
+
+        let mut secrets = HashMap::new();
+        zeromq.extract_secrets("MQB__R__OUTPUT__ZEROMQ", &mut secrets);
+
+        let curve = zeromq.curve.as_ref().unwrap();
+        assert!(curve.secret_key.is_empty());
+        assert_eq!(curve.server_key.as_deref(), Some("server-public"));
+        assert_eq!(
+            secrets
+                .get("MQB__R__OUTPUT__ZEROMQ__CURVE__SECRET_KEY")
+                .map(String::as_str),
+            Some("curve-secret-hunter")
         );
     }
 
@@ -1297,6 +1339,36 @@ mod secret_extraction_tests {
             let error = check_config_secret_keys(&config).unwrap_err();
             assert!(error.to_string().contains("switch case"), "{error}");
         }
+    }
+
+    #[test]
+    fn a_map_key_beside_its_encoded_form_is_reported() {
+        let encoded = "617574686f72697a6174696f6e";
+        let check = |other: &str, value: &str| {
+            let map = serde_json::json!({ "authorization": "a", other: value });
+            let http =
+                |map| serde_json::json!({ "http": { "url": "http://h", "custom_headers": map } });
+            let endpoints = [
+                http(map.clone()),
+                serde_json::json!({ "fanout": [http(map.clone())] }),
+                serde_json::json!({ "http_bulk": { "url": "http://h", "headers": map } }),
+                serde_json::json!({ "grpc": { "url": "https://h", "metadata": map } }),
+                serde_json::json!({ "llm_agent": { "model": "m",
+                    "mcp_servers": [{ "name": "s", "command": "c", "env": map }] } }),
+                serde_json::json!({ "memory": { "topic": "t" },
+                    "middlewares": [{ "metadata": { "set": map } }] }),
+            ];
+            endpoints.map(|endpoint| {
+                let endpoint: Endpoint = serde_json::from_value(endpoint).unwrap();
+                endpoint.check_secret_keys()
+            })
+        };
+        for result in check(encoded, "b") {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("same secret key"), "{error}");
+        }
+        assert!(check(encoded, "a").iter().all(Result::is_ok));
+        assert!(check("x-api-key", "b").iter().all(Result::is_ok));
     }
 
     #[test]

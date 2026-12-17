@@ -308,7 +308,7 @@ mqb copy \
 ```
 
 - Names: `retry`, `metrics`, `dlq`, `deduplication`, `transform`, `id`, `filter`, `delay`,
-  `timeout`, `limiter`, `buffer`, `weak_join`, `cookie_jar`, `lookup`, `aggregate`, `otel`,
+  `timeout`, `limiter`, `buffer`, `weak_join`, `cookie_jar`, `metadata`, `lookup`, `aggregate`, `otel`,
   `random_panic`, `compression`, `encryption`, `pack`, `unpack`, `custom`
   (`-` is accepted for `_`).
 - `encryption`'s `key` is a shell-visible argument; prefer `${env:VAR}` to keep it out of the

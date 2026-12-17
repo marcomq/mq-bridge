@@ -89,7 +89,8 @@ Route::from_file("routes.yaml", "kafka_to_nats")?
 ```
 
 Handlers, typed dispatch on the `kind` field, and request/reply are covered in
-[Embed the library](../tutorials/embedding.md) and [Core concepts](concepts.md).
+[Embed the library](../tutorials/embedding.md) and [Core concepts](concepts.md). The
+[Python guide](../tutorials/python.md) covers web apps, worker processes and tests.
 
 ## Same settings everywhere
 

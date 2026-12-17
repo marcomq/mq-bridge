@@ -126,6 +126,7 @@ sink is retried. A `dlq` still captures what the handler rejects permanently, un
 | [`limiter`](#limiter) | ✅ | ✅ | – | Cap throughput to a message rate |
 | [`delay`](#delay) | ✅ | ✅ | – | Fixed delay per receive/send |
 | [`timeout`](#timeout) | – | ✅ | – | Fail a send that does not finish in time as retryable |
+| [`metadata`](#metadata) | ✅ | ✅ | – | Set, rename and remove message metadata |
 | [`cookie_jar`](#cookie_jar) | ✅ | ✅ | – | Persist HTTP cookies / session values across messages |
 | [`encryption`](#encryption) | ✅ | ✅ | `encryption` | AEAD-encrypt payloads on send, decrypt on receive |
 | [`compression`](#compression) | ✅ | ✅ | `compression` | Compress payloads on send, decompress on receive |
@@ -710,6 +711,44 @@ have accepted a batch that timed out, so a retry can deliver it twice.
 Without this middleware a stuck send is still visible: a route whose send has been
 pending for a minute reports `healthy: false` with `details.state: "send pending"`.
 
+### `metadata`
+
+Sets and removes message metadata. Input and output.
+
+| Field | Type | Default |
+|---|---|---|
+| `set` | map string→string, values may be [placeholders](#placeholders) | `{}` |
+| `remove` | list of strings, exact names | `[]` |
+
+```yaml middleware
+- metadata:
+    set: { tenant: "acme", order_id: "%{payload:id}" }
+    remove: ["correlation_id"]
+```
+
+The payload stays as it is. Metadata that a broker or HTTP endpoint sends on as headers is changed
+there too, so the example keeps `correlation_id` out of an HTTP response.
+
+- **A handler's output always has a `correlation_id`**: its own, else the input message's, else the
+  input's `message_id` in hex. To leave it out, list `metadata` on the **output**; a handler
+  behind an input `metadata` adds it again. Don't remove it in front of a `stream_buffer`, which
+  refuses messages without one. `memory`, `kafka` and `mongodb` inputs put the request's id back
+  into a request/reply answer.
+- **Rename** by setting the new key from the old one:
+  `{ set: { new: "%{metadata:old}" }, remove: ["old"] }`. Every template reads the message as it
+  arrived, so the order of the entries in `set` doesn't matter.
+- **A template that doesn't resolve removes its key**, so a value the sender put there can't pass
+  as a derived one.
+- A message that fails to send goes back to `retry` or `dlq` with its original metadata.
+- Startup errors: no entry at all, a key in both fields, an empty key, and the reserved
+  `mqb.src.*` (replay position) and `mqb.pack.*` keys.
+- **With [`pack`](#pack) on an output, list `metadata` after it** to change the records, because
+  the last entry runs first. In `[metadata, pack]`, `pack` runs first: `metadata` then changes only
+  the packed message, and the records inside keep the keys it removes.
+- A fixed value or a removal keeps block transfer possible, where the source hands over many
+  records as one block. A template in `set` turns that off, because the value may differ per
+  record; a listed `pack` still packs.
+
 ### `cookie_jar`
 
 Persists HTTP cookies and arbitrary session values across messages. Input and output.
@@ -1136,7 +1175,8 @@ whether they were found. On an input, the handler already sees the enriched mess
   or `http_query` on an `http` endpoint. Those three keys are not inherited from the message.
 - The response is parsed as JSON; a non-JSON response is written as a string. An empty
   response, or HTTP status 404, writes `null`. The metadata `lookup.found` is `true` or
-  `false`, for a following [`switch`](#switch).
+  `false`, for a following [`switch`](#switch). An array is written as an array; an empty one
+  is written as `[]` and counts as not found.
 - An `http` source always hands its status to the lookup: 404 is "not found", 401, 403, 408,
   429 and 500 to 504 are retryable, any other 4xx fails the message. `pass_through_status`
   need not be set; set it on the endpoint when the `http` source sits behind a `ref`.
@@ -1149,10 +1189,12 @@ whether they were found. On an input, the handler already sees the enriched mess
   `insert_query` and answers with the first row as a JSON object. Neither adds a write of its own
   (a `lookup_query` that writes, e.g. `INSERT … RETURNING`, runs as given and is logged at startup);
   they also set `mongodb.found` / `sqlx.found`.
+- `lookup_result: all` on `mongodb`, `sqlx` or `clickhouse` answers with an array of every
+  record instead of the first one, see [All records](#all-records-lookup_result-all).
 - `clickhouse.lookup_query` takes the same tokens and sends each as a typed query
   parameter (`Int64`, `UInt64`, `Float64`, `Bool`, `String`; a missing field is `NULL`), so
   compare against a matching column or wrap it, e.g. `toDate(%{payload:day})`. Add `LIMIT 1`
-  and no `FORMAT` clause. It sets `clickhouse.found`; a query error (HTTP 4xx other than 408
+  (not with `lookup_result: all`) and no `FORMAT` clause. It sets `clickhouse.found`; a query error (HTTP 4xx other than 408
   / 429) is non-retryable.
 - On Postgres, cast placeholders to the column type (`WHERE id = %{payload:author_id}::int`):
   tokens are bound untyped, and a field missing from the payload (e.g. on a CDC delete) is
@@ -1179,7 +1221,8 @@ query answers the whole batch instead of one query per message:
   one cached statement for every batch size.
 - Rows are matched back to messages by the column left of `IN` (`c.id` matches the result
   column `id`), so select that column under that name. A message whose key is missing or
-  matches no row gets `null`; if several rows match, the first wins.
+  matches no row gets `null`; if several rows match, the first wins, unless `lookup_result`
+  is `all`.
 - A batched query takes no other token and no plain `LIMIT` (it would cap the whole batch;
   ClickHouse's `LIMIT 1 BY id` is fine). An error fails every message of the batch.
 - MongoDB: `find: '{"_id": {"$in": ["%{payload:customer_id}"]}}'` matches documents by the
@@ -1200,6 +1243,7 @@ query answers the whole batch instead of one query per message:
         find: '{"_id": "%{payload:customer_id}"}'
     into: customer
 ```
+
 **MongoDB aggregations.** `mongodb.aggregate_query` is an Extended-JSON aggregation pipeline
 template, the MongoDB counterpart of a SQL `lookup_query` with `GROUP BY`, joins and
 windows. It answers with the first result document and sets `mongodb.found`. Here, the
@@ -1229,7 +1273,8 @@ share of a customer's orders over the last 90 days that came back:
   batch, with the same rules as a batched `find` (no other token, at most 1000 keys per
   call). Results are matched to messages by the `$in` field, or by `_id` when the result has
   no such field, which is the case after a `$group` on it. A key with no result gets `null`;
-  if a key has several results, the first wins, so `$sort` first to pick e.g. the latest.
+  if a key has several results, the first wins, so `$sort` first to pick e.g. the latest, or
+  set `lookup_result: all` for all of them.
 - **A batched pipeline sees the documents of all keys at once.** Every stage must keep the
   keys apart, or keys get mixed or capped. These are refused at startup in batch form:
   `$limit`, `$skip`, `$sample`, `$count`, `$facet`, `$bucket`, `$bucketAuto` and
@@ -1275,6 +1320,35 @@ the others keep their answers.
   so the source redelivers it, and reconnects the route. A non-retryable error (non-JSON
   payload, HTTP 4xx, a query error) is logged and acks and drops only its message; the rest
   of the batch goes on. A misconfigured `from` therefore drops every message.
+
+#### All records (`lookup_result: all`)
+
+By default a database lookup answers with the first record (`lookup_result: first`). With
+`all` it answers with an array of every record, here all open orders of a customer:
+
+```yaml middleware
+- lookup:
+    from:
+      sqlx:
+        url: "postgres://localhost/crm"
+        table: "orders"
+        lookup_query: >-
+          SELECT id, customer_id, status FROM orders
+          WHERE customer_id IN (%{payload:customer_id}::bigint) AND status = 'open' ORDER BY id
+        lookup_result: all
+    into: open_orders
+```
+
+- `sqlx`, `clickhouse` (with `lookup_query`) and `mongodb` (with `find` or `aggregate_query`)
+  have the field. It works per message and batched: a batched query groups the records by key
+  and keeps the order the query returns them in.
+- Without a match the array is empty, and `lookup.found` and `sqlx.found` (`mongodb.found`,
+  `clickhouse.found`) are `false`.
+- There is no limit on the number of records, and they are all held in memory. Per message,
+  add a `LIMIT`. A batched query refuses a plain `LIMIT`; number the rows per key with
+  `ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY id)` and filter on that, or use
+  `LIMIT 10 BY customer_id` in ClickHouse.
+- The array stays in one message. To write its elements as separate messages, use a handler.
 
 #### Replacing the payload (`into: $`)
 
@@ -2100,7 +2174,8 @@ passed to `forward_to` in one `send_batch` call. Batch-capable sinks such as Mon
 therefore use their native bulk write for the forwarding leg.
 
 Where `to` answers a whole batch in one call (`openai_embeddings`, `openai_chat` with
-`messages_per_request`, an `http_bulk` query), put a [`buffer`](#buffer) with
+`messages_per_request`, an `http_bulk` query, a database query in list form: SQL or ClickHouse
+`key IN (…)`, MongoDB `$in`), put a [`buffer`](#buffer) with
 `max_delay_ms: 0` on `to`. The concurrent requests of a batch then reach it as one batch,
 and each message still gets its own answer or error:
 
@@ -2113,6 +2188,22 @@ output:
         - buffer: { max_messages: 500, max_delay_ms: 0 }
     forward_to: { file: { path: "vectors.jsonl", format: payload } }
 ```
+
+```yaml endpoint
+output:
+  request:
+    to:
+      sqlx:
+        url: "postgres://localhost/crm"
+        table: "customers"
+        lookup_query: "SELECT id, name, tier FROM customers WHERE id IN (%{payload:customer_id}::bigint)"
+      middlewares:
+        - buffer: { max_messages: 500, max_delay_ms: 0 }
+    forward_to: { response: {} }
+```
+
+To only add the answer to the message, or replace its payload with it (`into: $`), use
+[`lookup`](#lookup) instead: it batches such a query without a `buffer`.
 
 Whatever `forward_to` returns is passed back up. A plain sink acks, `forward_to: {}` (the
 `null` endpoint, also spelled `null`) discards, and `forward_to: { response: {} }` replies to

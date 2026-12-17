@@ -916,6 +916,12 @@ impl WebSocketConfig {
         self.execution_mode = execution_mode;
         self
     }
+
+    /// Answers a frame the route failed with `{"error": …, "message_id": …}`.
+    pub fn with_error_replies(mut self, error_replies: bool) -> Self {
+        self.error_replies = error_replies;
+        self
+    }
 }
 
 impl IbmMqConfig {
@@ -1109,6 +1115,7 @@ with_value_setters!(BufferMiddleware { with_max_messages => max_messages: usize,
 with_string_setters!(CookieJarMiddleware { with_cookie_metadata_key => cookie_metadata_key, with_set_cookie_metadata_key => set_cookie_metadata_key });
 with_optional_string_setters!(CookieJarMiddleware { with_shared_scope => shared_scope, with_export_metadata_prefix => export_metadata_prefix });
 with_value_setters!(CookieJarMiddleware { with_capture_metadata_keys => capture_metadata_keys: Vec<String>, with_inject_metadata => inject_metadata: HashMap<String, String> });
+with_value_setters!(MetadataMiddleware { with_set => set: HashMap<String, String>, with_remove => remove: Vec<String> });
 with_string_setters!(WeakJoinMiddleware { with_group_by => group_by });
 with_optional_string_setters!(WeakJoinMiddleware { with_branch_by => branch_by });
 with_value_setters!(WeakJoinMiddleware { with_expected_count => expected_count: usize, with_timeout_ms => timeout_ms: u64, with_required => required: Vec<String>, with_on_timeout => on_timeout: WeakJoinTimeout, with_ack => ack: WeakJoinAck });
@@ -1148,14 +1155,14 @@ with_optional_setters!(MemoryConfig { with_request_timeout_ms => request_timeout
 
 with_value_setters!(AmqpConfig { with_subscribe_mode => subscribe_mode: bool, with_source_metadata => source_metadata: bool, with_tls => tls: TlsConfig, with_no_persistence => no_persistence: bool, with_no_declare_queue => no_declare_queue: bool, with_delayed_ack => delayed_ack: bool });
 with_optional_setters!(AmqpConfig { with_prefetch_count => prefetch_count: u16 });
-with_value_setters!(MongoDbConfig { with_tls => tls: TlsConfig, with_request_reply => request_reply: bool, with_source_metadata => source_metadata: bool, with_format => format: MongoDbFormat, with_report_outcome => report_outcome: bool });
+with_value_setters!(MongoDbConfig { with_tls => tls: TlsConfig, with_request_reply => request_reply: bool, with_source_metadata => source_metadata: bool, with_format => format: MongoDbFormat, with_report_outcome => report_outcome: bool, with_lookup_result => lookup_result: LookupResult });
 with_optional_setters!(MongoDbConfig { with_load_mode => load_mode: SqlLoadMode, with_polling_interval_ms => polling_interval_ms: u64, with_reply_polling_ms => reply_polling_ms: u64, with_consume => consume: MongoConsume, with_request_timeout_ms => request_timeout_ms: u64, with_ttl_seconds => ttl_seconds: u64, with_capped_size_bytes => capped_size_bytes: i64, with_shared => shared: bool });
-with_optional_string_setters!(MongoDbConfig { with_receive_query => receive_query, with_checkpoint_store => checkpoint_store, with_id_field => id_field, with_cursor_id => cursor_id, with_meta_collection => meta_collection, with_find => find });
+with_optional_string_setters!(MongoDbConfig { with_receive_query => receive_query, with_checkpoint_store => checkpoint_store, with_id_field => id_field, with_cursor_id => cursor_id, with_meta_collection => meta_collection, with_find => find, with_aggregate_query => aggregate_query });
 
 with_value_setters!(MqttConfig { with_tls => tls: TlsConfig, with_clean_session => clean_session: bool, with_protocol => protocol: MqttProtocol, with_delayed_ack => delayed_ack: bool });
 with_optional_setters!(MqttConfig { with_queue_capacity => queue_capacity: usize, with_max_inflight => max_inflight: u16, with_qos => qos: u8, with_keep_alive_seconds => keep_alive_seconds: u64, with_session_expiry_interval => session_expiry_interval: u32 });
 with_optional_string_setters!(ZeroMqConfig { with_topic => topic });
-with_optional_setters!(ZeroMqConfig { with_internal_buffer_size => internal_buffer_size: usize, with_request_timeout_ms => request_timeout_ms: u64 });
+with_optional_setters!(ZeroMqConfig { with_internal_buffer_size => internal_buffer_size: usize, with_request_timeout_ms => request_timeout_ms: u64, with_linger_ms => linger_ms: u64, with_curve => curve: ZeroMqCurveConfig });
 with_value_setters!(ZeroMqConfig { with_format => format: ZeroMqFormat, with_backend => backend: ZeroMqBackend });
 with_optional_string_setters!(RedisStreamsConfig { with_consumer_name => consumer_name, with_username => username, with_password => password });
 with_value_setters!(RedisStreamsConfig { with_subscriber_mode => subscriber_mode: bool, with_read_from_start => read_from_start: bool, with_tls => tls: TlsConfig });
@@ -1182,11 +1189,11 @@ with_value_setters!(RequestForwardConfig { with_to => to: Box<Endpoint>, with_fo
 
 with_value_setters!(PostgresCdcConfig { with_source_metadata => source_metadata: bool, with_create_slot => create_slot: bool, with_create_publication => create_publication: bool, with_publication_tables => publication_tables: Vec<String>, with_temporary_slot => temporary_slot: bool, with_status_interval_ms => status_interval_ms: u64, with_tls => tls: TlsConfig });
 with_optional_string_setters!(PostgresCdcConfig { with_cursor_id => cursor_id });
-with_value_setters!(SqlxConfig { with_delete_after_read => delete_after_read: bool, with_auto_create_table => auto_create_table: bool, with_bulk_copy => bulk_copy: bool, with_create_publication => create_publication: bool, with_tls => tls: TlsConfig });
+with_value_setters!(SqlxConfig { with_delete_after_read => delete_after_read: bool, with_auto_create_table => auto_create_table: bool, with_bulk_copy => bulk_copy: bool, with_create_publication => create_publication: bool, with_lookup_result => lookup_result: LookupResult, with_tls => tls: TlsConfig });
 with_optional_setters!(SqlxConfig { with_load_mode => load_mode: SqlLoadMode, with_polling_interval_ms => polling_interval_ms: u64, with_max_polling_interval_ms => max_polling_interval_ms: u64, with_max_connections => max_connections: u32, with_min_connections => min_connections: u32, with_acquire_timeout_ms => acquire_timeout_ms: u64, with_idle_timeout_ms => idle_timeout_ms: u64, with_max_lifetime_ms => max_lifetime_ms: u64, with_test_before_acquire => test_before_acquire: bool, with_shared => shared: bool });
 with_optional_string_setters!(SqlxConfig { with_insert_query => insert_query, with_lookup_query => lookup_query, with_select_query => select_query, with_before_load => before_load, with_after_load => after_load, with_cursor_column => cursor_column, with_cursor_id => cursor_id, with_checkpoint_store => checkpoint_store, with_publication => publication, with_slot_name => slot_name });
 with_optional_string_setters!(ClickHouseConfig { with_database => database, with_lookup_query => lookup_query, with_cursor_column => cursor_column, with_cursor_id => cursor_id, with_checkpoint_store => checkpoint_store, with_select_columns => select_columns });
-with_value_setters!(ClickHouseConfig { with_async_insert => async_insert: bool, with_tls => tls: TlsConfig, with_compression => compression: Compression });
+with_value_setters!(ClickHouseConfig { with_lookup_result => lookup_result: LookupResult, with_async_insert => async_insert: bool, with_tls => tls: TlsConfig, with_compression => compression: Compression });
 with_optional_setters!(ClickHouseConfig { with_columns => columns: std::collections::BTreeMap<String, String>, with_wait_for_async_insert => wait_for_async_insert: bool, with_polling_interval_ms => polling_interval_ms: u64, with_max_polling_interval_ms => max_polling_interval_ms: u64, with_request_timeout_ms => request_timeout_ms: u64, with_connect_timeout_ms => connect_timeout_ms: u64 });
 with_optional_string_setters!(LookupMiddleware { with_into => into, with_payload => payload });
 with_value_setters!(LookupMiddleware { with_metadata => metadata: HashMap<String, String>, with_concurrency => concurrency: usize });

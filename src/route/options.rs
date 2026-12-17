@@ -65,7 +65,7 @@ pub struct RouteOptions {
     pub allow_fault_injection: bool,
     /// If true, the route exits gracefully once the source yields an empty batch
     /// (drain-then-exit). Off by default — routes normally poll indefinitely.
-    /// A drain that fails before it delivered anything ends at once; later it gives up after ten reconnects.
+    /// A drain that fails before it delivered anything ends at once; later after ten reconnects without a commit between.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[cfg_attr(feature = "schema", schemars(default = "bool::default"))]
     pub exit_on_empty: bool,
@@ -168,6 +168,16 @@ impl RouteOptions {
                 self.batch_size, self.concurrency
             )
         })
+    }
+
+    /// Whether nothing but the description is set.
+    pub(crate) fn are_default(&self) -> bool {
+        let description = self.description.clone();
+        *self
+            == Self {
+                description,
+                ..Self::default()
+            }
     }
 }
 

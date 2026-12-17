@@ -1,0 +1,32 @@
+# yaml-language-server: $schema=../scenario.schema.json
+description: |
+  2000 requests from eight workers to a HTTP route that replies: each reply reaches its own
+  request, so every id comes back once.
+files:
+  in.jsonl: {rows: 2000}
+  config.yaml: |
+    # Routes start one after the other in name order, so each listener is up before its callers.
+    routes:
+      server:
+        input: {http: {url: '127.0.0.1:39650'}}
+        output: {response: {}}
+      workers:
+        reconnect_interval_ms: 200
+        batch_size: 16
+        concurrency: 8
+        input: {file: {path: '{{dir}}/in.jsonl', format: raw}}
+        output:
+          request:
+            to: {http: {url: 'http://127.0.0.1:39650'}}
+            forward_to: {file: {path: '{{dir}}/out.jsonl', format: raw}}
+steps:
+  - spawn: [--no-ui, --no-metrics, --config, config.yaml]
+  - wait_rows: {files: [out.jsonl], at_least: 2000}
+  - signal: TERM
+  # A failed request is forwarded unanswered, which would count its id as well.
+  - exit:
+      within: 10
+      output_not: ["Route 'server' failed", "inner send failed, forwarding original message"]
+expect:
+  - files: [out.jsonl]
+    ids: 2000

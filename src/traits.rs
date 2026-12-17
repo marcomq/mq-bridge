@@ -133,7 +133,9 @@ pub trait Handler: Send + Sync + 'static {
     ///
     /// A **retryable** or **connection** failure aborts the rest of the batch: those
     /// messages are nacked and redelivered together, so stopping early keeps the batch
-    /// intact and preserves order.
+    /// intact and preserves order. Behind an input whose clients wait for an answer (`http`,
+    /// `grpc`, `websocket`) nothing is redelivered: after a retryable failure the route hands
+    /// the rest to `handle` one by one, so that each caller gets its own result.
     ///
     /// A **non-retryable** failure only poisons its own message. The remaining ones are
     /// still handled, because a dropped message is never redelivered — aborting here
@@ -144,23 +146,20 @@ pub trait Handler: Send + Sync + 'static {
         for msg in msgs {
             remaining -= 1;
             let result = self.handle(msg).await;
-            type Abort = fn(anyhow::Error) -> HandlerError;
-            let aborted: Option<(Abort, &'static str)> = match &result {
-                Err(HandlerError::Retryable(_)) => Some((
-                    HandlerError::Retryable,
-                    "batch aborted after earlier retryable handler failure",
-                )),
-                Err(HandlerError::Connection(_)) => Some((
-                    HandlerError::Connection,
-                    "batch aborted after earlier handler connection failure",
-                )),
+            let aborted: Option<fn() -> HandlerError> = match &result {
+                Err(HandlerError::Retryable(_)) => {
+                    Some(|| HandlerError::Retryable(crate::errors::BatchAborted.into()))
+                }
+                Err(HandlerError::Connection(_)) => Some(|| {
+                    HandlerError::Connection(anyhow!(
+                        "batch aborted after earlier handler connection failure"
+                    ))
+                }),
                 Err(HandlerError::NonRetryable(_)) | Ok(_) => None,
             };
             results.push(result);
-            if let Some((make_error, reason)) = aborted {
-                for _ in 0..remaining {
-                    results.push(Err(make_error(anyhow!(reason))));
-                }
+            if let Some(error) = aborted {
+                results.extend((0..remaining).map(|_| Err(error())));
                 break;
             }
         }
@@ -213,12 +212,27 @@ pub trait Handler: Send + Sync + 'static {
 
 #[async_trait]
 impl<T: Handler + ?Sized> Handler for Arc<T> {
-    async fn handle(&self, msg: CanonicalMessage) -> Result<Handled, HandlerError> {
-        (**self).handle(msg).await
+    // Not `async`: the inner future is already boxed, so it is handed on instead of boxed again.
+    fn handle<'life0, 'async_trait>(
+        &'life0 self,
+        msg: CanonicalMessage,
+    ) -> BoxFuture<'async_trait, Result<Handled, HandlerError>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        (**self).handle(msg)
     }
 
-    async fn handle_many(&self, msgs: Vec<CanonicalMessage>) -> Vec<Result<Handled, HandlerError>> {
-        (**self).handle_many(msgs).await
+    fn handle_many<'life0, 'async_trait>(
+        &'life0 self,
+        msgs: Vec<CanonicalMessage>,
+    ) -> BoxFuture<'async_trait, Vec<Result<Handled, HandlerError>>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        (**self).handle_many(msgs)
     }
 
     fn prefers_batches(&self) -> bool {
@@ -274,6 +288,31 @@ pub type CommitFunc =
 pub type BatchCommitFunc = Box<
     dyn FnOnce(Vec<MessageDisposition>) -> BoxFuture<'static, anyhow::Result<()>> + Send + 'static,
 >;
+
+tokio::task_local! {
+    static SOURCE_MOVED: std::cell::Cell<bool>;
+}
+
+/// Runs `commit` and tells whether it moved the source's position: yes, unless it called
+/// [`commit_moved_nothing`].
+pub(crate) async fn commit_and_see_progress(
+    commit: BatchCommitFunc,
+    dispositions: Vec<MessageDisposition>,
+) -> (anyhow::Result<()>, bool) {
+    let watched = async move {
+        let result = commit(dispositions).await;
+        (result, SOURCE_MOVED.with(std::cell::Cell::get))
+    };
+    SOURCE_MOVED
+        .scope(std::cell::Cell::new(true), watched)
+        .await
+}
+
+/// For a commit that went through without moving the source's position, such as a replay or
+/// a batch kept behind an open one: a drain then doesn't count it as progress.
+pub(crate) fn commit_moved_nothing() {
+    let _ = SOURCE_MOVED.try_with(|moved| moved.set(false));
+}
 
 /// Status information about an endpoint (Consumer or Publisher).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -370,6 +409,8 @@ pub trait MessageConsumer: Send + Sync {
     ///
     /// The route awaits this hook during shutdown or reconnect cleanup. Errors are logged as
     /// warnings and do not replace the route's original result.
+    /// A [`ConsumerError::Permanent`] is different: it fails a drained route, for a position
+    /// that could not be saved at the end.
     fn on_disconnect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
         None
     }
@@ -461,6 +502,20 @@ pub trait MessageConsumer: Send + Sync {
     /// of serially, which removes the per-batch ack round trip as a throughput cap.
     fn commit_requires_order(&self) -> bool {
         true
+    }
+
+    /// Offers a source of requests the route's `output`, to answer them without the read loop:
+    /// one that takes it returns `true`, passes each request to `output` from the task of its
+    /// connection and replies with the result. The route then doesn't call
+    /// [`receive_batch`](Self::receive_batch). When it stops, it awaits
+    /// [`on_disconnect_hook`](Self::on_disconnect_hook), where the source waits for the requests
+    /// it still answers, then drops the consumer and closes the output.
+    ///
+    /// Called at most once, before the route reports itself as ready, on the route's runtime.
+    /// Only an output that [answers requests](MessagePublisher::answers_requests) is offered.
+    /// Requests then run at the same time, and a failed one fails alone. Defaults to `false`.
+    fn offer_direct(&mut self, _output: &Arc<dyn MessagePublisher>) -> bool {
+        false
     }
 
     /// Whether an unfinished [`receive_batch`](Self::receive_batch) can be dropped and called
@@ -688,6 +743,14 @@ pub trait MessagePublisher: Send + Sync + 'static {
         PackSupport::unsupported_by::<Self>()
     }
 
+    /// Whether each message can be answered on its own, at any time, with what `send` returns,
+    /// as `response` does. The route then offers it to a source of requests, see
+    /// [`MessageConsumer::offer_direct`]. Defaults to `false`; a wrapper that keeps state
+    /// between messages or gains from batches leaves it that way.
+    fn answers_requests(&self) -> bool {
+        false
+    }
+
     /// `Some(interval)` when this publisher's acks only become durable with its next
     /// [`flush`](Self::flush): it buffers or syncs in the background.
     ///
@@ -712,15 +775,27 @@ impl<T: MessagePublisher + ?Sized> MessagePublisher for Arc<T> {
         (**self).on_disconnect_hook()
     }
 
-    async fn send(&self, message: CanonicalMessage) -> Result<Sent, PublisherError> {
-        (**self).send(message).await
+    // Not `async`: the inner future is already boxed, so it is handed on instead of boxed again.
+    fn send<'life0, 'async_trait>(
+        &'life0 self,
+        message: CanonicalMessage,
+    ) -> BoxFuture<'async_trait, Result<Sent, PublisherError>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        (**self).send(message)
     }
 
-    async fn send_batch(
-        &self,
+    fn send_batch<'life0, 'async_trait>(
+        &'life0 self,
         messages: Vec<CanonicalMessage>,
-    ) -> Result<SentBatch, PublisherError> {
-        (**self).send_batch(messages).await
+    ) -> BoxFuture<'async_trait, Result<SentBatch, PublisherError>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        (**self).send_batch(messages)
     }
 
     async fn lookup_batch(
@@ -759,6 +834,10 @@ impl<T: MessagePublisher + ?Sized> MessagePublisher for Arc<T> {
 
     fn takes_publish_turn(&self) -> bool {
         (**self).takes_publish_turn()
+    }
+
+    fn answers_requests(&self) -> bool {
+        (**self).answers_requests()
     }
 
     fn deferred_commit_interval(&self) -> Option<std::time::Duration> {
@@ -780,15 +859,27 @@ impl<T: MessagePublisher + ?Sized> MessagePublisher for Box<T> {
         (**self).on_disconnect_hook()
     }
 
-    async fn send(&self, message: CanonicalMessage) -> Result<Sent, PublisherError> {
-        (**self).send(message).await
+    // Not `async`: the inner future is already boxed, so it is handed on instead of boxed again.
+    fn send<'life0, 'async_trait>(
+        &'life0 self,
+        message: CanonicalMessage,
+    ) -> BoxFuture<'async_trait, Result<Sent, PublisherError>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        (**self).send(message)
     }
 
-    async fn send_batch(
-        &self,
+    fn send_batch<'life0, 'async_trait>(
+        &'life0 self,
         messages: Vec<CanonicalMessage>,
-    ) -> Result<SentBatch, PublisherError> {
-        (**self).send_batch(messages).await
+    ) -> BoxFuture<'async_trait, Result<SentBatch, PublisherError>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        (**self).send_batch(messages)
     }
 
     async fn lookup_batch(
@@ -827,6 +918,10 @@ impl<T: MessagePublisher + ?Sized> MessagePublisher for Box<T> {
 
     fn takes_publish_turn(&self) -> bool {
         (**self).takes_publish_turn()
+    }
+
+    fn answers_requests(&self) -> bool {
+        (**self).answers_requests()
     }
 
     fn deferred_commit_interval(&self) -> Option<std::time::Duration> {
@@ -1110,9 +1205,9 @@ pub async fn send_batch_helper<P: MessagePublisher + ?Sized>(
         }
     }
 
-    responses.sort_by_key(|(idx, _)| *idx);
+    responses.sort_unstable_by_key(|(idx, _)| *idx);
     let responses: Vec<_> = responses.into_iter().map(|(_, resp)| resp).collect();
-    failed_messages.sort_by_key(|(idx, _, _)| *idx);
+    failed_messages.sort_unstable_by_key(|(idx, _, _)| *idx);
     let failed_messages: Vec<_> = failed_messages
         .into_iter()
         .map(|(_, msg, err)| (msg, err))

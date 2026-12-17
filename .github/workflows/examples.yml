@@ -1,15 +1,17 @@
 name: Examples
 
-# Runs examples/test-without-a-broker. The examples that run the app image are tested in
+# Runs the examples that use the library. The examples that run the app image are tested in
 # app.yml, against the app the change builds.
 on:
   push:
     branches: [main]
     paths:
+      - "examples/rust-and-python/**"
       - "examples/test-without-a-broker/**"
       - ".github/workflows/examples.yml"
   pull_request:
     paths:
+      - "examples/rust-and-python/**"
       - "examples/test-without-a-broker/**"
       - ".github/workflows/examples.yml"
   workflow_dispatch:
@@ -41,3 +43,40 @@ jobs:
         run: |
           pip install -r requirements.txt
           pytest -q
+
+  rust-and-python:
+    name: rust-and-python
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: examples/rust-and-python
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Full plugin
+        env:
+          VERSION: "2.0.0"
+        run: |
+          mkdir "$RUNNER_TEMP/plugin"
+          curl -sSfL "https://github.com/marcomq/mq-bridge/releases/download/v$VERSION/mq-bridge-full-$VERSION-x86_64-unknown-linux-gnu.tar.gz" \
+            | tar xz -C "$RUNNER_TEMP/plugin"
+          echo "MQB_PLUGIN_DIR=$RUNNER_TEMP/plugin" >> "$GITHUB_ENV"
+      - name: Run
+        run: |
+          pip install -r python/requirements.txt
+          cargo build --locked --target-dir target
+          python python/orders.py &
+          ask() {
+            curl -sSf --retry 20 --retry-delay 1 --retry-all-errors \
+              -X POST localhost:8080 -d '{"id": 1, "quantity": 3}'
+          }
+          target/debug/rust-and-python & rust=$!
+          ask | tee /dev/stderr | grep '"total_cents":750,"priced_by":"rust"'
+          kill -INT "$rust" && wait "$rust"
+          python python/pricing.py &
+          ask | tee /dev/stderr | grep '"total_cents":750,"priced_by":"python"'

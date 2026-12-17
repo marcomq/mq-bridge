@@ -29,7 +29,8 @@
 //!    - a fast path for endpoint pairs that copy without the batch loop
 //!      (`endpoints::try_run_fast_path_route`), otherwise `connect` builds the publisher and
 //!      consumer, and `RouteParts::run` runs the loop without knowing the configuration. It
-//!      hands each batch to `Senders`:
+//!      hands each batch to `Senders`, unless the consumer takes the output itself
+//!      (`MessageConsumer::offer_direct`):
 //!    - `Inline` for `concurrency: 1`: one send at a time in source order, while the next
 //!      batch is read, with no channel in between;
 //!    - `Pool` otherwise: a worker pool, with an `OrderTicket` when the sink must see
@@ -102,6 +103,7 @@ mod config;
 mod flush_gate;
 mod handle;
 mod hooks;
+mod listener;
 mod names;
 mod options;
 mod order;
@@ -116,6 +118,7 @@ mod untyped;
 
 use commit::*;
 use flush_gate::FlushGate;
+use listener::KeptListener;
 use names::*;
 use order::*;
 #[cfg(test)]
@@ -134,7 +137,7 @@ use config::{check_load_mode, forget_caller, is_auth_failure, prepare_start, run
 use handle::OutcomeGuard;
 pub(crate) use handle::{DropReport, PendingSends};
 pub use handle::{DroppedMessages, RouteHandle, RouteOutcome};
-use hooks::disconnect_outcome;
+use hooks::{consumer_disconnect_result, disconnect_outcome};
 pub(crate) use hooks::{
     publisher_disconnect_result, run_consumer_connect_hook, run_consumer_disconnect_hook,
     run_publisher_connect_hook, run_publisher_disconnect_hook,

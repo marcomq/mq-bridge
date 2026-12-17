@@ -12,7 +12,8 @@ COPY templates ./templates
 COPY src ./src
 RUN RUSTFLAGS="-C target-cpu=native" cargo build --release
 
-FROM debian:bookworm-slim
+# Same Debian release as the build image: aws-lc links against its glibc.
+FROM debian:trixie-slim
 COPY --from=build /app/target/release/httparena-mqbridge /server
 # 8080: HTTP/1.1 + h2c.  8443: HTTP/2 over TLS (certs mounted at /certs).
 EXPOSE 8080 8443

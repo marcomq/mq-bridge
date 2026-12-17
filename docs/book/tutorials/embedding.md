@@ -35,7 +35,8 @@ routes:
 A handler runs your business logic between input and output. Return a message to publish it,
 return nothing to acknowledge and drop the input, or raise/throw to fail it (retryable or not).
 
-**Python** — handlers are synchronous; `run()` blocks, `start()` returns:
+**Python** — a handler is a plain function (after 2.0.0 also `async def`); `run()` blocks, `start()` returns
+(more in the [Python guide](python.md)):
 
 ```python
 from mq_bridge import Route, NonRetryableError

@@ -314,6 +314,7 @@ pub(super) fn copy_route_endpoints(
         .context("invalid copy destination endpoint")?;
     if to.starts_with("file:///dev/stdout") {
         SUMMARY_TO_STDERR.store(true, std::sync::atomic::Ordering::Relaxed);
+        stdout_file_to_append_mode();
     }
     let mut input = endpoint_from_uri(&from).context("invalid copy source endpoint")?;
     make_listen_address(&mut input).context("invalid copy source endpoint")?;
@@ -380,6 +381,54 @@ pub(super) fn clear_progress() {
         eprint!("\r\x1b[2K");
     }
 }
+
+/// On Linux the file sink's open of `/dev/stdout` gives a regular file a second description
+/// that appends, while fd 1, often shared with stderr by `> out 2>&1`, keeps writing from where
+/// the shell left it and overwrites the rows. Append mode on fd 1 sends every write to the end.
+#[cfg(unix)]
+fn stdout_file_to_append_mode() {
+    use std::os::fd::{AsFd, AsRawFd};
+    let stdout = std::io::stdout();
+    let is_file = stdout
+        .as_fd()
+        .try_clone_to_owned()
+        .and_then(|fd| std::fs::File::from(fd).metadata())
+        .is_ok_and(|m| m.is_file());
+    if !is_file {
+        return;
+    }
+    let fd = stdout.as_raw_fd();
+    // SAFETY: `fcntl` with F_GETFL/F_SETFL only reads and sets status flags of fd 1, which
+    // stays open for the whole process; no memory is passed. `atexit` registers a plain
+    // function that touches nothing but fd 1 and an atomic.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 && flags & libc::O_APPEND == 0 {
+            ORIGINAL_STDOUT_FLAGS.store(flags, std::sync::atomic::Ordering::Relaxed);
+            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_APPEND);
+            libc::atexit(restore_stdout_flags);
+        }
+    }
+}
+
+/// The flags fd 1 had before append mode, or -1. A parent that passed its own file as stdout
+/// shares the open file description, so the flags are put back when `mqb` exits.
+#[cfg(unix)]
+static ORIGINAL_STDOUT_FLAGS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+#[cfg(unix)]
+extern "C" fn restore_stdout_flags() {
+    let flags = ORIGINAL_STDOUT_FLAGS.load(std::sync::atomic::Ordering::Relaxed);
+    if flags >= 0 {
+        // SAFETY: only sets the status flags of fd 1; no memory is passed.
+        unsafe {
+            libc::fcntl(libc::STDOUT_FILENO, libc::F_SETFL, flags);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn stdout_file_to_append_mode() {}
 
 /// Set when the rows themselves go to stdout, so the summary does not land among them.
 pub(super) static SUMMARY_TO_STDERR: std::sync::atomic::AtomicBool =

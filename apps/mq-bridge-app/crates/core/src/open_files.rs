@@ -59,7 +59,10 @@ mod tests {
                 rlim_max: 0,
             };
             // SAFETY: `limit` is a valid, writable `rlimit` for the duration of the call.
-            assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0);
+            assert_eq!(
+                unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+                0
+            );
             limit
         };
         let before = read();

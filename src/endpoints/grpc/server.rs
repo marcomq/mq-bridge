@@ -10,20 +10,27 @@
 use super::dynamic::{find_method, method_shape, reject_unsupported_call_metadata};
 use super::proto;
 use super::{RawProtobufCodec, bridge_to_canonical, canonical_to_bridge, parse_addr};
+use crate::CanonicalMessage;
 use crate::models::GrpcConfig;
-use crate::traits::{ConsumerError, MessageConsumer, MessageDisposition};
+use crate::support::io_runtimes::{IoRuntimes, UserCode};
+use crate::traits::{
+    BoxFuture, ConsumerError, MessageConsumer, MessageDisposition, MessagePublisher,
+    PublisherError, Sent,
+};
 use anyhow::Result;
 use async_trait::async_trait;
+use futures::{FutureExt as _, StreamExt as _};
 use prost::Message as _;
 use prost_reflect::{DescriptorPool, DynamicMessage, MethodDescriptor};
 use proto::{BridgeMessage, SubscribeRequest};
 use std::any::Any;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Duration;
-use tokio::sync::{broadcast, mpsc, oneshot};
-use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Server as TonicServer;
 use tonic::transport::{Certificate, Identity, ServerTlsConfig};
 use tonic::{Request, Response, Status};
@@ -32,6 +39,10 @@ use tracing::{error, info, trace, warn};
 /// `publish_batch` messages that may be dispatched but not yet answered. Bounds how far
 /// the dispatch task can run ahead of the commits it is waiting on.
 const PUBLISH_BATCH_INFLIGHT: usize = 1024;
+/// Queued requests that a directly called output answers at the same time.
+const QUEUED_CONCURRENCY: usize = 1024;
+/// How long the connections outlive the last route of their server.
+const LAST_REPLIES_TIME: Duration = Duration::from_secs(1);
 /// Unacknowledged messages retained per subscriber, and subscribers retained per route.
 pub(super) const MAX_PENDING_PER_CONSUMER: usize = 1024;
 pub(super) const MAX_PENDING_CONSUMERS: usize = 64;
@@ -82,6 +93,8 @@ pub(super) struct ServerModeConsumer {
     pub(super) exit_on_empty: bool,
     /// Path of the descriptor-defined method this route serves, if any.
     pub(super) served_path: Option<String>,
+    /// Set once the route's output answers requests directly; tells it to stop.
+    pub(super) direct: Option<watch::Sender<bool>>,
 }
 
 pub(super) const REFLECTION_V1_PREFIX: &str = "/grpc.reflection.v1.ServerReflection/";
@@ -140,7 +153,7 @@ where
 #[derive(Clone)]
 pub(super) struct DynamicMethodRouter<F> {
     pub(super) fallback: F,
-    pub(super) router: Arc<SharedGrpcRouter>,
+    pub(super) methods: Arc<MethodTable>,
     pub(super) commit_timeout: Option<Duration>,
     pub(super) max_decoding_message_size: Option<usize>,
 }
@@ -170,13 +183,11 @@ where
     }
 
     fn call(&mut self, request: tonic::codegen::http::Request<B>) -> Self::Future {
-        let Some((path, method)) = self.router.served_method(request.uri().path()) else {
+        let Some(served) = self.methods.get(request.uri().path()) else {
             return self.fallback.call(request);
         };
         let service = DynamicUnaryService {
-            router: self.router.clone(),
-            path,
-            method,
+            served,
             commit_timeout: self.commit_timeout,
         };
         let max_decoding = self.max_decoding_message_size;
@@ -191,10 +202,103 @@ where
 /// One call to a descriptor-defined unary method: the request reaches the route as its
 /// proto3 JSON mapping, and the route's reply is encoded back as the output message.
 struct DynamicUnaryService {
-    router: Arc<SharedGrpcRouter>,
-    path: String,
-    method: MethodDescriptor,
+    served: Arc<ServedMethod>,
     commit_timeout: Option<Duration>,
+}
+
+/// The descriptor-defined unary methods of a server, keyed by request path. Each I/O runtime
+/// has its own: reference counts that all threads change for each call limit the server to
+/// what one thread can do.
+#[derive(Default)]
+#[repr(align(128))]
+pub(super) struct MethodTable(RwLock<HashMap<String, TableEntry>>);
+
+struct TableEntry {
+    served: Arc<ServedMethod>,
+    /// Keeps what `served.direct` points to.
+    _direct: Option<Arc<DirectOutput>>,
+}
+
+impl MethodTable {
+    fn get(&self, path: &str) -> Option<Arc<ServedMethod>> {
+        Some(self.0.read().ok()?.get(path)?.served.clone())
+    }
+}
+
+/// A descriptor-defined method and how its requests reach the route.
+#[repr(align(128))]
+struct ServedMethod {
+    path: String,
+    router: Weak<SharedGrpcRouter>,
+    /// From a descriptor pool of its own, as each use of it counts on the pool.
+    method: MethodDescriptor,
+    /// The route's output once it was offered; requests go through the route's queue until then.
+    /// Weak, so that a request whose body is still arriving doesn't hold up a stopping route.
+    direct: Option<Weak<DirectOutput>>,
+}
+
+/// A route's output, and what runs the handler in it.
+struct DirectOutput {
+    publisher: Arc<dyn MessagePublisher>,
+    user_code: Arc<UserCode>,
+    /// For the `Subscribe` streams of the method's topic.
+    route: SharedGrpcRoute,
+    /// Dropped with the last call, which a stopping route waits for.
+    running: watch::Receiver<bool>,
+}
+
+impl DirectOutput {
+    fn is_stopping(&self) -> bool {
+        !matches!(self.running.has_changed(), Ok(false))
+    }
+
+    /// Sends one request to the output; its answer is the disposition.
+    async fn answer(self: &Arc<Self>, message: CanonicalMessage) -> MessageDisposition {
+        let this = self.clone();
+        let sending = async move { this.publisher.send(message).await };
+        disposition_of(self.user_code.run(sending).await)
+    }
+}
+
+fn disposition_of(sent: Result<Sent, PublisherError>) -> MessageDisposition {
+    match sent {
+        Ok(Sent::Response(reply)) => MessageDisposition::Reply(reply),
+        Ok(Sent::Ack) => MessageDisposition::Ack,
+        Err(error) => {
+            warn!(%error, "gRPC request failed");
+            MessageDisposition::Nack
+        }
+    }
+}
+
+/// Answers the requests in the route's queues on the current runtime, until `stop` changes and
+/// the running ones are done. One that panics fails alone.
+async fn answer_queued(
+    publisher: Arc<dyn MessagePublisher>,
+    queues: Vec<mpsc::Receiver<InboundDelivery>>,
+    stop: watch::Receiver<bool>,
+) {
+    let mut stopped = stop.clone();
+    let publisher = &publisher;
+    futures::stream::select_all(queues.into_iter().map(ReceiverStream::new))
+        .take_until(async move { stopped.changed().await.is_ok() })
+        .for_each_concurrent(QUEUED_CONCURRENCY, |delivery| async move {
+            let mut completion = delivery.completion;
+            let sending = publisher.send(bridge_to_canonical(delivery.message));
+            tokio::select! {
+                sent = std::panic::AssertUnwindSafe(sending).catch_unwind() => match sent {
+                    Ok(sent) => {
+                        let _ = completion.send(disposition_of(sent));
+                    }
+                    Err(_) => error!("gRPC request failed: its handler panicked"),
+                },
+                // The caller is gone or timed out.
+                _ = completion.closed() => {}
+            }
+        })
+        .await;
+    // Held until here: the route waits for it.
+    drop(stop);
 }
 
 impl tonic::server::UnaryService<Vec<u8>> for DynamicUnaryService {
@@ -202,27 +306,44 @@ impl tonic::server::UnaryService<Vec<u8>> for DynamicUnaryService {
     type Future = tonic::codegen::BoxFuture<Response<Vec<u8>>, Status>;
 
     fn call(&mut self, request: Request<Vec<u8>>) -> Self::Future {
-        let router = self.router.clone();
-        let path = self.path.clone();
-        let method = self.method.clone();
+        let served = self.served.clone();
         let commit_timeout = self.commit_timeout;
         Box::pin(async move {
+            let ServedMethod { method, .. } = &*served;
+            let path = served.path.clone();
             let input = DynamicMessage::decode(method.input(), request.get_ref().as_slice())
                 .map_err(|e| Status::invalid_argument(format!("invalid request: {e}")))?;
             let payload = serde_json::to_vec(&input)
                 .map_err(|e| Status::internal(format!("request to JSON failed: {e}")))?;
-            let message = BridgeMessage {
-                payload,
-                id: String::new(),
-                metadata: HashMap::from([("mq_bridge.topic".to_string(), path)]),
+            let disposition = if let Some(direct) = &served.direct {
+                let output = (direct.upgrade())
+                    .filter(|output| !output.is_stopping())
+                    .ok_or_else(|| Status::unavailable("the route has stopped"))?;
+                let message =
+                    CanonicalMessage::new(payload, None).with_metadata_kv("mq_bridge.topic", path);
+                if output.route.subscribers.load(Ordering::Relaxed) > 0 {
+                    let copy = canonical_to_bridge(message.clone(), Some(&served.path));
+                    (output.route.broadcast(&copy))
+                        .map_err(|e| Status::unavailable(e.to_string()))?;
+                }
+                in_time(commit_timeout, output.answer(message)).await
+            } else {
+                let message = BridgeMessage {
+                    payload,
+                    id: String::new(),
+                    metadata: HashMap::from([("mq_bridge.topic".to_string(), path)]),
+                };
+                let router = (served.router.upgrade())
+                    .ok_or_else(|| Status::unavailable("the server has stopped"))?;
+                let receipt = router
+                    .dispatch(message)
+                    .await
+                    .map_err(|e| Status::unavailable(e.to_string()))?;
+                await_disposition(receipt, commit_timeout).await
             };
-            let receipt = router
-                .dispatch(message)
-                .await
-                .map_err(|e| Status::unavailable(e.to_string()))?;
-            match await_disposition(receipt, commit_timeout).await {
+            match disposition {
                 MessageDisposition::Reply(reply) => {
-                    encode_reply(&method, &reply.payload).map(Response::new)
+                    encode_reply(method, &reply.payload).map(Response::new)
                 }
                 // No reply from the route: answer with the output type's default message.
                 MessageDisposition::Ack => Ok(Response::new(Vec::new())),
@@ -287,27 +408,35 @@ async fn await_disposition(
     receipt: oneshot::Receiver<MessageDisposition>,
     commit_timeout: Option<Duration>,
 ) -> MessageDisposition {
-    match commit_timeout {
-        Some(limit) => match tokio::time::timeout(limit, receipt).await {
-            Ok(disposition) => disposition.unwrap_or(MessageDisposition::Nack),
-            Err(_) => {
-                warn!(
-                    ?limit,
-                    "gRPC publish timed out waiting for the route to commit"
-                );
-                MessageDisposition::Nack
-            }
-        },
-        None => receipt.await.unwrap_or(MessageDisposition::Nack),
-    }
+    let answer = async { receipt.await.unwrap_or(MessageDisposition::Nack) };
+    in_time(commit_timeout, answer).await
+}
+
+/// `answer`, or a NACK once `limit` is over.
+async fn in_time(
+    limit: Option<Duration>,
+    answer: impl Future<Output = MessageDisposition>,
+) -> MessageDisposition {
+    let Some(limit) = limit else {
+        return answer.await;
+    };
+    tokio::time::timeout(limit, answer)
+        .await
+        .unwrap_or_else(|_| {
+            warn!(
+                ?limit,
+                "gRPC publish timed out waiting for the route to commit"
+            );
+            MessageDisposition::Nack
+        })
 }
 
 pub(super) struct SharedGrpcRouter {
     // RwLock (not Mutex): `dispatch` only reads the table, so concurrent publishes
     // no longer serialize against each other on the lock.
     pub(super) routes: RwLock<HashMap<u64, SharedGrpcRoute>>,
-    /// Descriptor-defined unary methods, keyed by request path.
-    methods: RwLock<HashMap<String, MethodDescriptor>>,
+    /// One per I/O runtime, all with the same methods.
+    methods: Vec<Arc<MethodTable>>,
 }
 
 #[derive(Clone)]
@@ -322,6 +451,34 @@ pub(super) struct SharedGrpcRoute {
     /// `consumer_id`s with a live subscribe stream, so a duplicate is rejected rather than
     /// silently sharing the first one's retention set.
     pub(super) active_subscribers: Arc<Mutex<HashSet<String>>>,
+    /// How many there are, to be read without a lock for each request.
+    pub(super) subscribers: Arc<AtomicUsize>,
+}
+
+impl SharedGrpcRoute {
+    /// Retains `msg` for the active subscribers and sends it to their streams.
+    fn broadcast(&self, msg: &BridgeMessage) -> Result<()> {
+        {
+            let active = self
+                .active_subscribers
+                .lock()
+                .map_err(|_| anyhow::anyhow!("gRPC active subscriber lock poisoned"))?;
+            if !active.is_empty() {
+                let mut pending = self
+                    .subscriber_pending
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("gRPC subscriber retention lock poisoned"))?;
+                for consumer_id in active.iter() {
+                    pending.entry(consumer_id).retain(msg);
+                }
+            }
+        }
+        // Only clone for the broadcast stream when someone is actually subscribed.
+        if self.broadcast_tx.receiver_count() > 0 {
+            let _ = self.broadcast_tx.send(msg.clone());
+        }
+        Ok(())
+    }
 }
 
 pub(super) struct InboundDelivery {
@@ -439,6 +596,7 @@ impl SubscriberPending {
 struct SubscriptionClaim {
     consumer_id: String,
     active: Arc<Mutex<HashSet<String>>>,
+    subscribers: Arc<AtomicUsize>,
     /// Set for a server-generated id, whose retention is worthless once the stream ends
     /// because no client can ever reconnect under it.
     drop_pending: Option<Arc<Mutex<SubscriberPending>>>,
@@ -451,9 +609,11 @@ impl SubscriptionClaim {
             return None;
         }
         drop(active);
+        route.subscribers.fetch_add(1, Ordering::Relaxed);
         Some(Self {
             consumer_id,
             active: route.active_subscribers.clone(),
+            subscribers: route.subscribers.clone(),
             drop_pending: ephemeral.then(|| route.subscriber_pending.clone()),
         })
     }
@@ -461,6 +621,7 @@ impl SubscriptionClaim {
 
 impl Drop for SubscriptionClaim {
     fn drop(&mut self) {
+        self.subscribers.fetch_sub(1, Ordering::Relaxed);
         if let Ok(mut active) = self.active.lock() {
             active.remove(&self.consumer_id);
         }
@@ -476,6 +637,8 @@ pub(super) struct SharedGrpcServer {
     pub(super) router: Arc<SharedGrpcRouter>,
     pub(super) handle: tokio::task::JoinHandle<()>,
     pub(super) bound_addr: std::net::SocketAddr,
+    /// Serve the connections, so they live as long as the server.
+    pub(super) runtimes: Arc<IoRuntimes>,
 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
@@ -508,18 +671,35 @@ fn normalize_grpc_topic(topic: Option<&str>) -> String {
 }
 
 impl SharedGrpcRouter {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(runtimes: usize) -> Self {
         Self {
             routes: RwLock::new(HashMap::new()),
-            methods: RwLock::new(HashMap::new()),
+            methods: (0..runtimes).map(|_| Arc::default()).collect(),
         }
     }
 
-    fn served_method(&self, path: &str) -> Option<(String, MethodDescriptor)> {
-        let methods = self.methods.read().ok()?;
-        methods
-            .get_key_value(path)
-            .map(|(path, method)| (path.clone(), method.clone()))
+    /// Serves `method` at `path` on each runtime, through the route's queue.
+    fn serve_method(self: &Arc<Self>, path: &str, method: &MethodDescriptor) -> Result<()> {
+        let descriptors = method.parent_pool().encode_to_vec();
+        for table in &self.methods {
+            let pool = DescriptorPool::decode(descriptors.as_slice())?;
+            let served = ServedMethod {
+                path: path.to_string(),
+                router: Arc::downgrade(self),
+                method: find_method(&pool, method.parent_service().full_name(), method.name())?,
+                direct: None,
+            };
+            (table.0.write())
+                .map_err(|_| anyhow::anyhow!("gRPC method registry lock poisoned"))?
+                .insert(
+                    path.to_string(),
+                    TableEntry {
+                        served: Arc::new(served),
+                        _direct: None,
+                    },
+                );
+        }
+        Ok(())
     }
 }
 
@@ -554,6 +734,7 @@ impl SharedGrpcRouter {
                 broadcast_tx,
                 subscriber_pending: Arc::new(Mutex::new(SubscriberPending::default())),
                 active_subscribers: Arc::new(Mutex::new(HashSet::new())),
+                subscribers: Arc::default(),
             },
         );
         Ok(())
@@ -585,25 +766,7 @@ impl SharedGrpcRouter {
         let route = self
             .route_for_topic(&topic)
             .ok_or_else(|| anyhow::anyhow!("No route for topic '{}'", topic))?;
-        {
-            let active = route
-                .active_subscribers
-                .lock()
-                .map_err(|_| anyhow::anyhow!("gRPC active subscriber lock poisoned"))?;
-            if !active.is_empty() {
-                let mut pending = route
-                    .subscriber_pending
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("gRPC subscriber retention lock poisoned"))?;
-                for consumer_id in active.iter() {
-                    pending.entry(consumer_id).retain(&msg);
-                }
-            }
-        }
-        // Only clone for the broadcast stream when someone is actually subscribed.
-        if route.broadcast_tx.receiver_count() > 0 {
-            let _ = route.broadcast_tx.send(msg.clone());
-        }
+        route.broadcast(&msg)?;
         let shard = route.cursor.fetch_add(1, Ordering::Relaxed) % route.txs.len();
         let (completion, receipt) = oneshot::channel();
         route.txs[shard]
@@ -882,12 +1045,7 @@ impl ServerModeConsumer {
         let shared_server =
             get_or_create_shared_grpc_server(config, &key, route_id, topic, txs).await?;
         if let (Some(path), Some(method)) = (&served_path, method) {
-            shared_server
-                .router
-                .methods
-                .write()
-                .map_err(|_| anyhow::anyhow!("gRPC method registry lock poisoned"))?
-                .insert(path.clone(), method);
+            (shared_server.router).serve_method(path, &method)?;
         }
 
         Ok(Self {
@@ -898,6 +1056,33 @@ impl ServerModeConsumer {
             drain_start: 0,
             exit_on_empty: false,
             served_path,
+            direct: None,
+        })
+    }
+
+    /// Sets on each runtime how requests for the served method reach the route.
+    fn set_direct(&self, direct: impl Fn() -> Option<Arc<DirectOutput>>) -> bool {
+        let Some(path) = &self.served_path else {
+            return false;
+        };
+        self.shared_server.router.methods.iter().all(|table| {
+            let Ok(mut methods) = table.0.write() else {
+                return false;
+            };
+            let Some(entry) = methods.get_mut(path) else {
+                return false;
+            };
+            let direct = direct();
+            *entry = TableEntry {
+                served: Arc::new(ServedMethod {
+                    path: path.clone(),
+                    router: entry.served.router.clone(),
+                    method: entry.served.method.clone(),
+                    direct: direct.as_ref().map(Arc::downgrade),
+                }),
+                _direct: direct,
+            };
+            true
         })
     }
 
@@ -908,6 +1093,51 @@ impl ServerModeConsumer {
 
     pub(super) fn bound_addr(&self) -> std::net::SocketAddr {
         self.bound_addr
+    }
+}
+
+/// Gives `item` to the first of `queues` with room, from the `turn`-th on. Waits only when all
+/// are full. Returns `false` when one of them is closed.
+pub(super) async fn hand_over<T>(mut item: T, queues: &[mpsc::Sender<T>], turn: usize) -> bool {
+    for queue in queues.iter().cycle().skip(turn).take(queues.len()) {
+        match queue.try_send(item) {
+            Ok(()) => return true,
+            Err(mpsc::error::TrySendError::Full(returned)) => item = returned,
+            Err(mpsc::error::TrySendError::Closed(_)) => return false,
+        }
+    }
+    let room = queues.iter().map(|queue| Box::pin(queue.reserve()));
+    match futures::future::select_all(room).await.0 {
+        Ok(permit) => {
+            permit.send(item);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Spreads the accepted connections over `runtimes` in turn. Ends when one of them is gone.
+async fn accept_in_turn(listener: TcpListener, runtimes: Vec<mpsc::Sender<std::net::TcpStream>>) {
+    for turn in (0..runtimes.len()).cycle() {
+        let stream = loop {
+            match listener.accept().await {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nodelay(true);
+                    match stream.into_std() {
+                        Ok(stream) => break stream,
+                        Err(error) => warn!(%error, "gRPC connection could not be moved"),
+                    }
+                }
+                Err(error) => {
+                    warn!(%error, "gRPC accept failed");
+                    // Out of file descriptors, for example: give connections time to end.
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        };
+        if !hand_over(stream, &runtimes, turn).await {
+            return;
+        }
     }
 }
 
@@ -940,7 +1170,9 @@ async fn get_or_create_shared_grpc_server(
     }
 
     let addr = parse_addr(&key.listen_addr)?;
-    let router = Arc::new(SharedGrpcRouter::new());
+    let runtimes = IoRuntimes::for_current()?;
+    let handles = runtimes.handles();
+    let router = Arc::new(SharedGrpcRouter::new(handles.len()));
     let mut builder = TonicServer::builder();
     if let Some(v) = config.initial_stream_window_size {
         builder = builder.initial_stream_window_size(v);
@@ -990,52 +1222,71 @@ async fn get_or_create_shared_grpc_server(
         builder = builder.tls_config(tls_config)?;
     }
 
-    let mut service = proto::bridge_server::BridgeServer::new(BridgeService {
-        router: router.clone(),
-        commit_timeout: config
-            .request_timeout_ms
-            .or(config.timeout_ms)
-            .map(Duration::from_millis),
-    });
-    if let Some(max) = config.max_decoding_message_size {
-        service = service.max_decoding_message_size(max);
-    }
+    let commit_timeout =
+        (config.request_timeout_ms.or(config.timeout_ms)).map(Duration::from_millis);
+    // Built for each runtime: every request clones its services, see `MethodTable`.
+    let bridge_service = || {
+        let service = proto::bridge_server::BridgeServer::new(BridgeService {
+            router: router.clone(),
+            commit_timeout,
+        });
+        match config.max_decoding_message_size {
+            Some(max) => service.max_decoding_message_size(max),
+            None => service,
+        }
+    };
 
     // Bind the TCP listener first so we know the server port is bound and
     // listening before returning. This avoids races where the consumer
     // tries to connect before the server is ready.
     info!(addr = %addr, "Binding gRPC embedded server listener");
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let listener = TcpListener::bind(addr).await?;
     let local = listener.local_addr()?;
     info!(server_addr = %local, "gRPC embedded server listener bound");
-    let incoming = TcpListenerStream::new(listener);
 
     // Both reflection versions: v1 for current tooling, v1alpha for older grpcurl/evans.
     let configure_reflection = || {
         tonic_reflection::server::Builder::configure()
             .register_encoded_file_descriptor_set(proto::FILE_DESCRIPTOR_SET)
     };
-    let services = DynamicMethodRouter {
-        fallback: PrefixRouter {
+    let mut serving = tokio::task::JoinSet::new();
+    let mut accepted = Vec::new();
+    for (runtime, methods) in handles.iter().zip(&router.methods) {
+        let services = DynamicMethodRouter {
             fallback: PrefixRouter {
-                fallback: service,
-                prefix: REFLECTION_V1_PREFIX,
-                matched: configure_reflection().build_v1()?,
+                fallback: PrefixRouter {
+                    fallback: bridge_service(),
+                    prefix: REFLECTION_V1_PREFIX,
+                    matched: configure_reflection().build_v1()?,
+                },
+                prefix: REFLECTION_V1ALPHA_PREFIX,
+                matched: configure_reflection().build_v1alpha()?,
             },
-            prefix: REFLECTION_V1ALPHA_PREFIX,
-            matched: configure_reflection().build_v1alpha()?,
-        },
-        router: router.clone(),
-        commit_timeout: config
-            .request_timeout_ms
-            .or(config.timeout_ms)
-            .map(Duration::from_millis),
-        max_decoding_message_size: config.max_decoding_message_size,
-    };
+            methods: methods.clone(),
+            commit_timeout,
+            max_decoding_message_size: config.max_decoding_message_size,
+        };
+        let (tx, rx) = mpsc::channel::<std::net::TcpStream>(64);
+        let incoming = ReceiverStream::new(rx).map(TcpStream::from_std);
+        let server = builder.clone();
+        // With a signal, tonic closes each connection after its running calls once this task is
+        // aborted. Without one they would go on against a server without routes.
+        let never = std::future::pending();
+        let serve = server.serve_with_incoming_shutdown(services, incoming, never);
+        serving.spawn_on(serve, runtime);
+        accepted.push(tx);
+    }
+    // Before accepting: a client that connects at once would otherwise find no route.
+    router.register_route(route_id, topic.clone(), txs.clone())?;
     let handle = tokio::spawn(async move {
         info!(server_addr = %local, "gRPC embedded server starting to serve");
-        if let Err(e) = builder.serve_with_incoming(services, incoming).await {
-            error!(server_addr = %local, "gRPC server error: {:?}", e);
+        tokio::select! {
+            _ = accept_in_turn(listener, accepted) => {}
+            ended = serving.join_next() => {
+                if let Some(Ok(Err(e))) = ended {
+                    error!(server_addr = %local, "gRPC server error: {:?}", e);
+                }
+            }
         }
         info!(server_addr = %local, "gRPC embedded server stopped");
     });
@@ -1044,6 +1295,7 @@ async fn get_or_create_shared_grpc_server(
         router,
         handle,
         bound_addr: local,
+        runtimes,
     });
 
     let mut registry = grpc_server_registry()
@@ -1066,7 +1318,6 @@ async fn get_or_create_shared_grpc_server(
             key.listen_addr
         ));
     }
-    server.router.register_route(route_id, topic, txs)?;
     registry.insert(key.clone(), server.clone());
     Ok(server)
 }
@@ -1076,10 +1327,12 @@ impl Drop for ServerModeConsumer {
         let Ok(mut registry) = grpc_server_registry().lock() else {
             return;
         };
-        if let (Some(path), Ok(mut methods)) =
-            (&self.served_path, self.shared_server.router.methods.write())
-        {
-            methods.remove(path);
+        if let Some(path) = &self.served_path {
+            for table in &self.shared_server.router.methods {
+                if let Ok(mut methods) = table.0.write() {
+                    methods.remove(path);
+                }
+            }
         }
         let should_shutdown = self.shared_server.router.unregister_route(self.route_id);
         if !should_shutdown {
@@ -1088,11 +1341,58 @@ impl Drop for ServerModeConsumer {
 
         registry.retain(|_, server| !Arc::ptr_eq(server, &self.shared_server));
         self.shared_server.handle.abort();
+        // Connections still open end with their runtimes, unless another listener uses those.
+        // Leave them time to write the last replies.
+        if let Ok(current) = tokio::runtime::Handle::try_current() {
+            let runtimes = self.shared_server.runtimes.clone();
+            current.spawn(async move {
+                tokio::time::sleep(LAST_REPLIES_TIME).await;
+                drop(runtimes);
+            });
+        }
     }
 }
 
 #[async_trait]
 impl MessageConsumer for ServerModeConsumer {
+    fn offer_direct(&mut self, output: &Arc<dyn MessagePublisher>) -> bool {
+        let route = match self.shared_server.router.routes.read() {
+            Ok(routes) => routes.get(&self.route_id).cloned(),
+            Err(_) => None,
+        };
+        let Some(route) = route else {
+            return false;
+        };
+        let (stop, running) = watch::channel(false);
+        let offered = self.set_direct(|| {
+            Some(Arc::new(DirectOutput {
+                publisher: output.clone(),
+                user_code: Arc::new(self.shared_server.runtimes.user_code()),
+                route: route.clone(),
+                running: running.clone(),
+            }))
+        });
+        if !offered {
+            return false;
+        }
+        // Requests that came before the offer, and `Publish` calls to the method's topic.
+        let queues = std::mem::take(&mut self.rxs);
+        tokio::spawn(answer_queued(output.clone(), queues, running));
+        self.direct = Some(stop);
+        true
+    }
+
+    /// Waits for the requests that the output still answers; later ones are refused.
+    fn on_disconnect_hook(&self) -> Option<BoxFuture<'_, Result<()>>> {
+        let stop = self.direct.as_ref()?;
+        Some(Box::pin(async move {
+            self.set_direct(|| None);
+            let _ = stop.send(true);
+            stop.closed().await;
+            Ok(())
+        }))
+    }
+
     fn set_exit_on_empty(&mut self, exit_on_empty: bool) {
         self.exit_on_empty = exit_on_empty;
     }

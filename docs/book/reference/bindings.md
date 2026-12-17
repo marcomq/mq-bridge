@@ -32,7 +32,7 @@ route/endpoint body.
 This is the natural companion to the [configuration-first workflow](../getting-started/run-forms.md):
 design and test a route in the UI, export the JSON/YAML, then load that exact config from your
 code. See the [Embed the library](../tutorials/embedding.md) tutorial for full examples in each
-language.
+language, and the [Python guide](../tutorials/python.md) for Python services.
 
 ## Extending from a binding
 

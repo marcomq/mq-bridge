@@ -392,6 +392,10 @@ fn unpack_mqb(payload: &Bytes, limits: &UnpackLimits) -> Result<Vec<CanonicalMes
 pub(crate) use crate::canonical_message::PACK_COUNT_KEY;
 /// Metadata key on a block a source packs for its sink (see `MessagePublisher::accepts_packed`):
 /// its media type.
+#[cfg_attr(
+    not(any(feature = "file", feature = "object-store", feature = "clickhouse")),
+    allow(dead_code)
+)]
 pub(crate) const PACK_FORMAT_KEY: &str = "mqb.pack.format";
 /// One JSON value per line.
 pub(crate) const NDJSON: &str = "application/x-ndjson";
@@ -476,6 +480,10 @@ pub(crate) fn arrow_row_block(
 }
 
 /// Whether a message is a block of `format`, ignoring the media type's parameters.
+#[cfg_attr(
+    not(any(feature = "file", feature = "object-store", feature = "clickhouse")),
+    allow(dead_code)
+)]
 pub(crate) fn is_block(message: &CanonicalMessage, format: &str) -> bool {
     message
         .get_metadata(PACK_FORMAT_KEY)

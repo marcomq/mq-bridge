@@ -134,12 +134,17 @@ impl Route {
         {
             return result;
         }
-        let parts = self.connect(name, no_resume).await?;
+        let parts = (self.connect(name, no_resume, signals.listener.as_deref())).await?;
         parts.run(name, &self.options, signals).await
     }
 
     /// Settles this run's output, then creates the publisher and consumer.
-    async fn connect(&self, name: &str, no_resume: bool) -> anyhow::Result<RouteParts> {
+    async fn connect(
+        &self,
+        name: &str,
+        no_resume: bool,
+        listener: Option<&KeptListener>,
+    ) -> anyhow::Result<RouteParts> {
         let source_has_position = self.source_has_position();
         let (mut input, mut output) = (self.input.clone(), self.output.clone());
         let (input, output) = if schema_transform_to_output(&mut input, &mut output) {
@@ -212,13 +217,24 @@ impl Route {
             input,
             output_passes_through_http_status(name, output)?,
         );
-        let consumer = create_consumer_from_route_with_policy(
-            name,
-            input,
-            source_metadata_required,
-            no_resume,
-        )
-        .await?;
+        // Last, so a kept listener refuses requests until everything else is there.
+        let kept = match listener {
+            Some(listener) => listener.take().await,
+            None => None,
+        };
+        let kept_listener = kept.is_some();
+        let consumer = match kept {
+            Some(consumer) => consumer,
+            None => {
+                create_consumer_from_route_with_policy(
+                    name,
+                    input,
+                    source_metadata_required,
+                    no_resume,
+                )
+                .await?
+            }
+        };
         let middlewares = crate::route::resolve_output(base_output, name)?.middlewares;
         let has = |matches: fn(&Middleware) -> bool| middlewares.iter().any(matches);
         let custom_says =
@@ -239,11 +255,16 @@ impl Route {
             has_parallel_marker: has(|m| matches!(m, Middleware::Parallel(_))),
             commits_on_close: self.output_load_mode().is_some(),
             transient_failure_policy,
+            serves_clients: crate::endpoints::delivery::serves_clients(input),
         };
+        if policy.serves_clients {
+            crate::command_handler::CommandPublisher::serve_clients(publisher.as_ref());
+        }
         Ok(RouteParts {
             publisher,
             consumer,
             policy,
+            kept_listener,
         })
     }
 }

@@ -17,6 +17,7 @@
 
 <p align="center">
 📚 <a href="https://marcomq.github.io/mq-bridge/">Book</a> ·
+🐍 <a href="https://marcomq.github.io/mq-bridge/tutorials/python.html">Python guide</a> ·
 📖 <a href="https://github.com/marcomq/mq-bridge/blob/main/docs/REFERENCE.md">Endpoint &amp; middleware reference</a> ·
 ⚙️ <a href="https://github.com/marcomq/mq-bridge/blob/main/docs/CONFIGURATION.md">Config</a> ·
 📊 <a href="https://github.com/marcomq/mq-bridge/blob/main/apps/mq-bridge-app/benches/etl/README.md">Benchmarks</a> ·
@@ -192,11 +193,12 @@ Every baseline, command and caveat is in the [ETL benchmark harness](https://git
 | `Caller` | call a route like a function and get its answer | same, plus `from_route` |
 | `Consumer` | pull batches on your own schedule and ack them yourself | same |
 | `Message` | payload + metadata, with lazy `json()` / `text()` readers and `with_json()` / `with_payload()` response helpers | `Message(...)`, `Message.from_json(...)` |
+| `StaticFiles` | serve a directory from an HTTP handler, cached in Rust | `StaticFiles(root)` |
 | `RetryableError` / `NonRetryableError` | tell the engine whether a failed message should be retried | raise from a handler |
 
 The three constructors differ only by source: `from_file` (path to YAML/JSON), `from_str` (YAML/JSON string), `from_config` (Python `dict`). The `name` argument is optional: pass it to pick one entry out of a `routes:` / `publishers:` / `consumers:` document, or omit it to treat the whole config as a single bare route or endpoint. `Publisher.send_json()` and `request_json()` serialize the Python value in Rust. `from_yaml` / `from_yaml_str` remain as deprecated aliases for `from_file` / `from_str`.
 
-The Python surface is synchronous and blocking. Tokio, broker I/O, routing and batching all stay in Rust.
+The Python surface is synchronous and blocking, except for `Caller.acall()` and optional `async def` handlers. Tokio, broker I/O, routing and batching all stay in Rust.
 
 ## Running a route
 
@@ -225,6 +227,33 @@ Handlers come in three forms:
 - `with_handler(fn)` gets one `Message` and returns a result (a `Message`, `bytes`, `str`, a JSON value, or `None`).
 - `with_batch_handler(fn)` gets the whole batch and returns one result per message, in order. Use it when the work is cheaper per batch, e.g. one database transaction for all messages.
 - `add_handler(kind, fn)` dispatches on the message's `kind` metadata and passes decoded JSON.
+
+Each of them also takes an `async def` function. Its calls run on one asyncio loop per process, so calls that wait (a timer, a database, another service) overlap instead of blocking each other:
+
+```python
+async def handle(msg):
+    rows = await fetch_rows(msg.json()["id"])
+    return msg.with_json(rows)
+```
+
+All routes share that loop, so create loop-bound objects such as a connection pool inside a handler. Don't block in an `async def` handler; use `await caller.acall()` instead of `call()` there. A batch handler still gets its next batch only when the current one is done. A plain function is the better choice when nothing waits.
+
+To serve files next to your own replies, keep one `StaticFiles` and call it from a plain handler. It caches the files in memory, notices changes on disk within a second, and sends an existing `.gz` file to clients that accept gzip:
+
+```python
+files = StaticFiles("public")
+
+def handle(msg):
+    path = msg.metadata["http_path"]
+    if path.startswith("/static/"):
+        gzip = "gzip" in msg.metadata.get("accept-encoding", "")
+        return files.serve(path[len("/static/"):], gzip)
+    return msg.with_json({"ok": True})
+```
+
+### Worker processes
+
+Create routes, publishers and consumers in the process that uses them. A `Publisher` created before a `fork` hangs in the child, so with `multiprocessing`, Celery or gunicorn's `--preload`, create it in the worker or use the `spawn` start method.
 
 ## Calling a route like a function
 
@@ -275,7 +304,7 @@ while not consumer.exhausted:
 
 ### Per-batch tokens: `poll_batch` / `ack` / `nack`
 
-When you need to ack or release **specific** batches (rather than everything since the last commit), use the token form. `poll_batch(max, timeout_ms)` returns `(messages, token)`; `ack(token)` commits just that batch, and `nack(token)` releases it for redelivery (`nack()` with no argument nacks every outstanding batch). This is the shape a [`dlt`](https://dlthub.com) resource wants — poll → yield records → load package commits → `ack(token)` — and is demonstrated in [`examples/dlt_source.py`](https://github.com/marcomq/mq-bridge/blob/main/bindings/python/examples/dlt_source.py) with the wiring brief in [`examples/OMNILOAD_INTEGRATION.md`](https://github.com/marcomq/mq-bridge/blob/main/bindings/python/examples/OMNILOAD_INTEGRATION.md).
+When you need to ack or release **specific** batches (rather than everything since the last commit), use the token form. `poll_batch(max, timeout_ms)` returns `(messages, token)`; `ack(token)` commits just that batch, and `nack(token)` releases it for redelivery (`nack()` with no argument nacks every outstanding batch). This is the shape a [`dlt`](https://dlthub.com) resource wants — poll → yield records → load package commits → `ack(token)` — and is demonstrated in [`examples/dlt_source.py`](https://github.com/marcomq/mq-bridge/blob/main/bindings/python/examples/dlt_source.py).
 
 ```python
 messages, token = consumer.poll_batch(max=500, timeout_ms=1000)  # ([], None) on timeout
@@ -371,7 +400,7 @@ Rows still come one message each when no source in the route can write blocks, a
 
 Each endpoint instance runs on its own thread and never sees concurrent calls, so it need not be thread-safe. Register before starting a route that names it; the registry is process-global and rejects a duplicate name, so use `unregister_endpoint(name)` / `unregister_middleware(name)` to release one once the routes using it have stopped.
 
-**Full guide, including the Rust path:** [EXTENDING.md](https://github.com/marcomq/mq-bridge/blob/main/docs/EXTENDING.md).
+**Full guide:** [EXTENDING.md](https://github.com/marcomq/mq-bridge/blob/main/docs/EXTENDING.md). To write it in Rust and load it into Python, see [PLUGINS.md](https://github.com/marcomq/mq-bridge/blob/main/docs/PLUGINS.md).
 
 ## Config types and schema
 
@@ -439,6 +468,7 @@ These knobs are read from the environment at startup:
 | [`examples/json_route.py`](https://github.com/marcomq/mq-bridge/blob/main/bindings/python/examples/json_route.py) | `kind`-based JSON handler |
 | [`examples/consume_pull.py`](https://github.com/marcomq/mq-bridge/blob/main/bindings/python/examples/consume_pull.py) | pull-based `Consumer` |
 | [`examples/dlt_source.py`](https://github.com/marcomq/mq-bridge/blob/main/bindings/python/examples/dlt_source.py) | `dlt` resource with `poll_batch` / `ack` |
+| [`examples/rust-and-python`](https://github.com/marcomq/mq-bridge/tree/main/examples/rust-and-python) | two microservices, one of them in Rust or Python |
 | [`examples/bench_memory.py`](https://github.com/marcomq/mq-bridge/blob/main/bindings/python/examples/bench_memory.py) | in-memory throughput benchmark |
 
 From a checkout:

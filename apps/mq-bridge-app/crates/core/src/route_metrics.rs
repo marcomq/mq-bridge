@@ -117,8 +117,8 @@ pub const CAPTURE_TIME_KEY: &str = "ui_capture_time";
 pub fn format_capture_time(epoch_millis: Option<&str>) -> String {
     epoch_millis
         .and_then(|ms| ms.parse::<i64>().ok())
-        .and_then(chrono::DateTime::from_timestamp_millis)
-        .map(|dt| dt.to_rfc3339())
+        .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
+        .map(|ts| ts.to_string())
         .unwrap_or_default()
 }
 
@@ -401,7 +401,7 @@ impl MessageCapture {
         msg.set_metadata(CAPTURE_SOURCE_KEY, source_key);
         msg.set_metadata(
             CAPTURE_TIME_KEY,
-            chrono::Utc::now().timestamp_millis().to_string(),
+            jiff::Timestamp::now().as_millisecond().to_string(),
         );
 
         let batch = vec![msg];

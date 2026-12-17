@@ -1,0 +1,49 @@
+# ZAP Automation Framework plan, run by run.sh. ZAP_HOST is the address the container reaches
+# the app under. False positives and accepted risks go into the alertFilter job, with reasons.
+env:
+  contexts:
+    - name: ui
+      urls: ["http://${ZAP_HOST}:19081/"]
+    - name: routes
+      urls: ["http://${ZAP_HOST}:19082/"]
+    - name: fails
+      urls: ["http://${ZAP_HOST}:19083/"]
+  parameters:
+    failOnError: true
+    progressToStdout: true
+jobs:
+  - type: alertFilter
+    alertFilters:
+      # Routes answer with what the route's output says, not with a page of their own. A user
+      # who serves browsers adds `X-Content-Type-Options` through the input's `custom_headers`.
+      - {ruleId: 10021, newRisk: False Positive, url: "http://.*:1908[23]/.*", urlRegex: true}
+      # The failing route answers 500 on purpose, and its body says only that processing failed.
+      - {ruleId: 90022, newRisk: False Positive, url: "http://.*:19083/.*", urlRegex: true}
+      # Svelte 5 builds its templates through innerHTML, with `style` attributes in them; scripts
+      # stay limited to the bundle and hashed inline scripts. Kept as Low, so the report shows it.
+      - {ruleId: 10055-6, newRisk: Low, url: "http://.*:19081/.*", urlRegex: true}
+  - type: spider
+    parameters: {context: ui, maxDuration: 1}
+  - type: spider
+    parameters: {context: routes, maxDuration: 1}
+  # The failing route answers 500 on purpose; a spider would report that as a job warning.
+  - type: requestor
+    requests:
+      - {url: "http://${ZAP_HOST}:19083/", method: GET, responseCode: 500}
+  - type: passiveScan-wait
+    parameters: {maxDuration: 1}
+  - type: activeScan
+    parameters: {context: ui, maxScanDurationInMins: 2}
+  - type: activeScan
+    parameters: {context: routes, maxScanDurationInMins: 1}
+  - type: activeScan
+    parameters: {context: fails, maxScanDurationInMins: 1}
+  # The active scans queue more passive work; the report waits until it is done.
+  - type: passiveScan-wait
+    parameters: {maxDuration: 0}
+  - type: report
+    parameters: {template: traditional-json, reportDir: /zap/wrk/out, reportFile: zap-report.json}
+  - type: report
+    parameters: {template: traditional-html, reportDir: /zap/wrk/out, reportFile: zap-report.html}
+  - type: exitStatus
+    parameters: {errorLevel: High, warnLevel: Medium}
