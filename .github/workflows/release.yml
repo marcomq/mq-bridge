@@ -275,38 +275,9 @@ jobs:
       - name: crates.io trusted publishing
         uses: rust-lang/crates-io-auth-action@v1
 
-  preflight-anaconda:
-    name: Preflight / Anaconda.org
-    needs: metadata
-    if: ${{ !inputs.skip_preflight && !inputs.publish_only }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - name: Anaconda.org token
-        env:
-          ANACONDA_API_TOKEN: ${{ secrets.ANACONDA_API_TOKEN }}
-        run: |
-          if [ -z "$ANACONDA_API_TOKEN" ]; then
-            echo "::warning::ANACONDA_API_TOKEN is not configured; conda packages will not be published"
-            exit 0
-          fi
-          # The same client and token handling as the upload steps.
-          pipx install --include-deps anaconda-client
-          if ! who="$(anaconda whoami 2>&1)" || grep -qi anonymous <<<"$who"; then
-            echo "$who"
-            echo "::error::anaconda.org does not accept ANACONDA_API_TOKEN"
-            exit 1
-          fi
-          echo "$who"
-
-  # A single gate the expensive jobs can hang off. The legs are individually
-  # skippable (skip_npm, publish_only, skip_preflight), and a skipped `needs`
-  # would skip every dependent, so this collapses them into one always-running
-  # job that is green when nothing was actually refused.
   preflight:
     name: Preflight
-    needs: [preflight-npm, preflight-pypi, preflight-crates-io, preflight-homebrew, preflight-anaconda]
+    needs: [preflight-npm, preflight-pypi, preflight-crates-io, preflight-homebrew]
     # `!cancelled()`, not `always()`: a cancelled run would otherwise stack a red
     # "a preflight check failed" on top of the cancellation it is just observing.
     if: ${{ !cancelled() }}
@@ -318,11 +289,10 @@ jobs:
           PYPI: ${{ needs.preflight-pypi.result }}
           CRATES: ${{ needs.preflight-crates-io.result }}
           HOMEBREW: ${{ needs.preflight-homebrew.result }}
-          ANACONDA: ${{ needs.preflight-anaconda.result }}
         run: |
           set -euo pipefail
           status=0
-          for leg in "npm:$NPM" "pypi:$PYPI" "crates-io:$CRATES" "homebrew:$HOMEBREW" "anaconda:$ANACONDA"; do
+          for leg in "npm:$NPM" "pypi:$PYPI" "crates-io:$CRATES" "homebrew:$HOMEBREW"; do
             echo "${leg%%:*}: ${leg#*:}"
             case "${leg#*:}" in
               success|skipped) ;;
