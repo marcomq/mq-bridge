@@ -471,7 +471,8 @@ pub trait HttpRequestExt {
     fn http_query(&self) -> &str;
     /// The raw, still-percent-encoded value of a query parameter, if present.
     fn query_param(&self, key: &str) -> Option<&str>;
-    /// A query parameter parsed as an `i64`, if present and numeric.
+    /// A query parameter parsed as an `i64`, if present and numeric. A percent-encoded
+    /// number such as `%2B5` is decoded first.
     fn query_int(&self, key: &str) -> Option<i64>;
     /// Whether the client advertised `Accept-Encoding: gzip`.
     fn accepts_gzip(&self) -> bool;
@@ -498,7 +499,11 @@ impl HttpRequestExt for CanonicalMessage {
     }
 
     fn query_int(&self, key: &str) -> Option<i64> {
-        self.query_param(key)?.parse().ok()
+        let raw = self.query_param(key)?;
+        raw.parse().ok().or_else(|| {
+            let decoded = percent_encoding::percent_decode_str(raw).decode_utf8();
+            decoded.ok()?.parse().ok()
+        })
     }
 
     fn accepts_gzip(&self) -> bool {
@@ -543,6 +548,17 @@ mod request_ext_tests {
         assert_eq!(msg.query_param("missing"), None);
         // A prefix of an existing key must not match it.
         assert_eq!(msg.query_param("c"), None);
+    }
+
+    #[test]
+    fn query_int_accepts_percent_encoded_numbers() {
+        let msg = request("GET", "/", "a=+5&b=%2B5&c=%2D7&d=%78&e=%FF&f=%2");
+        assert_eq!(msg.query_int("a"), Some(5));
+        assert_eq!(msg.query_int("b"), Some(5));
+        assert_eq!(msg.query_int("c"), Some(-7));
+        for key in ["d", "e", "f"] {
+            assert_eq!(msg.query_int(key), None);
+        }
     }
 
     #[test]

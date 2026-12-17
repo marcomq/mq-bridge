@@ -1160,10 +1160,14 @@ whether they were found. On an input, the handler already sees the enriched mess
 | `entries` | list of `{from, into, metadata, payload}` | `[]`; further lookups |
 | `concurrency` | integer | `16` requests in flight per entry, when `from` cannot answer a batch at once |
 
-Values from the message cannot change the request's structure: in `http_path` and `http_query`
-they are percent-encoded (`/`, `?`, `&` and `#` too), and in a `payload` that is JSON (its
-`content-type` metadata says so, or it starts with `{` or `[`) they are JSON-escaped, as in a
-[`static`](#static) body. Append `| raw` to a token to splice it verbatim.
+Values from the message are escaped: in `http_path` and `http_query` they are percent-encoded
+(`/`, `?`, `&` and `#` too), and in a `payload` that is JSON (its `content-type` metadata says
+so, or it starts with `{` or `[`) they are JSON-escaped, as in a [`static`](#static) body.
+Append `| raw` to a token to splice it verbatim.
+
+JSON escaping only protects a token inside quotes, such as `"%{payload:id}"`. Without quotes, as
+in `[%{payload:id}]`, the value `0,1` adds an array element. Quote the token, or check that the
+value is a number before the `lookup`.
 
 ```yaml middleware
 - lookup:
@@ -2437,9 +2441,11 @@ Tokens use the `${namespace:selector}` form:
 `payload`/`metadata`/`message` read the request, so they are the useful ones on an **output**
 (e.g. an error reply that echoes the request); on an **input** (load-test source) only
 `gen` produces values. When the body's `content-type` metadata is a JSON type,
-interpolated request values are **JSON-escaped by default** so external data cannot break the
-structure — append `| raw` to a token to splice it verbatim, or `| base64` to emit it as
-standard base64 (`%{message:payload | base64}` encodes the payload bytes as they are).
+interpolated request values are **JSON-escaped by default**, so external data cannot break out of
+a quoted string. A token without quotes is not protected: in `[%{payload:id}]` the value `0,1`
+adds an array element, so quote it or check that the value is a number first. Append
+`| raw` to a token to splice it verbatim, or `| base64` to emit it as standard base64
+(`%{message:payload | base64}` encodes the payload bytes as they are).
 `| json_array` splices a value verbatim only if it is exactly one JSON array (for
 `%{message:payload}`, also valid UTF-8), so a payload cannot add fields to a JSON body. Any
 other value fails the whole body: an `http_bulk` query (and `openai_chat`) refuses the message
