@@ -4,6 +4,17 @@ All notable changes to `mq-bridge`. Newest first.
 
 ## 2.1.0 (2026-12-17)
 
+### Security
+
+- **`lookup` escapes values it puts into a request.** Until now a `payload` template and the
+  `metadata` templates spliced `%{payload:…}`, `%{metadata:…}` and `%{message:…}` values
+  verbatim, so a value from the message could add or override fields of a JSON request (for
+  example `x","user_id":"admin`) or change the path or query of an `http` lookup (`1/../admin`,
+  `1?role=x`). Now `http_path` and `http_query` percent-encode such values, and a JSON `payload`
+  JSON-escapes them, as a `static` body does. A config that splices a path with `/`, a query
+  string or a JSON fragment on purpose needs `| raw` on that token. Affects every release with `lookup`, 0.4.16 to 2.0.0.
+  The new `metadata` middleware percent-encodes `http_path` and `http_query` the same way.
+
 ### Added
 
 - **`mqb plugin install pulsar` or `… owner/repo[@version]` installs a native plugin** from its

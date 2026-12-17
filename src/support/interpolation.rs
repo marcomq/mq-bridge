@@ -42,7 +42,8 @@
 //! verbatim instead, or `| base64` to insert its standard base64 encoding.
 //! `| json_array` splices verbatim only a value that is exactly one JSON array;
 //! any other value fails the whole render (`render` then yields an empty body).
-//! `gen` values are framework-generated and are never escaped.
+//! `gen` values are framework-generated and are never escaped. `compile_url` percent-encodes
+//! instead, for a URL path or query, and also encodes the output of `| base64`.
 
 use anyhow::{Context, anyhow, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -62,6 +63,9 @@ enum EscapeMode {
     None,
     /// JSON string escaping: safe to splice into a quoted string in a JSON body.
     Json,
+    /// Percent-encoding of every byte but RFC 3986 unreserved ones: safe in a URL path segment
+    /// or a query key or value.
+    Url,
 }
 
 impl EscapeMode {
@@ -205,7 +209,24 @@ impl CompiledTemplate {
     /// Returns an error for malformed tokens (unknown namespace fields, bad
     /// `gen`/`env` specs, unknown filters) so config mistakes fail at startup.
     pub fn compile(body: &str, content_type: Option<&str>) -> anyhow::Result<Self> {
-        let escape = EscapeMode::from_content_type(content_type);
+        Self::compile_with(body, EscapeMode::from_content_type(content_type))
+    }
+
+    /// Compile a URL path or query template: resolved `payload`/`metadata`/`message` values are
+    /// percent-encoded, so `/`, `?`, `&` or `#` in a value cannot change the URL's structure.
+    pub fn compile_url(body: &str) -> anyhow::Result<Self> {
+        Self::compile_with(body, EscapeMode::Url)
+    }
+
+    fn push_base64(&self, bytes: &[u8], out: &mut Vec<u8>) {
+        let encoded = BASE64.encode(bytes);
+        match self.escape {
+            EscapeMode::Url => percent_encode_into(&encoded, out),
+            _ => out.extend_from_slice(encoded.as_bytes()),
+        }
+    }
+
+    fn compile_with(body: &str, escape: EscapeMode) -> anyhow::Result<Self> {
         let mut segments: Vec<Segment> = Vec::new();
         let mut lit = String::new();
         let mut needs_payload = false;
@@ -365,7 +386,7 @@ impl CompiledTemplate {
                     if let (Filter::Base64, Source::MessagePayload, Some(msg)) =
                         (tok.filter, &tok.source, msg)
                     {
-                        out.extend_from_slice(BASE64.encode(&msg.payload).as_bytes());
+                        self.push_base64(&msg.payload, &mut out);
                         continue;
                     }
                     if let (Filter::JsonArray, Source::MessagePayload, Some(msg)) =
@@ -383,18 +404,17 @@ impl CompiledTemplate {
                         None => String::new(),
                     };
                     match tok.filter {
-                        Filter::Base64 => {
-                            out.extend_from_slice(BASE64.encode(value.as_bytes()).as_bytes())
-                        }
+                        Filter::Base64 => self.push_base64(value.as_bytes(), &mut out),
                         Filter::Raw => out.extend_from_slice(value.as_bytes()),
                         Filter::JsonArray if is_json_array(&value) => {
                             out.extend_from_slice(value.as_bytes())
                         }
                         Filter::JsonArray => return Err(Unrendered::NotJsonArray),
-                        Filter::None if self.escape == EscapeMode::None => {
-                            out.extend_from_slice(value.as_bytes())
-                        }
-                        Filter::None => json_escape_into(&value, &mut out),
+                        Filter::None => match self.escape {
+                            EscapeMode::None => out.extend_from_slice(value.as_bytes()),
+                            EscapeMode::Json => json_escape_into(&value, &mut out),
+                            EscapeMode::Url => percent_encode_into(&value, &mut out),
+                        },
                     }
                 }
             }
@@ -915,6 +935,17 @@ fn json_escape_into(s: &str, out: &mut Vec<u8>) {
     out.extend_from_slice(inner);
 }
 
+fn percent_encode_into(s: &str, out: &mut Vec<u8>) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b);
+        } else {
+            out.extend_from_slice(&[b'%', HEX[usize::from(b >> 4)], HEX[usize::from(b & 15)]]);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1216,6 +1247,9 @@ mod tests {
             Some(&msg),
         );
         assert_eq!(out, r#"YSJi dg== {\"name\":\"a\\\"b\"}"#);
+
+        let url = CompiledTemplate::compile_url("/p/${message:payload | base64}").unwrap();
+        assert_eq!(url.render(Some(&binary)), b"/p/%2FwAigA%3D%3D");
     }
 
     #[test]

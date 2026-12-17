@@ -764,7 +764,10 @@ async fn mongo_aggregate_query_answers_per_message_and_per_batch() {
     assert_eq!(answers[1], None);
     assert_eq!(answers[2].as_ref().unwrap()["returned"].as_f64(), Some(1.0));
 
-    for key in [r#""${payload:customer}""#, r#"{"$in": ["${payload:customer}"]}"#] {
+    for key in [
+        r#""${payload:customer}""#,
+        r#"{"$in": ["${payload:customer}"]}"#,
+    ] {
         let pipeline = format!(r#"[{{"$match": {{"customer": {key}}}}}]"#);
         let all = config(Some(&pipeline)).with_lookup_result(crate::models::LookupResult::All);
         let publisher = MongoDbPublisher::new(&all).await.unwrap();
