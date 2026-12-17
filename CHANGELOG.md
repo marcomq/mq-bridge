@@ -205,6 +205,9 @@ All notable changes to `mq-bridge`. Newest first.
   with `UNIMPLEMENTED`, also after the route had started again on the same address.
 - **A direct `websocket` route no longer loops at full CPU while `accept` fails,** for example
   without free file descriptors.
+- **Messages dropped shortly before a panic in the same sender are counted.** When a sink refused
+  a message for good and the next send of that worker panicked, the message was acked, but could
+  be missing from `RouteHandle::dropped()` and the route's error.
 
 ## 2.0.0 (2026-12-11)
 
