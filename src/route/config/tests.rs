@@ -1423,6 +1423,138 @@ async fn assert_panicked_send_fails_the_route(concurrency: usize) {
     assert!(result.is_err(), "a panicked worker is not a completion");
 }
 
+/// Refuses the first `refuse` batches, each held by its own worker, then panics once.
+#[derive(Debug)]
+struct RefuseThenPanicFactory {
+    refuse: usize,
+    all_held: Arc<tokio::sync::Barrier>,
+    panicked: Arc<tokio::sync::Semaphore>,
+}
+
+struct RefuseThenPanic {
+    inner: Box<dyn MessagePublisher>,
+    refuse: usize,
+    all_held: Arc<tokio::sync::Barrier>,
+    panicked: Arc<tokio::sync::Semaphore>,
+}
+
+#[async_trait::async_trait]
+impl CustomMiddlewareFactory for RefuseThenPanicFactory {
+    async fn apply_publisher(
+        &self,
+        publisher: Box<dyn MessagePublisher>,
+        _route_name: &str,
+        _config: &serde_json::Value,
+    ) -> anyhow::Result<Box<dyn MessagePublisher>> {
+        Ok(Box::new(RefuseThenPanic {
+            inner: publisher,
+            refuse: self.refuse,
+            all_held: Arc::clone(&self.all_held),
+            panicked: Arc::clone(&self.panicked),
+        }))
+    }
+}
+
+#[async_trait::async_trait]
+impl MessagePublisher for RefuseThenPanic {
+    async fn send_batch(
+        &self,
+        mut messages: Vec<crate::CanonicalMessage>,
+    ) -> Result<SentBatch, PublisherError> {
+        let id: usize = messages[0].get_payload_str().parse().unwrap();
+        if id < self.refuse {
+            // A redelivered batch comes back alone.
+            if self.panicked.available_permits() == 0 {
+                self.all_held.wait().await;
+            }
+            let refused = PublisherError::NonRetryable(anyhow::anyhow!("refused"));
+            return Ok(SentBatch::Partial {
+                responses: None,
+                failed: vec![(messages.remove(0), refused)],
+            });
+        }
+        if id == self.refuse && self.panicked.available_permits() == 0 {
+            self.panicked.add_permits(1);
+            panic!("injected worker panic");
+        }
+        self.inner.send_batch(messages).await
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// The sequencer commits a batch although the worker that sent it panicked on a later one, so
+/// the messages dropped in it must still be counted.
+async fn assert_drops_are_counted_when_a_later_send_panics(concurrency: usize) {
+    let unique_id = fast_uuid_v7::gen_id().to_string();
+    let stalled = format!("counted_stalled_{unique_id}");
+    let panicking = format!("counted_panicking_{unique_id}");
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let panicked = Arc::new(tokio::sync::Semaphore::new(0));
+    register_middleware_factory(
+        &stalled,
+        Arc::new(StalledCommitFactory {
+            read: Arc::default(),
+            release: Arc::clone(&release),
+        }),
+    )
+    .unwrap();
+    register_middleware_factory(
+        &panicking,
+        Arc::new(RefuseThenPanicFactory {
+            refuse: concurrency,
+            all_held: Arc::new(tokio::sync::Barrier::new(concurrency)),
+            panicked: Arc::clone(&panicked),
+        }),
+    )
+    .unwrap();
+    let custom = |name| Middleware::Custom {
+        name,
+        config: serde_json::Value::Null,
+    };
+    let input = Endpoint::new_memory(&format!("counted_in_{unique_id}"), 10)
+        .add_middleware(custom(stalled));
+    let output = Endpoint::new(EndpointType::Null).add_middleware(custom(panicking));
+    let input_channel = input.channel().unwrap();
+    let messages = (0..=concurrency)
+        .map(|seq| crate::CanonicalMessage::from(seq.to_string()))
+        .collect();
+    input_channel.fill_messages(messages).await.unwrap();
+
+    let handle = Route::new(input, output)
+        .with_concurrency(concurrency)
+        .with_batch_size(1)
+        .with_reconnect_interval_ms(5)
+        .with_exit_on_empty(true)
+        .run("drops_counted_after_panic")
+        .await
+        .unwrap();
+    let _ = panicked.acquire().await.unwrap();
+    // Commits stay open until the panic has unwound its worker.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    release.add_permits(100);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while handle.outcome().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the route ends");
+    assert_eq!(handle.dropped().total, concurrency as u64);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sequential_runner_counts_drops_when_a_later_send_panics() {
+    assert_drops_are_counted_when_a_later_send_panics(1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_concurrent_runner_counts_drops_when_a_later_send_panics() {
+    assert_drops_are_counted_when_a_later_send_panics(3).await;
+}
+
 /// Counts reads and records each committed payload with its disposition.
 #[derive(Debug)]
 struct ReadAheadProbe {

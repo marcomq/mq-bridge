@@ -24,7 +24,20 @@ use std::ops::ControlFlow;
 /// single iteration and yield once per batch regardless).
 const YIELD_EVERY_MSGS: usize = 128;
 
-type SendTaskOutput = (anyhow::Result<()>, JoinSet<()>, BatchScratch);
+type SendTaskOutput = (anyhow::Result<()>, CommitTasks, BatchScratch);
+
+/// The commits in flight of a sender. If it panics they run on instead of being aborted: the
+/// sequencer commits their batches either way, and they count what those dropped.
+#[derive(Default)]
+struct CommitTasks(JoinSet<()>);
+
+impl Drop for CommitTasks {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.detach_all();
+        }
+    }
+}
 
 /// Closes the work channel when its worker exits, however it exits.
 struct CloseOnDrop<T>(async_channel::Receiver<T>);
@@ -53,7 +66,7 @@ pub(super) struct Inline<'a> {
     run: &'a RunSetup,
     sending: Option<JoinHandle<SendTaskOutput>>,
     /// Handed to each send and back, so commit tasks and scratch outlive it.
-    parts: Option<(JoinSet<()>, BatchScratch)>,
+    parts: Option<(CommitTasks, BatchScratch)>,
     /// Counts when a send starts and yields once it is collected.
     cooperative: Cooperative,
 }
@@ -136,7 +149,7 @@ impl<'a> Inline<'a> {
         Inline {
             run,
             sending: None,
-            parts: Some((JoinSet::new(), scratch)),
+            parts: Some((CommitTasks::default(), scratch)),
             cooperative: Cooperative::default(),
         }
     }
@@ -219,7 +232,7 @@ impl<'a> Inline<'a> {
             result = self.settle(task.await, result);
         }
         self.run.close_gate(result.is_ok());
-        // A failed send task took its commit tasks with it.
+        // A panicked send task left its commit tasks to run on their own.
         let mut commit_tasks = self.parts.map(|(tasks, _)| tasks).unwrap_or_default();
         // Drain errors while waiting for tasks to finish to prevent deadlocks and lost errors.
         loop {
@@ -233,7 +246,7 @@ impl<'a> Inline<'a> {
                         }
                     }
                 }
-                res = commit_tasks.join_next() => match res {
+                res = commit_tasks.0.join_next() => match res {
                     Some(res) => report_join_result(res, "Commit task"),
                     None => break,
                 },
@@ -376,7 +389,8 @@ async fn worker(
     slot: usize,
     batch_size: usize,
 ) {
-    let (mut commit_tasks, mut scratch) = (JoinSet::new(), BatchScratch::with_capacity(batch_size));
+    let mut commit_tasks = CommitTasks::default();
+    let mut scratch = BatchScratch::with_capacity(batch_size);
     let mut cooperative = Cooperative::default();
     // A worker only leaves this loop when the route is going down; `work` closes the
     // channel on the way out (panic included), which unblocks a producer on a full one.
@@ -386,7 +400,7 @@ async fn worker(
             &context,
             messages,
             commit,
-            &mut commit_tasks,
+            &mut commit_tasks.0,
             &mut scratch,
             slot,
             &mut ticket,
@@ -402,7 +416,7 @@ async fn worker(
         cooperative.after(count).await;
     }
     drop(work);
-    while let Some(res) = commit_tasks.join_next().await {
+    while let Some(res) = commit_tasks.0.join_next().await {
         report_join_result(res, "Commit task");
     }
 }
@@ -434,7 +448,7 @@ fn spawn_send(
     context: &Arc<SendContext>,
     messages: Vec<crate::CanonicalMessage>,
     commit: BatchCommitFunc,
-    mut commit_tasks: JoinSet<()>,
+    mut commit_tasks: CommitTasks,
     mut scratch: BatchScratch,
 ) -> JoinHandle<SendTaskOutput> {
     let context = Arc::clone(context);
@@ -444,7 +458,7 @@ fn spawn_send(
             &context,
             messages,
             commit,
-            &mut commit_tasks,
+            &mut commit_tasks.0,
             &mut scratch,
             0,
             &mut None,

@@ -218,6 +218,25 @@ impl CompiledTemplate {
         Self::compile_with(body, EscapeMode::Url)
     }
 
+    /// Whether a value that is not marked `| raw` ends up in the output.
+    pub(crate) fn has_escaped_values(&self) -> bool {
+        self.segments.iter().any(|segment| {
+            matches!(segment, Segment::Token(token)
+                if token.filter != Filter::Raw && !matches!(token.source, Source::Gen(_)))
+        })
+    }
+
+    /// Whether the template itself has a `.` or `..` path segment, whatever its tokens resolve to.
+    pub(crate) fn has_fixed_dot_segment(&self) -> bool {
+        let path: String = (self.segments.iter())
+            .map(|segment| match segment {
+                Segment::Literal(text) => String::from_utf8_lossy(text),
+                Segment::Token(_) => "x".into(),
+            })
+            .collect();
+        has_dot_segment(&path)
+    }
+
     fn push_base64(&self, bytes: &[u8], out: &mut Vec<u8>) {
         let encoded = BASE64.encode(bytes);
         match self.escape {
@@ -933,6 +952,30 @@ fn json_escape_into(s: &str, out: &mut Vec<u8>) {
     let quoted = serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string());
     let inner = &quoted.as_bytes()[1..quoted.len() - 1];
     out.extend_from_slice(inner);
+}
+
+/// Whether a URL path has a `.` or `..` segment, which a server may resolve to another path.
+/// Percent-encoding doesn't prevent that: `%2E` means the same as `.`, and some servers decode
+/// `%2F` before they resolve the segments, so both count in either spelling.
+pub(crate) fn has_dot_segment(path: &str) -> bool {
+    let mut rest = path.as_bytes();
+    // How many dots the segment has so far; `None` once it holds anything else.
+    let mut dots = Some(0usize);
+    loop {
+        let (byte, tail) = match rest {
+            [] | [b'?' | b'#', ..] => return matches!(dots, Some(1 | 2)),
+            [b'%', b'2', b'e' | b'E', tail @ ..] => (b'.', tail),
+            [b'%', b'2', b'f' | b'F', tail @ ..] => (b'/', tail),
+            [byte, tail @ ..] => (*byte, tail),
+        };
+        dots = match (byte, dots) {
+            (b'/', Some(1 | 2)) => return true,
+            (b'/', _) => Some(0),
+            (b'.', Some(n)) => Some(n + 1),
+            _ => None,
+        };
+        rest = tail;
+    }
 }
 
 fn percent_encode_into(s: &str, out: &mut Vec<u8>) {

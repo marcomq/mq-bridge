@@ -741,9 +741,13 @@ there too, so the example keeps `correlation_id` out of an HTTP response.
   as a derived one.
 - **In `http_path` and `http_query` values are percent-encoded** (`/`, `?`, `&` and `#` too), so
   they can't change the URL an `http` output sends to. Append `| raw` to a token to splice it verbatim.
+  Encoding doesn't help against `.` and `..`: a message whose value would make one of these a whole
+  segment of `http_path`, as `..` or `../admin` do, fails without a retry. On an input it is logged
+  and dropped.
 - A message that fails to send goes back to `retry` or `dlq` with its original metadata.
-- Startup errors: no entry at all, a key in both fields, an empty key, and the reserved
-  `mqb.src.*` (replay position) and `mqb.pack.*` keys.
+- Startup errors: no entry at all, a key in both fields, an empty key, the reserved
+  `mqb.src.*` (replay position) and `mqb.pack.*` keys, and an `http_path` with a `.` or `..`
+  segment of its own, also as `%2e`, next to an escaped value.
 - **With [`pack`](#pack) on an output, list `metadata` after it** to change the records, because
   the last entry runs first. In `[metadata, pack]`, `pack` runs first: `metadata` then changes only
   the packed message, and the records inside keep the keys it removes.
@@ -1163,7 +1167,10 @@ whether they were found. On an input, the handler already sees the enriched mess
 Values from the message are escaped: in `http_path` and `http_query` they are percent-encoded
 (`/`, `?`, `&` and `#` too), and in a `payload` that is JSON (its `content-type` metadata says
 so, or it starts with `{` or `[`) they are JSON-escaped, as in a [`static`](#static) body.
-Append `| raw` to a token to splice it verbatim.
+Append `| raw` to a token to splice it verbatim. A message whose value would make `.` or `..` a
+whole segment of `http_path`, as `..` or `../admin` do, fails without a retry, because many servers
+resolve it to another path. A template with such a segment of its own, also as `%2e`, next to an
+escaped value is a startup error.
 
 JSON escaping only protects a token inside quotes, such as `"%{payload:id}"`. Without quotes, as
 in `[%{payload:id}]`, the value `0,1` adds an array element. Quote the token, or check that the
@@ -1243,6 +1250,8 @@ query answers the whole batch instead of one query per message:
 - A request that a `filter` (or a `transform` or plugin middleware) on `from` drops skips that
   entry: its field and `lookup.<into>.found` stay as they were, as Redpanda Connect's `branch`
   does when `request_map` deletes the request. Use it to look up only some messages.
+- On an output, a message that fails to send goes back to `retry` or `dlq` with its original
+  payload, so a retry looks it up again. It keeps the `found` flags, which a retry overwrites.
 
 ```yaml middleware
 - lookup:

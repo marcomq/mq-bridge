@@ -451,6 +451,8 @@ mod tests {
             (7, Bytes::from_static(b"first"), Bytes::from_static(b"c1")),
             (7, Bytes::from_static(b"second"), Bytes::from_static(b"c2")),
             (8, Bytes::from_static(b"third"), Bytes::from_static(b"c3")),
+            (9, Bytes::from_static(b"fourth"), Bytes::from_static(b"same")),
+            (9, Bytes::from_static(b"fifth"), Bytes::from_static(b"same")),
         ];
         let fail = |wire: &[u8], id| {
             (
@@ -458,9 +460,16 @@ mod tests {
                 PublisherError::Retryable(anyhow::anyhow!("down")),
             )
         };
-        let mut failed = vec![fail(b"c2", 7), fail(b"c3", 8)];
+        let mut failed = vec![
+            fail(b"c2", 7),
+            fail(b"c3", 8),
+            fail(b"same", 9),
+            fail(b"same", 9),
+        ];
         crate::middleware::restore_payloads(originals, &mut failed);
         assert_eq!(&failed[0].0.payload[..], b"second");
         assert_eq!(&failed[1].0.payload[..], b"third");
+        assert_eq!(&failed[2].0.payload[..], b"fourth");
+        assert_eq!(&failed[3].0.payload[..], b"fifth");
     }
 }

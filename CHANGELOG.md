@@ -11,11 +11,14 @@ All notable changes to `mq-bridge`. Newest first.
   verbatim, so a value from the message could add or override fields of a JSON request (for
   example `x","user_id":"admin`) or change the path or query of an `http` lookup (`1/../admin`,
   `1?role=x`). Now `http_path` and `http_query` percent-encode such values, and a JSON `payload`
-  JSON-escapes them, as a `static` body does. That protects tokens inside quotes only: an unquoted
-  one, as in `[%{payload:id}]`, can still change the structure. A config that
-  splices a path with `/`, a query string or a JSON fragment on purpose needs `| raw` on that
-  token. Affects every release with `lookup`, 0.4.16 to 2.0.0.
-  The new `metadata` middleware percent-encodes `http_path` and `http_query` the same way.
+  JSON-escapes them, as a `static` body does. A message whose value would make `.` or `..` a whole
+  segment of `http_path`, as `..` or `../admin` do, fails without a retry, as encoding doesn't help
+  there. A template with such a segment of its own, also as `%2e`, next to an escaped value is a
+  startup error. JSON
+  escaping protects tokens inside quotes only: an unquoted one, as in `[%{payload:id}]`, can still change
+  the structure. A config that splices a path with `/`, a query string or a JSON fragment on
+  purpose needs `| raw` on that token. Affects every release with `lookup`, 0.4.16 to 2.0.0.
+  The new `metadata` middleware treats `http_path` and `http_query` the same way.
   `HttpRequestExt::query_int` now also reads a percent-encoded number (`%2B5`).
 
 ### Added
@@ -122,6 +125,11 @@ All notable changes to `mq-bridge`. Newest first.
 
 ### Fixed
 
+- **`lookup` on an output hands a message that failed to send back with its original payload.**
+  When the sink refused single messages, `retry` and `dlq` got the enriched ones. With `into: $`, a
+  retry then looked up with the previous answer instead of the message, and could write a wrong
+  record.
+- **An invalid template in `lookup` stops the route** instead of reconnecting forever.
 - **A drain (`exit_on_empty`) no longer gives up while it makes progress.** It stopped after
   ten failed passes in a row, counted as long as no pass stayed up for 30 s, so a long drain
   against a sink with an error every few seconds failed although every pass delivered rows. A
@@ -198,6 +206,9 @@ All notable changes to `mq-bridge`. Newest first.
   with `UNIMPLEMENTED`, also after the route had started again on the same address.
 - **A direct `websocket` route no longer loops at full CPU while `accept` fails,** for example
   without free file descriptors.
+- **Messages dropped shortly before a panic in the same sender are counted.** When a sink refused
+  a message for good and the next send of that worker panicked, the message was acked, but could
+  be missing from `RouteHandle::dropped()` and the route's error.
 
 ## 2.0.0 (2026-12-11)
 
