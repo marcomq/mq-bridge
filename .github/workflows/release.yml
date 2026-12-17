@@ -291,14 +291,14 @@ jobs:
             echo "::warning::ANACONDA_API_TOKEN is not configured; conda packages will not be published"
             exit 0
           fi
-          status="$(curl -sS --retry 3 -o /dev/null -w '%{http_code}' \
-            -H "Authorization: token ${ANACONDA_API_TOKEN}" \
-            https://api.anaconda.org/user || true)"
-          case "$status" in
-            200) echo "Anaconda token is valid" ;;
-            401) echo "::error::ANACONDA_API_TOKEN is expired or revoked"; exit 1 ;;
-            *) echo "::warning::could not check ANACONDA_API_TOKEN (HTTP ${status})" ;;
-          esac
+          # The same client and token handling as the upload steps.
+          pipx install --include-deps anaconda-client
+          if ! who="$(anaconda whoami 2>&1)" || grep -qi anonymous <<<"$who"; then
+            echo "$who"
+            echo "::error::anaconda.org does not accept ANACONDA_API_TOKEN"
+            exit 1
+          fi
+          echo "$who"
 
   # A single gate the expensive jobs can hang off. The legs are individually
   # skippable (skip_npm, publish_only, skip_preflight), and a skipped `needs`
