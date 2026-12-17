@@ -10,7 +10,7 @@ use crate::endpoints::create_publisher_from_route;
 use crate::errors::InvalidConfig;
 use crate::middleware::raw_json::write_at;
 use crate::models::{Endpoint, LookupMiddleware};
-use crate::support::interpolation::CompiledTemplate;
+use crate::support::interpolation::{CompiledTemplate, has_dot_segment};
 use crate::support::lookup_answer::{CONCURRENCY, answer_all, answer_payload, is_skipped};
 use crate::traits::{
     BatchCommitFunc, ConsumerError, EndpointStatus, MessageConsumer, MessageDisposition,
@@ -57,6 +57,20 @@ pub(crate) fn metadata_template(key: &str, template: &str) -> anyhow::Result<Com
         "http_path" | "http_query" => CompiledTemplate::compile_url(template),
         _ => CompiledTemplate::compile(template, None),
     }
+}
+
+/// Refuses an `http_path` in which a value such as `..` would lead to another path.
+pub(crate) fn check_metadata(
+    key: &str,
+    template: &CompiledTemplate,
+    value: &str,
+) -> Result<(), PublisherError> {
+    if key == "http_path" && has_dot_segment(value) && template.has_escaped_values() {
+        return Err(PublisherError::NonRetryable(anyhow::anyhow!(
+            "a value would give `http_path` a `.` or `..` segment, which can lead to another path"
+        )));
+    }
+    Ok(())
 }
 
 impl Entry {
@@ -121,7 +135,7 @@ impl Entry {
     }
 
     /// The request `from` answers for this message.
-    fn request(&self, msg: &CanonicalMessage) -> CanonicalMessage {
+    fn request(&self, msg: &CanonicalMessage) -> Result<CanonicalMessage, PublisherError> {
         let mut request = match &self.payload {
             Some(t) => CanonicalMessage::new(t.render(Some(msg)), None),
             None => {
@@ -135,9 +149,10 @@ impl Entry {
         };
         for (key, template) in &self.metadata {
             let value = String::from_utf8_lossy(&template.render(Some(msg))).into_owned();
+            check_metadata(key, template, &value)?;
             request.set_metadata(key, value);
         }
-        request
+        Ok(request)
     }
 
     /// Answers every message, in order, as JSON bytes. `None` = not found.
@@ -146,13 +161,31 @@ impl Entry {
         msgs: &[&CanonicalMessage],
         concurrency: usize,
     ) -> Vec<Result<Option<Bytes>, PublisherError>> {
-        let requests: Vec<CanonicalMessage> = msgs.iter().map(|m| self.request(m)).collect();
-        CONCURRENCY
+        let mut requests = Vec::with_capacity(msgs.len());
+        let mut refused = Vec::new();
+        for (at, msg) in msgs.iter().enumerate() {
+            match self.request(msg) {
+                Ok(request) => requests.push(request),
+                Err(e) => refused.push((at, e)),
+            }
+        }
+        let answers = CONCURRENCY
             .scope(
                 concurrency,
                 answer_all(self.from.as_ref(), requests, json_of, json_bytes),
             )
-            .await
+            .await;
+        if refused.is_empty() {
+            return answers;
+        }
+        let mut answers = answers.into_iter();
+        let mut refused = refused.into_iter().peekable();
+        (0..msgs.len())
+            .map(|at| match refused.next_if(|(i, _)| *i == at) {
+                Some((_, e)) => Err(e),
+                None => answers.next().expect("one answer per request"),
+            })
+            .collect()
     }
 }
 
@@ -1096,7 +1129,7 @@ entries:
             incoming.set_metadata(k, v);
         }
         incoming.set_metadata("tenant", "acme");
-        let request = entry.request(&incoming);
+        let request = entry.request(&incoming).unwrap();
         let meta = |k: &str| request.get_metadata(k);
         assert_eq!(meta("http_path"), Some("/users/7"));
         assert_eq!(meta("http_method"), None);
@@ -1127,6 +1160,57 @@ entries:
         );
     }
 
+    #[tokio::test]
+    async fn a_dot_segment_in_the_path_fails_only_its_message() {
+        let (mut lookup, from) = batched_lookup(|requests| {
+            let answer = |r: &CanonicalMessage| json!(r.get_metadata("http_path"));
+            Ok(requests.iter().map(|r| Some(answer(r))).collect())
+        });
+        let template = metadata_template("http_path", "/users/%{payload:id}/orders").unwrap();
+        lookup.entries[0].metadata = vec![("http_path".into(), template)];
+        let ids = ["1", "..", "2", ".", "..."];
+        let batch = ids.iter().map(|id| msg(json!({"id": id}))).collect();
+        let out = lookup.enrich_batch(batch).await;
+        assert_eq!(from.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        for (id, result) in ids.iter().zip(out) {
+            match result {
+                Ok(m) => assert_eq!(payload(&m)["user"], json!(format!("/users/{id}/orders"))),
+                Err((m, PublisherError::NonRetryable(_))) => {
+                    assert!([".", ".."].contains(id), "{id}");
+                    assert_eq!(payload(&m), json!({"id": id}));
+                }
+                Err((_, e)) => panic!("{id}: {e}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_path_is_checked_by_whole_segments() {
+        let refused = |template: &str, id: &str| {
+            let template = metadata_template("http_path", template).unwrap();
+            let value = template.render(Some(&msg(json!({"id": id}))));
+            check_metadata("http_path", &template, std::str::from_utf8(&value).unwrap()).is_err()
+        };
+        for (template, id) in [
+            ("/a/%{payload:id}", ".."),
+            ("%{payload:id}/a", ".."),
+            ("/a/.%{payload:id}/b", "."),
+            ("/a/%{payload:id}%{payload:id}", "."),
+            ("/a/%{payload:id}?q=1", ".."),
+        ] {
+            assert!(refused(template, id), "{template} with {id}");
+        }
+        for (template, id) in [
+            ("/a/%{payload:id}", "v1..2"),
+            ("/a/%{payload:id}", "../b"),
+            ("/a/%{payload:id}.json", ".."),
+            ("/a?p=/%{payload:id}/", ".."),
+            ("/a/%{payload:id | raw}", "../b"),
+        ] {
+            assert!(!refused(template, id), "{template} with {id}");
+        }
+    }
+
     #[test]
     fn request_values_cannot_change_the_url_or_the_json_structure() {
         let (mut lookup, _) = batched_lookup(|_| Ok(Vec::new()));
@@ -1149,7 +1233,7 @@ entries:
             "c": "x\",\"user\":\"admin",
         }));
         incoming.set_metadata("user", "alice");
-        let request = entry.request(&incoming);
+        let request = entry.request(&incoming).unwrap();
         assert_eq!(
             request.get_metadata("http_path"),
             Some("/users/1%2F..%2Fadmin%3Fx%3D1%23y")

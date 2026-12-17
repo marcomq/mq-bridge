@@ -8,8 +8,8 @@ use crate::canonical_message::is_source_metadata_key;
 use crate::models::{MetadataMiddleware, decode_sensitive_map_key};
 use crate::support::interpolation::CompiledTemplate;
 use crate::traits::{
-    ConsumerError, MessageConsumer, MessagePublisher, PackSupport, PublisherError, Received,
-    ReceivedBatch, Sent, SentBatch,
+    ConsumerError, MessageConsumer, MessageDisposition, MessagePublisher, PackSupport,
+    PublisherError, Received, ReceivedBatch, Sent, SentBatch,
 };
 use anyhow::{Context, bail};
 use async_trait::async_trait;
@@ -77,19 +77,29 @@ impl Edits {
     }
 
     /// Every template reads the message as it arrived, so the order of `set` doesn't matter.
-    fn apply(&self, message: &mut CanonicalMessage) {
-        let rendered: Vec<_> = (self.set.iter())
-            .map(|(_, template)| template.render_resolved(Some(message)))
-            .collect();
+    /// An error leaves the message as it is.
+    fn apply(&self, message: &mut CanonicalMessage) -> Result<(), PublisherError> {
+        let rendered = (self.set.iter())
+            .map(|(key, template)| {
+                let Some(value) = template.render_resolved(Some(message)) else {
+                    return Ok(None);
+                };
+                let value = String::from_utf8(value)
+                    .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+                super::lookup::check_metadata(key, template, &value)?;
+                Ok(Some(value))
+            })
+            .collect::<Result<Vec<_>, PublisherError>>()?;
         for ((key, _), value) in self.set.iter().zip(rendered) {
             match value {
-                Some(value) => message.set_metadata(key, String::from_utf8_lossy(&value)),
+                Some(value) => message.set_metadata(key, value),
                 None => message.remove_metadata(key),
             };
         }
         for key in &self.remove {
             message.remove_metadata(key);
         }
+        Ok(())
     }
 
     fn keys(&self) -> impl Iterator<Item = &String> {
@@ -130,7 +140,31 @@ fn take_undo(undos: &mut VecDeque<Undo>, message: &CanonicalMessage) -> Option<U
     undos.remove(at)
 }
 
-/// Sets and removes metadata on each received message.
+/// Moves the messages at the `refused` places, which are in order, out of `messages`.
+fn take_refused(
+    messages: &mut Vec<CanonicalMessage>,
+    refused: Vec<(usize, PublisherError)>,
+) -> Vec<(CanonicalMessage, PublisherError)> {
+    let mut failed = Vec::with_capacity(refused.len());
+    let mut refused = refused.into_iter().peekable();
+    for (at, message) in std::mem::take(messages).into_iter().enumerate() {
+        match refused.next_if(|(i, _)| *i == at) {
+            Some((_, e)) => failed.push((message, e)),
+            None => messages.push(message),
+        }
+    }
+    failed
+}
+
+fn log_dropped(message: &CanonicalMessage, error: &PublisherError) {
+    tracing::error!(
+        message_id = format_args!("{:032x}", message.message_id),
+        "metadata: dropping input message: {error:#}"
+    );
+}
+
+/// Sets and removes metadata on each received message. One it can't edit is acked and dropped,
+/// as in `lookup` and `transform`.
 pub struct MetadataConsumer {
     inner: Box<dyn MessageConsumer>,
     edits: Edits,
@@ -151,17 +185,57 @@ impl MessageConsumer for MetadataConsumer {
     crate::traits::forward_consumer_meta!(inner);
 
     async fn receive(&mut self) -> Result<Received, ConsumerError> {
-        let mut received = self.inner.receive().await?;
-        self.edits.apply(&mut received.message);
-        Ok(received)
+        loop {
+            let mut received = self.inner.receive().await?;
+            let Err(e) = self.edits.apply(&mut received.message) else {
+                return Ok(received);
+            };
+            log_dropped(&received.message, &e);
+            (received.commit)(MessageDisposition::Ack)
+                .await
+                .map_err(ConsumerError::Connection)?;
+        }
     }
 
     async fn receive_batch(&mut self, max_messages: usize) -> Result<ReceivedBatch, ConsumerError> {
-        let mut batch = self.inner.receive_batch(max_messages).await?;
-        for message in &mut batch.messages {
-            self.edits.apply(message);
+        loop {
+            let mut batch = self.inner.receive_batch(max_messages).await?;
+            let mut refused = Vec::new();
+            for (at, message) in batch.messages.iter_mut().enumerate() {
+                if let Err(e) = self.edits.apply(message) {
+                    refused.push((at, e));
+                }
+            }
+            if refused.is_empty() {
+                return Ok(batch);
+            }
+            let len = batch.messages.len();
+            let mut is_dropped = vec![false; len];
+            refused.iter().for_each(|(at, _)| is_dropped[*at] = true);
+            for (message, e) in take_refused(&mut batch.messages, refused) {
+                log_dropped(&message, &e);
+            }
+            let commit = batch.commit;
+            if batch.messages.is_empty() {
+                commit(vec![MessageDisposition::Ack; len])
+                    .await
+                    .map_err(ConsumerError::Connection)?;
+                continue;
+            }
+            return Ok(ReceivedBatch {
+                messages: batch.messages,
+                commit: Box::new(move |dispositions| {
+                    let mut kept = dispositions.into_iter();
+                    let all = (is_dropped.into_iter())
+                        .map(|dropped| match dropped {
+                            true => MessageDisposition::Ack,
+                            false => kept.next().unwrap_or(MessageDisposition::Ack),
+                        })
+                        .collect();
+                    commit(all)
+                }),
+            });
         }
-        Ok(batch)
     }
 
     async fn status(&self) -> crate::traits::EndpointStatus {
@@ -196,7 +270,7 @@ impl MetadataPublisher {
 #[async_trait]
 impl MessagePublisher for MetadataPublisher {
     async fn send(&self, mut message: CanonicalMessage) -> Result<Sent, PublisherError> {
-        self.edits.apply(&mut message);
+        self.edits.apply(&mut message)?;
         self.inner.send(message).await
     }
 
@@ -205,9 +279,20 @@ impl MessagePublisher for MetadataPublisher {
         mut messages: Vec<CanonicalMessage>,
     ) -> Result<SentBatch, PublisherError> {
         let mut undos = VecDeque::with_capacity(messages.len());
-        for message in &mut messages {
-            undos.push_back(self.edits.undo(message));
-            self.edits.apply(message);
+        let mut refused = Vec::new();
+        for (at, message) in messages.iter_mut().enumerate() {
+            let undo = self.edits.undo(message);
+            match self.edits.apply(message) {
+                Ok(()) => undos.push_back(undo),
+                Err(e) => refused.push((at, e)),
+            }
+        }
+        let refused = match refused.is_empty() {
+            true => Vec::new(),
+            false => take_refused(&mut messages, refused),
+        };
+        if messages.is_empty() && !refused.is_empty() {
+            return Ok(SentBatch::from_failures(refused));
         }
         let mut sent = self.inner.send_batch(messages).await?;
         // A `retry` sends these through here again, and a `dlq` keeps the original.
@@ -218,7 +303,19 @@ impl MessagePublisher for MetadataPublisher {
                 }
             }
         }
-        Ok(sent)
+        if refused.is_empty() {
+            return Ok(sent);
+        }
+        Ok(match sent {
+            SentBatch::Ack => SentBatch::from_failures(refused),
+            SentBatch::Partial {
+                responses,
+                mut failed,
+            } => {
+                failed.extend(refused);
+                SentBatch::Partial { responses, failed }
+            }
+        })
     }
 
     crate::traits::forward_publisher_meta!(inner);
@@ -253,7 +350,8 @@ mod tests {
     }
 
     fn edited(yaml: &str, mut message: CanonicalMessage) -> CanonicalMessage {
-        Edits::new(&config(yaml)).unwrap().apply(&mut message);
+        let edits = Edits::new(&config(yaml)).unwrap();
+        edits.apply(&mut message).unwrap();
         message
     }
 
@@ -295,6 +393,82 @@ mod tests {
             Some("id=1%2F..%2Fadmin%3Fx%3D1")
         );
         assert_eq!(message.get_metadata("other"), Some("1/../admin?x=1"));
+    }
+
+    const DOT_EDITS: &str = "{ set: { http_path: '/u/%{payload:id}/orders' }, remove: [gone] }";
+
+    fn with_ids(ids: &[&str]) -> Vec<CanonicalMessage> {
+        let message = |id| CanonicalMessage::from(format!(r#"{{"id":"{id}"}}"#));
+        (ids.iter())
+            .map(|id| message(id).with_metadata_kv("gone", "g"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_dot_segment_on_an_output_fails_only_its_message() {
+        let sink = crate::endpoints::memory::MemoryPublisher::new_local("metadata_dot_out", 8);
+        let channel = sink.channel();
+        let publisher = MetadataPublisher::new(Box::new(sink), &config(DOT_EDITS)).unwrap();
+        let sent = publisher.send_batch(with_ids(&["1", "..", "2"])).await;
+        let SentBatch::Partial { failed, .. } = sent.unwrap() else {
+            panic!("`..` is refused");
+        };
+        let [(message, PublisherError::NonRetryable(_))] = failed.as_slice() else {
+            panic!("one permanent failure: {failed:?}");
+        };
+        assert_eq!(message.get_metadata("gone"), Some("g"));
+        assert!(!message.has_metadata("http_path"));
+        let paths: Vec<_> = (channel.drain_messages().iter())
+            .map(|m| m.get_metadata("http_path").unwrap().to_owned())
+            .collect();
+        assert_eq!(paths, ["/u/1/orders", "/u/2/orders"]);
+
+        assert!(publisher.send(with_ids(&[".."]).remove(0)).await.is_err());
+        let sent = publisher.send_batch(with_ids(&[".", ".."])).await.unwrap();
+        assert!(matches!(sent, SentBatch::Partial { failed, .. } if failed.len() == 2));
+        assert!(channel.drain_messages().is_empty());
+    }
+
+    /// Hands out its batches and records how each is settled.
+    struct Batches(
+        VecDeque<Vec<CanonicalMessage>>,
+        std::sync::Arc<Mutex<Vec<Vec<MessageDisposition>>>>,
+    );
+
+    #[async_trait]
+    impl MessageConsumer for Batches {
+        async fn receive_batch(&mut self, _: usize) -> Result<ReceivedBatch, ConsumerError> {
+            let messages = self.0.pop_front().ok_or(ConsumerError::EndOfStream)?;
+            let settled = self.1.clone();
+            let commit = Box::new(move |dispositions| {
+                settled.lock().unwrap().push(dispositions);
+                Box::pin(async { Ok(()) }) as crate::traits::BoxFuture<'static, _>
+            });
+            Ok(ReceivedBatch { messages, commit })
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dot_segment_on_an_input_drops_only_its_message() {
+        use MessageDisposition::{Ack, Nack};
+        let settled = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let batches = [with_ids(&[".", ".."]), with_ids(&["1", "..", "2"])];
+        let source = Batches(batches.into(), settled.clone());
+        let mut consumer = MetadataConsumer::new(Box::new(source), &config(DOT_EDITS)).unwrap();
+        let batch = consumer.receive_batch(8).await.unwrap();
+        assert_eq!(batch.messages.len(), 2);
+        assert_eq!(
+            batch.messages[1].get_metadata("http_path"),
+            Some("/u/2/orders")
+        );
+        (batch.commit)(vec![Ack, Nack]).await.unwrap();
+        let settled = settled.lock().unwrap();
+        assert!(matches!(settled[0][..], [Ack, Ack]));
+        assert!(matches!(settled[1][..], [Ack, Ack, Nack]));
     }
 
     #[test]
@@ -364,7 +538,7 @@ mod tests {
         let mut reloaded = MetadataMiddleware::default();
         reloaded.set.insert(key.to_lowercase(), value);
         let mut message = CanonicalMessage::from("x");
-        Edits::new(&reloaded).unwrap().apply(&mut message);
+        Edits::new(&reloaded).unwrap().apply(&mut message).unwrap();
         assert_eq!(message.get_metadata("authorization"), Some("Bearer t"));
     }
 
@@ -407,7 +581,7 @@ mod tests {
         let mut undos: VecDeque<_> = messages.iter().map(|m| edits.undo(m)).collect();
         for at in [2, 0, 3, 1] {
             let message = &mut messages[at];
-            edits.apply(message);
+            edits.apply(message).unwrap();
             let undo = take_undo(&mut undos, message).unwrap();
             edits.restore(message, undo);
             assert_eq!(message.get_metadata("n"), Some(at.to_string().as_str()));

@@ -218,6 +218,14 @@ impl CompiledTemplate {
         Self::compile_with(body, EscapeMode::Url)
     }
 
+    /// Whether a value that is not marked `| raw` ends up in the output.
+    pub(crate) fn has_escaped_values(&self) -> bool {
+        self.segments.iter().any(|segment| {
+            matches!(segment, Segment::Token(token)
+                if token.filter != Filter::Raw && !matches!(token.source, Source::Gen(_)))
+        })
+    }
+
     fn push_base64(&self, bytes: &[u8], out: &mut Vec<u8>) {
         let encoded = BASE64.encode(bytes);
         match self.escape {
@@ -933,6 +941,13 @@ fn json_escape_into(s: &str, out: &mut Vec<u8>) {
     let quoted = serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string());
     let inner = &quoted.as_bytes()[1..quoted.len() - 1];
     out.extend_from_slice(inner);
+}
+
+/// Whether a URL path has a `.` or `..` segment, which a server may resolve to another path.
+/// Percent-encoding doesn't prevent that: `%2E` means the same as `.`.
+pub(crate) fn has_dot_segment(path: &str) -> bool {
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    path.split('/').any(|segment| matches!(segment, "." | ".."))
 }
 
 fn percent_encode_into(s: &str, out: &mut Vec<u8>) {
