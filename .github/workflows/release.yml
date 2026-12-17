@@ -293,7 +293,7 @@ jobs:
           fi
           status="$(curl -sS --retry 3 -o /dev/null -w '%{http_code}' \
             -H "Authorization: token ${ANACONDA_API_TOKEN}" \
-            https://api.anaconda.org/authentication || true)"
+            https://api.anaconda.org/user || true)"
           case "$status" in
             200) echo "Anaconda token is valid" ;;
             401) echo "::error::ANACONDA_API_TOKEN is expired or revoked"; exit 1 ;;
