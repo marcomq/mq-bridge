@@ -3628,8 +3628,9 @@ fn python_to_json(obj: &Bound<'_, PyAny>) -> PyResult<JsonValue> {
         .map_err(|err| PyValueError::new_err(format!("failed to serialize JSON payload: {err}")))
 }
 
+/// The alternate form keeps an `anyhow` error's causes, such as the field a config typo names.
 fn to_py_runtime_error(err: impl std::fmt::Display) -> PyErr {
-    PyRuntimeError::new_err(err.to_string())
+    PyRuntimeError::new_err(format!("{err:#}"))
 }
 
 fn install_default_crypto_provider() {

@@ -1,0 +1,18 @@
+orders_enrich:
+  batch_size: 256
+  input:
+    kafka: { url: "127.0.0.1:9092", topic: "orders", group_id: "enricher" }
+  output:
+    # On an output the last middleware wraps the others: dlq catches what retry gave up on.
+    middlewares:
+      - lookup:
+          from:
+            sqlx:
+              url: "postgres://app:app@localhost:5432/app"
+              table: customers
+              lookup_query: "SELECT id, name, tier FROM customers WHERE id IN (%{payload:customer_id}::bigint)"
+          into: customer
+      - retry: { max_attempts: 5 }
+      - dlq: { endpoint: { kafka: { url: "127.0.0.1:9092", topic: "orders.failed" } } }
+    sqlx: { url: "postgres://app:app@localhost:5432/app", table: orders_enriched, columns: auto, key: order_id }
+

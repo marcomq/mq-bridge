@@ -8,11 +8,15 @@ on:
     paths:
       - "examples/rust-and-python/**"
       - "examples/test-without-a-broker/**"
+      - "examples/kafka-enrich-python/**"
+      - "examples/batch-lookups-python/**"
       - ".github/workflows/examples.yml"
   pull_request:
     paths:
       - "examples/rust-and-python/**"
       - "examples/test-without-a-broker/**"
+      - "examples/kafka-enrich-python/**"
+      - "examples/batch-lookups-python/**"
       - ".github/workflows/examples.yml"
   workflow_dispatch:
 
@@ -80,3 +84,41 @@ jobs:
           kill -INT "$rust" && wait "$rust"
           python python/pricing.py &
           ask | tee /dev/stderr | grep '"total_cents":750,"priced_by":"python"'
+
+  kafka-enrich-python:
+    name: kafka-enrich-python
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: examples/kafka-enrich-python
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Run
+        run: |
+          pip install -r python/requirements.txt
+          ./test.sh
+
+  batch-lookups-python:
+    name: batch-lookups-python
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: examples/batch-lookups-python
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Run
+        run: |
+          pip install -r requirements.txt
+          ./test.sh

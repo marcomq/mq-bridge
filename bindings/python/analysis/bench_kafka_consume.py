@@ -9,6 +9,11 @@ parses every value into a dict and sums one field (checked against the seeded to
 - `mqb-consumer`: mq-bridge `Consumer.poll(max=1000)` + `Message.json()`, `commit()` per batch.
 - `mqb-route`: mq-bridge `Route` (kafka -> null) with a batch handler calling `Message.json()`.
 - `mqb-consumer-orjson` / `mqb-route-orjson`: as above, but `orjson.loads(m.payload)`.
+- `mqb-route-single`: the same route with a per-record `with_handler`, the counterpart of a
+  per-record FastStream subscriber.
+- `faststream-aiokafka` / `faststream-confluent`: a FastStream subscriber per record on its
+  aiokafka or confluent backend, `body: dict` (FastStream decodes the JSON), broker logging
+  off; the `-batch` variants subscribe with `batch=True, max_records=1000`.
 
 Every variant runs in its own process. `steady` is records/s from the first record to the
 last; `total` also counts connecting and the group join.
@@ -36,6 +41,8 @@ BATCH = 1000
 VARIANTS = [
     "confluent-json", "confluent-json-default", "confluent-orjson", "aiokafka",
     "mqb-consumer", "mqb-consumer-orjson", "mqb-route", "mqb-route-orjson",
+    "mqb-route-single", "faststream-aiokafka", "faststream-aiokafka-batch",
+    "faststream-confluent", "faststream-confluent-batch",
 ]
 
 
@@ -157,6 +164,47 @@ def run_aiokafka(n: int) -> Tally:
     return uvloop.run(main())
 
 
+def run_faststream(n: int, backend: str, batch: bool) -> Tally:
+    import asyncio
+
+    import uvloop
+
+    if backend == "confluent":
+        from faststream.confluent import KafkaBroker
+    else:
+        from faststream.kafka import KafkaBroker
+
+    broker = KafkaBroker(BROKER, logger=None)
+    t = Tally()
+    done = asyncio.Event()
+    group = {"group_id": f"bench-{uuid.uuid4()}", "auto_offset_reset": "earliest"}
+
+    if batch:
+        @broker.subscriber(TOPIC, batch=True, max_records=BATCH, **group)
+        async def handle_batch(body: list[dict]) -> None:
+            t.begin(len(body))
+            t.add(len(body), sum(b["temp"] for b in body))
+            if t.count >= n:
+                done.set()
+    else:
+        @broker.subscriber(TOPIC, **group)
+        async def handle(body: dict) -> None:
+            t.begin(1)
+            t.add(1, body["temp"])
+            if t.count >= n:
+                done.set()
+
+    async def main() -> Tally:
+        await broker.start()
+        try:
+            await asyncio.wait_for(done.wait(), 120)
+        finally:
+            await broker.stop()
+        return t
+
+    return uvloop.run(main())
+
+
 def kafka_endpoint() -> dict:
     return {"kafka": {"url": BROKER, "topic": TOPIC, "group_id": f"bench-{uuid.uuid4()}"}}
 
@@ -195,6 +243,26 @@ def run_mqb_route(n: int, decode) -> Tally:
     return t
 
 
+def run_mqb_route_single(n: int) -> Tally:
+    from mq_bridge import Route
+
+    t = Tally()
+    done = threading.Event()
+
+    def handler(m):
+        t.begin(1)
+        t.add(1, m.json()["temp"])
+        if t.count >= n:
+            done.set()
+
+    route = Route.from_config({"input": kafka_endpoint(), "output": None, "batch_size": BATCH})
+    route.with_handler(handler)
+    route.start()
+    done.wait(120)
+    route.stop()
+    return t
+
+
 def child(variant: str, n: int) -> None:
     import orjson
 
@@ -215,6 +283,11 @@ def child(variant: str, n: int) -> None:
         t = run_mqb_route(n, lambda m: m.json())
     elif variant == "mqb-route-orjson":
         t = run_mqb_route(n, lambda m: orjson.loads(m.payload))
+    elif variant == "mqb-route-single":
+        t = run_mqb_route_single(n)
+    elif variant.startswith("faststream-"):
+        backend = variant.split("-")[1]
+        t = run_faststream(n, backend, variant.endswith("-batch"))
     else:
         raise SystemExit(f"unknown variant {variant}")
     end = time.perf_counter()
