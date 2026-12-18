@@ -31,6 +31,8 @@
 - [Warehouse sync: Postgres CDC → Bloblang → Snowflake](use-cases/cdc-to-warehouse.md)
 - [LLM triage: classify and route messages](use-cases/llm-ticket-triage.md)
 - [Enrich events and add per-key totals](use-cases/enrich-and-aggregate-orders.md)
+- [Enrich Kafka events from Postgres in Python](use-cases/kafka-enrich-python.md)
+- [Batch database lookups in Python](use-cases/batch-lookups-python.md)
 - [Transactional outbox with Postgres and Kafka](use-cases/transactional-outbox-postgres-kafka.md)
 - [Test message handlers without a broker](use-cases/test-without-a-broker.md)
 

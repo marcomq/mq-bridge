@@ -698,8 +698,15 @@ async fn handle_routed_connection(
     error_replies: bool,
 ) -> anyhow::Result<()> {
     let Some((ws_stream, metadata)) =
-        accept_websocket_connection(stream, tls, authorization, expected_path, message_id_header)
-            .await?
+        accept_websocket_connection(
+            stream,
+            tls,
+            authorization,
+            expected_path,
+            message_id_header,
+            true,
+        )
+        .await?
     else {
         return Ok(());
     };
@@ -895,6 +902,7 @@ async fn handle_direct_connection(
         server.admission.authorization.clone(),
         server.expected_path.clone(),
         server.message_id_header.clone(),
+        server.handler.is_some(),
     )
     .await?
     else {
@@ -1017,10 +1025,18 @@ async fn accept_websocket_connection(
     authorization: Option<Arc<str>>,
     expected_path: Option<String>,
     message_id_header: String,
+    with_headers: bool,
 ) -> anyhow::Result<Option<(ServerWebSocketStream, HandshakeMetadata)>> {
     tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
-        accept_websocket_handshake(stream, tls, authorization, expected_path, message_id_header),
+        accept_websocket_handshake(
+            stream,
+            tls,
+            authorization,
+            expected_path,
+            message_id_header,
+            with_headers,
+        ),
     )
     .await
     .map_err(|_| anyhow::anyhow!("WebSocket handshake timed out"))?
@@ -1032,6 +1048,8 @@ async fn accept_websocket_handshake(
     authorization: Option<Arc<str>>,
     expected_path: Option<String>,
     message_id_header: String,
+    // Only a handler reads the request headers.
+    with_headers: bool,
 ) -> anyhow::Result<Option<(ServerWebSocketStream, HandshakeMetadata)>> {
     let stream = if let Some(acceptor) = tls {
         // The request line is encrypted, so a wrong path is closed after the upgrade.
@@ -1084,7 +1102,7 @@ async fn accept_websocket_handshake(
         headers: HashMap::new(),
     };
 
-    for (name, value) in request.headers() {
+    for (name, value) in request.headers().iter().filter(|_| with_headers) {
         let name_str = name.as_str();
         if matches!(
             name_str,
@@ -1290,7 +1308,7 @@ mod tests {
 
         let accepted = tokio::time::timeout(
             HANDSHAKE_TIMEOUT * 2,
-            accept_websocket_connection(stream, None, None, None, "message-id".to_string()),
+            accept_websocket_connection(stream, None, None, None, "message-id".to_string(), true),
         )
         .await
         .expect("the handshake must not wait for ever");

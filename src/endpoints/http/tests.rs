@@ -3295,6 +3295,37 @@ async fn error_answers_do_not_restart_the_route() {
     .await;
 }
 
+/// A client sees a fixed text for a failure, never the handler's error or the upstream's body.
+#[tokio::test]
+async fn error_answers_do_not_show_the_cause() {
+    use AnsweredBy::*;
+    init_crypto();
+    let (upstream, upstream_handle) = start_fault_route(Inline, "").await;
+    let client = reqwest::Client::new();
+    for answered_by in [Inline, ReadLoop, Upstream] {
+        let (addr, handle) = start_fault_route(answered_by, &upstream).await;
+        for body in ["refused", "busy", "lost", "500"] {
+            // Below the upstream, "500" is the handler's own answer, not a failure.
+            if body == "500" && answered_by != Upstream {
+                continue;
+            }
+            let response = client
+                .post(format!("http://{addr}"))
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            let status = response.status().as_u16();
+            let text = response.text().await.unwrap();
+            let case = format!("{answered_by:?} {body}: {status} {text:?}");
+            assert!(status >= 500, "{case}");
+            assert!(!text.contains(body) && !text.contains("reply"), "{case}");
+        }
+        handle.stop().await;
+    }
+    upstream_handle.stop().await;
+}
+
 #[tokio::test]
 async fn retryable_failures_do_not_restart_the_route() {
     use AnsweredBy::*;

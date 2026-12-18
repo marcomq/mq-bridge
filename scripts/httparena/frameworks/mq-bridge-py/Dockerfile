@@ -3,19 +3,18 @@
 # "mq-bridge-py" is only this entry's name: the PyPI package is `mq-bridge`
 # (imported as `mq_bridge`). Installs its prebuilt wheel and runs server.py on port
 # 8080. The wheel is abi3 (cp38+) manylinux2014, so it works on this base image
-# without compiling from source. Pin MQB_VERSION to a released version.
+# without compiling from source. requirements.txt pins every version.
 FROM python:3.12-slim
-
-ARG MQB_VERSION=2.1.0
 
 RUN groupadd --system appuser \
     && useradd --system --gid appuser --create-home --home-dir /home/appuser --shell /usr/sbin/nologin appuser \
     && mkdir -p /app \
     && chown -R appuser:appuser /app
-# psycopg[binary] powers /fortunes; absent DATABASE_URL it is unused. Jinja2 renders
+# psycopg powers /async-db and /fortunes; absent DATABASE_URL it is unused. Jinja2 renders
 # the page — the fortunes profile requires a real template engine, not string
 # concatenation in the handler.
-RUN pip install --no-cache-dir "mq-bridge==${MQB_VERSION}" "psycopg[binary]>=3.1" "psycopg_pool>=3.2" "jinja2>=3.1"
+COPY requirements.txt /app/requirements.txt
+RUN pip install --no-cache-dir -r /app/requirements.txt
 WORKDIR /app
 COPY --chown=appuser:appuser server.py /app/server.py
 # The fortunes template is a separate artifact, as the profile requires.

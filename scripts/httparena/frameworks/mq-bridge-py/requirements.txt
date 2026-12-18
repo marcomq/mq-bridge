@@ -1,0 +1,7 @@
+# Exact versions, transitive ones included; the arena builds from pinned sources.
+mq-bridge==2.1.0
+psycopg[binary]==3.3.10
+psycopg-pool==3.3.4
+jinja2==3.1.6
+markupsafe==3.0.4
+typing-extensions==4.16.0

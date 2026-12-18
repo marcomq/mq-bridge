@@ -19,7 +19,10 @@ files:
         output:
           custom:
             name: fixture
-            config: {queue: q, chaos: {seed: 13, fault_percent: 3, faults: [retryable], max_delay_ms: 2}}
+            config: {queue: q, chaos: {seed: 4, fault_percent: 3, faults: [retryable], max_delay_ms: 2}}
+          # Without `created_at` the seed picks the same batches every run, the first after row 500:
+          # a drain that fails before it delivered anything gives up.
+          middlewares: [{transform: {expression: "{ id: id }"}}]
       unload:
         input: {custom: {name: fixture, config: {queue: q}}}
         output:

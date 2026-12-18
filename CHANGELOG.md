@@ -2,6 +2,20 @@
 
 All notable changes to `mq-bridge`. Newest first.
 
+## Unreleased
+
+### Changed
+
+- **`websocket`: a direct route without a handler no longer copies the request headers** of
+  each handshake into metadata that nothing reads.
+
+### Fixed
+
+- **Python and Node.js: config errors name the field.** An error raised from the engine kept only
+  its outermost message, so a typo in a route config read `config could not be parsed as a single
+  route body`. It now carries the cause, such as ``unknown field `group`, expected one of …
+  `group_id` …``.
+
 ## 2.1.0 (2026-12-17)
 
 ### Security

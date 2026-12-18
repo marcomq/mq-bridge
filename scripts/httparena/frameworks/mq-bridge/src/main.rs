@@ -203,6 +203,8 @@ fn reorder_arrays(value: &mut Value, k: u64) {
             items.iter_mut().for_each(|item| reorder_arrays(item, k));
         }
         Value::Object(members) => members.values_mut().for_each(|v| reorder_arrays(v, k)),
+        // serde_json reads the integer `-0` as -0.0; whole numbers are always sent as integers.
+        Value::Number(n) if n.is_f64() && n.as_f64() == Some(0.0) => *n = 0.into(),
         _ => {}
     }
 }
