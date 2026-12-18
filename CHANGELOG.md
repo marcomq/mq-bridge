@@ -2,6 +2,13 @@
 
 All notable changes to `mq-bridge`. Newest first.
 
+## Unreleased
+
+### Changed
+
+- **`websocket`: a direct route without a handler no longer copies the request headers** of
+  each handshake into metadata that nothing reads.
+
 ## 2.1.0 (2026-12-17)
 
 ### Security

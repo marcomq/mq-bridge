@@ -183,8 +183,9 @@ that ack each batch individually (NATS JetStream, AMQP, MQTT) accept any order.
 > `mqb.src.amqp_routing_key`/`mqb.src.amqp_delivery_tag`) when its Kafka, NATS, or
 > AMQP source config sets `source_metadata: true` (off by default). Keep `batchSize × per-record cost` under
 > the smallest broker ack deadline (JetStream `AckWait`, AMQP prefetch/timeout, MQTT
-> inflight) or raise it in config. **Kafka has no per-message nack:** `nack` there
-> leaves the offset unadvanced, so redelivery happens on the next run/rebalance.
+> inflight) or raise it in config. **Kafka has no per-message nack:** after a `nack`
+> the consumer stops committing and reconnects, so it reads again from the last committed
+> offset, the later records of that batch included.
 
 ## Custom endpoints and middleware
 
