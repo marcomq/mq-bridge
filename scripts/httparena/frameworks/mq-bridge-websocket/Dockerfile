@@ -1,11 +1,13 @@
 FROM rust:1.94 AS build
 WORKDIR /app
-COPY Cargo.toml .
+# One set of flags for both builds, or the second one compiles every dependency again.
+ENV RUSTFLAGS="-C target-cpu=native"
+COPY Cargo.toml Cargo.lock ./
 RUN mkdir src && echo "fn main() {}" > src/main.rs && \
-    cargo build --release && \
+    cargo build --release --locked && \
     rm -rf src target/release/httparena-mqbridge-ws* target/release/deps/httparena_mqbridge_ws*
 COPY src ./src
-RUN RUSTFLAGS="-C target-cpu=native" cargo build --release
+RUN cargo build --release --locked
 
 FROM debian:bookworm-slim
 COPY --from=build /app/target/release/httparena-mqbridge-ws /server

@@ -1,0 +1,37 @@
+# HttpArena gRPC entry for mq-bridge (Rust): benchmark.BenchmarkService/GetSum
+# served by the library's gRPC server mode, h2c on 8080 and h2-over-TLS on 8443.
+#
+# No generated service code: build.rs compiles benchmark.proto to a descriptor
+# set, and the library serves the named unary method from it, handing each call
+# to the route as canonical proto3 JSON.
+[package]
+name = "httparena-mqbridge-grpc"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Standalone: not a member of the mq-bridge workspace above it.
+[workspace]
+
+[[bin]]
+name = "httparena-mqbridge-grpc"
+path = "src/main.rs"
+
+[dependencies]
+mq-bridge = { git = "https://github.com/marcomq/mq-bridge", tag = "v2.1.0", default-features = false, features = ["grpc", "rustls-aws-lc"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+mimalloc = { version = "0.1", default-features = false }
+# Install the process-default rustls crypto provider before the TLS endpoint.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+
+[build-dependencies]
+protoc-bin-vendored = "3"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"

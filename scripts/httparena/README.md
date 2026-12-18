@@ -11,8 +11,8 @@ via `meta.json`.
 | Directory                | Language | Port  | Profiles |
 |--------------------------|----------|-------|----------|
 | `frameworks/mq-bridge/`            | Rust   | 8080-8082 + 8443 | baseline, async, latency-1m, latency-10k, connections-1m, uneven-con, json, limited-conn, json-comp, json-tls, 8gbit, static-tls, async-db, fortunes, baseline-h2, static-h2, baseline-h2c, json-h2c; spec h1, h2 |
-| `frameworks/mq-bridge-h2c/`        | Rust   | 8082 | baseline-h2c, json-h2c |
 | `frameworks/mq-bridge-websocket/`  | Rust   | 8080 | echo-ws, echo-ws-pipeline, echo-ws-limited; spec ws |
+| `frameworks/mq-bridge-grpc/`       | Rust   | 8080 + 8443 | unary-grpc, unary-grpc-tls |
 | `frameworks/mq-bridge-py/`         | Python | 8080-8082 + 8443 | baseline, latency-1m, latency-10k, connections-1m, uneven-con, limited-conn, json, json-comp, 8gbit, async-db, fortunes, json-tls, baseline-h2, static-tls, static-h2, baseline-h2c, json-h2c, async; spec h1, h2 |
 
 ## Endpoint contract (implemented)
@@ -43,18 +43,15 @@ profiles still run.
 
 ## How it works
 
-- **Auto for core, explicit H2 for h2c.** mq-bridge's default HTTP server uses
+- **HTTP/1.1 and h2c on one port.** mq-bridge's default HTTP server uses
   hyper-util's `AutoBuilder`, which negotiates HTTP/1.1 **and** HTTP/2
-  prior-knowledge (h2c) on the same plaintext port. The core `mq-bridge` entry
-  binds **8080** (HTTP/1.1 + h2c) and **8443** (HTTP/2 over TLS) in one process,
-  sharing the same handler; `mq-bridge-h2c` uses the library's
-  `server_protocol = http2_only` setting on **8082** so HttpArena's explicit
-  h2c profiles cannot fall back to HTTP/1.1.
+  prior-knowledge (h2c) on the same plaintext port. The `mq-bridge` entry
+  serves every listener from one process with the same handler.
 - **HTTP/2 over TLS (`baseline-h2`, `static-h2`).** The library advertises ALPN
   `h2` on the TLS listener, so conformant clients negotiate HTTP/2; the TLS route
   reads its cert/key from `/certs/server.crt` + `/certs/server.key` (overridable
   via `TLS_CERT` / `TLS_KEY`) and is skipped when the certs are absent, so a local
-  plaintext-only run still works. Uses the `ring` crypto provider.
+  plaintext-only run still works. Uses the `aws-lc-rs` crypto provider.
 - **json-comp via response compression.** Setting `compression_enabled: true` (with a
   256-byte threshold) makes the server gzip bodies when the client advertises
   `Accept-Encoding: gzip`, identity otherwise — so the one `/json` handler serves
@@ -63,6 +60,8 @@ profiles still run.
   each inbound frame into a message tagged with `ws_message_type` (text/binary);
   the handler returns it unchanged and the Response output replies on the same
   socket, preserving frame type.
+- **gRPC without generated service code.** `build.rs` compiles `benchmark.proto` to a
+  descriptor set; the library decodes each call to proto3 JSON and encodes the reply.
 - **async-db without the sqlx *endpoint*.** mq-bridge's `sqlx` endpoint models a
   table as a message queue (publisher `INSERT`, consumer polling `SELECT`), which
   has no per-request parameter or request↔reply correlation. So the handler owns
@@ -76,7 +75,6 @@ profiles still run.
 These profiles are intentionally **not** included, because the library cannot
 serve them faithfully without further work:
 
-- **gRPC (`unary-grpc` etc.).** Not implemented in these entries.
 - **HTTP/3 / QUIC.** No `quinn`/`h3` transport in the library; HTTP/3 would need a
   new UDP/QUIC listener, not a config change.
 
@@ -91,23 +89,24 @@ serve them faithfully without further work:
 ```text
 scripts/httparena/frameworks/
   mq-bridge/           Cargo.toml  Dockerfile  meta.json  src/main.rs   # core: 8080 (H/1.1 + h2c) + 8443 (h2 over TLS)
-  mq-bridge-h2c/       Cargo.toml  Dockerfile  meta.json  src/main.rs   # explicit h2c on 8082
   mq-bridge-websocket/ Cargo.toml  Dockerfile  meta.json  src/main.rs   # echo-ws on 8080
-  mq-bridge-py/        Dockerfile  meta.json   server.py               # Python core on 8080
+  mq-bridge-grpc/      Cargo.toml  Dockerfile  meta.json  src/main.rs  build.rs  proto/   # 8080 (h2c) + 8443 (TLS)
+  mq-bridge-py/        Dockerfile  meta.json  requirements.txt  server.py   # Python core on 8080
 ```
 
 ## Submitting upstream
 
-1. Pin the version: the Rust HTTP entry pins tag `v2.1.0` of this repo (the first with
-   `StaticFiles`), the WebSocket entry `v2.0.0`, and
-   the Python `Dockerfile` pins `MQB_VERSION=2.1.0` (PyPI package `mq-bridge`; the first with `async def` handlers) —
+1. Pin the version: the Rust entries pin tag `v2.1.0` of this repo in `Cargo.toml` and
+   `Cargo.lock`, the Python entry pins `mq-bridge==2.1.0` in `requirements.txt` —
    bump to the release you want to benchmark.
 2. HttpArena is the source of truth once an entry is merged there: maintainers
    edit `meta.json` (e.g. retiring profiles), and entries get reworked in PRs on
    that repo. Copy the arena's `frameworks/<name>/` back here before changing an
-   entry, or the two copies drift and later changes do not apply.
+   entry, or the two copies drift and later changes do not apply. The only intended
+   difference is the `[workspace]` table in each Rust `Cargo.toml` here: leave it out
+   in the arena.
 3. Fork `MDA2AV/HttpArena` and copy each `scripts/httparena/frameworks/<name>/`
    into the fork's `frameworks/<name>/`.
 4. On the PR, validate and benchmark per framework:
-   `/validate -f mq-bridge`, `/benchmark -f mq-bridge` (repeat for `-h2c`,
+   `/validate -f mq-bridge`, `/benchmark -f mq-bridge` (repeat for `-grpc`,
    `-websocket`, `-py`).

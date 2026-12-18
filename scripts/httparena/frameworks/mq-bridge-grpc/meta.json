@@ -1,0 +1,15 @@
+{
+  "display_name": "mq-bridge",
+  "language": "Rust",
+  "type": "emerging",
+  "mode": "standard",
+  "engine": "mq-bridge",
+  "description": "mq-bridge gRPC server mode serving benchmark.BenchmarkService/GetSum without generated service code: build.rs compiles benchmark.proto to a descriptor set, the library decodes each unary call to canonical proto3 JSON for a grpc->response route, and encodes the handler's JSON reply back to SumReply. h2c on 8080, h2 over TLS on 8443.",
+  "repo": "https://github.com/marcomq/mq-bridge",
+  "enabled": true,
+  "tests": [
+    "unary-grpc",
+    "unary-grpc-tls"
+  ],
+  "maintainers": []
+}

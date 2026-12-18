@@ -6,8 +6,7 @@
 # in via a pinned git reference. hyper-util's auto connection builder serves both
 # HTTP/1.1 and HTTP/2 prior-knowledge (h2c) on the plaintext port; the same
 # builder runs behind the TLS listener, where the library now advertises ALPN
-# `h2`. Pinned to a commit so benchmarks are reproducible: `StaticFiles` is newer than
-# v2.0.0, so this moves to `tag = "v2.1.0"` once that release is published.
+# `h2`. Pinned to a released `tag` so benchmarks are reproducible.
 [package]
 name = "httparena-mqbridge"
 version = "0.1.1"
@@ -25,12 +24,13 @@ path = "src/main.rs"
 # `rustls-aws-lc` selects the crypto provider for the TLS (8443) listener;
 # `sqlx` pulls in the library's re-exported sqlx (`mq_bridge::sqlx`) for the
 # async-db and fortunes profiles, keeping one sqlx version in the graph.
-mq-bridge = { git = "https://github.com/marcomq/mq-bridge", rev = "9a8c240756f7b63657473497ea5f51a811774507", default-features = false, features = ["http", "rustls-aws-lc", "sqlx"] }
+mq-bridge = { git = "https://github.com/marcomq/mq-bridge", tag = "v2.1.0", default-features = false, features = ["http", "rustls-aws-lc", "sqlx"] }
 # Only adds sqlx's `json` feature (for `sqlx::types::Json`) to the library's sqlx.
 sqlx = { version = "0.9", default-features = false, features = ["json"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "fs", "time"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# `float_roundtrip`: a fraction in a posted document is read as the double it names.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 anyhow = "1"
 mimalloc = { version = "0.1", default-features = false }
 # Zero-copy response bodies.

@@ -594,8 +594,8 @@ dependencies = [
 
 [[package]]
 name = "mq-bridge"
-version = "2.0.0"
-source = "git+https://github.com/marcomq/mq-bridge?tag=v2.0.0#2770230d06b142483376b008be01eaff7498447a"
+version = "2.1.0"
+source = "git+https://github.com/marcomq/mq-bridge?tag=v2.1.0#4cbc183c19868afd3e8b9f7c6a4741531d455128"
 dependencies = [
  "anyhow",
  "async-channel",

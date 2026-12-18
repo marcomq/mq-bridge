@@ -194,7 +194,9 @@ def dispatch(message: Message) -> Message:
             return Message(b"")
         content_type = metadata.get("content-type", "")
         if path == "/deserialization":
-            return deserialization(message, content_type, metadata.get("http_query", ""))
+            return deserialization(
+                message, content_type, metadata.get("http_query", "")
+            )
         if path == "/upload":
             return upload(message, content_type)
     raise HttpError(404)
