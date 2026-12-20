@@ -255,6 +255,8 @@ pub use rumqttc;
 pub use tokio_websockets;
 #[cfg(feature = "zeromq")]
 pub use zeromq;
+#[cfg(feature = "zeromq-omq")]
+pub use omq_tokio;
 #[cfg(feature = "aws")]
 pub use {aws_config, aws_sdk_sns, aws_sdk_sqs};
 #[cfg(feature = "grpc")]

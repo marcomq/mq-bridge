@@ -4,6 +4,15 @@ All notable changes to `mq-bridge`. Newest first.
 
 ## Unreleased
 
+### Added
+
+- **`zeromq::curve` provisions CURVE keys** for an application that creates its own identity:
+  `generate_secret_z85`, `public_from_secret_z85` and `validate_public_z85`, as Z85 strings for
+  `ZeroMqCurveConfig`. No direct `omq-tokio` dependency is needed; errors never contain the key.
+  Only with `zeromq-omq`.
+- **`mq_bridge::omq_tokio` re-exports the omq.rs crate** with `zeromq-omq`, as the other
+  driver crates are.
+
 ### Changed
 
 - **`websocket`: a direct route without a handler no longer copies the request headers** of

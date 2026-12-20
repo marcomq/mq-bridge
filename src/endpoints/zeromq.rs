@@ -15,6 +15,8 @@
 #[cfg(any(feature = "zeromq", feature = "zeromq-omq"))]
 pub(crate) mod codec;
 #[cfg(feature = "zeromq-omq")]
+pub mod curve;
+#[cfg(feature = "zeromq-omq")]
 pub mod omq;
 #[cfg(feature = "zeromq")]
 pub mod zmq;
