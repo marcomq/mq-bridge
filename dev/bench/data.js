@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797853563397,
+  "lastUpdate": 1797853566168,
   "repoUrl": "https://github.com/marcomq/mq-bridge",
   "entries": {
     "Rust Benchmark": [
@@ -116031,6 +116031,118 @@ window.BENCHMARK_DATA = {
           {
             "name": "c10+parallel(in) 100000/s p99",
             "value": 42.302,
+            "unit": "µs"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "marco.mengelkoch",
+            "username": "marcomq",
+            "email": "Mmengelkoch@gmx.de"
+          },
+          "committer": {
+            "name": "marco.mengelkoch",
+            "username": "marcomq",
+            "email": "Mmengelkoch@gmx.de"
+          },
+          "id": "9f4b8603d8e49a393ecb824294c1182e7805013f",
+          "message": "update docs and examples",
+          "timestamp": "2026-12-18T14:19:28Z",
+          "url": "https://github.com/marcomq/mq-bridge/commit/9f4b8603d8e49a393ecb824294c1182e7805013f"
+        },
+        "date": 1797853565782,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "c1 1000/s p50",
+            "value": 17.483,
+            "unit": "µs"
+          },
+          {
+            "name": "c1 1000/s p99",
+            "value": 27.552,
+            "unit": "µs"
+          },
+          {
+            "name": "c1 10000/s p50",
+            "value": 13.936,
+            "unit": "µs"
+          },
+          {
+            "name": "c1 10000/s p99",
+            "value": 47.735,
+            "unit": "µs"
+          },
+          {
+            "name": "c1 100000/s p50",
+            "value": 9.359,
+            "unit": "µs"
+          },
+          {
+            "name": "c1 100000/s p99",
+            "value": 20.806,
+            "unit": "µs"
+          },
+          {
+            "name": "c10 1000/s p50",
+            "value": 18.094,
+            "unit": "µs"
+          },
+          {
+            "name": "c10 1000/s p99",
+            "value": 36.058,
+            "unit": "µs"
+          },
+          {
+            "name": "c10 10000/s p50",
+            "value": 13.981,
+            "unit": "µs"
+          },
+          {
+            "name": "c10 10000/s p99",
+            "value": 26.43,
+            "unit": "µs"
+          },
+          {
+            "name": "c10 100000/s p50",
+            "value": 9.995,
+            "unit": "µs"
+          },
+          {
+            "name": "c10 100000/s p99",
+            "value": 24.481,
+            "unit": "µs"
+          },
+          {
+            "name": "c10+parallel(in) 1000/s p50",
+            "value": 20.023,
+            "unit": "µs"
+          },
+          {
+            "name": "c10+parallel(in) 1000/s p99",
+            "value": 29.641,
+            "unit": "µs"
+          },
+          {
+            "name": "c10+parallel(in) 10000/s p50",
+            "value": 14.738,
+            "unit": "µs"
+          },
+          {
+            "name": "c10+parallel(in) 10000/s p99",
+            "value": 19.332,
+            "unit": "µs"
+          },
+          {
+            "name": "c10+parallel(in) 100000/s p50",
+            "value": 10.049,
+            "unit": "µs"
+          },
+          {
+            "name": "c10+parallel(in) 100000/s p99",
+            "value": 69.247,
             "unit": "µs"
           }
         ]
