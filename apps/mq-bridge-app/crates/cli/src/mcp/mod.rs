@@ -630,7 +630,7 @@ impl BridgeMcp {
         let input = match args.input {
             Some(endpoint) => endpoint,
             None => {
-                std::fs::create_dir_all(&dir).map_err(|e| {
+                create_inbox(&dir).map_err(|e| {
                     internal(format!("could not create inbox {}: {e}", dir.display()))
                 })?;
                 agent_spool_endpoint(&dir, false)?
@@ -1002,6 +1002,7 @@ const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 pub async fn run(
     transport: String,
     bind: Option<String>,
+    allowed_hosts: Vec<String>,
     report_to_ui: bool,
     agent_bus: bool,
     workspace_path: String,
@@ -1026,7 +1027,10 @@ pub async fn run(
 
     match transport.as_str() {
         "stdio" => run_stdio(server).await,
-        "http" => run_http(server, bind.unwrap_or_else(|| "127.0.0.1:9092".to_string())).await,
+        "http" => {
+            let bind = bind.unwrap_or_else(|| "127.0.0.1:9092".to_string());
+            run_http(server, bind, allowed_hosts).await
+        }
         other => anyhow::bail!("unknown --transport '{other}' (expected 'stdio' or 'http')"),
     }
 }
@@ -1041,14 +1045,70 @@ async fn run_stdio(server: BridgeMcp) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn run_http(server: BridgeMcp, bind: String) -> anyhow::Result<()> {
+/// Origins of web pages that may call the HTTP transport; clients that aren't browsers send none.
+const LOCAL_ORIGINS: [&str; 3] = ["http://localhost:*", "http://127.0.0.1:*", "http://[::1]:*"];
+
+/// `Host` values served without `--allowed-host`.
+const LOCAL_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
+
+/// The token without surrounding whitespace. A blank one counts as none, so an empty variable
+/// can't pass for protection.
+fn usable_token(value: Option<String>) -> Option<String> {
+    value
+        .map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty())
+}
+
+/// Whether others than this machine may reach the server. An allowed host counts as well: it
+/// means that a proxy forwards to a local bind.
+fn serves_other_hosts(address: std::net::SocketAddr, allowed_hosts: &[String]) -> bool {
+    !allowed_hosts.is_empty() || !address.ip().is_loopback()
+}
+
+async fn run_http(
+    server: BridgeMcp,
+    bind: String,
+    allowed_hosts: Vec<String>,
+) -> anyhow::Result<()> {
+    let token = usable_token(std::env::var("MQB_MCP_TOKEN").ok());
+    let listener = tokio::net::TcpListener::bind(&bind).await?;
+    info!("MCP server listening on http://{bind}/ (streamable HTTP)");
+    if token.is_none() && serves_other_hosts(listener.local_addr()?, &allowed_hosts) {
+        tracing::warn!(
+            "MCP on {bind} has no authentication: anyone who reaches it can use its tools. \
+             Set MQB_MCP_TOKEN; the next major version requires it for a non-local --bind"
+        );
+    }
+    serve_http(server, listener, allowed_hosts, token).await
+}
+
+/// Whether the request carries `Authorization: Bearer <token>`.
+fn has_bearer_token(headers: &hyper::HeaderMap, token: &str) -> bool {
+    use subtle::ConstantTimeEq;
+    headers
+        .get(hyper::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split_once(' '))
+        .is_some_and(|(scheme, sent)| {
+            scheme.eq_ignore_ascii_case("bearer")
+                && bool::from(sent.trim().as_bytes().ct_eq(token.as_bytes()))
+        })
+}
+
+async fn serve_http(
+    server: BridgeMcp,
+    listener: tokio::net::TcpListener,
+    allowed_hosts: Vec<String>,
+    token: Option<String>,
+) -> anyhow::Result<()> {
+    use http_body_util::{BodyExt, Empty};
     use hyper_util::{
         rt::{TokioExecutor, TokioIo},
         server::conn::auto::Builder,
         service::TowerToHyperService,
     };
     use rmcp::transport::streamable_http_server::{
-        StreamableHttpService, session::local::LocalSessionManager,
+        StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
     };
 
     // One shared server across all sessions, so routes, publishers and metrics
@@ -1057,25 +1117,48 @@ async fn run_http(server: BridgeMcp, bind: String) -> anyhow::Result<()> {
     let service = TowerToHyperService::new(StreamableHttpService::new(
         move || Ok(server.clone()),
         LocalSessionManager::default().into(),
-        Default::default(),
+        StreamableHttpServerConfig::default()
+            .with_allowed_hosts(
+                LOCAL_HOSTS
+                    .map(String::from)
+                    .into_iter()
+                    .chain(allowed_hosts),
+            )
+            .with_allowed_origins(LOCAL_ORIGINS),
     ));
-
-    let listener = tokio::net::TcpListener::bind(&bind).await?;
-    info!("MCP server listening on http://{bind}/ (streamable HTTP)");
+    let token: Option<Arc<str>> = token.map(Into::into);
 
     loop {
         let io = tokio::select! {
             _ = crate::shutdown_requested() => break,
             accept = listener.accept() => match accept {
                 Ok((stream, _)) => TokioIo::new(stream),
-                // A transient accept error must not tear down the whole server.
+                // An accept error must not tear down the server; a lasting one, such as no
+                // free file descriptors, must not spin either.
                 Err(e) => {
                     tracing::warn!("MCP http accept error: {e}");
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                     continue;
                 }
             },
         };
-        let service = service.clone();
+        let (service, token) = (service.clone(), token.clone());
+        let service = hyper::service::service_fn(move |request: hyper::Request<_>| {
+            let refused = token
+                .as_deref()
+                .is_some_and(|token| !has_bearer_token(request.headers(), token));
+            let service = service.clone();
+            async move {
+                if refused {
+                    let response = hyper::Response::builder()
+                        .status(hyper::StatusCode::UNAUTHORIZED)
+                        .header(hyper::header::WWW_AUTHENTICATE, "Bearer")
+                        .body(Empty::new().boxed());
+                    return Ok(response.expect("a static response is valid"));
+                }
+                hyper::service::Service::call(&service, request).await
+            }
+        });
         tokio::spawn(async move {
             let _ = Builder::new(TokioExecutor::default())
                 .serve_connection(io, service)

@@ -70,6 +70,9 @@ use std::{collections::HashMap, sync::Arc};
 
 use crate::traits::Handler;
 
+/// How deep endpoints may nest or refer to each other; anything deeper is taken for a cycle.
+pub(crate) const MAX_ENDPOINT_DEPTH: usize = 16;
+
 /// The top-level configuration is a map of named routes.
 /// The key is the route name (e.g., "kafka_to_nats").
 ///

@@ -54,7 +54,7 @@ since: "2.0.0"            # first release with what it needs; older binaries ski
 requires: [postgres]      # services to start in Docker, named like their Compose files
 env:                      # set for every command
   MQB_PLUGIN_CALL_TIMEOUT_SECS: "1"
-files:                    # written into the scenario's directory before the first step
+files:                    # written into the scenario's directory before the first step, with their folders
   in.jsonl: {rows: 2000}  # {"id":0,"name":"row-0"} ... one per line
   in.csv: {rows: 10, csv: true}   # id,name header, then 0,row-0 ...
   config.yaml: |          # literal content
@@ -79,7 +79,7 @@ expect:                   # after the last step; lines are rows, a row's id is i
     header: id,name       # each file starts with it, and never repeats it
 ```
 
-Arguments and file contents may use `{{dir}}`, the scenario's directory (also the
+Arguments, `env` values and file contents may use `{{dir}}`, the scenario's directory (also the
 working directory of every command), and `{{fixture_plugin}}`, the path of the fixture
 plugin library. Plugin discovery is off (`MQB_PLUGIN_DISCOVERY=0`), so only plugins named
 with `--plugin` load.

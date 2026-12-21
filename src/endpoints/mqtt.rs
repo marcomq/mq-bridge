@@ -1066,13 +1066,12 @@ async fn run_eventloop(
                             EventWrapper::V3(rumqttc::Event::Incoming(incoming)) => match incoming {
                                 rumqttc::Incoming::Publish(p) => {
                                     if let Some(tx) = &message_tx {
-                                        let topic = p.topic.clone();
                                         let msg = publish_to_canonical_message_v3(&p);
+                                        trace!(message_id = %format!("{:032x}", msg.message_id), topic = %p.topic, "Received MQTT v3 message");
                                         let ack = if acks.is_some() && p.qos != QoS::AtMostOnce { MqttAck::V3(p) } else { MqttAck::None };
                                         let internal = MqttInternalMessage {
                                             msg, ack
                                         };
-                                        trace!(message_id = %format!("{:032x}", internal.msg.message_id), %topic, "Received MQTT v3 message");
                                         // A closed receiver means the consumer is closing: unacked, the
                                         // broker redelivers it, and the stop branch ends the loop.
                                         let _ = tx.send(internal).await;

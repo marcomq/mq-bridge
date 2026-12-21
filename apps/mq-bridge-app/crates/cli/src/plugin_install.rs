@@ -580,7 +580,9 @@ mod tests {
 
         let dir2 = temp_dir("owner2");
         unpack(&plugin, "demo_go", &dir2).unwrap();
-        let error = unpack(&with_helper(b"v1"), "demo", &dir2).unwrap_err().to_string();
+        let error = unpack(&with_helper(b"v1"), "demo", &dir2)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("not installed by plugin"), "{error}");
         assert_eq!(std::fs::read(dir2.join(&shared)).unwrap(), b"plugin");
         assert!(!dir2.join(&demo).exists());

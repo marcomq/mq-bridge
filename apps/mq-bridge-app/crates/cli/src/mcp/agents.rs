@@ -31,6 +31,40 @@ pub(crate) fn agents_root() -> anyhow::Result<PathBuf> {
     Ok(PathBuf::from(home).join(".mqb-agents"))
 }
 
+/// Creates an agent's inbox, readable only by its owner; an existing one stays as it is.
+pub(crate) fn create_inbox(dir: &std::path::Path) -> std::io::Result<()> {
+    mq_bridge_app::status_registry::private_dir_builder()
+        .recursive(true)
+        .create(dir)
+}
+
+/// Creates the file `agent-listen` writes to without `--to`. The temp folder may be shared and
+/// the name is known, so nobody else may read the file or have put it there first.
+#[cfg(unix)]
+pub(crate) fn create_mail_file(path: &std::path::Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        // Without O_NONBLOCK, opening a FIFO waits for a reader.
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    // SAFETY: `geteuid` takes no arguments, touches no memory and cannot fail.
+    if !metadata.is_file() || metadata.uid() != unsafe { libc::geteuid() } {
+        anyhow::bail!("it is not a regular file of this user");
+    }
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+/// Windows has a temp folder per user.
+#[cfg(not(unix))]
+pub(crate) fn create_mail_file(_path: &std::path::Path) -> anyhow::Result<()> {
+    Ok(())
+}
+
 /// One agent name is one directory name, so anything that could escape the root
 /// or collide with `dir_spool`'s own control files is rejected.
 ///
@@ -143,4 +177,33 @@ pub(super) fn agent_peers() -> Vec<serde_json::Value> {
         .collect();
     peers.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     peers
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::create_mail_file;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn the_mail_file_is_private_and_no_symlink() {
+        let dir = std::env::temp_dir().join(format!("mqb-mail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mode = |path: &std::path::Path| path.metadata().unwrap().permissions().mode() & 0o777;
+
+        let new = dir.join("new.jsonl");
+        create_mail_file(&new).unwrap();
+        assert_eq!(mode(&new), 0o600);
+
+        let old = dir.join("old.jsonl");
+        std::fs::write(&old, "mail\n").unwrap();
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o644)).unwrap();
+        create_mail_file(&old).unwrap();
+        assert_eq!(mode(&old), 0o600);
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "mail\n");
+
+        let link = dir.join("link.jsonl");
+        symlink(&old, &link).unwrap();
+        assert!(create_mail_file(&link).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

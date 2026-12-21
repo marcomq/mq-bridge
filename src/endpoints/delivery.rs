@@ -7,7 +7,7 @@
 //! route asks here, and a custom endpoint answers through its factory.
 
 use super::*;
-use crate::models::NameBy;
+use crate::models::{MAX_ENDPOINT_DEPTH, NameBy};
 use crate::route::{TransientPublishFailurePolicy, get_endpoint};
 use tracing::info;
 
@@ -41,14 +41,13 @@ pub(crate) fn source_replays_from_start(
     no_resume: bool,
     depth: usize,
 ) -> bool {
-    const MAX_DEPTH: usize = 16;
     let no_resume =
         no_resume && crate::endpoints::backends::input_applies_no_resume(&endpoint.endpoint_type);
     // A checkpoint opens only with both a cursor id and a store.
     let unsaved = |cursor_id: &Option<String>, store: &Option<String>| {
         no_resume || cursor_id.is_none() || store.is_none()
     };
-    if depth > MAX_DEPTH
+    if depth > MAX_ENDPOINT_DEPTH
         || endpoint
             .middlewares
             .iter()
@@ -106,14 +105,13 @@ pub(crate) fn source_replays_from_start(
 /// Whether this input durably saves how far it has read: a checkpoint or a replication slot.
 /// `sequence` children ignore `no_resume`, so they are checked without it.
 pub(crate) fn input_saves_position(endpoint: &Endpoint, no_resume: bool, depth: usize) -> bool {
-    const MAX_DEPTH: usize = 16;
     let no_resume =
         no_resume && crate::endpoints::backends::input_applies_no_resume(&endpoint.endpoint_type);
     let saved = |cursor_id: &Option<String>, store: &Option<String>| {
         !no_resume && cursor_id.is_some() && store.is_some()
     };
     match &endpoint.endpoint_type {
-        _ if depth > MAX_DEPTH => false,
+        _ if depth > MAX_ENDPOINT_DEPTH => false,
         EndpointType::PostgresCdc(config) => !config.temporary_slot,
         EndpointType::Sqlx(config) => {
             config.publication.is_some()
@@ -156,7 +154,7 @@ pub(crate) fn rewrite_sinks(
     depth: usize,
     rewrite: &mut dyn FnMut(&mut Endpoint) -> Option<String>,
 ) -> Vec<String> {
-    if depth > 16 {
+    if depth > MAX_ENDPOINT_DEPTH {
         return Vec::new();
     }
     let mut changed: Vec<String> = Vec::new();
@@ -276,17 +274,36 @@ pub(crate) fn sync_file_sinks_behind_saved_position(
     Some(output)
 }
 
-/// The `mqb.src.*` family a positioned input stamps; see [`supports_source_metadata`].
+const KAFKA_POSITION: &str = "mqb.src.kafka_";
+const POSTGRES_POSITION: &str = "mqb.src.postgres_";
+const MONGODB_POSITION: &str = "mqb.src.mongodb_";
+const FILE_POSITION: &str = "mqb.src.file_";
+const SQLX_POSITION: &str = "mqb.src.sqlx_";
+
+/// The `mqb.src.*` family an input stamps that
+/// [`SourcePosition`](crate::support::source_ranges::SourcePosition) can turn into a replay
+/// position. NATS and AMQP also emit provenance under `source_metadata`, but a routing key is
+/// not a replayable offset: admitting them would start the route and fail on the first message.
 pub(crate) fn source_position_prefix(endpoint_type: &EndpointType) -> Option<&'static str> {
+    use crate::models::MongoConsume::{CaptureAll, CaptureNew};
     match endpoint_type {
-        EndpointType::Kafka(_) => Some("mqb.src.kafka_"),
-        EndpointType::PostgresCdc(_) => Some("mqb.src.postgres_"),
-        EndpointType::Sqlx(config) if config.publication.is_some() => Some("mqb.src.postgres_"),
-        EndpointType::Sqlx(config) if config.cursor_column.is_some() => Some("mqb.src.sqlx_"),
-        EndpointType::MongoDb(_) if supports_source_metadata(endpoint_type) => {
-            Some("mqb.src.mongodb_")
+        EndpointType::Kafka(_) => Some(KAFKA_POSITION),
+        EndpointType::PostgresCdc(_) => Some(POSTGRES_POSITION),
+        EndpointType::Sqlx(config) if config.publication.is_some() => Some(POSTGRES_POSITION),
+        // A polling cursor is itself a replay position, provided it is a unique integer;
+        // the reader rejects text and repeated values rather than naming records wrongly.
+        EndpointType::Sqlx(config) if config.cursor_column.is_some() => Some(SQLX_POSITION),
+        // The change-stream reader positions changes by cluster time and its initial
+        // snapshot by `_id` scan index. The `consumer`/`snapshot` readers have neither.
+        EndpointType::MongoDb(config)
+            if matches!(config.consume, Some(CaptureNew | CaptureAll) | None) =>
+        {
+            Some(MONGODB_POSITION)
         }
-        EndpointType::File(_) => Some("mqb.src.file_"),
+        // Every file mode positions records by index. Only `consume` reproduces that index
+        // across runs; the others add a run epoch, which keeps them ordered and distinct
+        // but not deduplicated. That is a weaker guarantee, not an invalid setup.
+        EndpointType::File(_) => Some(FILE_POSITION),
         _ => None,
     }
 }
@@ -358,15 +375,6 @@ pub(crate) fn idempotent_write(
     }
 }
 
-/// The `load_mode` of a SQL or MongoDB endpoint.
-pub(crate) fn load_mode(endpoint: &Endpoint) -> Option<crate::models::SqlLoadMode> {
-    match &endpoint.endpoint_type {
-        EndpointType::Sqlx(config) => config.load_mode,
-        EndpointType::MongoDb(config) => config.load_mode,
-        _ => None,
-    }
-}
-
 /// Whether `input` is a server whose clients wait on an open port and resend what failed; the
 /// input itself redelivers nothing.
 pub(crate) fn serves_clients(input: &Endpoint) -> bool {
@@ -395,4 +403,375 @@ pub(crate) fn transient_publish_failure_policy(
         }
         _ => TransientPublishFailurePolicy::StopRoute,
     }
+}
+
+pub(super) fn source_position_unavailable(route_name: &str) -> anyhow::Error {
+    anyhow!(
+        "[route:{route_name}] 'name_by: source_position' on a file/object_store output requires an input that carries a replay position: kafka, postgres_cdc, sqlx, mongodb (change stream) or file"
+    )
+}
+
+/// Whether two paths name one file, through a symlink or a hard link too.
+fn is_same_file(a: &str, b: &str) -> bool {
+    let canonical = |path: &str| std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
+    if canonical(a) == canonical(b) {
+        return true;
+    }
+    #[cfg(unix)]
+    if let (Ok(a), Ok(b)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+        use std::os::unix::fs::MetadataExt;
+        return a.dev() == b.dev() && a.ino() == b.ino();
+    }
+    false
+}
+
+/// A `file` route that reads the path it writes would feed itself.
+pub(crate) fn check_distinct_files(
+    route_name: &str,
+    input: &Endpoint,
+    output: &Endpoint,
+) -> Result<()> {
+    // An endpoint that does not resolve is reported where it is built.
+    let Ok(input) = resolve_endpoint(input, route_name) else {
+        return Ok(());
+    };
+    let EndpointType::File(source) = &input.endpoint_type else {
+        return Ok(());
+    };
+    let writes_source = output_has_sink(
+        route_name,
+        output,
+        &|sink| matches!(sink, EndpointType::File(sink) if is_same_file(&source.path, &sink.path)),
+    );
+    if matches!(writes_source, Ok(true)) {
+        return Err(crate::errors::InvalidConfig(anyhow!(
+            "route '{route_name}': the file source and sink are the same path '{}'; the route would read its own output",
+            source.path
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+/// Rejects a `name_by: source_position` output whose input cannot stamp one. The same check
+/// guards [`create_consumer_from_route_with_source_metadata`]; running it first keeps a route
+/// that is about to be rejected from opening the sink, which for `file` would create the part
+/// directory at `path`.
+pub(crate) fn check_source_position_available(
+    route_name: &str,
+    input: &Endpoint,
+    source_metadata_required: bool,
+) -> Result<()> {
+    if !source_metadata_required {
+        return Ok(());
+    }
+    let resolved = resolve_endpoint(input, route_name)?;
+    if !supports_source_metadata(&resolved.endpoint_type) {
+        return Err(source_position_unavailable(route_name));
+    }
+    Ok(())
+}
+
+/// Whether the input stamps a replay position; see [`source_position_prefix`].
+pub(crate) fn supports_source_metadata(endpoint_type: &EndpointType) -> bool {
+    source_position_prefix(endpoint_type).is_some()
+}
+
+pub(super) fn source_metadata_requested(endpoint_type: &EndpointType) -> bool {
+    match endpoint_type {
+        EndpointType::Kafka(config) => config.source_metadata,
+        EndpointType::Nats(config) => config.source_metadata,
+        EndpointType::Amqp(config) => config.source_metadata,
+        EndpointType::PostgresCdc(config) => config.source_metadata,
+        EndpointType::MongoDb(config) => config.source_metadata,
+        EndpointType::File(config) => config.source_metadata,
+        // Provenance only, not a replay position — so `dir_spool` is deliberately absent
+        // from `source_position_prefix` above. A chunk name orders the queue but says
+        // nothing an idempotent sink could re-derive after the chunk has been drained.
+        EndpointType::DirSpool(config) => config.source_metadata,
+        EndpointType::Sqlx(config) => config.source_metadata,
+        _ => false,
+    }
+}
+
+/// Whether a route's resolved output contains a sink that names what it writes after the
+/// source position, and therefore needs the input to stamp one.
+pub fn output_requires_source_metadata(
+    route_name: &str,
+    endpoint: &Endpoint,
+    source_has_position: bool,
+) -> Result<bool> {
+    output_has_sink(route_name, endpoint, &|endpoint_type| {
+        let name_by = match endpoint_type {
+            EndpointType::File(config) => config.resolved_name_by(source_has_position),
+            EndpointType::ObjectStore(config) => config.resolved_name_by(source_has_position),
+            _ => return false,
+        };
+        name_by == NameBy::SourcePosition
+    })
+}
+
+/// Whether a keyed sink (Mongo `id_field`, SQL `insert_query`) reads a source position, the way
+/// Kafka Connect's JDBC sink keys rows on topic/partition/offset. Unlike positional naming this
+/// only asks for the metadata: it is never an error for an input without a position.
+pub fn output_keys_on_source_position(route_name: &str, endpoint: &Endpoint) -> Result<bool> {
+    const POSITION_KEYS: [&str; 5] = [
+        KAFKA_POSITION,
+        POSTGRES_POSITION,
+        MONGODB_POSITION,
+        FILE_POSITION,
+        SQLX_POSITION,
+    ];
+    let reads_position = |template: &str| POSITION_KEYS.iter().any(|key| template.contains(key));
+    output_has_sink(route_name, endpoint, &|endpoint_type| match endpoint_type {
+        EndpointType::Sqlx(config) => config.insert_query.as_deref().is_some_and(reads_position),
+        EndpointType::MongoDb(config) => config.id_field.as_deref().is_some_and(reads_position),
+        _ => false,
+    })
+}
+
+/// Whether a route's resolved output contains an object-store sink that names objects by write
+/// time. Key order is the only order a bucket has, and above `concurrency: 1` write order is
+/// worker arrival order rather than source order.
+pub fn output_has_write_time_named_object_store(
+    route_name: &str,
+    endpoint: &Endpoint,
+    source_has_position: bool,
+) -> Result<bool> {
+    output_has_sink(
+        route_name,
+        endpoint,
+        &|endpoint_type| matches!(endpoint_type, EndpointType::ObjectStore(config) if config.resolved_name_by(source_has_position) == NameBy::WriteTime),
+    )
+}
+
+/// Names the middleware on `endpoint` that removes messages from a batch, if any.
+///
+/// Only a middleware that drops a message outright counts. One that delays, retries or
+/// rewrites a message leaves the batch dense, which is what matters here.
+fn row_dropping_middleware(endpoint: &Endpoint) -> Option<&'static str> {
+    endpoint
+        .middlewares
+        .iter()
+        .find_map(|middleware| match middleware {
+            Middleware::Filter(_) => Some("the `filter` middleware"),
+            Middleware::Deduplication(_) => Some("the `deduplication` middleware"),
+            // One message per group carrying the first member's position, so a group of
+            // four leaves three holes behind every survivor.
+            Middleware::WeakJoin(_) => Some("the `weak_join` middleware"),
+            // A transform with no configured stage never rejects anything.
+            Middleware::Transform(config)
+                if config.on_error == TransformErrorPolicy::Reject
+                    && !(config.mapping.is_empty()
+                        && config.expression.is_none()
+                        && config.schema.is_none()
+                        && config.schema_file.is_none()) =>
+            {
+                Some("`transform` with `on_error: reject`")
+            }
+            _ => None,
+        })
+}
+
+/// Takes a row-dropping route's object-store sinks off `source_position` naming.
+///
+/// `name_by: auto` resolves to `source_position` whenever the input stamps one, naming each
+/// object after a *contiguous* source range. A batch with holes in it is therefore written as
+/// one object per surviving run: a filter keeping 80% of rows at random turns one PUT into
+/// roughly a hundred, measured at a 220x slowdown. Renumbering positions to close the holes
+/// would forge the replay identity the naming exists to provide, so the honest move is to stop
+/// claiming it.
+///
+/// Only `auto` is relaxed — an explicit `source_position`, or the deprecated `idempotency`
+/// alias, is a request for replay-safe names, holes and all. The `file` sink is untouched:
+/// its `auto` never resolves to `source_position`. A sink behind a `ref` is also left alone,
+/// since the referenced endpoint is resolved from the registry when the publisher is built
+/// and never sees this copy.
+///
+/// Returns the rewritten output and the line to tell the operator, or `None` when nothing
+/// needed relaxing.
+pub fn relax_object_naming(
+    route_name: &str,
+    source_has_position: bool,
+    input: &Endpoint,
+    output: &Endpoint,
+) -> Result<Option<(Endpoint, String)>> {
+    if !source_has_position {
+        return Ok(None);
+    }
+
+    fn visit(
+        route_name: &str,
+        endpoint: &mut Endpoint,
+        dropped_by: Option<&'static str>,
+        depth: usize,
+        relaxed: &mut Option<String>,
+    ) -> Result<()> {
+        if depth > MAX_ENDPOINT_DEPTH {
+            return Err(anyhow!(
+                "[route:{route_name}] output recursion depth exceeded limit of {MAX_ENDPOINT_DEPTH}"
+            ));
+        }
+        // A dropper anywhere above a sink makes every batch beneath it sparse.
+        let mut dropped_by = dropped_by.or_else(|| row_dropping_middleware(endpoint));
+        if let EndpointType::Switch(config) = &endpoint.endpoint_type {
+            // Either switch mode without a `default` drops whatever matches nothing.
+            if config.default.is_none() && !(config.when.is_empty() && config.cases.is_empty()) {
+                dropped_by = dropped_by.or(Some("a `switch` with no `default`"));
+            }
+        }
+        match &mut endpoint.endpoint_type {
+            EndpointType::ObjectStore(config) => {
+                let Some(dropped_by) = dropped_by else {
+                    return Ok(());
+                };
+                if config.name_by != NameBy::Auto || config.idempotency.is_some() {
+                    return Ok(());
+                }
+                config.name_by = NameBy::WriteTime;
+                relaxed.get_or_insert_with(|| {
+                    format!(
+                        "{dropped_by} removes messages from each batch, which would leave every \
+                         object covering one contiguous source range and split each batch into \
+                         many small objects. Naming objects by write time instead; set \
+                         name_by: source_position to keep replay-safe names at that cost."
+                    )
+                });
+            }
+            EndpointType::Reader(output) => {
+                visit(route_name, output, dropped_by, depth + 1, relaxed)?;
+            }
+            other => {
+                for output in other.output_legs_mut() {
+                    visit(route_name, output, dropped_by, depth + 1, relaxed)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    let mut candidate = output.clone();
+    let mut relaxed = None;
+    let mut resolved_input = input.clone();
+    for _ in 0..MAX_ENDPOINT_DEPTH {
+        let EndpointType::Ref(name) = &resolved_input.endpoint_type else {
+            break;
+        };
+        let Some(referenced) = get_endpoint(name) else {
+            break;
+        };
+        resolved_input = referenced;
+    }
+    visit(
+        route_name,
+        &mut candidate,
+        row_dropping_middleware(input).or_else(|| row_dropping_middleware(&resolved_input)),
+        0,
+        &mut relaxed,
+    )?;
+    Ok(relaxed.map(|reason| (candidate, reason)))
+}
+
+/// Walk a resolved output tree — through `fanout`, `switch`, `reader`, `request` and `ref` —
+/// and report whether any leaf sink matches.
+fn output_has_sink(
+    route_name: &str,
+    endpoint: &Endpoint,
+    matches_leaf: &dyn Fn(&EndpointType) -> bool,
+) -> Result<bool> {
+    fn visit(
+        route_name: &str,
+        endpoint: &Endpoint,
+        depth: usize,
+        visited_refs: &mut std::collections::HashSet<String>,
+        matches_leaf: &dyn Fn(&EndpointType) -> bool,
+    ) -> Result<bool> {
+        if depth > MAX_ENDPOINT_DEPTH {
+            return Err(anyhow!(
+                "[route:{route_name}] output recursion depth exceeded limit of {MAX_ENDPOINT_DEPTH}"
+            ));
+        }
+        match &endpoint.endpoint_type {
+            EndpointType::Fanout(outputs) => outputs
+                .iter()
+                .map(|output| visit(route_name, output, depth + 1, visited_refs, matches_leaf))
+                .collect::<Result<Vec<_>>>()
+                .map(|requirements| requirements.into_iter().any(|required| required)),
+            EndpointType::Switch(config) => {
+                let cases_required = config
+                    .cases
+                    .values()
+                    .chain(config.when.iter().map(|case| &case.to))
+                    .map(|output| visit(route_name, output, depth + 1, visited_refs, matches_leaf))
+                    .collect::<Result<Vec<_>>>()?
+                    .into_iter()
+                    .any(|required| required);
+                if cases_required {
+                    Ok(true)
+                } else {
+                    config.default.as_deref().map_or(Ok(false), |output| {
+                        visit(route_name, output, depth + 1, visited_refs, matches_leaf)
+                    })
+                }
+            }
+            EndpointType::Reader(output) => {
+                visit(route_name, output, depth + 1, visited_refs, matches_leaf)
+            }
+            EndpointType::Request(config) => Ok(visit(
+                route_name,
+                &config.to,
+                depth + 1,
+                visited_refs,
+                matches_leaf,
+            )? || visit(
+                route_name,
+                &config.forward_to,
+                depth + 1,
+                visited_refs,
+                matches_leaf,
+            )?),
+            EndpointType::Ref(name) => {
+                if !visited_refs.insert(name.clone()) {
+                    return Err(anyhow!(
+                        "[route:{route_name}] circular output reference detected for endpoint '{name}'"
+                    ));
+                }
+                let referenced = crate::route::get_endpoint(name).ok_or_else(|| {
+                    anyhow!("[route:{route_name}] referenced output endpoint '{name}' not found")
+                })?;
+                let required = visit(
+                    route_name,
+                    &referenced,
+                    depth + 1,
+                    visited_refs,
+                    matches_leaf,
+                );
+                visited_refs.remove(name);
+                required
+            }
+            leaf => Ok(matches_leaf(leaf)),
+        }
+    }
+
+    visit(
+        route_name,
+        endpoint,
+        0,
+        &mut std::collections::HashSet::new(),
+        matches_leaf,
+    )
+}
+
+pub(crate) fn output_passes_through_http_status(
+    route_name: &str,
+    endpoint: &Endpoint,
+) -> Result<bool> {
+    output_has_sink(
+        route_name,
+        endpoint,
+        &|endpoint_type| {
+            !matches!(endpoint_type, EndpointType::Http(cfg) if cfg.pass_through_status)
+        },
+    )
+    .map(|has_non_opted_in_sink| !has_non_opted_in_sink)
 }

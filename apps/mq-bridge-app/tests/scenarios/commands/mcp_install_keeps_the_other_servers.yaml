@@ -1,0 +1,24 @@
+# yaml-language-server: $schema=../scenario.schema.json
+description: |
+  `mcp install` adds this binary to a client's config and `mcp uninstall` removes it again.
+  What else the file holds stays, and `--print-config` writes nothing.
+env: {HOME: "{{dir}}", USERPROFILE: "{{dir}}"}
+files:
+  .cursor/mcp.json: '{"theme": "dark", "mcpServers": {"other": {"command": "other-server"}}}'
+steps:
+  - run: [mcp, install, --client, cursor, --local, --print-config]
+    exit: {output_contains: [mcpServers, mq-bridge, stdio]}
+  - run: [mcp, status, --local]
+    exit: {output_contains: ["Cursor: not registered", "Claude Desktop: no"]}
+  - run: [mcp, install, --client, cursor, --local, --agent-bus]
+    exit: {output_contains: ["Cursor: registered 'mq-bridge' in .cursor/mcp.json"]}
+  - run: [mcp, status, --local]
+    exit: {output_contains: ["Cursor: registered ->"], output_not: [different binary]}
+  - run: [copy, "file://{{dir}}/.cursor/mcp.json?format=raw", "-", --drain]
+    exit: {output_contains: [dark, other-server, --agent-bus]}
+  - run: [mcp, uninstall, --client, cursor, --local]
+    exit: {output_contains: ["Cursor: removed 'mq-bridge'"]}
+  - run: [mcp, uninstall, --client, cursor, --local]
+    exit: {output_contains: ["'mq-bridge' was not registered"]}
+  - run: [copy, "file://{{dir}}/.cursor/mcp.json?format=raw", "-", --drain]
+    exit: {output_contains: [dark, other-server], output_not: [--agent-bus]}

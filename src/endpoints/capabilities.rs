@@ -505,25 +505,57 @@ mod tests {
         assert_eq!(names, sorted);
     }
 
+    /// A `request` to one of these is rejected at startup, so a changed cell changes that.
     #[test]
-    fn the_reply_column_is_the_rule_a_request_endpoint_applies() {
-        let (never, with_option) = crate::endpoints::reply_rules();
-        for row in CAPABILITIES.iter().filter(|row| row.output) {
-            let option = with_option.iter().find(|(name, _)| *name == row.name);
-            let expected = match option {
-                Some((_, option)) => With(option),
-                None if never.contains(&row.name) => No,
-                None => row.replies,
-            };
-            assert_eq!(row.replies, expected, "{}", row.name);
-            assert!(
-                matches!(row.replies, Yes | Depends)
-                    || option.is_some()
-                    || never.contains(&row.name),
-                "{} is missing from the reply rules",
-                row.name
-            );
-        }
+    fn the_reply_column_decides_what_a_request_endpoint_rejects() {
+        let names = |wanted: fn(&EndpointCapabilities) -> bool| -> Vec<_> {
+            let rows = CAPABILITIES.iter().filter(|row| wanted(row));
+            rows.map(|row| row.name).collect()
+        };
+        assert_eq!(
+            names(|row| row.replies == No),
+            [
+                "amqp",
+                "aws",
+                "dir_spool",
+                "elasticsearch",
+                "file",
+                "ibmmq",
+                "kafka",
+                "meilisearch",
+                "mqtt",
+                "null",
+                "object_store",
+                "qdrant",
+                "redis_streams",
+                "sled",
+                "stream_buffer",
+                "typesense",
+                "websocket"
+            ]
+        );
+        assert_eq!(
+            names(|row| matches!(row.replies, With(_))),
+            ["clickhouse", "memory", "nats", "sqlx"]
+        );
+
+        let reason = |endpoint_type| crate::endpoints::never_replies(&Endpoint::new(endpoint_type), 0);
+        let memory = |request_reply| {
+            EndpointType::Memory(MemoryConfig {
+                request_reply,
+                ..Default::default()
+            })
+        };
+        assert_eq!(
+            reason(EndpointType::Kafka(Default::default())).as_deref(),
+            Some("a 'kafka' endpoint does not reply")
+        );
+        assert_eq!(
+            reason(memory(false)).as_deref(),
+            Some("a 'memory' endpoint replies only with `request_reply: true`")
+        );
+        assert_eq!(reason(memory(true)), None);
+        assert_eq!(reason(EndpointType::PostgresCdc(Default::default())), None);
     }
 
     #[test]

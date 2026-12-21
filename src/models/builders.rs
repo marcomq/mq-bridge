@@ -185,6 +185,24 @@ impl EndpointType {
         }
     }
 
+    /// The `load_mode` of a SQL or MongoDB endpoint.
+    pub fn load_mode(&self) -> Option<SqlLoadMode> {
+        match self {
+            Self::Sqlx(config) => config.load_mode,
+            Self::MongoDb(config) => config.load_mode,
+            _ => None,
+        }
+    }
+
+    /// The `load_mode` field, or `None` for an endpoint type without one.
+    pub fn load_mode_mut(&mut self) -> Option<&mut Option<SqlLoadMode>> {
+        match self {
+            Self::Sqlx(config) => Some(&mut config.load_mode),
+            Self::MongoDb(config) => Some(&mut config.load_mode),
+            _ => None,
+        }
+    }
+
     pub(crate) fn output_legs_mut(&mut self) -> Vec<&mut Endpoint> {
         match self {
             Self::Fanout(legs) => legs.iter_mut().collect(),

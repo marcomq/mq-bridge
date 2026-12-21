@@ -757,13 +757,14 @@ richly for the sake of a form never costs you a working endpoint.
 
 A route logs — and with `required_delivery` enforces — the guarantee it can give
 (see [DELIVERY.md](DELIVERY.md)). For a custom endpoint only its author knows the
-answer, so the factory states it. Two top-level schema annotations cover the
+answer, so the factory states it. Three top-level schema annotations cover the
 common case and cross the plugin boundary unchanged:
 
 | Annotation | Meaning | Default |
 | --- | --- | --- |
 | `x-mqb-idempotent-sink` | writing the same record twice leaves one effect, so a route into this sink is effectively-once | `false` |
 | `x-mqb-acknowledges` | the consumer acks, so a message lost in a crash is redelivered; `false` makes a route from it at-most-once | `true` |
+| `x-mqb-resumable` | the source saves its position under its options `checkpoint_store` and `cursor_id`, so `mqb copy --resume` accepts it and sets a missing `cursor_id` | `false` |
 
 ```json
 { "type": "object", "x-mqb-idempotent-sink": true, "properties": { "...": {} } }

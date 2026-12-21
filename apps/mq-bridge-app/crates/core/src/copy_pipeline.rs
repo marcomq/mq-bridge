@@ -62,12 +62,10 @@ pub fn configure_filter(input: &mut Endpoint, expression: &str) {
 
 /// Sets `load_mode` on a SQL or MongoDB destination; `--load-mode` and `?load_mode=` must agree.
 pub fn configure_load_mode(output: &mut Endpoint, mode: SqlLoadMode) -> anyhow::Result<()> {
-    let load_mode = match &mut output.endpoint_type {
-        EndpointType::Sqlx(config) => &mut config.load_mode,
-        EndpointType::MongoDb(config) => &mut config.load_mode,
-        _ => bail!(
+    let Some(load_mode) = output.endpoint_type.load_mode_mut() else {
+        bail!(
             "--load-mode needs a SQL or MongoDB destination (postgres://, mysql://, sqlite://, mongodb://)"
-        ),
+        );
     };
     let name = |mode| match mode {
         SqlLoadMode::AtomicAppend => "atomic_append",
@@ -86,11 +84,7 @@ pub fn configure_load_mode(output: &mut Endpoint, mode: SqlLoadMode) -> anyhow::
 
 /// Whether the destination loads the whole copy as one unit.
 pub fn loads_atomically(output: &Endpoint) -> bool {
-    match &output.endpoint_type {
-        EndpointType::Sqlx(config) => config.load_mode.is_some(),
-        EndpointType::MongoDb(config) => config.load_mode.is_some(),
-        _ => false,
-    }
+    output.endpoint_type.load_mode().is_some()
 }
 
 /// Attaches a row counter next to the source and returns the shared tally.
@@ -270,15 +264,12 @@ pub fn configure_resume(
             &mut config.cursor_id,
             &state_id,
         ),
-        // A plugin that stands in for `meilisearch` takes the same flat options.
-        EndpointType::Custom { name, config } if name == "meilisearch" => {
+        EndpointType::Custom { name, config } if is_resumable_plugin(name, config) => {
             let has = |config: &serde_json::Value, key: &str| {
                 config.get(key).is_some_and(|value| !value.is_null())
             };
             if !has(config, "checkpoint_store") {
-                bail!(
-                    "source `meilisearch` needs an external `checkpoint_store` for resumable copy"
-                );
+                bail!("source `{name}` needs an external `checkpoint_store` for resumable copy");
             }
             if !has(config, "cursor_id") {
                 config["cursor_id"] = json!(state_id);
@@ -288,6 +279,14 @@ pub fn configure_resume(
         EndpointType::Custom { name, .. } => unsupported(name),
         endpoint_type => unsupported(endpoint_type.name()),
     }
+}
+
+/// Whether a plugin source takes `checkpoint_store` and `cursor_id`. Meilisearch plugins released
+/// before `x-mqb-resumable` do, but can't declare it.
+fn is_resumable_plugin(name: &str, config: &serde_json::Value) -> bool {
+    name == "meilisearch"
+        || mq_bridge::extensions::get_endpoint_factory(name)
+            .is_some_and(|factory| factory.resumable_source(config))
 }
 
 /// A source whose position lives in a `checkpoint_store` under `cursor_id`.
@@ -907,6 +906,37 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "source `mqtt` does not support resumable copy"
+        );
+    }
+
+    #[test]
+    fn resume_keys_a_plugin_source_that_declares_it() {
+        #[derive(Debug)]
+        struct Resumable;
+        impl mq_bridge::traits::CustomEndpointFactory for Resumable {
+            fn config_schema(&self) -> Option<serde_json::Value> {
+                Some(json!({"type": "object", "x-mqb-resumable": true}))
+            }
+        }
+        mq_bridge::extensions::register_endpoint_factory(
+            "resumable_probe",
+            std::sync::Arc::new(Resumable),
+        )
+        .unwrap();
+        let resume = |config: serde_json::Value| {
+            let mut input = endpoint(EndpointType::Custom {
+                name: "resumable_probe".to_string(),
+                config,
+            });
+            configure_resume(&mut input, &endpoint(EndpointType::Null), None)
+        };
+        assert_eq!(
+            resume(json!({"checkpoint_store": "file:///tmp/c.json"})).unwrap(),
+            ResumeCapability::ExternalCheckpoint
+        );
+        assert_eq!(
+            resume(json!({})).unwrap_err().to_string(),
+            "source `resumable_probe` needs an external `checkpoint_store` for resumable copy"
         );
     }
 

@@ -1,6 +1,7 @@
 use crate::CanonicalMessage;
 use crate::canonical_message::tracing_support::LazyMessageIds;
 use crate::models::{CaRoots, KafkaConfig};
+use crate::support::nack_latch::NackLatch;
 use crate::traits::{
     BatchCommitFunc, BoxFuture, ConsumerError, EndpointStatus, MessageConsumer, MessageDisposition,
     MessagePublisher, PublisherError, Received, ReceivedBatch, Sent, SentBatch,
@@ -737,55 +738,6 @@ pub struct KafkaConsumer {
     nacked: NackLatch,
 }
 
-/// Kafka commits are cumulative: committing a later batch also commits every offset before
-/// it, including a nacked one, which is then never redelivered. So after a nack this
-/// consumer stops committing, and its next read fails, making the route reconnect and resume
-/// from the last committed offset. Later batches are replayed too — duplicates, not loss.
-#[derive(Clone, Default)]
-struct NackLatch(Arc<NackLatchInner>);
-
-#[derive(Default)]
-struct NackLatchInner {
-    tripped: std::sync::atomic::AtomicBool,
-    /// Wakes a read blocked on an idle topic, so the replay doesn't wait for new traffic.
-    notify: tokio::sync::Notify,
-}
-
-impl NackLatch {
-    fn trip(&self) {
-        self.0
-            .tripped
-            .store(true, std::sync::atomic::Ordering::Release);
-        self.0.notify.notify_waiters();
-    }
-
-    fn is_tripped(&self) -> bool {
-        self.0.tripped.load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    fn check(&self) -> Result<(), ConsumerError> {
-        if self.is_tripped() {
-            return Err(Self::error());
-        }
-        Ok(())
-    }
-
-    fn error() -> ConsumerError {
-        ConsumerError::Connection(anyhow!(
-            "Kafka batch was nacked; reconnecting to replay from the last committed offset"
-        ))
-    }
-
-    async fn tripped(&self) {
-        let notified = self.0.notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if !self.is_tripped() {
-            notified.await;
-        }
-    }
-}
-
 impl KafkaConsumer {
     fn prefetcher(&mut self, max_messages: usize) -> &Prefetcher {
         self.prefetcher.get_or_insert_with(|| {
@@ -921,7 +873,9 @@ impl KafkaConsumer {
                 subscriber_starts,
                 ..DrainState::default()
             },
-            nacked: NackLatch::default(),
+            nacked: NackLatch::new(
+                "Kafka batch was nacked; reconnecting to replay from the last committed offset",
+            ),
         })
     }
 }
@@ -942,7 +896,7 @@ impl MessageConsumer for KafkaConsumer {
         // Through the prefetcher, not the consumer directly: two readers would race for
         // the same records and each would see only some of them.
         let item = tokio::select! {
-            _ = latch.tripped() => return Err(NackLatch::error()),
+            _ = latch.tripped() => return Err(latch.error()),
             item = self.prefetcher(1).rx.recv() => item,
         }
         .context("Failed to receive Kafka message")?;
@@ -1038,7 +992,7 @@ impl MessageConsumer for KafkaConsumer {
         let latch = nacked.clone();
         // Cancel-safe: the only await before records leave the channel is the first recv.
         let result = tokio::select! {
-            _ = latch.tripped() => Err(NackLatch::error()),
+            _ = latch.tripped() => Err(latch.error()),
             result = receive_batch_internal(
                 self.prefetcher(max_messages),
                 &consumer,

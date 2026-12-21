@@ -1,0 +1,17 @@
+# yaml-language-server: $schema=../scenario.schema.json
+description: |
+  `list` and `describe` print the catalog as text and as JSON. `describe` also finds an
+  endpoint by its alias, and an unknown name fails and points to `list`.
+steps:
+  - run: [list]
+    exit: {output_contains: [ENDPOINTS, MIDDLEWARES, kafka, retry]}
+  - run: [list, --json]
+    exit: {output_contains: ['"endpoints"', '"middlewares"', '"scheme": "kafka"']}
+  - run: [describe, kafka]
+    exit: {output_contains: [endpoint type, group_id], output_not: [MIDDLEWARES]}
+  - run: [describe, postgresql]
+    exit: {output_contains: [postgres, sqlx]}
+  - run: [describe, retry, --json]
+    exit: {output_contains: ['"name": "retry"', max_attempts]}
+  - run: [describe, no_such_name]
+    exit: {code: nonzero, output_contains: ["no endpoint or middleware named 'no_such_name'", mqb list]}

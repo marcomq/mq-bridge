@@ -1,0 +1,13 @@
+# yaml-language-server: $schema=../scenario.schema.json
+description: |
+  `--color always` colors the log even with NO_COLOR set and no terminal, `never` does not,
+  and any other value is refused.
+files:
+  in.jsonl: {rows: 1}
+steps:
+  - run: [--color, always, copy, "file://{{dir}}/in.jsonl", "null:", --drain, --verbose]
+    exit: {output_contains: ["\e["]}
+  - run: [--color, never, copy, "file://{{dir}}/in.jsonl", "null:", --drain, --verbose]
+    exit: {output_contains: [copy route started], output_not: ["\e["]}
+  - run: [--color, sometimes, list]
+    exit: {code: 2, output_contains: [invalid value 'sometimes']}

@@ -170,7 +170,8 @@ pub(super) struct AgentListenArgs {
     pub(crate) wait: u64,
 
     /// Where to write what arrives. Defaults to a file named after the inbox
-    /// under the system temp directory, whose path is printed on exit.
+    /// under the system temp directory, whose path is printed on exit. On Unix
+    /// only you can read that file.
     #[arg(long, value_name = "TARGET")]
     pub(crate) to: Option<String>,
 
@@ -187,8 +188,16 @@ pub(super) struct McpArgs {
     pub(crate) transport: String,
 
     /// Bind address for `--transport http` (defaults to 127.0.0.1:9092).
+    ///
+    /// On any other address, set `MQB_MCP_TOKEN`: clients then have to send it as
+    /// `Authorization: Bearer <token>`.
     #[arg(long)]
     pub(crate) bind: Option<String>,
+
+    /// Also accept requests to this `Host`, as `name` or `name:port`. Repeatable; without it
+    /// `--transport http` only answers to localhost, 127.0.0.1 and [::1].
+    #[arg(long = "allowed-host", value_name = "HOST")]
+    pub(crate) allowed_hosts: Vec<String>,
 
     /// Publish this process's sanitized status to the local status registry (default).
     ///

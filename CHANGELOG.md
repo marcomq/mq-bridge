@@ -12,14 +12,36 @@ All notable changes to `mq-bridge`. Newest first.
   Only with `zeromq-omq`.
 - **`mq_bridge::omq_tokio` re-exports the omq.rs crate** with `zeromq-omq`, as the other
   driver crates are.
+- **`mqb mcp --transport http` can serve other hosts.** With `MQB_MCP_TOKEN` set, clients need
+  `Authorization: Bearer <token>`; `--allowed-host` adds `Host` values besides localhost. Without
+  a token, both `--allowed-host` and a non-local `--bind` log a warning; the next major version
+  will refuse such a `--bind`.
+- **`mqb copy --resume` works with plugin sources** that declare `x-mqb-resumable` in their schema
+  (`CustomEndpointFactory::resumable_source`).
 
 ### Changed
 
 - **`websocket`: a direct route without a handler no longer copies the request headers** of
   each handshake into metadata that nothing reads.
 
+### Security
+
+- **`mqb mcp --transport http` checks the `Origin` header.** A web page from another origin than
+  `localhost`, `127.0.0.1` or `[::1]` gets 403, as the MCP specification requires. Clients that
+  send no `Origin`, so all that aren't browsers, are not affected.
+- **`mqb mcp install` keeps the permissions of a client config** and follows a symlink to it. A
+  config with mode 0600 became readable by others before. A new file is created with 0600.
+- **New agent inboxes are private to their user** (mode 0700 on Unix). Existing folders stay as
+  they are.
+- **`mqb agent-listen` without `--to` writes a private file** (mode 0600 on Unix). It stops with an
+  error if the file is a symlink or belongs to another user.
+
 ### Fixed
 
+- **`mqb` on Windows no longer deletes a config or secret file before replacing it**, so a crash in
+  between can't lose it.
+- **`mqb mcp --transport http` no longer spins** when it can't accept connections, for example
+  without free file descriptors.
 - **Python and Node.js: config errors name the field.** An error raised from the engine kept only
   its outermost message, so a typo in a route config read `config could not be parsed as a single
   route body`. It now carries the cause, such as ``unknown field `group`, expected one of …

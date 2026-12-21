@@ -314,11 +314,10 @@ fn resolve_endpoint_recursive(
     route_name: &str,
     visited: &mut std::collections::HashSet<String>,
 ) -> anyhow::Result<Endpoint> {
-    const MAX_DEPTH: usize = 16;
-    if visited.len() > MAX_DEPTH {
+    if visited.len() > MAX_ENDPOINT_DEPTH {
         return Err(anyhow::anyhow!(
             "Reference recursion depth exceeded limit of {}",
-            MAX_DEPTH
+            MAX_ENDPOINT_DEPTH
         ));
     }
 

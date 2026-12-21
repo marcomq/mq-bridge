@@ -1076,6 +1076,14 @@ pub trait CustomEndpointFactory: Send + Sync + std::fmt::Debug {
         schema_flag(self.config_schema(), "x-mqb-acknowledges").unwrap_or(true)
     }
 
+    /// Whether a consumer built from `config` saves its position under the options
+    /// `checkpoint_store` and `cursor_id`, so `mqb copy --resume` may set a `cursor_id` and
+    /// rely on it. A plugin declares it with the `x-mqb-resumable` boolean at the top of
+    /// [`Self::config_schema`], which is the default here; else `false`.
+    fn resumable_source(&self, _config: &serde_json::Value) -> bool {
+        schema_flag(self.config_schema(), "x-mqb-resumable").unwrap_or(false)
+    }
+
     /// Whether a publisher built from `config` replaces its target with the data of each run,
     /// as a staged table swapped in at the end does. A route into it then fails to start
     /// unless its input reads the full data set on every run. Defaults to `false`.

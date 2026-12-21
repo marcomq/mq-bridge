@@ -28,6 +28,7 @@ use tokio_rustls::TlsAcceptor;
 use tokio_websockets::{ClientBuilder, Connector, Message, ServerBuilder, WebSocketStream};
 use tracing::{debug, trace, warn};
 
+pub(crate) mod direct_route;
 mod reply_buffer;
 use reply_buffer::ReplyBuffer;
 

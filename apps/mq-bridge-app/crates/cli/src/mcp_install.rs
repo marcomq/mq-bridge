@@ -10,6 +10,7 @@
 //! config, preserving every other server already registered there.
 
 use anyhow::{Context, Result, bail};
+use mq_bridge_app::config::write_private_file;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -328,15 +329,17 @@ fn write_config(path: &Path, config: &Value) -> Result<()> {
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
     let text = serde_json::to_string_pretty(config)? + "\n";
-    // Written beside the target and renamed over it: this is somebody else's
-    // editor config, and a half-written file would break their client.
-    let temp = path.with_extension(format!("mqb-{}.tmp", std::process::id()));
-    std::fs::write(&temp, text).with_context(|| format!("failed to write {}", temp.display()))?;
-    std::fs::rename(&temp, path)
-        .inspect_err(|_| {
-            let _ = std::fs::remove_file(&temp);
-        })
-        .with_context(|| format!("failed to write {}", path.display()))
+    // A client config may hold tokens and may be a link into a dotfiles folder: keep the
+    // link and the file's permissions, and create a new file owner-only.
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let previous = std::fs::metadata(&target).ok().map(|m| m.permissions());
+    write_private_file(&target, text.as_bytes())
+        .with_context(|| format!("failed to write {}", target.display()))?;
+    if let Some(permissions) = previous {
+        std::fs::set_permissions(&target, permissions)
+            .with_context(|| format!("failed to restore permissions of {}", target.display()))?;
+    }
+    Ok(())
 }
 
 /// Sets our entry under `mcpServers`, leaving every other key untouched.
@@ -398,6 +401,28 @@ mod tests {
             config["mcpServers"][SERVER_NAME]["command"],
             "/bin/mq-bridge-app"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writing_keeps_permissions_and_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        let path = temp_path("modes");
+        merge_server(&path, json!({})).unwrap();
+        assert_eq!(mode(&path), 0o600, "a new file is private");
+
+        let link = path.with_file_name("link.json");
+        symlink(&path, &link).unwrap();
+        for wanted in [0o600, 0o644] {
+            std::fs::set_permissions(&path, PermissionsExt::from_mode(wanted)).unwrap();
+            merge_server(&link, json!({ "mode": wanted })).unwrap();
+            assert_eq!(mode(&path), wanted);
+            assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+            let config = read_config(&path).unwrap();
+            assert_eq!(config["mcpServers"][SERVER_NAME]["mode"], wanted);
+        }
     }
 
     #[test]

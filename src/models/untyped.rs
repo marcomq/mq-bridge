@@ -8,6 +8,7 @@
 //! middleware with no factory of its own name goes to the full plugin's `builtin_middleware`,
 //! which applies built-in middlewares such as `retry` or `transform` from their JSON.
 
+use super::MAX_ENDPOINT_DEPTH;
 use super::{Endpoint, EndpointType, Middleware};
 use crate::extensions::{
     custom_middleware_factory, endpoint_factory_or_plugin, find_middleware_factory,
@@ -66,10 +67,9 @@ fn create_publisher_at(
     depth: usize,
 ) -> BoxFuture<'static, Result<Arc<dyn MessagePublisher>>> {
     Box::pin(async move {
-        const MAX_DEPTH: usize = 16;
         anyhow::ensure!(
-            depth <= MAX_DEPTH,
-            "Ref recursion depth exceeded limit of {MAX_DEPTH}"
+            depth <= MAX_ENDPOINT_DEPTH,
+            "Ref recursion depth exceeded limit of {MAX_ENDPOINT_DEPTH}"
         );
         let route_name = route_name.as_str();
         let base: Box<dyn MessagePublisher> = match &endpoint.endpoint_type {

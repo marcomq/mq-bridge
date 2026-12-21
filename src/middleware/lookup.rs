@@ -123,7 +123,7 @@ impl Entry {
             .into());
         }
         // Box::pin breaks the recursive async type, as in the dlq middleware.
-        let from = Box::pin(create_publisher_from_route(route_name, &with_status(from))).await?;
+        let from = Box::pin(create_publisher_from_route(route_name, &crate::endpoints::backends::lookup_source(from))).await?;
         let found_key = if into.is_empty() {
             FOUND.to_string()
         } else {
@@ -216,16 +216,6 @@ fn json_bytes(value: Value) -> Bytes {
     serde_json::to_vec(&value)
         .expect("a JSON value serializes")
         .into()
-}
-
-/// An `http` source hands its status to the lookup, which decides: 404 is "not found",
-/// 401 and 403 are retried. Its own classification would drop those messages.
-fn with_status(from: &crate::models::Endpoint) -> crate::models::Endpoint {
-    let mut from = from.clone();
-    if let crate::models::EndpointType::Http(http) = &mut from.endpoint_type {
-        http.pass_through_status = true;
-    }
-    from
 }
 
 /// The entries of one `lookup` middleware, shared by its publisher and consumer side.
@@ -606,7 +596,7 @@ mod tests {
     fn an_http_source_hands_its_status_to_the_lookup() {
         let from: crate::models::Endpoint =
             serde_json::from_value(json!({"http": {"url": "http://localhost:1"}})).unwrap();
-        let crate::models::EndpointType::Http(http) = with_status(&from).endpoint_type else {
+        let crate::models::EndpointType::Http(http) = crate::endpoints::backends::lookup_source(&from).endpoint_type else {
             panic!("still an http endpoint");
         };
         assert!(http.pass_through_status);
