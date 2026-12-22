@@ -218,6 +218,62 @@ pub(crate) mod tests {
         }
     }
 
+    /// Stops a `weak_join` of pairs while one of three messages waits for its partner. What the
+    /// route has not committed must be readable at once by someone else, and nothing more.
+    pub(crate) async fn weak_join_stop_frees_open_members(queue: crate::models::Endpoint) {
+        use crate::endpoints::{create_consumer_from_route, create_publisher_from_route};
+        use crate::models::{Endpoint, Middleware};
+        use crate::{Route, traits::MessageDisposition};
+
+        let config =
+            serde_json::json!({"group_by": "none", "expected_count": 2, "timeout_ms": 60_000});
+        let join = Middleware::WeakJoin(serde_json::from_value(config).unwrap());
+        let joined = queue.clone().add_middleware(join);
+        let publisher = create_publisher_from_route("fill", &queue).await.unwrap();
+        let fill = || async {
+            let messages = ["1", "2", "3"].map(crate::CanonicalMessage::from).into();
+            publisher.send_batch(messages).await.unwrap();
+        };
+        // Takes everything another consumer can read right now.
+        let take_free = || async {
+            let mut other = create_consumer_from_route("other", &queue).await.unwrap();
+            let read = tokio::time::timeout(Duration::from_secs(5), other.receive_batch(10));
+            let batch = read.await.expect("every message is still locked").unwrap();
+            let count = batch.messages.len();
+            let acks = vec![MessageDisposition::Ack; count];
+            (batch.commit)(acks).await.unwrap();
+            count
+        };
+
+        // The pair is handed out, but its commit is lost with the route.
+        fill().await;
+        let mut consumer = create_consumer_from_route("join", &joined).await.unwrap();
+        let batch = consumer.receive_batch(10).await.unwrap();
+        assert_eq!(batch.messages.len(), 1);
+        drop(batch);
+        consumer.on_disconnect_hook().unwrap().await.unwrap();
+        assert_eq!(take_free().await, 3, "nothing was committed");
+        drop(consumer);
+
+        // A route commits the pair, then stops.
+        fill().await;
+        let topic = format!("weak_join_out_{}", fast_uuid_v7::gen_id());
+        let output = Endpoint::new_memory(&topic, 10);
+        let sent = output.channel().unwrap();
+        let route = Route::new(joined, output).with_batch_size(10);
+        let handle = route.run(&topic).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while sent.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the pair is joined");
+        handle.stop().await;
+        handle.join().await.unwrap();
+        assert_eq!(take_free().await, 1, "only the open message is left");
+    }
+
     /// A claim that takes a while, and a release that counts what it gave back.
     async fn read(claims: &mut Claims, released: &Arc<AtomicU32>) -> u32 {
         let released = Arc::clone(released);

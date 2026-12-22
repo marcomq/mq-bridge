@@ -110,7 +110,7 @@ All notable changes to `mq-bridge`. Newest first.
 - **Stopping a route no longer keeps queue messages of `sqlx` and `mongodb` locked for 60 seconds.** A
   read cancelled by the stop had often locked its rows already. They are now given back at once, so
   a restarted route, or a drain started right after, gets them. The same goes for messages that a
-  middleware such as `filter` or `delay` still held, for any batch dropped without a commit, and
+  middleware such as `filter`, `delay` or `weak_join` still held, for any batch dropped without a commit, and
   for a `mongodb` read that failed after it had locked its documents.
 - **`filter` hands out the messages it has kept before it reports a failed or ended source.** They
   were dropped without an acknowledgement.

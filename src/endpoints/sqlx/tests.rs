@@ -822,6 +822,30 @@ async fn a_cancelled_read_leaves_no_row_locked() {
     }
 }
 
+fn weak_join_queue(url: String) -> crate::models::Endpoint {
+    crate::models::Endpoint::new(crate::models::EndpointType::Sqlx(SqlxConfig {
+        url,
+        table: format!("weak_join_{}", fast_uuid_v7::gen_id()),
+        delete_after_read: true,
+        auto_create_table: true,
+        ..Default::default()
+    }))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_weak_join_leaves_no_row_locked() {
+    let (_dir, url) = setup_db_file().await;
+    crate::support::claim::tests::weak_join_stop_frees_open_members(weak_join_queue(url)).await;
+}
+
+/// Each run leaves its empty `weak_join_*` table behind.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a Postgres, MySQL or MariaDB at MQB_SQL_TEST_URL"]
+async fn a_stopped_weak_join_leaves_no_server_row_locked() {
+    let url = std::env::var("MQB_SQL_TEST_URL").expect("MQB_SQL_TEST_URL is set");
+    crate::support::claim::tests::weak_join_stop_frees_open_members(weak_join_queue(url)).await;
+}
+
 #[tokio::test]
 async fn test_sqlx_roundtrip_no_delete() {
     let (_dir, url) = setup_db_file().await;

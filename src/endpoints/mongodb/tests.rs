@@ -1397,6 +1397,20 @@ async fn mongo_a_cancelled_read_leaves_no_document_locked() {
     crate::support::claim::tests::cancel_reads_everywhere(&mut consumer, 10, 3).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a MongoDB on localhost:27017"]
+async fn mongo_a_stopped_weak_join_leaves_no_document_locked() {
+    let config = MongoDbConfig {
+        url: "mongodb://localhost:27017".to_string(),
+        database: "mq_bridge_test".to_string(),
+        collection: Some(format!("weak_join_{}", fast_uuid_v7::gen_id())),
+        consume: Some(crate::models::MongoConsume::Consumer),
+        ..Default::default()
+    };
+    let queue = crate::models::Endpoint::new(crate::models::EndpointType::MongoDb(config));
+    crate::support::claim::tests::weak_join_stop_frees_open_members(queue).await;
+}
+
 #[tokio::test]
 #[ignore = "requires a MongoDB on localhost:27017 with `--setParameter enableTestCommands=1`"]
 async fn mongo_a_failed_read_leaves_no_document_locked() {

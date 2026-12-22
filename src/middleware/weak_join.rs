@@ -59,7 +59,7 @@ impl AckTracker {
     }
 
     fn settle(&mut self, slot: Slot, disposition: MessageDisposition, due: &mut DueCommits) {
-        let Some(batch) = self.batches.get_mut((slot.seq - self.base) as usize) else {
+        let Some(batch) = self.batches.get_mut(slot.seq.wrapping_sub(self.base) as usize) else {
             return;
         };
         batch.dispositions[slot.idx] = disposition;
@@ -178,6 +178,34 @@ impl WeakJoinConsumer {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         self.inner.lock().await
+    }
+
+    /// Gives back the members still waiting for their join, so a stopped route leaves none
+    /// locked at the source. An ordered source gets no nack: a commit behind it would pass it.
+    async fn give_back_open(&self) -> anyhow::Result<()> {
+        let Some(tracker) = &self.tracker else {
+            return Ok(());
+        };
+        let slots = {
+            let mut state = self.state.lock().await;
+            state.oldest = None;
+            let groups = std::mem::take(&mut state.pending);
+            let ready = std::mem::take(&mut state.ready_buffer);
+            (groups.into_values().map(|g| g.slots))
+                .chain(ready.into_iter().map(|(_, slots)| slots))
+                .flatten()
+                .collect::<Vec<_>>()
+        };
+        let mut result = Ok(());
+        if !self.commit_requires_order {
+            let nacks = slots.into_iter().map(|s| (s, MessageDisposition::Nack));
+            result = settle_and_commit(tracker, nacks).await;
+        }
+        // What is left belongs to joins the route never committed: dropped, not acked.
+        let mut tracker = tracker.lock().await;
+        tracker.base += tracker.batches.len() as u64;
+        tracker.batches.clear();
+        result
     }
 
     /// Dispatches to branch-keyed or count-array joining depending on config.
@@ -519,11 +547,12 @@ impl MessageConsumer for WeakJoinConsumer {
     fn on_disconnect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
         Some(Box::pin(async move {
             let inner = self.inner_for_hook().await;
-            let hook = inner.on_disconnect_hook();
-            match hook {
+            let given_back = self.give_back_open().await;
+            let closed = match inner.on_disconnect_hook() {
                 Some(hook) => hook.await,
                 None => Ok(()),
-            }
+            };
+            given_back.and(closed)
         }))
     }
 
@@ -948,6 +977,42 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert!(join.receive_batch(10).await.unwrap().messages.is_empty());
         assert_eq!(logged(&log), vec![(0, vec!["ack"])]);
+    }
+
+    /// Group A is joined and acked, B and C stay open. An ordered source must see no commit
+    /// past the open batch; the others get B and C back.
+    #[tokio::test]
+    async fn a_stop_gives_open_members_back_to_the_source() {
+        for ordered in [false, true] {
+            let batches = vec![
+                vec![member("A"), member("B"), member("A")],
+                vec![member("C")],
+                vec![member("D"), member("D")],
+            ];
+            let (source, log) = ScriptedSource::new(batches, ordered);
+            let config = pair_config(WeakJoinAck::OnJoin, WeakJoinTimeout::Fire, 10_000);
+            let mut join = WeakJoinConsumer::new(Box::new(source), &config);
+
+            let a = join.receive_batch(10).await.unwrap();
+            (a.commit)(vec![MessageDisposition::Ack]).await.unwrap();
+            assert!(join.receive_batch(10).await.unwrap().messages.is_empty());
+            // Handed out, but never committed by the route.
+            let d = join.receive_batch(10).await.unwrap();
+            assert_eq!(d.messages.len(), 1);
+            assert!(logged(&log).is_empty());
+
+            join.on_disconnect_hook().unwrap().await.unwrap();
+            let mut committed = logged(&log);
+            committed.sort();
+            if ordered {
+                assert!(committed.is_empty(), "{committed:?}");
+            } else {
+                let expected = vec![(0, vec!["ack", "nack", "ack"]), (1, vec!["nack"])];
+                assert_eq!(committed, expected);
+            }
+            let tracker = join.tracker.as_ref().unwrap().lock().await;
+            assert!(tracker.batches.is_empty(), "a source commit is still held");
+        }
     }
 
     #[tokio::test]
