@@ -787,7 +787,7 @@ CI runs all of these on every pull request to the engine, and every night:
 | Test | What it does | Where |
 | :--- | :--- | :--- |
 | Delivery contract | Up to 17 checks per source on a real server: ack, nack, cancelled reads, restart, drain and more. A check that does not apply to a source is skipped by name | `tests/integration/contract.rs` |
-| Contract through middlewares | The same checks with most input middlewares on top of a source. `transform`, `buffer` and `weak_join` are only in the random stacks | `tests/integration/middleware_contract.rs` |
+| Contract through middlewares | The same checks with most input middlewares on top of a source. `transform`, `weak_join` and an input `buffer` are only in the random stacks; one stack also has a `buffer` on the output | `tests/integration/middleware_contract.rs` |
 | Random stacks | 7,000 generated middleware combinations, on inputs, on outputs and in whole routes with `sequence`, `switch`, `fanout` and `request`, with read errors, failed commits, nacks, cancelled calls, reconnects, stops and drains. No message may be lost, acknowledged too early or stuck. The nightly run adds 20,000 new seeds | `src/middleware/random_tests.rs`, `random_output_tests.rs`, `random_route_tests.rs` |
 | Lost connections | A proxy cuts, halves, stalls and silences the connections of a running route | `tests/integration/connection_loss.rs` |
 | Broker restarts | Servers restart while messages are in flight | `tests/integration/` |

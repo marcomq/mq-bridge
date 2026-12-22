@@ -950,6 +950,77 @@ async fn a_claim_given_up_ends_on_the_server() {
     assert_eq!(claimed, 1);
 }
 
+/// The claim of another consumer has the same SQL and may be as old, but is not given up.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a Postgres at MQB_SQL_TEST_URL"]
+async fn a_claim_given_up_leaves_other_consumers_alone() {
+    let table = format!("slow_claim_{}", fast_uuid_v7::gen_id());
+    let config = SqlxConfig {
+        url: std::env::var("MQB_SQL_TEST_URL").expect("MQB_SQL_TEST_URL is set"),
+        table: table.clone(),
+        auto_create_table: true,
+        delete_after_read: true,
+        ..Default::default()
+    };
+    let publisher = SqlxPublisher::new(&config).await.unwrap();
+    let rows = ["a", "b"].map(CanonicalMessage::from).into();
+    publisher.send_batch(rows).await.unwrap();
+    let queue = SqlxConsumer::new(&config).await.unwrap().queue;
+    let other = SqlxConsumer::new(&config).await.unwrap().queue;
+    let run = async |sql: String| {
+        sqlx::raw_sql(audited_sql(&sql))
+            .execute(&queue.pool)
+            .await
+            .unwrap();
+    };
+    run(format!(
+        "CREATE FUNCTION {table}() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN PERFORM pg_sleep(5); RETURN NEW; END $$; \
+         CREATE TRIGGER slow BEFORE UPDATE ON {table} FOR EACH ROW EXECUTE FUNCTION {table}()"
+    ))
+    .await;
+
+    let (given_up, claimed) = tokio::join!(
+        queue.claim_postgres(Duration::from_secs(2), 1),
+        other.claim_postgres(LEASE, 1)
+    );
+    run(format!("DROP TABLE {table}; DROP FUNCTION {table}()")).await;
+    assert!(matches!(given_up, Err(ConsumerError::Connection(_))));
+    assert_eq!(claimed.unwrap().len(), 1);
+}
+
+/// A batch dropped too late to unlock its rows must not make the queue look empty, which would
+/// end a drain.
+#[tokio::test]
+async fn a_read_waits_for_rows_that_were_not_unlocked() {
+    let (_dir, url) = setup_db_file().await;
+    let config = SqlxConfig {
+        url,
+        table: "messages".to_string(),
+        delete_after_read: true,
+        ..Default::default()
+    };
+    let publisher = SqlxPublisher::new(&config).await.unwrap();
+    publisher.send("late".into()).await.unwrap();
+    let mut consumer = SqlxConsumer::new(&config).await.unwrap();
+    let batch = consumer.receive_batch(1).await.unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(55)).await;
+    tokio::time::resume();
+    drop(batch);
+
+    let pool = consumer.queue.pool.clone();
+    let lease_ends = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        sqlx::query("UPDATE messages SET locked_until = NULL")
+            .execute(&pool)
+            .await
+            .unwrap();
+    };
+    let (batch, ()) = tokio::join!(consumer.receive_batch(1), lease_ends);
+    assert_eq!(batch.unwrap().messages.len(), 1);
+}
+
 #[tokio::test]
 async fn test_sqlx_roundtrip_no_delete() {
     let (_dir, url) = setup_db_file().await;

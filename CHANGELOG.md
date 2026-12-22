@@ -161,6 +161,7 @@ binaries, wheels and npm packages need no action.
     lease when the server doesn't answer. An insert into a sink has no such limit; add a
     [`timeout`](docs/REFERENCE.md#timeout) middleware for that. On Postgres, a claim given up is also
     cancelled on the server; a drain could otherwise end while it still held the rows.
+    A drain also waits for rows that a dropped read could no longer unlock in time.
   - `postgres_cdc`: a waiting source asks the server once a minute whether its stream still runs. It
     waited forever on a connection that the server had given up after its `wal_sender_timeout`. With
     `wal_sender_timeout = 0` the server never gives one up.

@@ -1495,6 +1495,14 @@ SELECT id, payload FROM updated"#,
                 _ => format!("SELECT id, payload FROM {}", config.table),
             }
         };
+        // Tells the claims of this consumer from the same query of others, see `cancel_claims`.
+        // In front, as the server cuts off a long query.
+        let select_query = if driver_name == "PostgreSQL" {
+            let consumer = fast_uuid_v7::gen_id_string();
+            format!("/* mq-bridge {consumer} */ {select_query}")
+        } else {
+            select_query
+        };
         Ok(Self {
             queue: Arc::new(SqlQueue {
                 pool,
@@ -1533,7 +1541,7 @@ impl SqlQueue {
         }
     }
 
-    /// Ends the Postgres claims of this queue that ran into `lease`, and waits until they have. The
+    /// Ends the Postgres claims of this consumer that ran into `lease`, and waits until they have. The
     /// rows of a claim still running are skipped by the next one, to which the queue looks empty.
     async fn cancel_claims(&self, lease: Duration) -> Result<(), sqlx::Error> {
         use sqlx::{ConnectOptions, Connection};
@@ -1795,24 +1803,31 @@ impl MessageConsumer for SqlxConsumer {
                 commit: Box::new(|_| Box::pin(async { Ok(()) })),
             });
         }
-        let queue = Arc::clone(&self.queue);
-        let claimed_by = Arc::clone(&self.queue);
-        let rows = self
-            .claims
-            .run(
-                Box::pin(async move { queue.claim(max_messages).await }),
-                move |claimed| {
-                    Box::pin(async move {
-                        let rows = claimed.unwrap_or_default();
-                        let ids: Vec<i64> = rows
-                            .iter()
-                            .filter_map(|row| row.try_get("id").ok())
-                            .collect();
-                        claimed_by.release(&ids).await;
-                    })
-                },
-            )
-            .await?;
+        let rows = loop {
+            let queue = Arc::clone(&self.queue);
+            let claimed_by = Arc::clone(&self.queue);
+            let rows = self
+                .claims
+                .run(
+                    Box::pin(async move { queue.claim(max_messages).await }),
+                    move |claimed| {
+                        Box::pin(async move {
+                            let rows = claimed.unwrap_or_default();
+                            let ids: Vec<i64> = rows
+                                .iter()
+                                .filter_map(|row| row.try_get("id").ok())
+                                .collect();
+                            claimed_by.release(&ids).await;
+                        })
+                    },
+                )
+                .await?;
+            // An empty batch ends a drain, so not while rows of an earlier read are still locked.
+            if !rows.is_empty() || !self.claims.may_have_missed_rows() {
+                break rows;
+            }
+            tokio::time::sleep(self.backoff.idle_delay()).await;
+        };
 
         if rows.is_empty() {
             // Source is drained: sleep to preserve the DB polling cadence (backing off if
