@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, anyhow, bail};
 use async_trait::async_trait;
+use futures::FutureExt;
 use serde_json::{Map, Value};
 use zen_expression::compiler::{Compare, FetchFastTarget, Jump, Opcode};
 use zen_expression::expression::Standard;
@@ -1033,26 +1034,43 @@ impl MessageConsumer for FilterConsumer {
         }
 
         loop {
-            // Neither kept messages nor held commits wait for a source that has gone quiet, or
-            // that waits for one of these commits itself.
+            // Kept messages do not wait for a source that has gone quiet, or that waits for
+            // their commit itself.
             let wait = if !messages.is_empty() {
                 self.source.refill_wait()
-            } else if self.deferred.has_held() {
-                Wait::Briefly
             } else {
                 Wait::ForData
             };
-            let (batch, short) = match self.source.read(target - messages.len(), wait).await {
+            let requested = target - messages.len();
+            let read = match self.source.direct() {
+                Some(source) if wait != Wait::Briefly => {
+                    let read = source.receive_batch(requested);
+                    let result = match wait {
+                        Wait::ForData => {
+                            let read = self.deferred.during(read).await;
+                            Some(read.map_err(ConsumerError::Connection)?)
+                        }
+                        _ => read.now_or_never(),
+                    };
+                    result.map(|result| {
+                        result.map(|batch| {
+                            let short = batch.messages.len() < requested;
+                            (batch, short)
+                        })
+                    })
+                }
+                _ => {
+                    let read = self.source.read(requested, wait);
+                    let read = self.deferred.during(read).await;
+                    read.map_err(ConsumerError::Connection)?
+                }
+            };
+            let (batch, short) = match read {
                 Some(Ok(read)) => read,
                 Some(Err(error)) if messages.is_empty() => return Err(error),
                 Some(Err(error)) => {
                     self.failed_refill = Some(error);
                     break;
-                }
-                None if messages.is_empty() => {
-                    let flushed = self.deferred.flush_if_idle().await;
-                    flushed.map_err(ConsumerError::Connection)?;
-                    continue;
                 }
                 None => break,
             };

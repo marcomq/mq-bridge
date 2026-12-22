@@ -811,7 +811,11 @@ impl MessageConsumer for PluginMiddlewareConsumer {
         // batch here would be read as "the source is drained" and would end an
         // `exit_on_empty` route early; only the inner consumer may say that.
         loop {
-            let batch = self.inner.receive_batch(max_messages).await?;
+            let batch = self
+                .deferred
+                .during(self.inner.receive_batch(max_messages))
+                .await
+                .map_err(ConsumerError::Connection)??;
             if batch.messages.is_empty() {
                 // Nothing follows a drain signal to carry the held acks.
                 run_all(self.deferred.take())

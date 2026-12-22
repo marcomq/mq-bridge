@@ -8,13 +8,15 @@
 //! held and runs from inside the next retained batch's commit, which the
 //! sequencer does order. While no retained batch is uncommitted there is nothing
 //! to jump ahead of, so the commit runs at once and a middleware that drops
-//! everything still advances the source.
+//! everything still advances the source. A read that waits meanwhile runs the held commits
+//! as soon as that is the case: the source may wait for them itself.
 //!
-//! Shared by the `filter` and `deduplication` middlewares.
+//! Shared by the `filter`, `deduplication`, `parallel` and plugin middlewares.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crate::traits::{BatchCommitFunc, MessageDisposition};
 
@@ -23,6 +25,9 @@ use crate::traits::{BatchCommitFunc, MessageDisposition};
 /// A middleware that drops everything for a long stretch would otherwise hold
 /// one commit per batch read, for the whole read.
 const MAX_DEFERRED_COMMITS: usize = 1024;
+
+/// How often a waiting read looks whether the held commits are due.
+const DUE_CHECK_INTERVAL: Duration = Duration::from_millis(5);
 
 /// Commits for batches this middleware emptied, held back on sources that need
 /// ordered commits.
@@ -158,7 +163,8 @@ impl DeferredCommits {
         Ok(())
     }
 
-    async fn run_held(&mut self) -> anyhow::Result<()> {
+    /// Runs the held commits. Only once they are due, see [`Self::held_are_due`].
+    pub(crate) async fn run_held(&mut self) -> anyhow::Result<()> {
         // Popped one at a time, so a cancelled caller loses at most the one running.
         while let Some((commit, emptied)) = self.queue().pop_front() {
             commit(emptied.into_dispositions()).await?;
@@ -166,19 +172,46 @@ impl DeferredCommits {
         Ok(())
     }
 
-    /// Whether commits wait for a retained delivery.
-    #[cfg_attr(not(feature = "filter"), allow(dead_code))]
-    pub(crate) fn has_held(&mut self) -> bool {
-        !self.queue().is_empty()
+    /// Waits until the held commits may run: none of the deliveries before them is
+    /// uncommitted. Never ends while no commit is held.
+    pub(crate) fn held_are_due(&mut self) -> impl Future<Output = ()> + Send + 'static {
+        let in_flight = (!self.queue().is_empty()).then(|| Arc::clone(&self.in_flight));
+        async move {
+            let Some(in_flight) = in_flight else {
+                return std::future::pending().await;
+            };
+            while in_flight.load(Ordering::SeqCst) > 0 {
+                tokio::time::sleep(DUE_CHECK_INTERVAL).await;
+            }
+        }
     }
 
-    /// Runs the held commits if no retained delivery is uncommitted any more.
-    #[cfg_attr(not(feature = "filter"), allow(dead_code))]
-    pub(crate) async fn flush_if_idle(&mut self) -> anyhow::Result<()> {
-        if !self.has_in_flight() {
-            self.run_held().await?;
+    /// Awaits a read of the source and meanwhile runs the held commits once they are due. The
+    /// source may not return anything before them.
+    #[cfg_attr(
+        not(any(feature = "filter", feature = "dedup", feature = "plugin-host")),
+        allow(dead_code)
+    )]
+    pub(crate) async fn during<T>(&mut self, read: impl Future<Output = T>) -> anyhow::Result<T> {
+        if self.queue().is_empty() {
+            return Ok(read.await);
         }
-        Ok(())
+        let mut read = std::pin::pin!(read);
+        tokio::select! {
+            biased;
+            result = &mut read => return Ok(result),
+            () = self.held_are_due() => {}
+        }
+        let mut commits = std::pin::pin!(self.run_held());
+        tokio::select! {
+            biased;
+            committed = &mut commits => committed?,
+            result = &mut read => {
+                commits.await?;
+                return Ok(result);
+            }
+        }
+        Ok(read.await)
     }
 
     /// Whether a retained delivery handed out is still uncommitted.

@@ -919,7 +919,11 @@ impl MessageConsumer for DeduplicationConsumer {
             let ReceivedBatch {
                 messages,
                 commit: inner_commit,
-            } = self.inner.receive_batch(max_messages).await?;
+            } = self
+                .deferred
+                .during(self.inner.receive_batch(max_messages))
+                .await
+                .map_err(ConsumerError::Connection)??;
 
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)

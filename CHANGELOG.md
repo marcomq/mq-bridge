@@ -95,8 +95,22 @@ All notable changes to `mq-bridge`. Newest first.
   The file lock stayed held for up to 2.5 seconds, so the new start failed.
 - **`buffer`: closing the route no longer waits out `max_delay_ms`** for sends queued behind a
   running one.
-- **`filter` on a `memory`, `http`, `websocket` or `grpc` input no longer holds back messages** when
-  the source goes quiet right after a full batch. They waited until the next message arrived.
+- **`filter` on an input no longer holds back messages** when the source goes quiet right after a
+  full batch. They waited until the next message arrived. On `ibmmq`, and in a drain of an
+  `object_store` source, the route could stop for good: the source waited for the commit of the
+  messages the filter was still holding.
+- **`filter` on a source with ordered commits, such as Kafka, no longer acknowledges filtered-out
+  messages ahead of kept ones.** A batch that was dropped completely while the filter refilled an
+  output batch was committed at once, so a crash before delivery lost the messages kept before it.
+- **A drain of an `object_store` source ends when its last messages are dropped** by
+  `deduplication`, `filter`, `parallel` or a plugin middleware. Their acknowledgement waited for a
+  next message, and the source for the acknowledgement. On a quiet Kafka topic the offsets of such
+  messages are now committed right after the ones before them, not with the next message.
+- **Stopping a route no longer keeps queue messages of `sqlx` and `mongodb` locked for 60 seconds.** A
+  read cancelled by the stop had often locked its rows already. They are now given back at once, so
+  a restarted route, or a drain started right after, gets them.
+- **`filter` hands out the messages it has kept before it reports a failed or ended source.** They
+  were dropped without an acknowledgement.
 - **`StreamCaller` can reconnect to a `stream_to` that allows only one consumer,** such as a bound
   port. It kept the lost consumer open while connecting the next one.
 - **The delivery contract checks a nack while the next read waits,** as part of its `nack` check

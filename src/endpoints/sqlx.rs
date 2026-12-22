@@ -7,6 +7,7 @@ use super::poll::PollBackoff;
 use crate::CanonicalMessage;
 use crate::canonical_message::tracing_support::LazyMessageIds;
 use crate::models::{CaRoots, LookupResult, SqlxConfig};
+use crate::support::claim::Claims;
 use crate::support::cursor_batch::{CursorPosition, Unsettled};
 use crate::support::interpolation::{Piece, pick_fields, pieces};
 use crate::support::lookup_batch::{self, ListQuery};
@@ -1122,9 +1123,11 @@ impl MessagePublisher for SqlxPublisher {
         requests: &[CanonicalMessage],
     ) -> Option<Result<Vec<Option<serde_json::Value>>, PublisherError>> {
         match &self.lookup {
-            Some(SqlLookup::List { query, source, writes }) => {
-                Some(self.lookup_list(query, source, *writes, requests).await)
-            }
+            Some(SqlLookup::List {
+                query,
+                source,
+                writes,
+            }) => Some(self.lookup_list(query, source, *writes, requests).await),
             Some(SqlLookup::Single(sql, sources)) => {
                 self.lookup_writing_batch(sql, sources, requests).await
             }
@@ -1426,11 +1429,17 @@ impl SqlxPublisher {
 }
 
 pub struct SqlxConsumer {
+    queue: Arc<SqlQueue>,
+    claims: Claims,
+    delete_after_read: bool,
+    backoff: PollBackoff,
+}
+
+/// The queue table: what a claim needs to go on without its consumer.
+struct SqlQueue {
     pool: AnyPool,
     select_query: String,
-    delete_after_read: bool,
     table: String,
-    backoff: PollBackoff,
     driver_name: String,
 }
 
@@ -1518,20 +1527,68 @@ WHERE id IN (SELECT TOP (@p1) id FROM {0} WITH (UPDLOCK, READPAST) WHERE locked_
             }
         };
         Ok(Self {
-            pool,
-            select_query,
+            queue: Arc::new(SqlQueue {
+                pool,
+                select_query,
+                table: config.table.clone(),
+                driver_name,
+            }),
+            claims: Claims::default(),
             delete_after_read: config.delete_after_read,
-            table: config.table.clone(),
             backoff: PollBackoff::new(
                 Duration::from_millis(config.polling_interval_ms.unwrap_or(100)),
                 config.max_polling_interval_ms.map(Duration::from_millis),
             ),
-            driver_name,
         })
     }
 }
 
-impl SqlxConsumer {
+impl SqlQueue {
+    /// Locks up to `limit` rows for the lease and returns them.
+    async fn claim(&self, limit: usize) -> Result<Vec<sqlx::any::AnyRow>, ConsumerError> {
+        match self.driver_name.as_str() {
+            "PostgreSQL" | "Microsoft SQL Server" => sqlx::query(audited_sql(&self.select_query))
+                .bind(limit as i64)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(classify_queue_read_error),
+            "MySQL" | "MariaDB" => self.fetch_and_lock_mysql(limit).await,
+            "SQLite" => self.fetch_and_lock_sqlite(limit).await,
+            _ => {
+                // Fallback for unknown drivers with a simple, non-locking read.
+                warn!(
+                    "SQLx consumer for driver '{}' is using a non-locking read strategy. This is not safe for concurrent consumers.",
+                    self.driver_name
+                );
+                let final_query = format!("{} LIMIT ?", self.select_query);
+                sqlx::query(audited_sql(&final_query))
+                    .bind(limit as i64)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(classify_queue_read_error)
+            }
+        }
+    }
+
+    /// Unlocks rows, so they are read again at once instead of after their lock expires.
+    async fn release(&self, ids: &[i64]) {
+        if ids.is_empty() {
+            return;
+        }
+        let sql = format!(
+            "UPDATE {} SET locked_until = NULL WHERE id IN ({})",
+            self.table,
+            id_placeholders(&self.driver_name, ids.len())
+        );
+        let mut query = sqlx::query(audited_sql(&sql)).persistent(false);
+        for id in ids {
+            query = query.bind(*id);
+        }
+        if let Err(e) = query.execute(&self.pool).await {
+            warn!(error = %e, "Failed to release unprocessed rows; they are read again once their lock expires");
+        }
+    }
+
     async fn fetch_and_lock_mysql(
         &self,
         limit: usize,
@@ -1711,28 +1768,24 @@ impl MessageConsumer for SqlxConsumer {
                 commit: Box::new(|_| Box::pin(async { Ok(()) })),
             });
         }
-        let rows = match self.driver_name.as_str() {
-            "PostgreSQL" | "Microsoft SQL Server" => sqlx::query(audited_sql(&self.select_query))
-                .bind(max_messages as i64)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(classify_queue_read_error)?,
-            "MySQL" | "MariaDB" => self.fetch_and_lock_mysql(max_messages).await?,
-            "SQLite" => self.fetch_and_lock_sqlite(max_messages).await?,
-            _ => {
-                // Fallback for unknown drivers with a simple, non-locking read.
-                warn!(
-                    "SQLx consumer for driver '{}' is using a non-locking read strategy. This is not safe for concurrent consumers.",
-                    self.driver_name
-                );
-                let final_query = format!("{} LIMIT ?", self.select_query);
-                sqlx::query(audited_sql(&final_query))
-                    .bind(max_messages as i64)
-                    .fetch_all(&self.pool)
-                    .await
-                    .map_err(classify_queue_read_error)?
-            }
-        };
+        let queue = Arc::clone(&self.queue);
+        let claimed_by = Arc::clone(&self.queue);
+        let rows = self
+            .claims
+            .run(
+                Box::pin(async move { queue.claim(max_messages).await }),
+                move |claimed| {
+                    Box::pin(async move {
+                        let rows = claimed.unwrap_or_default();
+                        let ids: Vec<i64> = rows
+                            .iter()
+                            .filter_map(|row| row.try_get("id").ok())
+                            .collect();
+                        claimed_by.release(&ids).await;
+                    })
+                },
+            )
+            .await?;
 
         if rows.is_empty() {
             // Source is drained: sleep to preserve the DB polling cadence (backing off if
@@ -1760,16 +1813,11 @@ impl MessageConsumer for SqlxConsumer {
         }
         trace!(count = messages.len(), "Received batch of SQLx messages");
 
-        let pool = self.pool.clone();
-        let table = self.table.clone();
+        let queue = Arc::clone(&self.queue);
         let delete = self.delete_after_read;
-        let driver_name = self.driver_name.clone();
 
         let commit = Box::new(move |dispositions: Vec<MessageDisposition>| {
-            let pool = pool.clone();
-            let table = table.clone();
-            let ids = ids_to_delete.clone();
-            let driver_name = driver_name.clone();
+            let ids = ids_to_delete;
             Box::pin(async move {
                 if !delete {
                     return Ok(());
@@ -1797,25 +1845,11 @@ impl MessageConsumer for SqlxConsumer {
                     }
                 }
 
-                // A nacked row is read again at once instead of after its lock expires.
-                if !ids_to_release.is_empty() {
-                    let sql = format!(
-                        "UPDATE {} SET locked_until = NULL WHERE id IN ({})",
-                        table,
-                        id_placeholders(&driver_name, ids_to_release.len())
-                    );
-                    let mut query = sqlx::query(audited_sql(&sql)).persistent(false);
-                    for id in &ids_to_release {
-                        query = query.bind(*id);
-                    }
-                    if let Err(e) = query.execute(&pool).await {
-                        warn!(error = %e, "Failed to release nacked rows; they are read again once their lock expires");
-                    }
-                }
+                queue.release(&ids_to_release).await;
 
                 if !ids_to_ack.is_empty() {
-                    let placeholders = id_placeholders(&driver_name, ids_to_ack.len());
-                    let sql = format!("DELETE FROM {} WHERE id IN ({})", table, placeholders);
+                    let placeholders = id_placeholders(&queue.driver_name, ids_to_ack.len());
+                    let sql = format!("DELETE FROM {} WHERE id IN ({})", queue.table, placeholders);
 
                     let mut attempts = 0;
                     loop {
@@ -1825,7 +1859,7 @@ impl MessageConsumer for SqlxConsumer {
                             query = query.bind(*id);
                         }
 
-                        match query.execute(&pool).await {
+                        match query.execute(&queue.pool).await {
                             Ok(_) => break,
                             Err(e) => {
                                 if is_deadlock_error(&e) && attempts < 5 {
@@ -1850,15 +1884,22 @@ impl MessageConsumer for SqlxConsumer {
         Ok(ReceivedBatch { messages, commit })
     }
 
+    fn on_disconnect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
+        Some(Box::pin(async {
+            self.claims.settle().await;
+            Ok(())
+        }))
+    }
+
     async fn status(&self) -> EndpointStatus {
-        let (mut healthy, mut error) = match self.pool.acquire().await {
+        let (mut healthy, mut error) = match self.queue.pool.acquire().await {
             Ok(_) => (true, None),
             Err(e) => (false, Some(e.to_string())),
         };
 
         let mut pending = None;
         if healthy {
-            match self.get_pending_count().await {
+            match self.queue.get_pending_count().await {
                 Ok(c) => pending = Some(c),
                 Err(e) => {
                     healthy = false;
@@ -1869,10 +1910,10 @@ impl MessageConsumer for SqlxConsumer {
 
         EndpointStatus {
             healthy,
-            target: self.table.clone(),
+            target: self.queue.table.clone(),
             pending,
             error,
-            details: serde_json::json!({ "driver": self.driver_name, "pool_size": self.pool.size(), "pool_idle": self.pool.num_idle() }),
+            details: serde_json::json!({ "driver": self.queue.driver_name, "pool_size": self.queue.pool.size(), "pool_idle": self.queue.pool.num_idle() }),
             ..Default::default()
         }
     }

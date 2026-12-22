@@ -1378,3 +1378,21 @@ async fn mongo_load_mode_replace_swaps_only_a_completed_load() {
     }
     target.drop().await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires a MongoDB on localhost:27017"]
+async fn mongo_a_cancelled_read_leaves_no_document_locked() {
+    let config = MongoDbConfig {
+        url: "mongodb://localhost:27017".to_string(),
+        database: "mq_bridge_test".to_string(),
+        collection: Some(format!("cancelled_read_{}", fast_uuid_v7::gen_id())),
+        ..Default::default()
+    };
+    let publisher = MongoDbPublisher::new(&config).await.unwrap();
+    for i in 0..3 {
+        let message = CanonicalMessage::new(vec![i], None);
+        publisher.send(message).await.unwrap();
+    }
+    let mut consumer = MongoDbConsumer::new(&config).await.unwrap();
+    crate::support::claim::tests::cancel_reads_everywhere(&mut consumer, 3).await;
+}

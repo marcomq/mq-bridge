@@ -2269,3 +2269,85 @@ async fn an_arrow_block_of_another_schema_rolls_the_collected_object() {
     publisher.flush().await.unwrap();
     assert_eq!(keys(store.as_ref()).await.len(), 2);
 }
+
+/// The object is settled only once its last rows are, and the filter still holds those when it
+/// asks for more: the drain must go on.
+#[cfg(feature = "filter")]
+#[tokio::test]
+async fn a_filtered_drain_ends_when_the_last_batch_of_an_object_is_full() {
+    let dir = tempfile::tempdir().unwrap();
+    let rows = "{\"amount\":1}\n{\"amount\":200}\n{\"amount\":2}\n{\"amount\":300}\n";
+    std::fs::write(dir.path().join("a.jsonl"), rows).unwrap();
+    let config = ObjectStoreConfig {
+        url: format!("file://{}", dir.path().display()),
+        format: FileFormat::Raw,
+        ..Default::default()
+    };
+    let source = ObjectStoreConsumer::new(&config).await.unwrap();
+    let mut consumer =
+        crate::middleware::filter::FilterConsumer::new(Box::new(source), "amount > 100").unwrap();
+    consumer.set_exit_on_empty(true);
+
+    let drain = async {
+        let mut kept = 0;
+        loop {
+            let batch = consumer.receive_batch(4).await.unwrap();
+            let count = batch.messages.len();
+            if count == 0 {
+                return kept;
+            }
+            kept += count;
+            (batch.commit)(vec![MessageDisposition::Ack; count]).await.unwrap();
+        }
+    };
+    let kept = tokio::time::timeout(std::time::Duration::from_secs(5), drain).await;
+    assert_eq!(kept.expect("the drain never ends"), 2);
+}
+
+/// The object ends with a duplicate, whose ack waits for the message before it.
+#[cfg(feature = "dedup")]
+#[tokio::test]
+async fn a_deduplicated_drain_ends_when_an_object_ends_with_a_duplicate() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.jsonl"), "{\"id\":\"x\"}\n").unwrap();
+    let rows = "{\"id\":\"y\"}\n{\"id\":\"x\"}\n";
+    std::fs::write(dir.path().join("b.jsonl"), rows).unwrap();
+    let config = ObjectStoreConfig {
+        url: format!("file://{}", dir.path().display()),
+        format: FileFormat::Raw,
+        ..Default::default()
+    };
+    let store = tempfile::tempdir().unwrap();
+    let dedup = crate::models::DeduplicationMiddleware {
+        store: None,
+        sled_path: Some(store.path().join("dedup").to_str().unwrap().to_string()),
+        ttl_seconds: 60,
+        key: Some("${payload:id}".to_string()),
+        replay_response: false,
+    };
+    let source = ObjectStoreConsumer::new(&config).await.unwrap();
+    let mut consumer = crate::middleware::deduplication::DeduplicationConsumer::new(
+        Box::new(source),
+        &dedup,
+        "object_drain",
+    )
+    .await
+    .unwrap();
+    consumer.set_exit_on_empty(true);
+
+    let first = consumer.receive_batch(1).await.unwrap();
+    (first.commit)(vec![MessageDisposition::Ack]).await.unwrap();
+    let second = consumer.receive_batch(1).await.unwrap();
+    assert_eq!(second.messages[0].payload.as_ref(), br#"{"id":"y"}"#);
+
+    let wait = std::time::Duration::from_secs(5);
+    let (drained, ()) = tokio::join!(
+        tokio::time::timeout(wait, consumer.receive_batch(1)),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            (second.commit)(vec![MessageDisposition::Ack]).await.unwrap();
+        }
+    );
+    let drained = drained.expect("the drain never ends").unwrap();
+    assert!(drained.messages.is_empty());
+}

@@ -70,6 +70,17 @@ impl HeldRead {
         }
     }
 
+    /// The source itself while nothing is kept from an earlier read: the usual case, which
+    /// then costs no lock and no task.
+    #[inline]
+    pub(super) fn direct(&mut self) -> Option<&mut dyn MessageConsumer> {
+        let leftover = self.leftover.get_mut();
+        if self.pending.is_some() || leftover.unwrap_or_else(PoisonError::into_inner).is_some() {
+            return None;
+        }
+        Some(Arc::get_mut(&mut self.source)?.get_mut().as_mut())
+    }
+
     /// Reads up to `max_messages`, and tells whether the source had fewer than it was asked
     /// for. `None` when the wait is over; the read goes on and a later call returns it.
     pub(super) async fn read(
@@ -116,8 +127,12 @@ impl HeldRead {
             };
         }
         let source = Arc::clone(&self.source);
+        let mut source = match source.try_lock_owned() {
+            Ok(source) => source,
+            Err(_) => Arc::clone(&self.source).lock_owned().await,
+        };
         let mut read: BoxFuture<'static, ReadResult> =
-            Box::pin(async move { source.lock_owned().await.receive_batch(max_messages).await });
+            Box::pin(async move { source.receive_batch(max_messages).await });
         if let Some(result) = (&mut read).now_or_never() {
             return Some(result);
         }

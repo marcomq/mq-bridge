@@ -797,6 +797,24 @@ async fn test_sqlx_roundtrip_delete() {
 }
 
 #[tokio::test]
+async fn a_cancelled_read_leaves_no_row_locked() {
+    let (_dir, url) = setup_db_file().await;
+    let config = SqlxConfig {
+        url,
+        table: "messages".to_string(),
+        delete_after_read: true,
+        ..Default::default()
+    };
+    let publisher = SqlxPublisher::new(&config).await.unwrap();
+    for i in 0..3 {
+        let message = CanonicalMessage::new(vec![i], None);
+        publisher.send(message).await.unwrap();
+    }
+    let mut consumer = SqlxConsumer::new(&config).await.unwrap();
+    crate::support::claim::tests::cancel_reads_everywhere(&mut consumer, 3).await;
+}
+
+#[tokio::test]
 async fn test_sqlx_roundtrip_no_delete() {
     let (_dir, url) = setup_db_file().await;
 
@@ -2094,7 +2112,9 @@ async fn lookup_result_all_collects_the_rows_a_writing_lookup_returns() {
         .with_lookup_result(LookupResult::All);
     let publisher = SqlxPublisher::new(&config).await.unwrap();
     let ask = |c: &str| CanonicalMessage::from_json(serde_json::json!({ "c": c })).unwrap();
-    let answers = publisher.lookup_batch(&[ask("a"), ask("a"), ask("b")]).await;
+    let answers = publisher
+        .lookup_batch(&[ask("a"), ask("a"), ask("b")])
+        .await;
     assert_eq!(
         answers.unwrap().unwrap(),
         [

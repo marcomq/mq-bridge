@@ -10,6 +10,8 @@
 
 pub mod base64_engine;
 pub mod change_op;
+#[cfg(any(feature = "sqlite", feature = "sqlx", feature = "mongodb"))]
+pub(crate) mod claim;
 #[cfg(feature = "compression")]
 pub(crate) mod compression;
 #[cfg(any(feature = "compression", feature = "http", feature = "http-bulk"))]

@@ -436,6 +436,7 @@ impl MessageConsumer for ParallelConsumer {
 
             let queue = &mut state.queue;
             let reading = &mut state.reading;
+            let held_are_due = state.deferred.held_are_due();
             tokio::select! {
                 biased;
                 done = front_lane(queue) => {
@@ -470,6 +471,11 @@ impl MessageConsumer for ParallelConsumer {
                         return Err(error);
                     }
                     settled.map_err(ConsumerError::Connection)?;
+                }
+                // The source may wait for these commits before it returns anything.
+                () = held_are_due => {
+                    let committed = state.deferred.run_held().await;
+                    committed.map_err(ConsumerError::Connection)?;
                 }
                 read = pending_read(reading) => {
                     state.reading = None;
@@ -863,6 +869,53 @@ mod tests {
         }
     }
 
+    /// Ends only once all its batches are committed, as an object-store drain does.
+    struct EndsWhenCommitted(Numbered);
+
+    #[async_trait]
+    impl MessageConsumer for EndsWhenCommitted {
+        async fn receive_batch(&mut self, max: usize) -> Result<ReceivedBatch, ConsumerError> {
+            while self.0.next >= self.0.total && self.0.commits.lock().unwrap().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            self.0.receive_batch(max).await
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    #[tokio::test]
+    async fn a_source_that_waits_for_a_rejected_batch_does_not_block() {
+        let commits = Commits::default();
+        let source = Numbered {
+            next: 0,
+            total: 2,
+            size: 1,
+            commits: commits.clone(),
+        };
+        let (feed, slot) = Feed::new(true);
+        let chain = Scripted {
+            inner: Box::new(feed),
+            reject: 1,
+            stall: usize::MAX,
+            fail: usize::MAX,
+        };
+        let lanes = vec![Lane::new(Box::new(chain), slot)];
+        let mut consumer = ParallelConsumer::new(Box::new(EndsWhenCommitted(source)), lanes);
+
+        let first = consumer.receive_batch(1).await.unwrap();
+        let end = tokio::time::timeout(Duration::from_secs(2), consumer.receive_batch(1));
+        let (end, ()) = tokio::join!(end, async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            (first.commit)(vec![MessageDisposition::Ack]).await.unwrap();
+        });
+        let end = end.expect("the read waits for the held ack");
+        assert!(matches!(end, Err(ConsumerError::EndOfStream)));
+        assert_eq!(committed(&commits), [0, 1]);
+    }
+
     #[tokio::test]
     async fn a_batch_rejected_in_a_lane_is_acked_only_after_the_batches_before_it() {
         let (mut consumer, commits) = scripted(3, 1, usize::MAX, usize::MAX);
@@ -960,7 +1013,11 @@ mod tests {
                     .unwrap();
             lane_count(&ParallelMiddleware::default(), &above, "r").is_ok()
         };
-        for counter in ["%{gen:counter}", "a-%{ gen : counter | raw }", "${gen: counter}"] {
+        for counter in [
+            "%{gen:counter}",
+            "a-%{ gen : counter | raw }",
+            "${gen: counter}",
+        ] {
             assert!(!allowed(counter), "{counter}");
         }
         for text in ["gen:counter", "%%{gen:counter}", "%{gen:uuid}"] {

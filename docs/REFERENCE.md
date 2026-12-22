@@ -432,9 +432,10 @@ message has already paid for the whole route.
 
 When filtering splits a full input batch, the consumer reads additional full source batches
 until it refills the requested batch size. A naturally short source batch remains a flush
-boundary, so live routes do not wait indefinitely merely to fill a batch. On `memory`, `http`,
-`websocket` and `grpc` inputs only what is already waiting is added. This lets sinks such
-as MongoDB continue using bulk writes after filtering without adding input buffer middleware.
+boundary, so live routes do not wait indefinitely merely to fill a batch. Messages already kept
+wait at most 5 ms for each further read; on `memory`, `http`, `websocket` and `grpc` inputs only
+what is already waiting is added. This lets sinks such as MongoDB continue using bulk writes after
+filtering without adding input buffer middleware.
 
 **What an expression can read:**
 
