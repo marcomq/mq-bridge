@@ -1394,5 +1394,36 @@ async fn mongo_a_cancelled_read_leaves_no_document_locked() {
         publisher.send(message).await.unwrap();
     }
     let mut consumer = MongoDbConsumer::new(&config).await.unwrap();
-    crate::support::claim::tests::cancel_reads_everywhere(&mut consumer, 3).await;
+    crate::support::claim::tests::cancel_reads_everywhere(&mut consumer, 10, 3).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a MongoDB on localhost:27017 with `--setParameter enableTestCommands=1`"]
+async fn mongo_a_failed_read_leaves_no_document_locked() {
+    let config = MongoDbConfig {
+        url: "mongodb://localhost:27017".to_string(),
+        database: "mq_bridge_test".to_string(),
+        collection: Some(format!("failed_read_{}", fast_uuid_v7::gen_id())),
+        ..Default::default()
+    };
+    let publisher = MongoDbPublisher::new(&config).await.unwrap();
+    publisher.send("one".into()).await.unwrap();
+    let mut consumer = MongoDbConsumer::new(&config).await.unwrap();
+
+    // The first `find` looks for free documents, the second loads the locked ones.
+    let admin = create_client(&config).await.unwrap().database("admin");
+    let namespace = format!("mq_bridge_test.{}", config.collection.as_ref().unwrap());
+    let fail_second_find = doc! {
+        "configureFailPoint": "failCommand",
+        "mode": { "skip": 1 },
+        "data": { "failCommands": ["find"], "errorCode": 2, "namespace": namespace },
+    };
+    admin.run_command(fail_second_find).await.unwrap();
+    let failed = consumer.receive_batch(10).await;
+    let off = doc! { "configureFailPoint": "failCommand", "mode": "off" };
+    admin.run_command(off).await.unwrap();
+    assert!(failed.is_err());
+
+    let batch = consumer.receive_batch(10).await.unwrap();
+    assert_eq!(batch.messages.len(), 1);
 }

@@ -807,11 +807,19 @@ async fn a_cancelled_read_leaves_no_row_locked() {
     };
     let publisher = SqlxPublisher::new(&config).await.unwrap();
     for i in 0..3 {
-        let message = CanonicalMessage::new(vec![i], None);
+        let message = CanonicalMessage::from(format!(r#"{{"n":{i}}}"#));
         publisher.send(message).await.unwrap();
     }
     let mut consumer = SqlxConsumer::new(&config).await.unwrap();
-    crate::support::claim::tests::cancel_reads_everywhere(&mut consumer, 3).await;
+    crate::support::claim::tests::cancel_reads_everywhere(&mut consumer, 10, 3).await;
+
+    // Full with the first two, it keeps one of them and reads on.
+    #[cfg(feature = "filter")]
+    {
+        let mut filter =
+            crate::middleware::filter::FilterConsumer::new(Box::new(consumer), "n > 0").unwrap();
+        crate::support::claim::tests::cancel_reads_everywhere(&mut filter, 2, 2).await;
+    }
 }
 
 #[tokio::test]

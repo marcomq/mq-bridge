@@ -1222,6 +1222,9 @@ impl MessageConsumer for FilterConsumer {
     fn on_disconnect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
         Some(Box::pin(async move {
             let mut first_error = run_all(self.deferred.take_shared()).await.err();
+            if let Err(error) = self.source.nack_leftover().await {
+                first_error.get_or_insert(error);
+            }
             let source = self.source.stop_reading().await;
             if let Some(hook) = source.on_disconnect_hook() {
                 if let Err(error) = hook.await {

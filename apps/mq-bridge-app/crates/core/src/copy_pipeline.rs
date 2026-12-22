@@ -265,6 +265,13 @@ pub fn configure_resume(
             &state_id,
         ),
         EndpointType::Custom { name, config } if is_resumable_plugin(name, config) => {
+            if mq_bridge::extensions::get_endpoint_factory(name)
+                .is_some_and(|factory| !factory.acknowledges(config))
+            {
+                bail!(
+                    "source `{name}` does not redeliver messages, so a resumed copy could skip some"
+                );
+            }
             let has = |config: &serde_json::Value, key: &str| {
                 config.get(key).is_some_and(|value| !value.is_null())
             };
@@ -938,6 +945,28 @@ mod tests {
             resume(json!({})).unwrap_err().to_string(),
             "source `resumable_probe` needs an external `checkpoint_store` for resumable copy"
         );
+    }
+
+    #[test]
+    fn resume_refuses_a_plugin_source_that_does_not_redeliver() {
+        #[derive(Debug)]
+        struct AtMostOnce;
+        impl mq_bridge::traits::CustomEndpointFactory for AtMostOnce {
+            fn config_schema(&self) -> Option<serde_json::Value> {
+                Some(json!({"x-mqb-resumable": true, "x-mqb-acknowledges": false}))
+            }
+        }
+        mq_bridge::extensions::register_endpoint_factory(
+            "at_most_once_probe",
+            std::sync::Arc::new(AtMostOnce),
+        )
+        .unwrap();
+        let mut input = endpoint(EndpointType::Custom {
+            name: "at_most_once_probe".to_string(),
+            config: json!({"checkpoint_store": "file:///tmp/c.json"}),
+        });
+        let error = configure_resume(&mut input, &endpoint(EndpointType::Null), None).unwrap_err();
+        assert!(error.to_string().contains("does not redeliver"), "{error}");
     }
 
     #[test]

@@ -1813,11 +1813,14 @@ impl MessageConsumer for SqlxConsumer {
         }
         trace!(count = messages.len(), "Received batch of SQLx messages");
 
-        let queue = Arc::clone(&self.queue);
         let delete = self.delete_after_read;
+        let unused = self.claims.until_used(
+            (Arc::clone(&self.queue), ids_to_delete),
+            |(queue, ids)| Box::pin(async move { queue.release(&ids).await }),
+        );
 
         let commit = Box::new(move |dispositions: Vec<MessageDisposition>| {
-            let ids = ids_to_delete;
+            let (queue, ids) = unused.take();
             Box::pin(async move {
                 if !delete {
                     return Ok(());

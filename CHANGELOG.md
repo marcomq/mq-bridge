@@ -90,7 +90,8 @@ All notable changes to `mq-bridge`. Newest first.
 - **`weak_join` is no longer slowed down by open groups.** Each read looked through all of them.
 - **`dlq`: a failed DLQ send no longer repeats messages that were delivered.** When a sink rejected
   part of a batch and the DLQ failed too, the whole batch was sent again; now only the rejected
-  messages are.
+  messages are. If the DLQ lost its connection, the route restarts and still sends the whole batch
+  again.
 - **`deduplication` with a sled store can reopen it at once** after its route stopped or reconnected.
   The file lock stayed held for up to 2.5 seconds, so the new start failed.
 - **`buffer`: closing the route no longer waits out `max_delay_ms`** for sends queued behind a
@@ -108,7 +109,9 @@ All notable changes to `mq-bridge`. Newest first.
   messages are now committed right after the ones before them, not with the next message.
 - **Stopping a route no longer keeps queue messages of `sqlx` and `mongodb` locked for 60 seconds.** A
   read cancelled by the stop had often locked its rows already. They are now given back at once, so
-  a restarted route, or a drain started right after, gets them.
+  a restarted route, or a drain started right after, gets them. The same goes for messages that a
+  middleware such as `filter` or `delay` still held, for any batch dropped without a commit, and
+  for a `mongodb` read that failed after it had locked its documents.
 - **`filter` hands out the messages it has kept before it reports a failed or ended source.** They
   were dropped without an acknowledgement.
 - **`StreamCaller` can reconnect to a `stream_to` that allows only one consumer,** such as a bound

@@ -764,7 +764,7 @@ common case and cross the plugin boundary unchanged:
 | --- | --- | --- |
 | `x-mqb-idempotent-sink` | writing the same record twice leaves one effect, so a route into this sink is effectively-once | `false` |
 | `x-mqb-acknowledges` | the consumer acks, so a message lost in a crash is redelivered; `false` makes a route from it at-most-once | `true` |
-| `x-mqb-resumable` | the source saves its position under its options `checkpoint_store` and `cursor_id`, so `mqb copy --resume` accepts it and sets a missing `cursor_id` | `false` |
+| `x-mqb-resumable` | the source saves its position under its options `checkpoint_store` and `cursor_id`, so `mqb copy --resume` accepts it and sets a missing `cursor_id`; not together with `x-mqb-acknowledges: false` | `false` |
 
 ```json
 { "type": "object", "x-mqb-idempotent-sink": true, "properties": { "...": {} } }

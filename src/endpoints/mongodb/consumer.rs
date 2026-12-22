@@ -8,6 +8,10 @@ use super::*;
 /// How long a claim locks a document before another consumer may take it.
 const LEASE_SECS: i64 = 60;
 
+/// Collection, claim token and `locked_until`.
+type Claim = (Collection<Document>, String, i64);
+type UnusedClaim = Unused<Claim, fn(Claim) -> BoxFuture<'static, ()>>;
+
 /// A consumer that receives messages from a MongoDB collection, treating it like a queue (locking).
 pub struct MongoDbConsumer {
     collection: Collection<Document>,
@@ -139,7 +143,7 @@ impl MessageConsumer for MongoDbConsumer {
             // this token distinguishes the documents this poll actually won.
             let claim_token = fast_uuid_v7::gen_id_string();
 
-            let claimed_docs = self
+            let claimed = self
                 .claims
                 .run(
                     Box::pin(find_and_claim_documents(
@@ -150,14 +154,23 @@ impl MessageConsumer for MongoDbConsumer {
                         locked_until,
                         claim_token.clone(),
                     )),
-                    release_cancelled(&self.collection, locked_until, &claim_token),
+                    release_claim(&self.collection, locked_until, &claim_token),
                 )
-                .await?;
+                .await;
+            let claimed_docs = match claimed {
+                Ok(docs) => docs,
+                Err(error) => {
+                    // It may have locked documents before it failed.
+                    let release = release_claim(&self.collection, locked_until, &claim_token);
+                    self.claims.release(release(()));
+                    return Err(error.into());
+                }
+            };
 
             if !claimed_docs.is_empty() {
                 self.drain_deadline = None;
                 let (messages, commit) =
-                    self.process_claimed_documents(claimed_docs, claim_token)?;
+                    self.process_claimed_documents(claimed_docs, claim_token, locked_until)?;
                 return Ok(ReceivedBatch { messages, commit });
             }
 
@@ -340,7 +353,7 @@ impl MongoDbConsumer {
                 .with_options(options)
                 .await
         });
-        let release = release_cancelled(&self.collection, locked_until, &claim_token);
+        let release = release_claim(&self.collection, locked_until, &claim_token);
         match self.claims.run(claim, release).await {
             Ok(Some(doc)) => {
                 let id_val = doc
@@ -352,9 +365,10 @@ impl MongoDbConsumer {
 
                 let (reply_collection_name, correlation_id) = msg.reply_address();
                 let db = self.db.clone();
-                let collection_clone = self.collection.clone();
+                let unused = self.unused_claim(claim_token, locked_until);
 
                 let commit = Box::new(move |disposition: MessageDisposition| {
+                    let (collection_clone, claim_token, _) = unused.take();
                     Box::pin(async move {
                         match disposition {
                             MessageDisposition::Reply(resp) => {
@@ -414,8 +428,22 @@ impl MongoDbConsumer {
                 }))
             }
             Ok(None) => Ok(None), // No document found or claimed
-            Err(e) => Err(e.into()),
+            Err(e) => {
+                // It may have locked the document before it failed.
+                let release = release_claim(&self.collection, locked_until, &claim_token);
+                self.claims.release(release(()));
+                Err(e.into())
+            }
         }
+    }
+
+    /// What a commit needs of its claim, which ends if the commit is dropped unused.
+    fn unused_claim(&self, claim_token: String, locked_until: i64) -> UnusedClaim {
+        let claim = (self.collection.clone(), claim_token, locked_until);
+        self.claims
+            .until_used(claim, |(collection, claim_token, locked_until)| {
+                release_claim(&collection, locked_until, &claim_token)(())
+            })
     }
 
     /// Processes a vector of claimed BSON documents into canonical messages and a single batch commit function.
@@ -423,6 +451,7 @@ impl MongoDbConsumer {
         &self,
         docs: Vec<Document>,
         claim_token: String,
+        locked_until: i64,
     ) -> anyhow::Result<(Vec<CanonicalMessage>, BatchCommitFunc)> {
         let mut messages = Vec::with_capacity(docs.len());
         let mut ids = Vec::with_capacity(docs.len());
@@ -442,10 +471,11 @@ impl MongoDbConsumer {
         }
 
         trace!(count = messages.len(), collection = %self.collection_name, message_ids = ?LazyMessageIds(&messages), "Received batch of MongoDB documents");
-        let collection_clone = self.collection.clone();
+        let unused = self.unused_claim(claim_token, locked_until);
         let db = self.db.clone();
 
         let commit = Box::new(move |dispositions: Vec<MessageDisposition>| {
+            let (collection_clone, claim_token, _) = unused.take();
             Box::pin(async move {
                 if dispositions.len() != reply_infos.len() {
                     tracing::warn!(
@@ -558,8 +588,8 @@ async fn get_documents_by_ids(
     Ok(documents)
 }
 
-/// Unlocks the documents of a cancelled claim, so they are read again at once.
-fn release_cancelled<T: Send + 'static>(
+/// Unlocks the documents of a claim that delivers none, so they are read again at once.
+fn release_claim<T: Send + 'static>(
     collection: &Collection<Document>,
     locked_until: i64,
     claim_token: &str,
@@ -571,7 +601,7 @@ fn release_cancelled<T: Send + 'static>(
         Box::pin(async move {
             let update = doc! { "$set": { "locked_until": null }, "$unset": { "claim_token": "" } };
             if let Err(e) = collection.update_many(filter, update).await {
-                warn!(error = %e, "Failed to unlock the documents of a cancelled read; they are read again once their lock expires");
+                warn!(error = %e, "Failed to unlock undelivered documents; they are read again once their lock expires");
             }
         })
     }

@@ -9,7 +9,8 @@ use tokio::task::JoinHandle;
 
 use crate::support::stream_batch::NEXT_MESSAGE_WAIT;
 use crate::traits::{
-    BatchCommitFunc, BoxFuture, ConsumerError, EndpointStatus, MessageConsumer, ReceivedBatch,
+    BatchCommitFunc, BoxFuture, ConsumerError, EndpointStatus, MessageConsumer, MessageDisposition,
+    ReceivedBatch,
 };
 
 type ReadResult = Result<ReceivedBatch, ConsumerError>;
@@ -40,7 +41,8 @@ pub(super) struct HeldRead {
     source: Arc<Mutex<Box<dyn MessageConsumer>>>,
     commit_requires_order: bool,
     cancel_safe: bool,
-    pending: Option<Pending>,
+    /// Like `leftover`, never contended.
+    pending: StdMutex<Option<Pending>>,
     /// What a kept read returned beyond the size the next call asked for. The lock is never
     /// contended; it makes the commit function `Sync`.
     leftover: StdMutex<Option<ReceivedBatch>>,
@@ -52,13 +54,18 @@ impl HeldRead {
             commit_requires_order: source.commit_requires_order(),
             cancel_safe: source.receive_is_cancel_safe(),
             source: Arc::new(Mutex::new(source)),
-            pending: None,
+            pending: StdMutex::new(None),
             leftover: StdMutex::new(None),
         }
     }
 
     pub(super) fn commit_requires_order(&self) -> bool {
         self.commit_requires_order
+    }
+
+    fn pending(&mut self) -> &mut Option<Pending> {
+        let pending = self.pending.get_mut();
+        pending.unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The wait for more messages while others are already there to hand out.
@@ -75,7 +82,7 @@ impl HeldRead {
     #[inline]
     pub(super) fn direct(&mut self) -> Option<&mut dyn MessageConsumer> {
         let leftover = self.leftover.get_mut();
-        if self.pending.is_some() || leftover.unwrap_or_else(PoisonError::into_inner).is_some() {
+        if leftover.unwrap_or_else(PoisonError::into_inner).is_some() || self.pending().is_some() {
             return None;
         }
         Some(Arc::get_mut(&mut self.source)?.get_mut().as_mut())
@@ -93,7 +100,7 @@ impl HeldRead {
             return Some(Ok((self.up_to(batch, max_messages), false)));
         }
         loop {
-            let from_earlier = self.pending.is_some();
+            let from_earlier = self.pending().is_some();
             let (requested, result) = if from_earlier {
                 self.await_pending(wait).await?
             } else {
@@ -136,7 +143,7 @@ impl HeldRead {
         if let Some(result) = (&mut read).now_or_never() {
             return Some(result);
         }
-        self.pending = Some(Pending {
+        *self.pending() = Some(Pending {
             requested: max_messages,
             task: tokio::spawn(read),
         });
@@ -144,7 +151,7 @@ impl HeldRead {
     }
 
     async fn await_pending(&mut self, wait: Wait) -> Option<(usize, ReadResult)> {
-        let pending = self.pending.as_mut()?;
+        let pending = self.pending().as_mut()?;
         let limit = match wait {
             Wait::ForData => None,
             Wait::Briefly => Some(NEXT_MESSAGE_WAIT),
@@ -155,7 +162,7 @@ impl HeldRead {
             Some(limit) => tokio::time::timeout(limit, &mut pending.task).await.ok()?,
         };
         let requested = pending.requested;
-        self.pending = None;
+        *self.pending() = None;
         let result = joined.unwrap_or_else(|error| match error.try_into_panic() {
             Ok(panic) => std::panic::resume_unwind(panic),
             Err(error) => Err(ConsumerError::Connection(error.into())),
@@ -188,10 +195,23 @@ impl HeldRead {
     pub(super) async fn stop_reading(
         &self,
     ) -> tokio::sync::MutexGuard<'_, Box<dyn MessageConsumer>> {
-        if let Some(pending) = &self.pending {
+        if let Some(mut pending) = take(&self.pending) {
             pending.task.abort();
+            // Drops the batch of one that had already finished.
+            let _ = (&mut pending.task).await;
         }
         self.source.lock().await
+    }
+
+    /// Nacks what a kept read returned beyond the size asked for. Without it, the messages
+    /// handed out from the same batch would stay uncommitted too.
+    pub(super) async fn nack_leftover(&self) -> anyhow::Result<()> {
+        match take(&self.leftover) {
+            Some(batch) => {
+                (batch.commit)(vec![MessageDisposition::Nack; batch.messages.len()]).await
+            }
+            None => Ok(()),
+        }
     }
 
     pub(super) async fn status(&self) -> EndpointStatus {
@@ -204,6 +224,10 @@ impl HeldRead {
             },
         }
     }
+}
+
+fn take<T>(kept: &StdMutex<Option<T>>) -> Option<T> {
+    kept.lock().unwrap_or_else(PoisonError::into_inner).take()
 }
 
 /// Splits a batch in two. Its commit runs once both parts are settled.

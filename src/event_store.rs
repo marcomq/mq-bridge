@@ -514,16 +514,31 @@ struct Position {
     last_offset: AtomicU64,
     /// Bumped by every nack. A batch read before a rewind must not ack past it.
     rewinds: AtomicU64,
+    /// Held while the two above change together.
+    moving: Mutex<()>,
     /// Wakes a read that waits for new events.
     rewound: tokio::sync::Notify,
 }
 
 impl Position {
-    /// The offset moves first: a read that sees the new count also sees the offset.
     fn rewind(&self, offset: u64) {
-        self.last_offset.fetch_min(offset, Ordering::SeqCst);
-        self.rewinds.fetch_add(1, Ordering::SeqCst);
+        {
+            let _moving = self.moving.lock().unwrap_or_else(|e| e.into_inner());
+            self.last_offset.fetch_min(offset, Ordering::SeqCst);
+            self.rewinds.fetch_add(1, Ordering::SeqCst);
+        }
         self.rewound.notify_one();
+    }
+
+    /// Moves on from `from` to `to` and returns the count of rewinds up to here, or `None` if
+    /// a nack moved the position back meanwhile.
+    fn advance(&self, from: u64, to: u64) -> Option<u64> {
+        let _moving = self.moving.lock().unwrap_or_else(|e| e.into_inner());
+        if self.last_offset.load(Ordering::SeqCst) != from {
+            return None;
+        }
+        self.last_offset.store(to, Ordering::SeqCst);
+        Some(self.rewinds.load(Ordering::SeqCst))
     }
 }
 
@@ -554,7 +569,6 @@ impl MessageConsumer for EventStoreConsumer {
         }
 
         let (stored_events, last_offset_val, new_offset, read_at) = loop {
-            let read_at = self.position.rewinds.load(Ordering::SeqCst);
             let last_offset = self.position.last_offset.load(Ordering::SeqCst);
             let events = (self.store)
                 .get_events_since(last_offset, max_messages)
@@ -577,13 +591,7 @@ impl MessageConsumer for EventStoreConsumer {
             };
             // Advance immediately to support async commit pipelines (like Route), unless a
             // nack moved the position back meanwhile.
-            let advanced = self.position.last_offset.compare_exchange(
-                last_offset,
-                new_offset,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            );
-            if advanced.is_ok() {
+            if let Some(read_at) = self.position.advance(last_offset, new_offset) {
                 break (events, last_offset, new_offset, read_at);
             }
         };
@@ -930,6 +938,25 @@ mod tests {
 
         let again = consumer.receive_batch(10).await.unwrap();
         assert_eq!(again.messages.len(), 2);
+    }
+
+    /// Otherwise the ack of the replayed batch would be dropped as outdated.
+    #[test]
+    fn a_read_from_the_rewound_offset_counts_the_rewind() {
+        for _ in 0..2000 {
+            let position = Position::default();
+            position.last_offset.store(2, Ordering::SeqCst);
+            let read_at = std::thread::scope(|scope| {
+                scope.spawn(|| position.rewind(0));
+                loop {
+                    if let Some(read_at) = position.advance(0, 1) {
+                        break read_at;
+                    }
+                    std::hint::spin_loop();
+                }
+            });
+            assert_eq!(read_at, position.rewinds.load(Ordering::SeqCst));
+        }
     }
 
     /// The nack arrives while the next read waits for an event that never comes.
