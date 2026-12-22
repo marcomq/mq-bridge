@@ -8,6 +8,19 @@ Most fixes below come from a systematic search for rare failures: cancelled read
 connections, failing disks, partly failed batches and middlewares in random combinations. The tests
 behind it stay: they now run in CI on every pull request and every night.
 
+### ⚠️ If you build or package mq-bridge yourself
+
+For conda-forge, Linux distributions, and Rust applications that use the crate. The published
+binaries, wheels and npm packages need no action.
+
+- **Rust 1.95 or newer is required** for every feature set. It was 1.91, and 1.94.1 or 1.95 with
+  some features.
+- **`full-dynamic` / `link-dynamic` (conda-forge): no new library versions.** These builds keep the
+  librdkafka and OpenSSL of the system. The minimum is still librdkafka 2.16.0, as since 1.7.0; a
+  recipe that allows an older one, such as `librdkafka >=2.12.1`, should be raised.
+- **`full` / `kafka-ssl`: the bundled OpenSSL is now 4.1** instead of 3.6. It is compiled in, so
+  no OpenSSL needs to be installed.
+
 ### Testing
 
 - **Random middleware stacks.** 7,000 generated combinations per run, on inputs, on outputs and in whole

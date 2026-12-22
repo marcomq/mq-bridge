@@ -371,7 +371,7 @@
   }
 </script>
 
-<div class:active={$activeMainTab === "publishers"} class="tab-content-panel" id="tab-publishers">
+<div class={["tab-content-panel", { active: $activeMainTab === "publishers" }]} id="tab-publishers">
   <div bind:this={publishersContainerEl} id="publishers-container" class="publishers-layout">
     <div class="sidebar" style={`width:${$sidebarWidthStore}px;`}>
       <div class="sidebar-header">
@@ -413,9 +413,10 @@
               onkeydown={(event: KeyboardEvent) => handleActionKey(event, () => toggleGroup(row.id))}
             >
               <span
-                class="tree-guide"
-                class:tree-guide--branch={row.depth > 0}
-                class:tree-guide--last={row.depth > 0 && isLastSibling(visibleTreeRows, i)}
+                class={["tree-guide", {
+                  "tree-guide--branch": row.depth > 0,
+                  "tree-guide--last": row.depth > 0 && isLastSibling(visibleTreeRows, i),
+                }]}
                 aria-hidden="true"
                 style={treeGuideStyle(row.depth)}
               ></span>
@@ -429,16 +430,16 @@
           {:else}
             <button
               type="button"
-              class:active={$publishersPanelState.selectedIndex === row.publisherIndex}
-              class="sidebar-item pub-item"
+              class={["sidebar-item pub-item", { active: $publishersPanelState.selectedIndex === row.publisherIndex }]}
               data-idx={row.publisherIndex}
               title={row.tooltip}
               onclick={() => openPublisher(row.publisherIndex)}
             >
               <span
-                class="tree-guide"
-                class:tree-guide--branch={row.depth > 0}
-                class:tree-guide--last={row.depth > 0 && isLastSibling(visibleTreeRows, i)}
+                class={["tree-guide", {
+                  "tree-guide--branch": row.depth > 0,
+                  "tree-guide--last": row.depth > 0 && isLastSibling(visibleTreeRows, i),
+                }]}
                 aria-hidden="true"
                 style={treeGuideStyle(row.depth)}
               ></span>
@@ -533,10 +534,10 @@
           >
         </div>
         <div class="content-tabs" id="pub-sub-tabs">
-          <button type="button" class:active={$publishersPanelState.activeSubtab === "definition"} class="content-tab" data-target="pub-config-pane" id="ctab-config" onclick={() => openSubtab("definition")}>Definition</button>
-          <button type="button" class:active={$publishersPanelState.activeSubtab === "payload"} class="content-tab" data-target="pub-payload-pane" id="ctab-payload" onclick={() => openSubtab("payload")}>Body</button>
-          <button type="button" class:active={$publishersPanelState.activeSubtab === "headers"} class="content-tab" data-target="pub-meta-pane" onclick={() => openSubtab("headers")}>Headers</button>
-          <button type="button" class:active={$publishersPanelState.activeSubtab === "history"} class="content-tab" data-target="pub-history-pane" onclick={() => openSubtab("history")}>History</button>
+          <button type="button" class={["content-tab", { active: $publishersPanelState.activeSubtab === "definition" }]} data-target="pub-config-pane" id="ctab-config" onclick={() => openSubtab("definition")}>Definition</button>
+          <button type="button" class={["content-tab", { active: $publishersPanelState.activeSubtab === "payload" }]} data-target="pub-payload-pane" id="ctab-payload" onclick={() => openSubtab("payload")}>Body</button>
+          <button type="button" class={["content-tab", { active: $publishersPanelState.activeSubtab === "headers" }]} data-target="pub-meta-pane" onclick={() => openSubtab("headers")}>Headers</button>
+          <button type="button" class={["content-tab", { active: $publishersPanelState.activeSubtab === "history" }]} data-target="pub-history-pane" onclick={() => openSubtab("history")}>History</button>
           <div style="flex:1"></div>
           <div
             class="content-tab"

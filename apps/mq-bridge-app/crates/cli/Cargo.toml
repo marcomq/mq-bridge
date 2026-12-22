@@ -2,7 +2,7 @@
 name = "mq-bridge-app"
 version.workspace = true
 edition = "2024"
-rust-version = "1.94"
+rust-version = "1.95"
 build = "build.rs"
 authors = ["Marco Mengelkoch"]
 repository = "https://github.com/marcomq/mq-bridge"

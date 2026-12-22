@@ -232,13 +232,19 @@ pub(crate) mod tests {
             let done = finished.is_some();
             drop(finished);
             consumer.on_disconnect_hook().unwrap().await.unwrap();
-            let batch = consumer.receive_batch(max).await.unwrap();
-            assert_eq!(
-                batch.messages.len(),
-                count,
-                "read dropped after {polls} polls"
-            );
-            drop(batch);
+            // A slow source may hand them out in several batches, but none of them empty.
+            let mut batches = Vec::new();
+            let mut readable = 0;
+            while readable < count {
+                let batch = consumer.receive_batch(max).await.unwrap();
+                if batch.messages.is_empty() {
+                    break;
+                }
+                readable += batch.messages.len();
+                batches.push(batch);
+            }
+            assert_eq!(readable, count, "read dropped after {polls} polls");
+            drop(batches);
             if done {
                 break;
             }

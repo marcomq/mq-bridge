@@ -331,8 +331,7 @@
 </script>
 
 <div
-  class:active={$activeMainTab === "consumers"}
-  class="tab-content-panel"
+  class={["tab-content-panel", { active: $activeMainTab === "consumers" }]}
   id="tab-consumers"
   style="width: 100%"
 >
@@ -377,9 +376,10 @@
               onkeydown={(event: KeyboardEvent) => handleActionKey(event, () => toggleGroup(row.id))}
             >
               <span
-                class="tree-guide"
-                class:tree-guide--branch={row.depth > 0}
-                class:tree-guide--last={row.depth > 0 && isLastSibling(visibleTreeRows, i)}
+                class={["tree-guide", {
+                  "tree-guide--branch": row.depth > 0,
+                  "tree-guide--last": row.depth > 0 && isLastSibling(visibleTreeRows, i),
+                }]}
                 aria-hidden="true"
                 style={treeGuideStyle(row.depth)}
               ></span>
@@ -393,16 +393,16 @@
           {:else}
             <button
               type="button"
-              class:active={$consumersPanelState.selectedIndex === row.consumerIndex}
-              class="sidebar-item cons-item"
+              class={["sidebar-item cons-item", { active: $consumersPanelState.selectedIndex === row.consumerIndex }]}
               data-idx={row.consumerIndex}
               title={row.tooltip}
               onclick={() => openConsumer(row.consumerIndex)}
             >
               <span
-                class="tree-guide"
-                class:tree-guide--branch={row.depth > 0}
-                class:tree-guide--last={row.depth > 0 && isLastSibling(visibleTreeRows, i)}
+                class={["tree-guide", {
+                  "tree-guide--branch": row.depth > 0,
+                  "tree-guide--last": row.depth > 0 && isLastSibling(visibleTreeRows, i),
+                }]}
                 aria-hidden="true"
                 style={treeGuideStyle(row.depth)}
               ></span>
@@ -443,10 +443,11 @@
           <div class="request-field" style="align-items: center; justify-content: flex-start; gap: 12px; margin-left: 12px;">
             <wa-badge
               appearance="filled-outlined"
-              class="consumer-live-badge"
-              class:consumer-live-badge--success={$consumersPanelState.liveStatusVariant === "success"}
-              class:consumer-live-badge--danger={$consumersPanelState.liveStatusVariant === "danger"}
-              class:consumer-live-badge--neutral={$consumersPanelState.liveStatusVariant === "neutral"}
+              class={["consumer-live-badge", {
+                "consumer-live-badge--success": $consumersPanelState.liveStatusVariant === "success",
+                "consumer-live-badge--danger": $consumersPanelState.liveStatusVariant === "danger",
+                "consumer-live-badge--neutral": $consumersPanelState.liveStatusVariant === "neutral",
+              }]}
               variant={$consumersPanelState.liveStatusVariant}
             >
               {$consumersPanelState.liveStatusText}
@@ -503,16 +504,14 @@
         <div class="content-tabs" id="cons-sub-tabs">
           <button
             type="button"
-            class:active={$consumersPanelState.activeSubtab === "definition"}
-            class="content-tab"
+            class={["content-tab", { active: $consumersPanelState.activeSubtab === "definition" }]}
             data-target="cons-def-panel"
             id="ctab-def"
             onclick={() => selectConsumerSubtab("definition")}>Definition</button
           >
           <button
             type="button"
-            class:active={$consumersPanelState.activeSubtab === "response"}
-            class="content-tab"
+            class={["content-tab", { active: $consumersPanelState.activeSubtab === "response" }]}
             data-target="cons-response-panel"
             id="cons-response-tab"
             onclick={() => selectConsumerSubtab("response")}
@@ -521,8 +520,7 @@
           </button>
           <button
             type="button"
-            class:active={$consumersPanelState.activeSubtab === "messages"}
-            class="content-tab"
+            class={["content-tab", { active: $consumersPanelState.activeSubtab === "messages" }]}
             data-target="cons-msg-panel"
             id="ctab-msg"
             onclick={() => selectConsumerSubtab("messages")}>Messages</button
@@ -698,7 +696,7 @@
                   {:else}
                     {#each $consumersPanelState.messages as message (message.messageIndex)}
                       <tr
-                        class:selected={message.selected}
+                        class={{ selected: message.selected }}
                         style="cursor:pointer;"
                         tabindex="0"
                         onclick={() => {

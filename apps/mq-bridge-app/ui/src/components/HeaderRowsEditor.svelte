@@ -41,7 +41,7 @@
 <div class="response-editor-grid">
   <div>
     {#each rows as row, index (row.id)}
-      <div class:response-header-row--toggle={showEnabled} class="response-header-row">
+      <div class={["response-header-row", { "response-header-row--toggle": showEnabled }]}>
         {#if showEnabled}
           <label class="response-header-toggle" title="Enable header">
             <input

@@ -89,7 +89,6 @@ libc
 memchr
 mio
 mq-bridge
-once_cell
 parking
 pin-project-lite
 proc-macro2

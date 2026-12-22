@@ -159,8 +159,8 @@
     </FormField>
   </FieldGroup>
 {:else if name === "tls" && (kind.kind === "optional" || kind.kind === "object") && resolve(form.schema, kind.schema).properties?.required}
-  {@const tlsSchema = resolve(form.schema, kind.schema)}
-  {@const enabled = Boolean(value?.required)}
+  {const tlsSchema = $derived(resolve(form.schema, kind.schema))}
+  {const enabled = $derived(Boolean(value?.required))}
   <FieldGroup description={shortDescription(tlsSchema.properties.required.description) || description}>
     {#snippet title()}
       <label class="mqb-group-toggle ui_tls">
@@ -200,7 +200,7 @@
     </FieldGroup>
   {/if}
 {:else if kind.kind === "optional"}
-  {@const enabled = value !== undefined && value !== null}
+  {const enabled = $derived(value !== undefined && value !== null)}
   <FieldGroup {description}>
     {#snippet title()}
       <label class="mqb-group-toggle">
@@ -235,7 +235,7 @@
     />
   </FormField>
 {:else if kind.kind === "select"}
-  {@const chosen = kind.options.find((option) => option.value === (value ?? resolved.default))}
+  {const chosen = $derived(kind.options.find((option) => option.value === (value ?? resolved.default)))}
   <FormField {label} description={chosen?.description || description} labelFor={id} {required}>
     <select
       {id}
@@ -268,13 +268,13 @@
     />
   </FormField>
 {:else if kind.kind === "string" && (value === undefined || value === null || typeof value !== "object")}
-  {@const nullable = kind.nullable}
+  {const nullable = $derived(kind.nullable)}
   <FormField {label} {description} labelFor={id} {required} wrapperClass={isFilePath ? "mqb-file-path-field" : ""}>
     {#if name === "description"}
       <textarea {id} name={fieldName} class="field-input" rows="3" value={value ?? ""}
         oninput={(event) => setText(event.currentTarget.value, nullable)}></textarea>
     {:else if isPassword}
-      {@const visible = passwordVisible ?? defaultPasswordFieldVisibility(fieldName, String(value ?? ""))}
+      {const visible = $derived(passwordVisible ?? defaultPasswordFieldVisibility(fieldName, String(value ?? "")))}
       <div class="mqb-password-field">
         <input
           {id}

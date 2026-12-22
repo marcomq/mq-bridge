@@ -222,11 +222,9 @@ impl PendingSends {
     /// Marks worker `index`'s send as waiting in a queue; `true` if it was sending.
     pub(crate) fn pause(&self, index: usize) -> bool {
         self.slots.get(index).is_some_and(|slot| {
-            // `try_update`, its replacement, is newer than the MSRV.
-            #[allow(deprecated)]
-            (slot.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |started| {
+            slot.try_update(Ordering::Relaxed, Ordering::Relaxed, |started| {
                 (started != 0 && started != PAUSED).then_some(PAUSED)
-            }))
+            })
             .is_ok()
         })
     }
