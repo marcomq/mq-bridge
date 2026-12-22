@@ -53,7 +53,10 @@ def ensure_topic() -> None:
 def run_confluent(n: int, batch: bool) -> float:
     from confluent_kafka import Producer
 
-    p = Producer({"bootstrap.servers": BROKER})
+    errors = []
+    # Only failures reach the callback, so a successful send doesn't pay for a Python call.
+    p = Producer({"bootstrap.servers": BROKER, "delivery.report.only.error": True,
+                  "on_delivery": lambda err, _msg: errors.append(err)})
     values = [json.dumps(record(i)).encode() for i in range(n)]
     start = time.perf_counter()
     step = BATCH if batch else 1
@@ -61,7 +64,10 @@ def run_confluent(n: int, batch: bool) -> float:
         for v in values[i:i + step]:
             p.produce(TOPIC, v)
         p.flush()
-    return n / (time.perf_counter() - start)
+    elapsed = time.perf_counter() - start
+    if errors:
+        raise SystemExit(f"{len(errors)} of {n} records not delivered, first error: {errors[0]}")
+    return n / elapsed
 
 
 def run_faststream(n: int, backend: str, batch: bool) -> float:

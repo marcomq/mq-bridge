@@ -168,6 +168,7 @@ starts Kafka and Postgres in Docker, publishes six orders (one for an unknown cu
 an invalid amount, one without an amount, one sent twice) and runs the route above:
 
 ```bash
+cd examples/kafka-enrich-python
 pip install -r python/requirements.txt
 docker compose up -d --wait
 python python/send_orders.py
@@ -183,8 +184,11 @@ customer, and that the two the handler failed on are in `orders.failed`. CI runs
   written but not committed are written again; the upsert on `order_id` absorbs them.
 - **Postgres or Kafka unavailable:** the route reconnects and reads the uncommitted records
   again. Nothing goes to the dead-letter topic for an outage.
-- **A record that can't be written,** or one your handler refuses: it goes to `orders.failed`
-  after the retries, and the rest of the batch is written.
+- **Your handler refuses a record** (`NonRetryableError`, or any other exception except
+  `RetryableError`): it goes straight to `orders.failed`, without retries.
+- **A record can't be written:** a temporary error is retried first, and the record goes to
+  `orders.failed` when the retries are used up. An error that a retry can't fix goes there at once.
+- In both cases the rest of the batch is written.
 - **Your handler raises `RetryableError`:** the record is read again, so the handler must
   tolerate seeing it twice.
 - **Delivery is at least once,** made effectively once in the table by the upsert key.
@@ -192,7 +196,8 @@ customer, and that the two the handler failed on are in `orders.failed`. CI runs
 ## Measured
 
 100,000 orders on a Kafka topic with four partitions, a 100,000-row `customers` table, the
-same Postgres for all three, every order checked in `orders_enriched` at the end:
+same Postgres for all three. A run ends when `orders_enriched` holds 100,000 rows; the script
+counts the rows and does not compare their contents:
 
 | | orders per second | code you maintain |
 |---|---:|---:|
@@ -220,6 +225,10 @@ lookup, retries and dead-letter queue included:
 +    mongodb: { url: "mongodb://localhost:27017", database: "shop", collection: "orders_enriched",
 +               format: payload, id_field: order_id }
 ```
+
+The MongoDB sink differs in one point: an order whose `order_id` already exists leaves the stored
+document as it is, where the SQL upsert updates it. Redelivered orders are still absorbed, but a
+changed order is not written. See [Upserts & insert-if-absent](../cookbook/upserts.md).
 
 The lookup can ask MongoDB, ClickHouse, an HTTP service or a NATS service the same way; see
 [Enrichment & lookups](../cookbook/lookup.md).

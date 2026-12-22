@@ -80,7 +80,17 @@ def seed(n: int) -> None:
         time.sleep(2)
     for f in admin.create_topics([NewTopic(TOPIC, PARTITIONS, 1)]).values():
         f.result()
-    p = Producer({"bootstrap.servers": BROKER, "linger.ms": 20})
+    delivered = 0
+    errors = []
+
+    def on_delivery(err, _msg) -> None:
+        nonlocal delivered
+        if err is None:
+            delivered += 1
+        else:
+            errors.append(err)
+
+    p = Producer({"bootstrap.servers": BROKER, "linger.ms": 20, "on_delivery": on_delivery})
     for i in range(n):
         while True:
             try:
@@ -89,7 +99,9 @@ def seed(n: int) -> None:
             except BufferError:
                 p.poll(0.05)
     p.flush()
-    print(f"seeded {CUSTOMERS} customers and {n} orders")
+    if delivered != n:
+        raise SystemExit(f"only {delivered} of {n} orders delivered, first error: {errors[0] if errors else None}")
+    print(f"seeded {CUSTOMERS} customers and {delivered} orders")
 
 
 async def wait_rows(n: int, timeout: float) -> None:
@@ -114,7 +126,7 @@ def check(message):
     return message
 
 
-def run_mqb(n: int) -> None:
+def run_mqb(n: int, timeout: float) -> None:
     from mq_bridge import Route
 
     route = Route.from_config({
@@ -140,12 +152,12 @@ def run_mqb(n: int) -> None:
     route.with_handler(check)
     route.start()
     try:
-        asyncio.run(wait_rows(n, 120))
+        asyncio.run(wait_rows(n, timeout))
     finally:
         route.stop()
 
 
-def run_faststream(n: int, batch: bool) -> None:
+def run_faststream(n: int, batch: bool, timeout: float) -> None:
     import asyncpg
     import uvloop
     from faststream import AckPolicy
@@ -177,7 +189,7 @@ def run_faststream(n: int, batch: bool) -> None:
 
         await broker.start()
         try:
-            await wait_rows(n, 120)
+            await wait_rows(n, timeout)
         finally:
             await broker.stop()
             await crm.close()
@@ -186,14 +198,14 @@ def run_faststream(n: int, batch: bool) -> None:
     uvloop.run(main())
 
 
-def child(variant: str, n: int) -> None:
+def child(variant: str, n: int, timeout: float) -> None:
     start = time.perf_counter()
     if variant == "mqb-lookup":
-        run_mqb(n)
+        run_mqb(n, timeout)
     elif variant == "faststream-batch":
-        run_faststream(n, batch=True)
+        run_faststream(n, batch=True, timeout=timeout)
     elif variant == "faststream-single":
-        run_faststream(n, batch=False)
+        run_faststream(n, batch=False, timeout=timeout)
     else:
         raise SystemExit(f"unknown variant {variant}")
     print(json.dumps({"variant": variant, "rate": n / (time.perf_counter() - start)}))
@@ -205,7 +217,8 @@ def run(n: int, repeats: int, variants: list[str], timeout: float) -> None:
         for v in variants:
             asyncio.run(pg_setup(reset_orders_only=True))
             try:
-                proc = subprocess.run([sys.executable, __file__, "child", v, "--orders", str(n)],
+                proc = subprocess.run([sys.executable, __file__, "child", v, "--orders", str(n),
+                                       "--timeout", str(timeout)],
                                       capture_output=True, text=True, timeout=timeout)
             except subprocess.TimeoutExpired:
                 print(f"{v}: TIMEOUT after {timeout:.0f}s", flush=True)
@@ -235,7 +248,7 @@ def main() -> None:
     if a.mode == "seed":
         seed(a.orders)
     elif a.mode == "child":
-        child(a.variant, a.orders)
+        child(a.variant, a.orders, a.timeout)
     else:
         run(a.orders, a.repeats, a.variants.split(","), a.timeout)
 

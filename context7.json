@@ -19,7 +19,9 @@
     "Use the docs of the version in Cargo.lock. The crate ships llms.txt and docs/ for its exact version.",
     "Take field names from docs/REFERENCE.md or `mqb describe <name> --json`. Do not infer them from models.rs.",
     "Rust: connectors are Cargo features. Only `file` and `dir-spool` are enabled by default.",
-    "Python (`pip install mq-bridge`) and Node.js (`npm install mq-bridge`) have all connectors built in. Python: start from docs/book/tutorials/python.md.",
+    "Python (`pip install mq-bridge`): start from docs/book/tutorials/python.md. glibc Linux, macOS and Windows x64 wheels have all connectors built in.",
+    "Python wheels for musl/Alpine and Windows arm64 have no Kafka, SQLx or gRPC. Matrix: https://github.com/marcomq/mq-bridge/blob/main/bindings/python/README.md#install",
+    "Node.js (`npm install mq-bridge`) has all connectors built in.",
     "StreamCaller and docs/HANDLERS.md require mq-bridge 1.7.0 or later."
   ],
   "previousVersions": [{ "tag": "v2.0.0" }, { "tag": "v1.8.0" }, { "tag": "v1.7.1" }]
