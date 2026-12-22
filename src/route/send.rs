@@ -615,7 +615,9 @@ impl SendContext {
                 route_drops(e, policy.has_dlq_middleware) && acked.contains(&m.message_id)
             })
         };
-        match commit_noting_progress(self.unseen_progress(), commit, dispositions).await {
+        let commit_result =
+            commit_noting_progress(self.unseen_progress(), commit, dispositions).await;
+        match &commit_result {
             Ok(()) => record_dropped(
                 self.drops.as_ref(),
                 permanent().map(|(msg, e)| (msg.message_id, e)),
@@ -639,6 +641,8 @@ impl SendContext {
         if !policy.has_retry_middleware || ordered || lost_connection {
             return Err(err);
         }
+        // The source did not take the nack, so only a reconnect brings the messages back.
+        commit_result?;
         warn!(
             "Transient error in batch, message(s) Nack'ed for re-delivery: {}",
             err

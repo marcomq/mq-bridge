@@ -39,8 +39,49 @@ The checks test themselves without Docker, using a broker with injected faults:
 cargo test --lib --features full,test-utils test_utils::contract
 ```
 
+`tests/integration/middleware_contract.rs` runs the same catalog through every input middleware
+over local sources, without Docker:
+
+```bash
+cargo test --test integration_test --features full,test-utils -- --ignored middleware_contract
+```
+
 Testing a plugin, including the process scenarios, is described in
 [Custom endpoints](../docs/book/extending/custom-endpoints.md).
+
+## Random middleware stacks
+
+Three lib tests build random stacks and check that no message is lost, whatever fails, is cancelled
+or stops: `src/middleware/random_tests.rs` for inputs, `random_output_tests.rs` for outputs, and
+`random_route_tests.rs` for whole routes, with `sequence`, `switch`, `fanout`, `request`, concurrency,
+stops and drains. They run with the other lib tests and print the seed and the events of a failure.
+To repeat one seed:
+
+```bash
+MQB_RANDOM_SEED=853 cargo test --lib --features full,test-utils middleware::random_
+```
+
+A range such as `MQB_RANDOM_SEED=5000..9000` runs these seeds instead of the usual ones from 0 on.
+The nightly CI run takes a new range each time.
+
+## Lost connections
+
+`tests/integration/connection_loss.rs` sends messages through a real broker while a TCP proxy cuts,
+halves, stalls and finally silences the connections. It takes one to three minutes per broker:
+
+```bash
+cargo test --test integration_test --features full,test-utils -- --ignored --nocapture --test-threads=1 connection_loss
+```
+
+## Unit tests against real databases
+
+Some unit tests in `src/` need Postgres, MySQL, MariaDB or MongoDB and are ignored by default.
+CI runs them with `scripts/db-unit-tests.sh`, which starts one database at a time and removes it:
+
+```bash
+scripts/db-unit-tests.sh                 # every database
+scripts/db-unit-tests.sh postgres mysql  # only these
+```
 
 ## Ignored test inventory
 

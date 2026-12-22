@@ -181,15 +181,6 @@ fn build_sqlx_url_with_tls(config: &SqlxConfig) -> anyhow::Result<String> {
                     );
                 }
             }
-            "mssql" | "sqlserver" => {
-                let mut query_pairs = url.query_pairs_mut();
-                if config.tls.accept_invalid_certs {
-                    query_pairs.append_pair("encrypt", "true");
-                    query_pairs.append_pair("trust-server-certificate", "true");
-                } else {
-                    query_pairs.append_pair("encrypt", "strict");
-                }
-            }
             _ => {}
         }
     }
@@ -210,7 +201,6 @@ fn url_enforces_tls(url: &url::Url) -> bool {
                 ("postgres" | "postgresql" | "mysql" | "mariadb", "sslmode" | "ssl-mode") => {
                     Some(value.starts_with("verify") || value.starts_with("require"))
                 }
-                ("mssql" | "sqlserver", "encrypt") => Some(value == "true" || value == "strict"),
                 _ => None,
             }
         })
@@ -840,9 +830,6 @@ impl SqlxPublisher {
             .clone()
             .unwrap_or_else(|| match driver_name {
                 "PostgreSQL" => format!("INSERT INTO {} (payload) VALUES ($1)", config.table),
-                "Microsoft SQL Server" => {
-                    format!("INSERT INTO {} (payload) VALUES (@p1)", config.table)
-                }
                 _ => format!("INSERT INTO {} (payload) VALUES (?)", config.table),
             });
         let (insert_query, column_sources) = parse_insert_template(&raw_insert_query, driver_name)?;
@@ -929,7 +916,6 @@ fn id_placeholders(driver_name: &str, n: usize) -> String {
     (1..=n)
         .map(|i| match driver_name {
             "PostgreSQL" => format!("${i}"),
-            "Microsoft SQL Server" => format!("@p{i}"),
             _ => "?".to_string(),
         })
         .collect::<Vec<_>>()
@@ -978,11 +964,6 @@ async fn auto_create_payload_table(pool: &AnyPool, driver_name: &str, table: &st
             "CREATE TABLE IF NOT EXISTS {} (id INTEGER PRIMARY KEY AUTOINCREMENT, payload BLOB NOT NULL, locked_until DATETIME, created_at DATETIME DEFAULT CURRENT_TIMESTAMP)",
             table
         ),
-        "Microsoft SQL Server" => format!(
-            "IF NOT EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID(N'{0}') AND type in (N'U'))
-                CREATE TABLE {0} (id BIGINT IDENTITY(1,1) PRIMARY KEY, payload VARBINARY(MAX) NOT NULL, locked_until DATETIME2, created_at DATETIME2 DEFAULT GETUTCDATE())",
-            table
-        ),
         _ => return, // Don't attempt for unknown drivers
     };
     if let Err(e) = sqlx::query(audited_sql(&create_table_query))
@@ -1004,11 +985,6 @@ async fn auto_create_payload_table(pool: &AnyPool, driver_name: &str, table: &st
             index_name, table
         ),
         "MySQL" => format!("CREATE INDEX {} ON {} (locked_until)", index_name, table),
-        "Microsoft SQL Server" => format!(
-            "IF NOT EXISTS (SELECT * FROM sys.indexes WHERE name = N'{}' AND object_id = OBJECT_ID(N'{}'))
-                                CREATE INDEX {} ON {} (locked_until)",
-            index_name, table, index_name, table
-        ),
         _ => return,
     };
     let Err(e) = sqlx::query(audited_sql(&create_index_query))
@@ -1020,7 +996,7 @@ async fn auto_create_payload_table(pool: &AnyPool, driver_name: &str, table: &st
     let driver_lc = driver_name.to_lowercase();
     if (driver_lc.contains("mysql") || driver_lc.contains("mariadb"))
         && e.as_database_error()
-            .is_some_and(|db_err| db_err.code().as_deref() == Some("1061"))
+            .is_some_and(|db_err| db_err.message().starts_with("Duplicate key name"))
     {
         trace!("Index {} on {} already exists.", index_name, table);
     } else {
@@ -1435,6 +1411,19 @@ pub struct SqlxConsumer {
     backoff: PollBackoff,
 }
 
+/// How long claimed rows stay locked, and so how long a claim or its commit can matter.
+/// Without a limit, a connection that went silent would hang the route for good.
+const LEASE: Duration = Duration::from_secs(60);
+
+async fn within_lease<T>(query: impl Future<Output = T>) -> Result<T, sqlx::Error> {
+    tokio::time::timeout(LEASE, query).await.map_err(|_| {
+        sqlx::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("no answer from the database within {LEASE:?}"),
+        ))
+    })
+}
+
 /// The queue table: what a claim needs to go on without its consumer.
 struct SqlQueue {
     pool: AnyPool,
@@ -1462,30 +1451,18 @@ impl SqlxConsumer {
         info!(table = %config.table, driver = %driver_name, "SQLx consumer connected");
 
         let select_query = if let Some(query) = &config.select_query {
-            match driver_name.as_str() {
-                "PostgreSQL" => {
-                    if !query.contains("$1") {
-                        return Err(anyhow!(
-                            "Custom select_query for PostgreSQL must contain a '$1' placeholder for the batch size limit."
-                        ));
-                    }
-                    query.clone()
-                }
-                "Microsoft SQL Server" => {
-                    if !query.contains("@p1") {
-                        return Err(anyhow!(
-                            "Custom select_query for SQL Server must contain a '@p1' placeholder for the batch size limit."
-                        ));
-                    }
-                    query.clone()
-                }
-                _ => {
-                    return Err(anyhow!(
-                        "Custom select_query is not supported for the '{}' driver. It is only supported for PostgreSQL and Microsoft SQL Server.",
-                        driver_name
-                    ));
-                }
+            if driver_name != "PostgreSQL" {
+                return Err(anyhow!(
+                    "Custom select_query is not supported for the '{}' driver. It is only supported for PostgreSQL.",
+                    driver_name
+                ));
             }
+            if !query.contains("$1") {
+                return Err(anyhow!(
+                    "Custom select_query for PostgreSQL must contain a '$1' placeholder for the batch size limit."
+                ));
+            }
+            query.clone()
         } else {
             match driver_name.as_str() {
                 "PostgreSQL" => {
@@ -1509,18 +1486,6 @@ updated AS (
 )
 SELECT id, payload FROM updated"#,
                         config.table,
-                    )
-                }
-                "Microsoft SQL Server" => {
-                    // This query atomically finds available rows, locks them,
-                    // updates their `locked_until` timestamp, and returns them.
-                    format!(
-                        r#"
-UPDATE {0}
-SET locked_until = DATEADD(second, 60, GETUTCDATE())
-OUTPUT INSERTED.id, INSERTED.payload
-WHERE id IN (SELECT TOP (@p1) id FROM {0} WITH (UPDLOCK, READPAST) WHERE locked_until IS NULL OR locked_until < GETUTCDATE() ORDER BY id)"#,
-                        config.table
                     )
                 }
                 _ => format!("SELECT id, payload FROM {}", config.table),
@@ -1547,7 +1512,7 @@ impl SqlQueue {
     /// Locks up to `limit` rows for the lease and returns them.
     async fn claim(&self, limit: usize) -> Result<Vec<sqlx::any::AnyRow>, ConsumerError> {
         match self.driver_name.as_str() {
-            "PostgreSQL" | "Microsoft SQL Server" => sqlx::query(audited_sql(&self.select_query))
+            "PostgreSQL" => sqlx::query(audited_sql(&self.select_query))
                 .bind(limit as i64)
                 .fetch_all(&self.pool)
                 .await
@@ -1575,17 +1540,32 @@ impl SqlQueue {
         if ids.is_empty() {
             return;
         }
-        let sql = format!(
-            "UPDATE {} SET locked_until = NULL WHERE id IN ({})",
-            self.table,
-            id_placeholders(&self.driver_name, ids.len())
-        );
-        let mut query = sqlx::query(audited_sql(&sql)).persistent(false);
-        for id in ids {
-            query = query.bind(*id);
-        }
-        if let Err(e) = query.execute(&self.pool).await {
+        let sql = format!("UPDATE {} SET locked_until = NULL", self.table);
+        if let Err(e) = self.settle(&sql, ids).await {
             warn!(error = %e, "Failed to release unprocessed rows; they are read again once their lock expires");
+        }
+    }
+
+    /// Runs `sql` for the rows `ids`, again if the database aborted it to end a deadlock.
+    async fn settle(&self, sql: &str, ids: &[i64]) -> Result<(), sqlx::Error> {
+        let placeholders = id_placeholders(&self.driver_name, ids.len());
+        let sql = format!("{sql} WHERE id IN ({placeholders})");
+        let mut attempts = 0;
+        loop {
+            // Not cached: a Postgres generic plan made on a small table stays a seq scan.
+            let mut query = sqlx::query(audited_sql(&sql)).persistent(false);
+            for id in ids {
+                query = query.bind(*id);
+            }
+            match within_lease(query.execute(&self.pool)).await.flatten() {
+                Ok(_) => return Ok(()),
+                Err(e) if is_deadlock_error(&e) && attempts < 5 => {
+                    attempts += 1;
+                    warn!(attempts, error = %e, "Deadlock detected while settling SQLx rows, retrying...");
+                    tokio::time::sleep(Duration::from_millis(attempts * 50)).await;
+                }
+                Err(e) => return Err(e),
+            }
         }
     }
 
@@ -1735,10 +1715,6 @@ impl SqlQueue {
                 "SELECT COUNT(*) FROM {} WHERE locked_until IS NULL OR locked_until < datetime('now')",
                 self.table
             ),
-            "Microsoft SQL Server" => format!(
-                "SELECT COUNT(*) FROM {} WHERE locked_until IS NULL OR locked_until < GETUTCDATE()",
-                self.table
-            ),
             _ => anyhow::bail!("Unsupported driver for pending count: {}", self.driver_name),
         };
 
@@ -1773,7 +1749,10 @@ impl MessageConsumer for SqlxConsumer {
         let rows = self
             .claims
             .run(
-                Box::pin(async move { queue.claim(max_messages).await }),
+                Box::pin(async move {
+                    let claimed = within_lease(queue.claim(max_messages)).await;
+                    claimed.map_err(|e| ConsumerError::Connection(e.into()))?
+                }),
                 move |claimed| {
                     Box::pin(async move {
                         let rows = claimed.unwrap_or_default();
@@ -1851,34 +1830,11 @@ impl MessageConsumer for SqlxConsumer {
                 queue.release(&ids_to_release).await;
 
                 if !ids_to_ack.is_empty() {
-                    let placeholders = id_placeholders(&queue.driver_name, ids_to_ack.len());
-                    let sql = format!("DELETE FROM {} WHERE id IN ({})", queue.table, placeholders);
-
-                    let mut attempts = 0;
-                    loop {
-                        // Not cached: a Postgres generic plan made on a small table stays a seq scan.
-                        let mut query = sqlx::query(audited_sql(&sql)).persistent(false);
-                        for id in &ids_to_ack {
-                            query = query.bind(*id);
-                        }
-
-                        match query.execute(&queue.pool).await {
-                            Ok(_) => break,
-                            Err(e) => {
-                                if is_deadlock_error(&e) && attempts < 5 {
-                                    attempts += 1;
-                                    warn!(
-                                        attempts,
-                                        error = %e,
-                                        "Deadlock detected during SQLx commit, retrying..."
-                                    );
-                                    tokio::time::sleep(Duration::from_millis(attempts * 50)).await;
-                                    continue;
-                                }
-                                return Err(anyhow!("Failed to delete acked messages: {}", e));
-                            }
-                        }
-                    }
+                    let sql = format!("DELETE FROM {}", queue.table);
+                    queue
+                        .settle(&sql, &ids_to_ack)
+                        .await
+                        .map_err(|e| anyhow!("Failed to delete acked messages: {}", e))?;
                 }
                 Ok(())
             }) as BoxFuture<'static, anyhow::Result<()>>

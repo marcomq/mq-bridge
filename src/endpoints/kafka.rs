@@ -1329,6 +1329,7 @@ fn spawn_prefetcher_without_source_metadata(
                         }
                         continue;
                     }
+                    Err(e) if reconnects_by_itself(&e) => continue,
                     Err(e) => Err(PrefetchError::Connection(e.to_string())),
                 };
                 // Receiver gone: the consumer was dropped, so stop reading.
@@ -1408,6 +1409,7 @@ fn spawn_prefetcher_with_source_metadata(
                         }
                         continue;
                     }
+                    Err(e) if reconnects_by_itself(&e) => continue,
                     Err(e) => Err(PrefetchError::Connection(e.to_string())),
                 };
                 if tx.send(item).await.is_err() {
@@ -1427,6 +1429,18 @@ fn spawn_prefetcher_with_source_metadata(
         eof_positions,
         task,
     }
+}
+
+/// librdkafka reports a lost connection, restores it and goes on. Failing the route for it would
+/// drop the group membership, and the group then waits out the session timeout of the lost one.
+/// The client context has already logged it.
+fn reconnects_by_itself(error: &KafkaError) -> bool {
+    matches!(
+        error,
+        KafkaError::MessageConsumption(
+            RDKafkaErrorCode::BrokerTransportFailure | RDKafkaErrorCode::AllBrokersDown
+        )
+    )
 }
 
 fn capture_partition_eof_position<T>(
@@ -3250,6 +3264,42 @@ mod tests {
                 "the commit after the refused one never landed: {offset:?}"
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_a_consumer_outlives_a_lost_connection() {
+        let producer: FutureProducer = ClientConfig::new()
+            .set("test.mock.num.brokers", "1")
+            .create()
+            .unwrap();
+        let cluster = producer.client().mock_cluster().unwrap();
+        cluster.create_topic("outage", 1, 1).unwrap();
+        let config = KafkaConfig {
+            url: cluster.bootstrap_servers(),
+            topic: Some("outage".to_string()),
+            group_id: Some("outage".to_string()),
+            ..Default::default()
+        };
+        let send = |payload: &'static str| {
+            let record = FutureRecord::<(), _>::to("outage").payload(payload);
+            producer.send(record, Duration::from_secs(10))
+        };
+        let mut consumer = KafkaConsumer::new(&config).await.unwrap();
+        send("before").await.unwrap();
+        for expected in ["before", "after"] {
+            let batch = tokio::time::timeout(Duration::from_secs(30), consumer.receive_batch(1))
+                .await
+                .expect("the consumer stopped reading")
+                .unwrap();
+            assert_eq!(batch.messages[0].get_payload_str(), expected);
+            (batch.commit)(vec![MessageDisposition::Ack]).await.unwrap();
+            if expected == "before" {
+                cluster.broker_down(1).unwrap();
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                cluster.broker_up(1).unwrap();
+                send("after").await.unwrap();
+            }
         }
     }
 

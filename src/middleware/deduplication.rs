@@ -16,7 +16,8 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::time::Instant;
 use tracing::{error, info, instrument, trace, warn};
 
 mod memory;
@@ -666,10 +667,13 @@ fn copy_replies_to_repeats(dispositions: &mut [MessageDisposition], first_of: &[
 }
 
 fn unix_now() -> u64 {
-    SystemTime::now()
+    let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+        .unwrap_or_default();
+    // Leases also lapse under a test's paused clock.
+    #[cfg(test)]
+    let now = now + Instant::now().into_std().saturating_duration_since(std::time::Instant::now());
+    now.as_secs()
 }
 
 /// Reserves `keys` into `states` and waits out any held elsewhere.
@@ -827,7 +831,7 @@ impl MessageConsumer for DeduplicationConsumer {
     fn on_disconnect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
         let inner_hook = self.inner.on_disconnect_hook();
         let store = self.store.clone();
-        let held = self.deferred.take_shared();
+        let held = self.deferred.take_at_disconnect();
 
         Some(Box::pin(async move {
             let mut first_error = None;
@@ -854,11 +858,7 @@ impl MessageConsumer for DeduplicationConsumer {
         loop {
             let received = self.inner.receive().await?;
 
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .context("System time is before UNIX EPOCH")?
-                .as_secs();
-
+            let now = unix_now();
             self.store.maybe_cleanup(now);
 
             let key = dedup_key(self.key_template.as_ref(), &received.message);
@@ -925,18 +925,14 @@ impl MessageConsumer for DeduplicationConsumer {
                 .await
                 .map_err(ConsumerError::Connection)??;
 
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|e| ConsumerError::Connection(anyhow::anyhow!(e)))?
-                .as_secs();
-
+            let now = unix_now();
             self.store.maybe_cleanup(now);
 
             // An empty inner batch is how a drained source signals `exit_on_empty`
             // (see `traits::drain_gated`). Looping on it here would spin forever on
             // an already-drained source, so pass it through untouched.
             if messages.is_empty() {
-                run_all(self.deferred.take()).await.map_err(|error| {
+                self.deferred.run_held_if_due().await.map_err(|error| {
                     ConsumerError::Connection(error.context(
                         "failed to flush deferred deduplication acknowledgements on drain",
                     ))

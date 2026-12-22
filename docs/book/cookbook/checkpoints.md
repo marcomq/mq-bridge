@@ -240,8 +240,7 @@ Checkpoints are **at-least-once**, never at-most-once:
 - **`capture_all`'s initial snapshot is not incrementally checkpointed.** What gets persisted is
   the change-stream resume token, written once streaming begins; a run interrupted during the
   snapshot re-snapshots from the beginning. Size the sink's idempotency accordingly.
-- **ClickHouse and SQL Server**: ClickHouse is polling-only and needs an external store;
-  `cursor_column` mode is not supported on Microsoft SQL Server at all.
+- **ClickHouse** is polling-only and needs an external store.
 
 ## See also
 

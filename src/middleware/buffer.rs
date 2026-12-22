@@ -446,16 +446,23 @@ impl BufferConsumer {
 }
 
 /// Splits the merged disposition vec back to each sub-batch's original commit, in order.
-pub(super) fn merge_commits(commits: Vec<(usize, BatchCommitFunc)>) -> BatchCommitFunc {
+/// After a failed commit an `ordered` source gets no later one, which would move it past the
+/// failed batch; any other source still has the rest settled.
+pub(super) fn merge_commits(
+    ordered: bool,
+    commits: Vec<(usize, BatchCommitFunc)>,
+) -> BatchCommitFunc {
     Box::new(move |dispositions: Vec<MessageDisposition>| {
         Box::pin(async move {
             let mut dispositions = dispositions.into_iter();
-            // A failed sub-commit must not leave the later ones unsettled.
             let mut first_error = None;
             for (count, commit) in commits {
                 let slice = dispositions.by_ref().take(count).collect();
                 if let Err(e) = commit(slice).await {
                     first_error.get_or_insert(e);
+                    if ordered {
+                        break;
+                    }
                 }
             }
             first_error.map_or(Ok(()), Err)
@@ -465,7 +472,30 @@ pub(super) fn merge_commits(commits: Vec<(usize, BatchCommitFunc)>) -> BatchComm
 
 #[async_trait]
 impl MessageConsumer for BufferConsumer {
-    crate::traits::forward_consumer_meta!(inner);
+    crate::traits::forward_consumer_meta!(flags; inner);
+
+    fn on_connect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
+        self.inner.on_connect_hook()
+    }
+
+    /// Nacks the partial batch of a cancelled linger.
+    fn on_disconnect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
+        // Never contended: no read runs during a disconnect.
+        let held = self.held_commits.try_lock();
+        let held = held.map(|mut held| std::mem::take(&mut *held)).unwrap_or_default();
+        // An ordered source gets no nack, see `ongoing_read::nack_at_stop`.
+        if held.is_empty() || self.commit_requires_order() {
+            return self.inner.on_disconnect_hook();
+        }
+        Some(Box::pin(async move {
+            let count = held.iter().map(|(count, _)| count).sum();
+            let nacked = merge_commits(false, held)(vec![MessageDisposition::Nack; count]).await;
+            if let Some(hook) = self.inner.on_disconnect_hook() {
+                hook.await?;
+            }
+            nacked
+        }))
+    }
 
     async fn receive(&mut self) -> Result<Received, ConsumerError> {
         self.inner.receive().await
@@ -475,7 +505,7 @@ impl MessageConsumer for BufferConsumer {
         let target = max_messages.min(self.max_messages).max(1);
 
         // A cancelled call left a partial batch: resume its linger instead of reading anew.
-        if self.held.is_empty() {
+        if self.held_commits.get_mut().is_empty() {
             // Block for the first read; first-read errors propagate as-is.
             let first = self.inner.receive_batch(target).await?;
 
@@ -509,9 +539,10 @@ impl MessageConsumer for BufferConsumer {
             }
         }
 
+        let ordered = self.commit_requires_order();
         Ok(ReceivedBatch {
             messages: std::mem::take(&mut self.held),
-            commit: merge_commits(std::mem::take(self.held_commits.get_mut())),
+            commit: merge_commits(ordered, std::mem::take(self.held_commits.get_mut())),
         })
     }
 
@@ -943,6 +974,28 @@ mod tests {
 
         fn as_any(&self) -> &dyn Any {
             self
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ordered_source_gets_no_commit_behind_a_failed_one() {
+        for ordered in [true, false] {
+            let ran = Arc::new(StdMutex::new(Vec::new()));
+            let commits = (0..3).map(|id| {
+                let ran = ran.clone();
+                let commit: BatchCommitFunc = Box::new(move |_| {
+                    Box::pin(async move {
+                        ran.lock().unwrap().push(id);
+                        anyhow::ensure!(id != 1, "commit failed");
+                        Ok(())
+                    })
+                });
+                (1, commit)
+            });
+            let merged = merge_commits(ordered, commits.collect());
+            assert!(merged(vec![MessageDisposition::Ack; 3]).await.is_err());
+            let expected = if ordered { vec![0, 1] } else { vec![0, 1, 2] };
+            assert_eq!(*ran.lock().unwrap(), expected);
         }
     }
 

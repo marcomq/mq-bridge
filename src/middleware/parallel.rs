@@ -10,6 +10,7 @@
 //! batches in source order, because the order is enforced at the marker instead of the route.
 
 use super::buffer::merge_commits;
+use super::ongoing_read::{OngoingRead, SharedSource, split};
 use super::plugin_fallback::served_by_plugin;
 use crate::CanonicalMessage;
 use crate::errors::InvalidConfig;
@@ -223,13 +224,15 @@ enum Item {
 struct State {
     idle: Vec<Lane>,
     queue: VecDeque<Item>,
-    reading: Option<BoxFuture<'static, Result<ReceivedBatch, ConsumerError>>>,
-    /// A read failed; nothing more is read until that error has been handed out.
+    reading: Option<OngoingRead>,
+    /// A read failed or found nothing; no more is read until that result has been handed out.
     stopped: bool,
     /// Commits of batches a lane rejected whole, held behind batches the route has not committed.
     deferred: DeferredCommits,
     /// The latest read, while too small to be worth a lane of its own (see [`worth_a_lane`]).
     held: Option<ReceivedBatch>,
+    /// The largest maximum asked for so far, which batches read ahead may have.
+    read_max: usize,
 }
 
 impl State {
@@ -248,6 +251,16 @@ impl State {
         }
     }
 
+    /// Keeps what is beyond a maximum that is smaller than the one the batch was read with.
+    fn up_to(&mut self, batch: ReceivedBatch, max_messages: usize) -> ReceivedBatch {
+        if max_messages >= self.read_max || batch.messages.len() <= max_messages {
+            return batch;
+        }
+        let (first, rest) = split(batch, max_messages);
+        self.queue.push_front(Item::Ready(Ok(rest)));
+        first
+    }
+
     fn busy(&self) -> bool {
         self.queue
             .iter()
@@ -261,11 +274,14 @@ fn worth_a_lane(len: usize, max_messages: usize) -> bool {
     len >= (max_messages / 4).max(1)
 }
 
-fn merged(first: ReceivedBatch, then: ReceivedBatch) -> ReceivedBatch {
-    let commit = merge_commits(vec![
-        (first.messages.len(), first.commit),
-        (then.messages.len(), then.commit),
-    ]);
+fn merged(ordered: bool, first: ReceivedBatch, then: ReceivedBatch) -> ReceivedBatch {
+    let commit = merge_commits(
+        ordered,
+        vec![
+            (first.messages.len(), first.commit),
+            (then.messages.len(), then.commit),
+        ],
+    );
     let mut messages = first.messages;
     messages.extend(then.messages);
     ReceivedBatch { messages, commit }
@@ -274,7 +290,7 @@ fn merged(first: ReceivedBatch, then: ReceivedBatch) -> ReceivedBatch {
 /// Reads batches one at a time and runs each through a free lane, handing results out in
 /// read order. All state lives in `self`, so a cancelled `receive_batch` loses nothing.
 pub(super) struct ParallelConsumer {
-    source: Arc<tokio::sync::Mutex<Box<dyn MessageConsumer>>>,
+    source: SharedSource,
     ordered: bool,
     lanes: usize,
     state: Mutex<State>,
@@ -293,6 +309,7 @@ impl ParallelConsumer {
                 stopped: false,
                 deferred: DeferredCommits::new(),
                 held: None,
+                read_max: 0,
             }),
         }
     }
@@ -306,10 +323,10 @@ async fn front_lane(queue: &mut VecDeque<Item>) -> Result<LaneOutput, tokio::tas
 }
 
 async fn pending_read(
-    reading: &mut Option<BoxFuture<'static, Result<ReceivedBatch, ConsumerError>>>,
+    reading: &mut Option<OngoingRead>,
 ) -> Result<ReceivedBatch, ConsumerError> {
     match reading {
-        Some(read) => read.await,
+        Some(read) => read.finish().await,
         None => std::future::pending().await,
     }
 }
@@ -343,9 +360,8 @@ impl MessageConsumer for ParallelConsumer {
     /// stopped; their batches stay uncommitted, as a cancelled read leaves them.
     fn on_disconnect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
         Some(Box::pin(async move {
-            let (queue, mut held, in_flight) = {
+            let (mut queue, mut held, in_flight, reading) = {
                 let mut state = self.state.lock().expect("parallel state poisoned");
-                state.reading = None;
                 state.stopped = false;
                 let in_flight = state.deferred.has_in_flight();
                 if let Some(batch) = state.held.take() {
@@ -355,11 +371,19 @@ impl MessageConsumer for ParallelConsumer {
                     std::mem::take(&mut state.queue),
                     state.deferred.take(),
                     in_flight,
+                    state.reading.take(),
                 )
             };
+            if let Some(reading) = reading {
+                queue.extend(reading.stop().await.map(|batch| Item::Ready(Ok(batch))));
+            }
             // An ack now would move an ordered source past a batch the route has not committed.
             if in_flight {
                 held.retain(|(_, emptied)| emptied.all_nacks());
+            }
+            // Nor may a nack, see `ongoing_read::nack_at_stop`.
+            if self.ordered {
+                queue.clear();
             }
             let mut first_error = run_all_keeping_nacks(held).await.err();
             let mut failed = first_error.is_some() || in_flight;
@@ -384,7 +408,7 @@ impl MessageConsumer for ParallelConsumer {
                     let all_nacks = dispositions
                         .iter()
                         .all(|d| matches!(d, MessageDisposition::Nack));
-                    if !failed || all_nacks {
+                    if !self.ordered || !failed || all_nacks {
                         nacked =
                             nacked.and((source.expect("just read").commit)(dispositions).await);
                     }
@@ -406,27 +430,25 @@ impl MessageConsumer for ParallelConsumer {
 
     async fn receive_batch(&mut self, max_messages: usize) -> Result<ReceivedBatch, ConsumerError> {
         let state = self.state.get_mut().expect("parallel state poisoned");
+        state.read_max = state.read_max.max(max_messages);
         loop {
             if matches!(state.queue.front(), Some(Item::Ready(_))) {
                 let Some(Item::Ready(result)) = state.queue.pop_front() else {
                     unreachable!("front was just checked")
                 };
-                if result.is_err() {
+                if !matches!(&result, Ok(batch) if !batch.messages.is_empty()) {
                     state.stopped = false;
                 }
-                return result;
+                return result.map(|batch| state.up_to(batch, max_messages));
             }
             if state.reading.is_none()
                 && !state.stopped
                 && !state.idle.is_empty()
                 && state.queue.len() < self.lanes
             {
-                let source = self.source.clone();
                 let held = state.held.as_ref().map_or(0, |b| b.messages.len());
                 let room = max_messages.saturating_sub(held).max(1);
-                state.reading = Some(Box::pin(async move {
-                    source.lock_owned().await.receive_batch(room).await
-                }));
+                state.reading = Some(OngoingRead::new(&self.source, room));
             }
             if state.reading.is_none() && state.queue.is_empty() {
                 return Err(ConsumerError::Connection(anyhow::anyhow!(
@@ -450,7 +472,8 @@ impl MessageConsumer for ParallelConsumer {
                     state.start_held(max_messages);
                     let result = match result {
                         Ok(batch) if !batch.messages.is_empty() => {
-                            return Ok(source.hand_out(batch, &mut state.deferred));
+                            let batch = source.hand_out(batch, &mut state.deferred);
+                            return Ok(state.up_to(batch, max_messages));
                         }
                         result => result,
                     };
@@ -482,7 +505,7 @@ impl MessageConsumer for ParallelConsumer {
                     match read {
                         Ok(batch) if !batch.messages.is_empty() => {
                             let batch = match state.held.take() {
-                                Some(held) => merged(held, batch),
+                                Some(held) => merged(self.ordered, held, batch),
                                 None => batch,
                             };
                             if state.busy() && !worth_a_lane(batch.messages.len(), max_messages) {
@@ -493,6 +516,7 @@ impl MessageConsumer for ParallelConsumer {
                         }
                         Ok(empty) => {
                             state.start_held(max_messages);
+                            state.stopped = true;
                             state.queue.push_back(Item::Ready(Ok(empty)));
                         }
                         Err(error) => {
@@ -850,9 +874,60 @@ mod tests {
         assert_eq!(committed(&commits), (0..16).collect::<Vec<_>>());
     }
 
+    /// Hands out one message, then empty reads until it is nacked and due again.
+    struct Redelivering(Arc<Mutex<bool>>);
+
+    #[async_trait]
+    impl MessageConsumer for Redelivering {
+        async fn receive_batch(&mut self, _max: usize) -> Result<ReceivedBatch, ConsumerError> {
+            if !std::mem::take(&mut *self.0.lock().unwrap()) {
+                return Ok(ReceivedBatch::empty());
+            }
+            let due = Arc::clone(&self.0);
+            Ok(ReceivedBatch {
+                messages: vec![CanonicalMessage::new(b"0".to_vec(), None)],
+                commit: Box::new(move |dispositions| {
+                    *due.lock().unwrap() = matches!(dispositions[0], MessageDisposition::Nack);
+                    Box::pin(async { Ok(()) })
+                }),
+            })
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_read_does_not_hide_a_later_redelivery() {
+        let lanes = (0..4)
+            .map(|_| {
+                let (feed, slot) = Feed::new(false);
+                Lane::new(Box::new(feed), slot)
+            })
+            .collect();
+        let source = Redelivering(Arc::new(Mutex::new(true)));
+        let mut consumer = ParallelConsumer::new(Box::new(source), lanes);
+
+        let first = consumer.receive_batch(1).await.unwrap();
+        assert!(consumer.receive_batch(1).await.unwrap().messages.is_empty());
+        (first.commit)(vec![MessageDisposition::Nack])
+            .await
+            .unwrap();
+        let again = consumer.receive_batch(1).await.unwrap();
+        assert_eq!(numbers(&again), [0]);
+    }
+
     #[tokio::test]
     async fn disconnect_nacks_what_the_route_was_not_handed() {
+        // An ordered source reads again from its last commit and gets no nack.
         let (mut consumer, commits, _) = parallel(12, 2, 4);
+        let _first = consumer.receive_batch(2).await.unwrap();
+        consumer.on_disconnect_hook().unwrap().await.unwrap();
+        assert!(commits.lock().unwrap().is_empty());
+
+        let (mut consumer, commits, _) = parallel(12, 2, 4);
+        consumer.ordered = false;
         let first = consumer.receive_batch(2).await.unwrap();
         assert_eq!(numbers(&first), [0, 1]);
 
@@ -867,6 +942,49 @@ mod tests {
                     .all(|d| matches!(d, MessageDisposition::Nack))
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_batch_read_ahead_respects_a_smaller_maximum() {
+        let (mut consumer, commits, _) = parallel(8, 4, 2);
+        assert_eq!(numbers(&consumer.receive_batch(4).await.unwrap()), [0, 1, 2, 3]);
+        let first = consumer.receive_batch(3).await.unwrap();
+        let rest = consumer.receive_batch(3).await.unwrap();
+        assert_eq!((numbers(&first), numbers(&rest)), (vec![4, 5, 6], vec![7]));
+
+        (first.commit)(vec![MessageDisposition::Ack; 3]).await.unwrap();
+        assert!(committed(&commits).is_empty(), "the rest is still open");
+        (rest.commit)(vec![MessageDisposition::Nack]).await.unwrap();
+        let commits = commits.lock().unwrap();
+        let (first, dispositions) = &commits[0];
+        assert_eq!((*first, dispositions.len()), (4, 4));
+        assert!(matches!(dispositions[3], MessageDisposition::Nack));
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_read_does_not_block_the_commit() {
+        use crate::middleware::ongoing_read::tests::OneConnection;
+        let (source, commits) = OneConnection::new(Duration::from_millis(50));
+        let (feed, slot) = Feed::new(false);
+        let (spare, spare_slot) = Feed::new(false);
+        let lanes = vec![
+            Lane::new(Box::new(feed), slot),
+            Lane::new(Box::new(spare), spare_slot),
+        ];
+        let mut consumer = ParallelConsumer::new(Box::new(source), lanes);
+
+        let first = consumer.receive_batch(1).await.unwrap();
+        let commit = (first.commit)(vec![MessageDisposition::Ack]);
+        tokio::time::timeout(Duration::from_secs(2), commit)
+            .await
+            .expect("the read kept the connection")
+            .unwrap();
+        assert_eq!(commits.lock().unwrap().len(), 1);
+
+        // The read has ended by now, and the route never saw its batch.
+        consumer.on_disconnect_hook().unwrap().await.unwrap();
+        let commits = commits.lock().unwrap();
+        assert!(matches!(commits[1][..], [MessageDisposition::Nack]));
     }
 
     /// Ends only once all its batches are committed, as an object-store drain does.

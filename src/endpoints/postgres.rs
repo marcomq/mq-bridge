@@ -38,6 +38,7 @@ use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 use tracing::{debug, info, warn};
 
 use pgoutput::decoder::decode_message;
@@ -70,9 +71,14 @@ pub(crate) fn open_backfill_phase<'a>(
 }
 use state::{format_lsn, parse_lsn};
 
+/// How often a waiting source asks whether the server still serves its stream.
+const STREAM_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+
 /// A logical-replication CDC consumer for a single Postgres publication + slot.
 pub struct PostgresCdcConsumer {
     client: ReplicationClient,
+    /// Polled only while nothing arrives, see [`STREAM_CHECK_INTERVAL`].
+    stream_check: tokio::time::Interval,
     registry: RelationRegistry,
     /// Rows decoded within the currently-open transaction (flushed to `ready`
     /// on COMMIT, once their durable resume position — the commit `end_lsn` — is known).
@@ -242,8 +248,12 @@ impl PostgresCdcConsumer {
             "postgres_cdc: replication stream started"
         );
 
+        let mut stream_check = tokio::time::interval(STREAM_CHECK_INTERVAL);
+        stream_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        stream_check.reset();
         Ok(Self {
             client,
+            stream_check,
             registry: RelationRegistry::new(),
             tx_buffer: Vec::new(),
             ready: VecDeque::new(),
@@ -650,8 +660,19 @@ impl MessageConsumer for PostgresCdcConsumer {
             // loses nothing.
             let latch = self.nacked.clone();
             let ev = tokio::select! {
+                biased;
                 _ = latch.tripped() => return Err(latch.error()),
                 ev = crate::traits::drain_gated(self.exit_on_empty, self.client.recv()) => ev,
+                // An idle server sends nothing, so silence alone doesn't mean a lost connection.
+                _ = self.stream_check.tick() => {
+                    let in_use = replication::slot_in_use(&self.url, &self.slot_name, &self.tls);
+                    if in_use.await == Some(false) {
+                        return Err(ConsumerError::Connection(anyhow!(
+                            "postgres_cdc: the server has ended the replication stream"
+                        )));
+                    }
+                    continue;
+                }
             };
             let Some(ev) = ev else {
                 return Ok(ReceivedBatch::empty());

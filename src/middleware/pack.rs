@@ -26,7 +26,7 @@ use crate::CanonicalMessage;
 use crate::models::{InputErrorPolicy, PackMiddleware, UnpackMiddleware};
 use crate::support::pack::{PACK_COUNT_KEY, Packer, UnpackLimits, unpack};
 use crate::traits::{
-    BatchCommitFunc, ConsumerError, EndpointStatus, MessageConsumer, MessageDisposition,
+    BatchCommitFunc, BoxFuture, ConsumerError, EndpointStatus, MessageConsumer, MessageDisposition,
     MessagePublisher, PublisherError, ReceivedBatch, SentBatch,
 };
 use anyhow::anyhow;
@@ -35,7 +35,7 @@ use std::any::Any;
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 // --- publisher ---
 
@@ -247,11 +247,16 @@ struct Pending {
     slot: usize,
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 pub struct UnpackConsumer {
     inner: Box<dyn MessageConsumer>,
     config: UnpackMiddleware,
     limits: UnpackLimits,
-    pending: VecDeque<Pending>,
+    /// The lock is never contended.
+    pending: Mutex<VecDeque<Pending>>,
 }
 
 impl UnpackConsumer {
@@ -265,8 +270,29 @@ impl UnpackConsumer {
             limits: UnpackLimits {
                 max_messages: config.max_messages,
             },
-            pending: VecDeque::new(),
+            pending: Mutex::new(VecDeque::new()),
         }
+    }
+
+    fn pending(&mut self) -> &mut VecDeque<Pending> {
+        let pending = self.pending.get_mut();
+        pending.unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Nacks what was unpacked but never handed out. Without it, the whole physical message
+    /// stays uncommitted although the rest of it is settled.
+    async fn nack_pending(&self) -> anyhow::Result<()> {
+        let pending = std::mem::take(&mut *lock(&self.pending));
+        let mut ready = Vec::new();
+        for Pending { batch, slot, .. } in pending {
+            let mut held = lock(&batch);
+            held.record(slot, MessageDisposition::Nack);
+            ready.extend(held.take_if_complete());
+        }
+        for (commit, dispositions) in ready {
+            commit(dispositions).await?;
+        }
+        Ok(())
     }
 
     /// Expands one inner batch onto the pending queue. Returns the number of logical
@@ -314,9 +340,10 @@ impl UnpackConsumer {
             slots,
             unresolved,
         }));
+        let pending = self.pending();
         for (slot, messages) in unpacked.into_iter().enumerate() {
             for message in messages {
-                self.pending.push_back(Pending {
+                pending.push_back(Pending {
                     message,
                     batch: held.clone(),
                     slot,
@@ -329,10 +356,11 @@ impl UnpackConsumer {
     /// Takes up to `max_messages` off the pending queue as a batch whose commit
     /// folds back into the inner batches those messages came from.
     fn drain(&mut self, max_messages: usize) -> ReceivedBatch {
-        let count = max_messages.min(self.pending.len());
+        let pending = self.pending();
+        let count = max_messages.min(pending.len());
         let mut messages = Vec::with_capacity(count);
         let mut owners = Vec::with_capacity(count);
-        for pending in self.pending.drain(..count) {
+        for pending in pending.drain(..count) {
             messages.push(pending.message);
             owners.push((pending.batch, pending.slot));
         }
@@ -362,13 +390,31 @@ impl UnpackConsumer {
 
 #[async_trait]
 impl MessageConsumer for UnpackConsumer {
-    crate::traits::forward_consumer_meta!(inner);
+    crate::traits::forward_consumer_meta!(flags; inner);
+
+    fn on_connect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
+        self.inner.on_connect_hook()
+    }
+
+    fn on_disconnect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
+        // An ordered source gets no nack, see `ongoing_read::nack_at_stop`.
+        if self.commit_requires_order() || lock(&self.pending).is_empty() {
+            return self.inner.on_disconnect_hook();
+        }
+        Some(Box::pin(async move {
+            let nacked = self.nack_pending().await;
+            if let Some(hook) = self.inner.on_disconnect_hook() {
+                hook.await?;
+            }
+            nacked
+        }))
+    }
 
     async fn receive_batch(&mut self, max_messages: usize) -> Result<ReceivedBatch, ConsumerError> {
         if max_messages == 0 {
             return Ok(ReceivedBatch::empty());
         }
-        while self.pending.is_empty() {
+        while self.pending().is_empty() {
             let batch = self.inner.receive_batch(max_messages).await?;
             if batch.messages.is_empty() {
                 // An idle or drained source: pass the signal straight through.
@@ -451,6 +497,10 @@ mod tests {
 
     #[async_trait]
     impl MessageConsumer for ScriptedConsumer {
+        fn commit_requires_order(&self) -> bool {
+            false
+        }
+
         async fn receive_batch(
             &mut self,
             _max_messages: usize,
@@ -586,6 +636,19 @@ mod tests {
             !failed[0].0.payload.starts_with(b"MQB1"),
             "failures must be reported unpacked, or an outer retry would re-pack them"
         );
+    }
+
+    #[tokio::test]
+    async fn a_stop_nacks_a_batch_that_was_only_partly_handed_out() {
+        let wire = publish(&pack_config(1000, 1 << 20), rows(3)).await;
+        let (mut consumer, commits) = unpacker(wire);
+        let batch = consumer.receive_batch(2).await.unwrap();
+        (batch.commit)(vec![MessageDisposition::Ack; 2]).await.unwrap();
+        assert!(commits.lock().unwrap().is_empty());
+
+        consumer.on_disconnect_hook().unwrap().await.unwrap();
+        let commits = commits.lock().unwrap();
+        assert!(matches!(commits[0][..], [MessageDisposition::Nack]));
     }
 
     #[tokio::test]

@@ -1150,7 +1150,7 @@ with_string_setters!(StaticConfig { with_body => body });
 with_value_setters!(EncryptionConfig { with_cipher => cipher: CipherKind, with_decrypt_keys => decrypt_keys: HashMap<String, String>, with_on_error => on_error: InputErrorPolicy });
 with_string_setters!(EncryptionConfig { with_key_id => key_id, with_key => key });
 
-with_optional_setters!(AwsConfig { with_max_messages => max_messages: i32, with_wait_time_seconds => wait_time_seconds: i32 });
+with_optional_setters!(AwsConfig { with_max_messages => max_messages: i32, with_wait_time_seconds => wait_time_seconds: i32, with_receive_concurrency => receive_concurrency: usize });
 with_value_setters!(AwsConfig { with_binary_payload_mode => binary_payload_mode: bool });
 with_value_setters!(KafkaConfig { with_tls => tls: TlsConfig, with_source_metadata => source_metadata: bool, with_delayed_ack => delayed_ack: bool });
 with_optional_setters!(KafkaConfig { with_shared => shared: bool, with_partitions => partitions: i32, with_create_topic => create_topic: bool });

@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:19-alpine
     container_name: postgres-cdc-itest-mq-bridge
     # Logical replication must be enabled for pgoutput CDC. wal_senders and
     # replication_slots give headroom for the slot the test creates.
@@ -12,10 +12,6 @@ services:
       - "max_wal_senders=4"
       - "-c"
       - "max_replication_slots=4"
-      # Keep the standby-timeout generous so a paused/slow test client doesn't
-      # get its walsender killed.
-      - "-c"
-      - "wal_sender_timeout=0"
     ports:
       - "5432:5432"
     environment:

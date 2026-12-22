@@ -5,15 +5,10 @@ use std::time::Duration;
 
 use futures::FutureExt;
 use tokio::sync::Mutex;
-use tokio::task::JoinHandle;
 
+use super::ongoing_read::{OngoingRead, ReadResult, SharedSource, nack_at_stop, split};
 use crate::support::stream_batch::NEXT_MESSAGE_WAIT;
-use crate::traits::{
-    BatchCommitFunc, BoxFuture, ConsumerError, EndpointStatus, MessageConsumer, MessageDisposition,
-    ReceivedBatch,
-};
-
-type ReadResult = Result<ReceivedBatch, ConsumerError>;
+use crate::traits::{ConsumerError, EndpointStatus, MessageConsumer, ReceivedBatch};
 
 /// How long [`HeldRead::read`] waits for the source.
 #[derive(Clone, Copy, PartialEq)]
@@ -24,21 +19,13 @@ pub(super) enum Wait {
     NotAtAll,
 }
 
-/// Runs as a task, so a read that goes on between two calls cannot block a commit, for
-/// example by keeping the only database connection.
 struct Pending {
     requested: usize,
-    task: JoinHandle<ReadResult>,
-}
-
-impl Drop for Pending {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
+    read: OngoingRead,
 }
 
 pub(super) struct HeldRead {
-    source: Arc<Mutex<Box<dyn MessageConsumer>>>,
+    source: SharedSource,
     commit_requires_order: bool,
     cancel_safe: bool,
     /// Like `leftover`, never contended.
@@ -133,19 +120,13 @@ impl HeldRead {
                 _ => Some(read.await),
             };
         }
-        let source = Arc::clone(&self.source);
-        let mut source = match source.try_lock_owned() {
-            Ok(source) => source,
-            Err(_) => Arc::clone(&self.source).lock_owned().await,
-        };
-        let mut read: BoxFuture<'static, ReadResult> =
-            Box::pin(async move { source.receive_batch(max_messages).await });
-        if let Some(result) = (&mut read).now_or_never() {
+        let mut read = OngoingRead::new(&self.source, max_messages);
+        if let Some(result) = read.finish().now_or_never() {
             return Some(result);
         }
         *self.pending() = Some(Pending {
             requested: max_messages,
-            task: tokio::spawn(read),
+            read,
         });
         self.await_pending(wait).await.map(|(_, result)| result)
     }
@@ -157,16 +138,14 @@ impl HeldRead {
             Wait::Briefly => Some(NEXT_MESSAGE_WAIT),
             Wait::NotAtAll => Some(Duration::ZERO),
         };
-        let joined = match limit {
-            None => (&mut pending.task).await,
-            Some(limit) => tokio::time::timeout(limit, &mut pending.task).await.ok()?,
+        let result = match limit {
+            None => pending.read.finish().await,
+            Some(limit) => tokio::time::timeout(limit, pending.read.finish())
+                .await
+                .ok()?,
         };
         let requested = pending.requested;
         *self.pending() = None;
-        let result = joined.unwrap_or_else(|error| match error.try_into_panic() {
-            Ok(panic) => std::panic::resume_unwind(panic),
-            Err(error) => Err(ConsumerError::Connection(error.into())),
-        });
         Some((requested, result))
     }
 
@@ -195,23 +174,25 @@ impl HeldRead {
     pub(super) async fn stop_reading(
         &self,
     ) -> tokio::sync::MutexGuard<'_, Box<dyn MessageConsumer>> {
-        if let Some(mut pending) = take(&self.pending) {
-            pending.task.abort();
-            // Drops the batch of one that had already finished.
-            let _ = (&mut pending.task).await;
+        if let Some(pending) = take(&self.pending) {
+            pending.read.stop().await;
         }
         self.source.lock().await
     }
 
-    /// Nacks what a kept read returned beyond the size asked for. Without it, the messages
-    /// handed out from the same batch would stay uncommitted too.
-    pub(super) async fn nack_leftover(&self) -> anyhow::Result<()> {
-        match take(&self.leftover) {
-            Some(batch) => {
-                (batch.commit)(vec![MessageDisposition::Nack; batch.messages.len()]).await
-            }
-            None => Ok(()),
-        }
+    /// Stops reading and nacks what a kept read returned but no call handed out. Without it,
+    /// those messages, and the ones handed out from the same batch, would stay uncommitted.
+    pub(super) async fn nack_unread(&self) -> anyhow::Result<()> {
+        let leftover = take(&self.leftover);
+        let pending = take(&self.pending);
+        let unread = match pending {
+            Some(pending) => pending.read.stop().await,
+            None => None,
+        };
+        // Released anyway, see `ongoing_read::nack_at_stop`.
+        let ordered = self.commit_requires_order;
+        let result = nack_at_stop(ordered, leftover).await;
+        result.and(nack_at_stop(ordered, unread).await)
     }
 
     pub(super) async fn status(&self) -> EndpointStatus {
@@ -228,42 +209,4 @@ impl HeldRead {
 
 fn take<T>(kept: &StdMutex<Option<T>>) -> Option<T> {
     kept.lock().unwrap_or_else(PoisonError::into_inner).take()
-}
-
-/// Splits a batch in two. Its commit runs once both parts are settled.
-fn split(mut batch: ReceivedBatch, at: usize) -> (ReceivedBatch, ReceivedBatch) {
-    let rest = batch.messages.split_off(at);
-    let shared = Arc::new(StdMutex::new(([None, None], Some(batch.commit))));
-    let part = |index: usize| -> BatchCommitFunc {
-        let shared = Arc::clone(&shared);
-        Box::new(move |dispositions| {
-            Box::pin(async move {
-                let commit = {
-                    let mut shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
-                    let (parts, commit) = &mut *shared;
-                    parts[index] = Some(dispositions);
-                    match parts {
-                        [Some(first), Some(rest)] => {
-                            first.append(rest);
-                            commit.take().map(|commit| commit(std::mem::take(first)))
-                        }
-                        _ => None,
-                    }
-                };
-                match commit {
-                    Some(commit) => commit.await,
-                    None => Ok(()),
-                }
-            })
-        })
-    };
-    let first = ReceivedBatch {
-        messages: batch.messages,
-        commit: part(0),
-    };
-    let rest = ReceivedBatch {
-        messages: rest,
-        commit: part(1),
-    };
-    (first, rest)
 }

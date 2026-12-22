@@ -69,7 +69,7 @@ mqb copy \
 | `topic` | Topic string for pub/sub; enables subscriber mode on a consumer. |
 | `username` / `password` | Authentication (required if the channel enforces it). |
 | `max_message_size` | Consumer-only: largest message that can be read, in bytes (default 4 MiB). A larger one stops the route with an error and stays on the queue. |
-| `wait_timeout_ms` | Consumer-only: polling timeout (default 1000 ms). |
+| `wait_timeout_ms` | Consumer-only: how long one read waits for the first message (default 1000 ms). The rest of the batch is what is already on the queue. |
 | `tls` | TLS via the MQ-native key repository (object; set with a JSON literal `?tls={...}`). |
 
 Full field list: [reference/ibmmq.md](../reference/ibmmq.md). Setup and

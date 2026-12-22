@@ -39,6 +39,16 @@ fn tag_dlq_failure_at(message: &mut CanonicalMessage, error: &str, route_name: &
     message.set_metadata(DLQ_TIMESTAMP_KEY, now_ms);
 }
 
+/// A message the DLQ did not take goes back untagged, as a `retry` may still deliver it.
+fn untag(mut failed: Vec<(CanonicalMessage, PublisherError)>) -> Vec<(CanonicalMessage, PublisherError)> {
+    for (message, _) in &mut failed {
+        for key in [DLQ_ERROR_KEY, DLQ_ROUTE_KEY, DLQ_TIMESTAMP_KEY] {
+            message.remove_metadata(key);
+        }
+    }
+    failed
+}
+
 fn now_ms() -> String {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -118,7 +128,7 @@ async fn dead_letter(
         }
         Ok(SentBatch::Partial { failed, .. }) => {
             super::note_dead_lettered(count.saturating_sub(failed.len()));
-            Ok(failed)
+            Ok(untag(failed))
         }
         Err(dlq_error @ PublisherError::Connection(_)) => Err(dlq_error),
         Err(dlq_error) => Ok(rejected
@@ -270,7 +280,7 @@ impl MessagePublisher for DlqPublisher {
                             "DLQ bulk send partially failed. {} messages could not be sent to DLQ.",
                             dlq_failed.len()
                         );
-                        final_failed.extend(dlq_failed);
+                        final_failed.extend(untag(dlq_failed));
                         Ok(SentBatch::Partial {
                             responses,
                             failed: final_failed,
@@ -334,7 +344,7 @@ impl MessagePublisher for DlqPublisher {
                         );
                         Ok(SentBatch::Partial {
                             responses: None,
-                            failed: dlq_failed,
+                            failed: untag(dlq_failed),
                         })
                     }
                     Err(dlq_error) => {
@@ -898,6 +908,43 @@ mod tests {
         assert!(matches!(error, PublisherError::Retryable(_)));
         let error = error.to_string();
         assert!(error.contains("Partial batch fail") && error.contains("Batch send failed"));
+    }
+
+    #[tokio::test]
+    async fn a_message_the_dlq_did_not_take_comes_back_untagged() {
+        struct Rejecting(PublisherErrorKind);
+        type PublisherErrorKind = fn(anyhow::Error) -> PublisherError;
+
+        #[async_trait]
+        impl MessagePublisher for Rejecting {
+            async fn send_batch(
+                &self,
+                messages: Vec<CanonicalMessage>,
+            ) -> Result<SentBatch, PublisherError> {
+                let failed = messages
+                    .into_iter()
+                    .map(|message| (message, (self.0)(anyhow::anyhow!("no"))))
+                    .collect();
+                Ok(SentBatch::from_failures(failed))
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+
+        let publisher = DlqPublisher {
+            inner: Box::new(Rejecting(PublisherError::NonRetryable)),
+            dlq_publisher: Arc::new(Rejecting(PublisherError::Retryable)),
+            route_name: "test-route".to_string(),
+        };
+        let message = CanonicalMessage::from("1");
+        let Ok(SentBatch::Partial { failed, .. }) =
+            publisher.send_batch(vec![message.clone()]).await
+        else {
+            panic!("the message arrived nowhere");
+        };
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].0.metadata, message.metadata);
     }
 
     #[tokio::test]

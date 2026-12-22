@@ -7,16 +7,17 @@
 
 use std::borrow::Cow;
 
-/// Query parameters whose value is a credential.
+/// The value of a query parameter whose name ends with one of these is a credential, such as
+/// `access_token` or the `X-Amz-Signature` of a presigned URL.
 const SECRET_QUERY_KEYS: [&str; 8] = [
     "password",
+    "passphrase",
     "token",
     "secret",
-    "api_key",
-    "apikey",
-    "access_token",
+    "key",
     "sig",
     "signature",
+    "credential",
 ];
 
 /// Blanks the password in a `scheme://user:password@host` URL and the value of every query
@@ -59,7 +60,8 @@ fn redact_query(rest: &str) -> Cow<'_, str> {
                 && url::form_urlencoded::parse(key.as_bytes())
                     .next()
                     .is_some_and(|(name, _)| {
-                        SECRET_QUERY_KEYS.contains(&name.to_ascii_lowercase().as_str())
+                        let name = name.to_ascii_lowercase();
+                        SECRET_QUERY_KEYS.iter().any(|key| name.ends_with(key))
                     })
         })
     };
@@ -107,6 +109,10 @@ mod tests {
         assert_eq!(
             url_password("https://host/hook?tok%65n=abc&API%5Fkey=x&id%3D=7"),
             "https://host/hook?tok%65n=***&API%5Fkey=***&id%3D=7"
+        );
+        assert_eq!(
+            url_password("https://b.s3/o?X-Amz-Date=1&X-Amz-Signature=ab&client_secret=x&key=y"),
+            "https://b.s3/o?X-Amz-Date=1&X-Amz-Signature=***&client_secret=***&key=***"
         );
     }
 

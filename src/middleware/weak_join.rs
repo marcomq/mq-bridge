@@ -1,3 +1,4 @@
+use super::ongoing_read::{OngoingRead, SharedSource, nack_at_stop};
 use crate::CanonicalMessage;
 use crate::models::{WeakJoinAck, WeakJoinMiddleware, WeakJoinTimeout};
 use crate::traits::{
@@ -41,6 +42,9 @@ struct InnerBatch {
 /// message. On a source needing ordered commits only the settled prefix is committed.
 struct AckTracker {
     ordered: bool,
+    /// An ordered commit failed. A later one would move the source past that batch, so none
+    /// runs until the route has reconnected and reads it again.
+    failed: bool,
     base: u64,
     batches: VecDeque<InnerBatch>,
 }
@@ -71,7 +75,7 @@ impl AckTracker {
         }
     }
 
-    /// Pops the settled prefix one batch at a time, so batches behind a failed commit stay tracked.
+    /// Pops the settled prefix one batch at a time, so nothing behind a failed commit runs.
     fn pop_due(&mut self) -> Option<(BatchCommitFunc, Vec<MessageDisposition>)> {
         while self.batches.front().is_some_and(|b| b.remaining == 0) {
             let batch = self.batches.pop_front().expect("front checked");
@@ -95,9 +99,15 @@ async fn settle_and_commit(
     for (slot, disposition) in settled {
         tracker.settle(slot, disposition, &mut due);
     }
+    if tracker.failed {
+        anyhow::bail!("weak_join: an earlier source commit failed, so this one is held back");
+    }
     while let Some((commit, dispositions)) = tracker.pop_due() {
         if tracker.ordered {
+            // Set beforehand: a commit cancelled halfway counts as failed too.
+            tracker.failed = true;
             commit(dispositions).await?;
+            tracker.failed = false;
         } else {
             due.push((commit, dispositions));
         }
@@ -112,13 +122,11 @@ async fn settle_and_commit(
     first_err.map_or(Ok(()), Err)
 }
 
-type PendingReceive = BoxFuture<'static, Result<ReceivedBatch, ConsumerError>>;
-
 pub struct WeakJoinConsumer {
-    inner: Arc<Mutex<Box<dyn MessageConsumer>>>,
+    inner: SharedSource,
     /// The source's in-flight receive, which holds `inner` locked. Kept across calls: a
     /// group timeout must not cancel it, as a source may lose what it had already read.
-    pending_receive: std::sync::Mutex<Option<PendingReceive>>,
+    pending_receive: std::sync::Mutex<Option<OngoingRead>>,
     commit_requires_order: bool,
     /// False while `exit_on_empty` could not reach `inner` because a receive was in flight.
     exit_on_empty_forwarded: bool,
@@ -142,6 +150,7 @@ impl WeakJoinConsumer {
         let tracker = (config.ack == WeakJoinAck::OnJoin).then(|| {
             Arc::new(Mutex::new(AckTracker {
                 ordered: commit_requires_order,
+                failed: false,
                 base: 0,
                 batches: VecDeque::new(),
             }))
@@ -173,11 +182,17 @@ impl WeakJoinConsumer {
     /// Locks the source for a hook. Hooks run between receives, so a receive still pending
     /// is cancelled: it would hold the lock forever.
     async fn inner_for_hook(&self) -> tokio::sync::MutexGuard<'_, Box<dyn MessageConsumer>> {
-        self.pending_receive
+        self.stop_receive().await;
+        self.inner.lock().await
+    }
+
+    async fn stop_receive(&self) -> Option<ReceivedBatch> {
+        let receive = self
+            .pending_receive
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        self.inner.lock().await
+        receive?.stop().await
     }
 
     /// Gives back the members still waiting for their join, so a stopped route leaves none
@@ -205,6 +220,7 @@ impl WeakJoinConsumer {
         let mut tracker = tracker.lock().await;
         tracker.base += tracker.batches.len() as u64;
         tracker.batches.clear();
+        tracker.failed = false;
         result
     }
 
@@ -423,12 +439,10 @@ impl WeakJoinConsumer {
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let received = {
-            let receive = pending.get_or_insert_with(|| {
-                let inner = Arc::clone(&self.inner);
-                Box::pin(async move { inner.lock_owned().await.receive_batch(max_messages).await })
-            });
+            let receive =
+                pending.get_or_insert_with(|| OngoingRead::new(&self.inner, max_messages));
             tokio::select! {
-                res = receive => Some(res),
+                res = receive.finish() => Some(res),
                 _ = tokio::time::sleep(sleep_duration) => None,
             }
         };
@@ -546,8 +560,10 @@ impl MessageConsumer for WeakJoinConsumer {
 
     fn on_disconnect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
         Some(Box::pin(async move {
-            let inner = self.inner_for_hook().await;
+            let unread = self.stop_receive().await;
+            let inner = self.inner.lock().await;
             let given_back = self.give_back_open().await;
+            let given_back = given_back.and(nack_at_stop(self.commit_requires_order, unread).await);
             let closed = match inner.on_disconnect_hook() {
                 Some(hook) => hook.await,
                 None => Ok(()),
@@ -577,6 +593,32 @@ mod tests {
     use crate::CanonicalMessage;
     use crate::endpoints::memory::MemoryConsumer;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn an_unfinished_read_does_not_block_the_commit() {
+        use crate::middleware::ongoing_read::tests::OneConnection;
+        let config = serde_json::from_value(json!({
+            "group_by": "group_id", "expected_count": 2, "timeout_ms": 20
+        }));
+        let (source, commits) = OneConnection::new(Duration::from_millis(200));
+        let mut consumer = WeakJoinConsumer::new(Box::new(source), &config.unwrap());
+
+        let mut joined = consumer.receive_batch(1).await.unwrap();
+        while joined.messages.is_empty() {
+            joined = consumer.receive_batch(1).await.unwrap();
+        }
+        let commit = (joined.commit)(vec![MessageDisposition::Ack]);
+        tokio::time::timeout(Duration::from_secs(2), commit)
+            .await
+            .expect("the read kept the connection")
+            .unwrap();
+        assert_eq!(commits.lock().unwrap().len(), 1);
+
+        // The read has ended by now, and the route never saw its batch.
+        consumer.on_disconnect_hook().unwrap().await.unwrap();
+        let commits = commits.lock().unwrap();
+        assert!(matches!(commits[1][..], [MessageDisposition::Nack]));
+    }
 
     #[tokio::test]
     async fn test_weak_join_grouping() {
@@ -937,9 +979,9 @@ mod tests {
     }
 
     /// Three source batches become due at once and the oldest commit fails: the later two
-    /// must stay tracked and commit, in order, on the next settle.
+    /// must not commit, also not on a later settle: that would move the source past the first.
     #[tokio::test]
-    async fn a_failed_ordered_commit_keeps_later_batches() {
+    async fn nothing_commits_behind_a_failed_ordered_commit() {
         let (mut source, log) = ScriptedSource::new(
             vec![
                 vec![member("A")],
@@ -961,9 +1003,8 @@ mod tests {
         assert!(logged(&log).is_empty());
 
         let c = join.receive_batch(10).await.unwrap();
-        (c.commit)(vec![MessageDisposition::Ack]).await.unwrap();
-        let order: Vec<usize> = logged(&log).into_iter().map(|(id, _)| id).collect();
-        assert_eq!(order, vec![1, 2, 3]);
+        assert!((c.commit)(vec![MessageDisposition::Ack]).await.is_err());
+        assert!(logged(&log).is_empty());
     }
 
     #[tokio::test]

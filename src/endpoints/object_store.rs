@@ -421,7 +421,7 @@ impl ObjectStorePublisher {
         validate_object_settings(config)?;
         let roll = roll_settings(config, name_by)?.map(Arc::new);
         if config.fsync == Some(ObjectStoreFsync::Off) && name_by == NameBy::SourcePosition {
-            warn!(url = %config.url, "object_store 'fsync: off' with 'name_by: source_position': after a power loss an empty part can count as written and its range is not replayed");
+            warn!(url = %crate::support::redact::url_password(&config.url), "object_store 'fsync: off' with 'name_by: source_position': after a power loss an empty part can count as written and its range is not replayed");
         }
         let local = config.url.starts_with("file:");
         let staged = local
@@ -467,7 +467,7 @@ impl ObjectStorePublisher {
         } else {
             None
         };
-        info!(url = %config.url, format = ?config.format, ?name_by, "Object-store sink opened");
+        info!(url = %crate::support::redact::url_password(&config.url), format = ?config.format, ?name_by, "Object-store sink opened");
         Ok(Self {
             store,
             base,
@@ -1260,14 +1260,14 @@ impl ObjectStoreConsumer {
                 },
                 (Some(_), None) => {
                     warn!(
-                        url = %config.url,
+                        url = %crate::support::redact::url_password(&config.url),
                         "object_store source has cursor_id but no checkpoint_store; resume is disabled and every restart re-emits all objects. Set an external checkpoint_store (file://, s3://, postgres://, mongodb://)."
                     );
                     None
                 }
                 (None, _) => {
                     warn!(
-                        url = %config.url,
+                        url = %crate::support::redact::url_password(&config.url),
                         "object_store source has no cursor_id; resume is disabled and every restart re-emits all objects."
                     );
                     None
@@ -1281,7 +1281,7 @@ impl ObjectStoreConsumer {
         };
 
         info!(
-            url = %config.url,
+            url = %crate::support::redact::url_password(&config.url),
             has_checkpoint = %last_key.is_some(),
             "Object-store source connected"
         );

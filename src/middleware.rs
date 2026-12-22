@@ -57,12 +57,19 @@ pub(crate) mod lookup;
 mod metadata;
 #[cfg(feature = "metrics")]
 mod metrics;
+mod ongoing_read;
 #[cfg(feature = "otel")]
 mod otel;
 mod pack;
 mod parallel;
 mod plugin_fallback;
+#[cfg(all(test, feature = "full"))]
+mod random_output_tests;
 mod random_panic;
+#[cfg(all(test, feature = "full"))]
+mod random_route_tests;
+#[cfg(all(test, feature = "full"))]
+mod random_tests;
 mod raw_json;
 mod retry;
 mod timeout;

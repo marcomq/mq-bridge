@@ -11,6 +11,7 @@
 [![Crates.io](https://img.shields.io/crates/v/mq-bridge.svg)](https://crates.io/crates/mq-bridge)
 [![Docs.rs](https://docs.rs/mq-bridge/badge.svg)](https://docs.rs/mq-bridge)
 [![Book](https://img.shields.io/badge/docs-book-orange)](https://marcomq.github.io/mq-bridge/)
+[![CI](https://github.com/marcomq/mq-bridge/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/marcomq/mq-bridge/actions/workflows/ci.yml)
 [![Benchmark](https://github.com/marcomq/mq-bridge/actions/workflows/benchmark.yml/badge.svg)](https://marcomq.github.io/mq-bridge/dev/bench/)
 ![Linux](https://img.shields.io/badge/Linux-supported-green?logo=linux)
 ![Windows](https://img.shields.io/badge/Windows-supported-green?logo=windows)
@@ -229,6 +230,11 @@ tuning use the same settings in both.
 
 *   All endpoints showed **no data loss during in-flight broker restarts**; MQTT publish confirmation was hardened until a chaos test drove in-flight loss to **zero**.
 *   Postgres CDC has a **restart-safety test**: an un-acked, in-flight batch is redelivered after a database restart with no loss and no gap.
+*   A **delivery contract** of 17 checks (ack, nack, cancelled reads, restart, drain and more) runs against the sources on real servers, and through every input middleware.
+*   **Thousands of random middleware combinations** run on every pull request, with injected errors, cancellations and reconnects; none may lose a message or hang.
+*   A proxy **cuts, stalls and silences connections** of running routes to real brokers and databases.
+
+What each of these covers, and what none does: [How this is tested](docs/DELIVERY.md#how-this-is-tested).
 
 It is used as rust library in [armature](https://github.com/quinnjr/armature) and as python lib in [omniload](https://github.com/panodata/omniload). 
 

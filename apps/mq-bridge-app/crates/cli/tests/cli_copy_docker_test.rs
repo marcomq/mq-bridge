@@ -1117,7 +1117,7 @@ fn postgres_tls(dir: &TestDir, name: &str) -> TlsContainer {
             "POSTGRES_DB=testdb",
             "--entrypoint",
             "sh",
-            "postgres:16-alpine",
+            "postgres:19-alpine",
             "-c",
             "cp /tls/server.pem /tls/server.key /tls/pg_hba.conf /var/lib/postgresql/ \
              && chown postgres /var/lib/postgresql/server.* /var/lib/postgresql/pg_hba.conf \

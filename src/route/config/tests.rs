@@ -1637,6 +1637,10 @@ impl CustomMiddlewareFactory for ReadAheadProbeFactory {
 
 #[async_trait::async_trait]
 impl MessageConsumer for ProbedConsumer {
+    fn commit_requires_order(&self) -> bool {
+        self.0.commit_requires_order()
+    }
+
     async fn receive_batch(&mut self, max_messages: usize) -> Result<ReceivedBatch, ConsumerError> {
         let mut batch = self.0.receive_batch(max_messages).await?;
         if batch.messages.is_empty() {

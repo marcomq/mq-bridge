@@ -225,13 +225,31 @@ impl DeferredCommits {
         std::mem::take(self.queue())
     }
 
-    /// Hands held commits to lifecycle code that only has a shared consumer reference.
+    /// Runs the held commits at the end of a drain, or keeps them for the disconnect while a
+    /// delivery before them is uncommitted.
     #[cfg_attr(
         not(any(feature = "filter", feature = "dedup", feature = "plugin-host")),
         allow(dead_code)
     )]
-    pub(crate) fn take_shared(&self) -> VecDeque<(BatchCommitFunc, Emptied)> {
-        std::mem::take(&mut *self.held.lock().expect("deferred commit lock poisoned"))
+    pub(crate) async fn run_held_if_due(&mut self) -> anyhow::Result<()> {
+        if self.has_in_flight() {
+            return Ok(());
+        }
+        self.run_held().await
+    }
+
+    /// Hands the held commits to a disconnect, or drops them if a delivery before them was
+    /// never committed: they would move the source past it. They are read again instead.
+    #[cfg_attr(
+        not(any(feature = "filter", feature = "dedup", feature = "plugin-host")),
+        allow(dead_code)
+    )]
+    pub(crate) fn take_at_disconnect(&self) -> VecDeque<(BatchCommitFunc, Emptied)> {
+        let held = std::mem::take(&mut *self.held.lock().expect("deferred commit lock poisoned"));
+        if self.has_in_flight() {
+            return VecDeque::new();
+        }
+        held
     }
 }
 
@@ -403,6 +421,25 @@ mod tests {
             "the held commit runs first"
         );
         assert!(deferred.take().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_drain_or_disconnect_never_commits_past_an_uncommitted_delivery() {
+        let seen = Arc::new(AtomicUsize::new(0));
+        let mut deferred = DeferredCommits::new();
+        for settles in [true, false] {
+            seen.store(0, Ordering::Relaxed);
+            let delivery = deferred.track();
+            let commit = counting_commit(seen.clone());
+            deferred.ack_emptied(true, commit, 1).await.unwrap();
+            deferred.run_held_if_due().await.unwrap();
+            assert_eq!(seen.load(Ordering::Relaxed), 0);
+            if settles {
+                delivery.settled();
+            }
+            run_all(deferred.take_at_disconnect()).await.unwrap();
+            assert_eq!(seen.load(Ordering::Relaxed), usize::from(settles));
+        }
     }
 
     #[tokio::test]

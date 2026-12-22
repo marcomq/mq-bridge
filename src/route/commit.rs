@@ -39,6 +39,9 @@ pub(super) fn spawn_sequencer(
     let sequencer_handle = tokio::spawn(async move {
         let mut buffer: BTreeMap<u64, SequencerItem> = BTreeMap::new();
         let mut next_seq = 0u64;
+        // An ack settles everything before it, so none may follow a commit that failed. Nor may
+        // a nack: a middleware below may run held acks with it.
+        let mut failed = false;
 
         loop {
             // If we have the next item in sequence, execute its commit directly.
@@ -47,8 +50,13 @@ pub(super) fn spawn_sequencer(
             // the notify sender, leaving the caller permanently blocked while next_seq
             // stays unadvanced — a deadlock.
             if let Some((dispositions, commit_func, notify)) = buffer.remove(&next_seq) {
-                let result =
-                    crate::traits::commit_and_see_progress(commit_func, dispositions).await;
+                let result = if failed {
+                    let error = "an earlier commit failed, so this one is held back";
+                    (Err(anyhow::anyhow!(error)), false)
+                } else {
+                    crate::traits::commit_and_see_progress(commit_func, dispositions).await
+                };
+                failed |= result.0.is_err();
                 let _ = notify.send(result);
                 next_seq += 1;
                 // Yield to allow other tasks to run, preventing busy-loop when buffer has many messages
@@ -400,6 +408,27 @@ mod tests {
                 Ok(())
             })
         })
+    }
+
+    #[tokio::test]
+    async fn nothing_commits_behind_a_failed_ordered_commit() {
+        let router = CommitRouter::new(true, 4, 4);
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let failing: BatchCommitFunc = Box::new(|_| Box::pin(async { anyhow::bail!("lost") }));
+        let commits = [
+            (recording(0, &ran), MessageDisposition::Ack),
+            (failing, MessageDisposition::Ack),
+            (recording(2, &ran), MessageDisposition::Ack),
+            (recording(3, &ran), MessageDisposition::Nack),
+        ];
+        let mut done = Vec::new();
+        for (seq, (commit, disposition)) in commits.into_iter().enumerate() {
+            let commit = router.wrap(commit, seq as u64, None);
+            done.push(commit(vec![disposition]).await.is_ok());
+        }
+        assert_eq!(done, [true, false, false, false]);
+        assert_eq!(*ran.lock().unwrap(), [0]);
+        router.shutdown().await;
     }
 
     #[tokio::test]

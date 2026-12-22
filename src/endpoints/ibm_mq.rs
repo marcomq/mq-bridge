@@ -608,16 +608,19 @@ fn receive_messages<C: AsConnection>(
 ) -> (Vec<CanonicalMessage>, Option<ConsumerError>) {
     let mut messages = Vec::with_capacity(max_messages);
     let mut buffer = vec![0u8; config.max_message_size];
-    let gmo = (
-        constants::MQGMO_WAIT
-            | constants::MQGMO_SYNCPOINT
-            | constants::MQGMO_FAIL_IF_QUIESCING
-            // Strip pub/sub RFH2 so the clean body is
-            // delivered (otherwise topic gets yield empty data).
-            | constants::MQGMO_NO_PROPERTIES,
-        get::GetWait::Wait(config.wait_timeout_ms),
-    );
+    let options = constants::MQGMO_SYNCPOINT
+        | constants::MQGMO_FAIL_IF_QUIESCING
+        // Strip pub/sub RFH2 so the clean body is
+        // delivered (otherwise topic gets yield empty data).
+        | constants::MQGMO_NO_PROPERTIES;
     for _ in 0..max_messages {
+        // Only the first message is waited for: the rest of the batch is what is there already.
+        let wait = if messages.is_empty() {
+            get::GetWait::Wait(config.wait_timeout_ms)
+        } else {
+            get::GetWait::NoWait
+        };
+        let gmo = (options, wait);
         let res: Result<Option<(_, MessageId)>, _> = match obj.get_data_with(&gmo, &mut buffer) {
             // Still on the queue: its cut-off start would be delivered forever.
             Ok(got)

@@ -8,8 +8,8 @@
 //! `meta.retries > 3` needs no cast. `number()` stays accepted, and is still
 //! required where no literal names the intent.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context, anyhow, bail};
 use async_trait::async_trait;
@@ -982,7 +982,12 @@ pub struct FilterConsumer {
     deferred: DeferredCommits,
     /// A failed refill, reported after the messages kept before it.
     failed_refill: Option<ConsumerError>,
+    /// What a refill was cancelled with. The lock is never contended.
+    collected: Mutex<Option<Collected>>,
 }
+
+/// Kept messages, and the commits of the source batches they came from.
+type Collected = (Vec<CanonicalMessage>, Vec<(usize, BatchCommitFunc)>);
 
 impl FilterConsumer {
     pub fn new(inner: Box<dyn MessageConsumer>, expression: &str) -> anyhow::Result<Self> {
@@ -995,6 +1000,7 @@ impl FilterConsumer {
             on_error: InputErrorPolicy::Fail,
             deferred: DeferredCommits::new(),
             failed_refill: None,
+            collected: Mutex::new(None),
         })
     }
 
@@ -1002,6 +1008,25 @@ impl FilterConsumer {
     pub fn with_on_error(mut self, on_error: InputErrorPolicy) -> Self {
         self.on_error = on_error;
         self
+    }
+
+    /// Releases the commits still held for emptied batches and nacks what was never handed out.
+    async fn settle_open(&self) -> anyhow::Result<()> {
+        let mut first_error = run_all(self.deferred.take_at_disconnect()).await.err();
+        let collected = self.collected.lock();
+        let collected = collected.unwrap_or_else(PoisonError::into_inner).take();
+        // An ordered source gets no nack, see `ongoing_read::nack_at_stop`.
+        if !self.commit_requires_order() {
+            for (count, commit) in collected.into_iter().flat_map(|(_, commits)| commits) {
+                if let Err(error) = commit(vec![MessageDisposition::Nack; count]).await {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        if let Err(error) = self.source.nack_unread().await {
+            first_error.get_or_insert(error);
+        }
+        first_error.map_or(Ok(()), Err)
     }
 }
 
@@ -1026,14 +1051,16 @@ impl MessageConsumer for FilterConsumer {
     /// destination twice.
     async fn receive_batch(&mut self, max_messages: usize) -> Result<ReceivedBatch, ConsumerError> {
         let target = max_messages.max(1);
-        let mut messages = Vec::with_capacity(target);
-        let mut commits: Vec<(usize, BatchCommitFunc)> = Vec::new();
         let mut emptied_refills = 0;
         if let Some(error) = self.failed_refill.take() {
             return Err(error);
         }
+        let collected = self.collected.get_mut();
+        let collected = collected.unwrap_or_else(PoisonError::into_inner).take();
+        let (mut messages, mut commits) =
+            collected.unwrap_or_else(|| (Vec::with_capacity(target), Vec::new()));
 
-        loop {
+        while messages.len() < target {
             // Kept messages do not wait for a source that has gone quiet, or that waits for
             // their commit itself.
             let wait = if !messages.is_empty() {
@@ -1060,9 +1087,16 @@ impl MessageConsumer for FilterConsumer {
                     })
                 }
                 _ => {
+                    let collected = self.collected.get_mut();
+                    let collected = collected.unwrap_or_else(PoisonError::into_inner);
+                    if !messages.is_empty() {
+                        *collected = Some((messages, commits));
+                    }
                     let read = self.source.read(requested, wait);
                     let read = self.deferred.during(read).await;
-                    read.map_err(ConsumerError::Connection)?
+                    let read = read.map_err(ConsumerError::Connection)?;
+                    (messages, commits) = collected.take().unwrap_or_default();
+                    read
                 }
             };
             let (batch, short) = match read {
@@ -1075,9 +1109,8 @@ impl MessageConsumer for FilterConsumer {
                 None => break,
             };
             if batch.messages.is_empty() {
-                let held = self.deferred.take();
                 if messages.is_empty() {
-                    run_all(held).await.map_err(|error| {
+                    self.deferred.run_held_if_due().await.map_err(|error| {
                         ConsumerError::Connection(
                             error.context(
                                 "failed to flush deferred filter acknowledgements on drain",
@@ -1089,6 +1122,7 @@ impl MessageConsumer for FilterConsumer {
 
                 // Trailing filtered-out source batches must commit after the retained
                 // batches already collected in this call, never ahead of them.
+                let held = self.deferred.take();
                 let drain_commit = batch.commit;
                 commits.push((
                     0,
@@ -1116,7 +1150,7 @@ impl MessageConsumer for FilterConsumer {
 
             if kept.is_empty() {
                 let ordered = self.source.commit_requires_order();
-                if messages.is_empty() || !ordered {
+                if messages.is_empty() {
                     self.deferred
                         .ack_emptied(ordered, batch.commit, source_count)
                         .await
@@ -1221,10 +1255,7 @@ impl MessageConsumer for FilterConsumer {
     /// Releases any commit still held for an emptied batch before the source goes away.
     fn on_disconnect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
         Some(Box::pin(async move {
-            let mut first_error = run_all(self.deferred.take_shared()).await.err();
-            if let Err(error) = self.source.nack_leftover().await {
-                first_error.get_or_insert(error);
-            }
+            let mut first_error = self.settle_open().await.err();
             let source = self.source.stop_reading().await;
             if let Some(hook) = source.on_disconnect_hook() {
                 if let Err(error) = hook.await {
@@ -1240,7 +1271,9 @@ impl MessageConsumer for FilterConsumer {
     }
 
     async fn close(&mut self) -> anyhow::Result<()> {
-        self.source.stop_reading().await.close().await
+        let settled = self.settle_open().await;
+        let closed = self.source.stop_reading().await.close().await;
+        settled.and(closed)
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -1296,24 +1329,35 @@ impl MessagePublisher for FilterPublisher {
         let filter = Arc::clone(&self.filter);
         let on_error = self.on_error;
         let outcomes = crate::support::parallel::map_messages(messages, move |message| {
-            keep_or_fail(filter.matches(&message), on_error).map(|kept| kept.then_some(message))
+            match keep_or_fail(filter.matches(&message), on_error) {
+                Ok(kept) => Ok(kept.then_some(message)),
+                Err(error) => Err((message, PublisherError::NonRetryable(error))),
+            }
         })
         .await;
 
         let mut kept = Vec::with_capacity(outcomes.len());
+        let mut failed = Vec::new();
         for outcome in outcomes {
             match outcome {
                 Ok(Some(message)) => kept.push(message),
                 Ok(None) => {}
-                Err(error) => return Err(PublisherError::NonRetryable(error)),
+                Err(refused) => failed.push(refused),
             }
         }
         if kept.is_empty() {
-            return Ok(SentBatch::Ack);
+            return Ok(SentBatch::from_failures(failed));
         }
         // `SentBatch::Partial.failed` carries the messages themselves, not
         // indices into the batch, so the dropped ones need no remapping.
-        self.inner.send_batch(kept).await
+        let mut sent = self.inner.send_batch(kept).await?;
+        if !failed.is_empty() {
+            match &mut sent {
+                SentBatch::Ack => sent = SentBatch::from_failures(failed),
+                SentBatch::Partial { failed: unsent, .. } => unsent.extend(failed),
+            }
+        }
+        Ok(sent)
     }
 
     async fn lookup_each(
@@ -2065,7 +2109,8 @@ mod tests {
         );
     }
 
-    /// A route torn down without reading past the emptied batch still releases its commit.
+    /// A route torn down without reading past the emptied batch still releases its commit, but
+    /// only once the delivery before it is committed.
     #[tokio::test]
     async fn a_held_commit_is_released_on_disconnect() {
         let (source, committed) = OrderedSource::new(vec![vec![amount(1)], vec![amount(2)]]);
@@ -2083,7 +2128,7 @@ mod tests {
         // Stop after the emptied batch, before the read that would drain the source.
         let read = consumer.source.read(16, Wait::ForData).await;
         let (batch, _) = read.unwrap().unwrap();
-        let _uncommitted = consumer.deferred.track();
+        let retained = consumer.deferred.track();
         consumer
             .deferred
             .ack_emptied(true, batch.commit, batch.messages.len())
@@ -2091,8 +2136,23 @@ mod tests {
             .unwrap();
         assert!(committed.lock().unwrap().is_empty());
 
+        retained.settled();
         consumer.on_disconnect_hook().unwrap().await.unwrap();
         assert_eq!(committed.lock().unwrap().as_slice(), [1]);
+    }
+
+    #[tokio::test]
+    async fn a_held_commit_is_released_on_close() {
+        let (source, committed) = OrderedSource::new(vec![vec![amount(300)], vec![amount(1)]]);
+        let mut consumer = FilterConsumer::new(Box::new(source), "amount > 100").unwrap();
+
+        let kept = consumer.receive_batch(1).await.unwrap();
+        assert!(consumer.receive_batch(1).await.unwrap().messages.is_empty());
+        (kept.commit)(vec![MessageDisposition::Ack]).await.unwrap();
+        assert_eq!(committed.lock().unwrap().len(), 1);
+
+        consumer.close().await.unwrap();
+        assert_eq!(committed.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]
@@ -2125,8 +2185,13 @@ mod tests {
         let sink = || Box::new(CountingSink(Arc::clone(&sent)));
 
         let failing = FilterPublisher::new(sink(), "amount > 100").unwrap();
-        assert!(failing.send_batch(batch()).await.is_err());
-        assert_eq!(sent.load(Ordering::Relaxed), 0);
+        let Ok(SentBatch::Partial { failed, .. }) = failing.send_batch(batch()).await else {
+            panic!("one message can't be read");
+        };
+        assert_eq!(failed.len(), 1, "the other message must not fail with it");
+        assert_eq!(failed[0].0.get_payload_str(), "not json");
+        assert!(matches!(failed[0].1, PublisherError::NonRetryable(_)));
+        assert_eq!(sent.swap(0, Ordering::Relaxed), 1);
 
         let dropping = FilterPublisher::new(sink(), "amount > 100")
             .unwrap()
