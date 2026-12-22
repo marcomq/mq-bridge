@@ -4597,7 +4597,7 @@ dependencies = [
 
 [[package]]
 name = "mq-bridge"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -4695,7 +4695,7 @@ dependencies = [
 
 [[package]]
 name = "mq-bridge-app"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -4732,7 +4732,7 @@ dependencies = [
 
 [[package]]
 name = "mq-bridge-app-core"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -4768,7 +4768,7 @@ dependencies = [
 
 [[package]]
 name = "mq-bridge-app-desktop"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "getrandom 0.4.4",

@@ -2,7 +2,7 @@
 
 All notable changes to `mq-bridge`. Newest first.
 
-## Unreleased
+## 2.2.0 (2026-12-22)
 
 Most fixes below come from a systematic search for rare failures: cancelled reads, lost and silent
 connections, failing disks, partly failed batches and middlewares in random combinations. The tests
