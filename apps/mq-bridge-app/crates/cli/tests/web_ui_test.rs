@@ -1,3 +1,5 @@
+mod common;
+
 use metrics::{Key, Recorder};
 use metrics_exporter_prometheus::PrometheusBuilder;
 use mq_bridge_app::config::AppConfig;
@@ -203,6 +205,39 @@ async fn test_web_ui_metrics_endpoint() {
     server.abort();
     stop_all_routes().await;
     let _ = std::fs::remove_file(config_file);
+}
+
+/// Kills and reaps the child when dropped, including on a failed assertion.
+struct Reap(std::process::Child);
+
+impl Drop for Reap {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// `--metrics-addr` serves Prometheus metrics of the started process, without the web UI.
+#[tokio::test]
+async fn metrics_addr_serves_metrics_without_the_ui() {
+    let dir = common::TestDir::new();
+    let port = get_free_port();
+    let config = serde_json::json!({ "routes": { "orders": {
+        "input": { "memory": { "topic": "in" } }, "output": { "null": null },
+    } } });
+    let child = common::cli()
+        .args(["--no-ui", "--metrics-addr", &format!("127.0.0.1:{port}")])
+        .args(["--config-str", &config.to_string()])
+        .current_dir(dir.path())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let _child = Reap(child);
+    let metrics = http_get(port, "/metrics").await;
+    let page = http_get(port, "/").await;
+    assert!(metrics.contains("200 OK"), "{metrics}");
+    assert!(!page.contains("<html"), "{page}");
 }
 
 #[tokio::test]

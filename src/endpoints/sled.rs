@@ -8,7 +8,7 @@ use crate::canonical_message::tracing_support::LazyMessageIds;
 use crate::models::SledConfig;
 use crate::traits::{
     ConsumerError, EndpointStatus, MessageConsumer, MessageDisposition, MessagePublisher,
-    PublisherError, Received, ReceivedBatch, Sent, SentBatch,
+    PublisherError, ReceivedBatch, Sent, SentBatch,
 };
 use anyhow::{Context, anyhow};
 use async_trait::async_trait;
@@ -134,35 +134,56 @@ impl MessagePublisher for SledPublisher {
     }
 }
 
-/// A message handed out in queue mode: it waits in the inflight tree until it is settled.
-/// Dropped without a commit, it goes back to the queue.
+/// Messages handed out in queue mode: they wait in the inflight tree until they are settled.
+/// Dropped without a commit, they go back to the queue.
 struct Inflight {
     tree: Tree,
     inflight_tree: Tree,
-    key: IVec,
-    value: IVec,
-    settled: bool,
+    items: Vec<(IVec, IVec)>,
 }
 
 impl Inflight {
-    fn give_back(&self) -> anyhow::Result<()> {
+    fn give_back(&mut self) -> anyhow::Result<()> {
+        if self.items.is_empty() {
+            return Ok(());
+        }
         (&self.tree, &self.inflight_tree)
             .transaction(|(t_main, t_inflight)| {
-                if t_inflight.remove(&self.key)?.is_some() {
-                    t_main.insert(&self.key, &self.value)?;
+                for (key, value) in &self.items {
+                    if t_inflight.remove(key)?.is_some() {
+                        t_main.insert(key, value)?;
+                    }
                 }
                 Ok(())
             })
-            .map_err(|e: sled::transaction::TransactionError<()>| anyhow!("{:?}", e))
+            .map_err(|e: sled::transaction::TransactionError<()>| anyhow!("{:?}", e))?;
+        self.items.clear();
+        Ok(())
+    }
+
+    /// Forgets the acked messages; the nacked ones and those without a disposition go back.
+    /// Plain removes: every sled batch or transaction costs two disk syncs of its own.
+    fn settle(mut self, dispositions: Vec<MessageDisposition>) -> anyhow::Result<()> {
+        let mut dispositions = dispositions.into_iter();
+        for (key, value) in std::mem::take(&mut self.items) {
+            match dispositions.next() {
+                Some(MessageDisposition::Nack) | None => self.items.push((key, value)),
+                Some(disposition) => {
+                    if matches!(disposition, MessageDisposition::Reply(_)) {
+                        tracing::debug!("Sled consumer cannot send a reply; dropping it");
+                    }
+                    self.inflight_tree.remove(key)?;
+                }
+            }
+        }
+        self.give_back()
     }
 }
 
 impl Drop for Inflight {
     fn drop(&mut self) {
-        if !self.settled {
-            if let Err(e) = self.give_back() {
-                tracing::warn!(error = %e, "Sled message dropped without a commit stays inflight until the next start");
-            }
+        if let Err(e) = self.give_back() {
+            tracing::warn!(error = %e, "Sled messages dropped without a commit stay inflight until the next start");
         }
     }
 }
@@ -252,6 +273,64 @@ impl SledConsumer {
             exit_on_empty: false,
         })
     }
+
+    /// Takes up to `max` messages that are there now; in queue mode they move to the inflight tree.
+    fn take_ready(&mut self, max: usize) -> anyhow::Result<Vec<(IVec, IVec)>> {
+        if !self.delete_after_read {
+            let start = match &self.last_key {
+                Some(key) => Bound::Excluded(key),
+                None => Bound::Unbounded,
+            };
+            let items = self
+                .tree
+                .range::<&IVec, _>((start, Bound::Unbounded))
+                .take(max)
+                .collect::<Result<Vec<_>, _>>()?;
+            if let Some((key, _)) = items.last() {
+                self.last_key = Some(key.clone());
+            }
+            return Ok(items);
+        }
+        loop {
+            let found = self
+                .tree
+                .iter()
+                .take(max)
+                .collect::<Result<Vec<_>, _>>()?;
+            if found.is_empty() {
+                return Ok(found);
+            }
+            // Another consumer may have taken some of them in the meantime.
+            let taken = (&self.tree, &self.inflight_tree)
+                .transaction(|(t_main, t_inflight)| {
+                    let mut taken = Vec::with_capacity(found.len());
+                    for (key, _) in &found {
+                        if let Some(value) = t_main.remove(key)? {
+                            t_inflight.insert(key, &value)?;
+                            taken.push((key.clone(), value));
+                        }
+                    }
+                    Ok(taken)
+                })
+                .map_err(|e: sled::transaction::TransactionError<()>| anyhow!("{:?}", e))?;
+            if !taken.is_empty() {
+                return Ok(taken);
+            }
+        }
+    }
+
+    /// Waits for at least one message. Cancel safe: nothing is taken before the last await.
+    async fn next_items(&mut self, max: usize) -> Result<Vec<(IVec, IVec)>, ConsumerError> {
+        loop {
+            let items = self.take_ready(max).map_err(ConsumerError::Connection)?;
+            if !items.is_empty() {
+                return Ok(items);
+            }
+            if self.notify_rx.recv().await.is_err() {
+                return Err(ConsumerError::EndOfStream);
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -264,105 +343,6 @@ impl MessageConsumer for SledConsumer {
     fn set_exit_on_empty(&mut self, exit_on_empty: bool) {
         self.exit_on_empty = exit_on_empty;
     }
-    async fn receive(&mut self) -> Result<Received, ConsumerError> {
-        loop {
-            let next_item = if self.delete_after_read {
-                // Queue mode: Move from main tree to inflight tree atomically
-                loop {
-                    if let Some((k, v)) = self
-                        .tree
-                        .first()
-                        .map_err(|e| ConsumerError::Connection(anyhow!(e)))?
-                    {
-                        let k_clone = k.clone();
-                        let v_clone = v.clone();
-                        let (tree, inflight) = (&self.tree, &self.inflight_tree);
-                        let tx_result: std::result::Result<
-                            Option<(IVec, IVec)>,
-                            sled::transaction::TransactionError<()>,
-                        > = (tree, inflight).transaction(|(t_main, t_inflight)| {
-                            if t_main.get(&k_clone)?.is_some() {
-                                t_main.remove(&k_clone)?;
-                                t_inflight.insert(&k_clone, &v_clone)?;
-                                Ok(Some((k_clone.clone(), v_clone.clone())))
-                            } else {
-                                Ok(None)
-                            }
-                        });
-                        match tx_result {
-                            Ok(Some(item)) => break Some(item),
-                            Ok(None) => continue,
-                            Err(e) => return Err(ConsumerError::Connection(anyhow!("{:?}", e))),
-                        }
-                    } else {
-                        break None;
-                    }
-                }
-            } else {
-                // Topic mode: Scan forward
-                let start = if let Some(k) = &self.last_key {
-                    Bound::Excluded(k)
-                } else {
-                    Bound::Unbounded
-                };
-                self.tree
-                    .range::<&IVec, _>((start, Bound::Unbounded))
-                    .next()
-                    .transpose()
-                    .map_err(|e| ConsumerError::Connection(anyhow!(e)))?
-            };
-
-            if let Some((key, value)) = next_item {
-                self.last_key = Some(key.clone());
-                // A value some other writer put there must not stop the queue.
-                let message = serde_json::from_slice(&value).unwrap_or_else(|e| {
-                    tracing::warn!(error = %e, "Sled value is not a stored message; delivering it as a raw payload");
-                    CanonicalMessage::new(value.to_vec(), None)
-                });
-
-                let inflight = self.delete_after_read.then(|| Inflight {
-                    tree: self.tree.clone(),
-                    inflight_tree: self.inflight_tree.clone(),
-                    key,
-                    value,
-                    settled: false,
-                });
-
-                let commit = Box::new(move |disposition: MessageDisposition| {
-                    Box::pin(async move {
-                        let Some(mut inflight) = inflight else {
-                            return Ok(());
-                        };
-                        inflight.settled = true;
-                        match disposition {
-                            MessageDisposition::Ack | MessageDisposition::Reply(_) => {
-                                if matches!(disposition, MessageDisposition::Reply(_)) {
-                                    tracing::debug!(
-                                        "Sled consumer cannot send a reply; dropping it"
-                                    );
-                                }
-                                inflight
-                                    .inflight_tree
-                                    .remove(&inflight.key)
-                                    .map_err(|e| anyhow!(e))?;
-                            }
-                            // Queue mode: back from inflight to the queue.
-                            MessageDisposition::Nack => inflight.give_back()?,
-                        }
-                        Ok(())
-                    }) as crate::traits::BoxFuture<'static, anyhow::Result<()>>
-                });
-
-                return Ok(Received { message, commit });
-            }
-
-            // If no message, wait for notification
-            if self.notify_rx.recv().await.is_err() {
-                return Err(ConsumerError::EndOfStream);
-            }
-        }
-    }
-
     async fn receive_batch(&mut self, max_messages: usize) -> Result<ReceivedBatch, ConsumerError> {
         if max_messages == 0 {
             return Ok(ReceivedBatch {
@@ -370,37 +350,38 @@ impl MessageConsumer for SledConsumer {
                 commit: Box::new(|_| Box::pin(async { Ok(()) })),
             });
         }
-        let mut messages = Vec::with_capacity(max_messages);
-        let mut commits = Vec::with_capacity(max_messages);
-
-        // First message blocks; drain mode times out into an empty batch (recv is cancel-safe).
-        let Some(first) = crate::traits::drain_gated(self.exit_on_empty, self.receive()).await
+        let exit_on_empty = self.exit_on_empty;
+        let Some(items) =
+            crate::traits::drain_gated(exit_on_empty, self.next_items(max_messages)).await
         else {
             return Ok(ReceivedBatch::empty());
         };
-        let first = first?;
-        messages.push(first.message);
-        commits.push(first.commit);
+        let items = items?;
 
-        // Subsequent messages poll with timeout
-        for _ in 1..max_messages {
-            match tokio::time::timeout(Duration::from_millis(10), self.receive()).await {
-                Ok(Ok(received)) => {
-                    messages.push(received.message);
-                    commits.push(received.commit);
-                }
-                _ => break,
-            }
-        }
+        let messages = items
+            .iter()
+            .map(|(_, value)| {
+                // A value some other writer put there must not stop the queue.
+                serde_json::from_slice(value).unwrap_or_else(|e| {
+                    tracing::warn!(error = %e, "Sled value is not a stored message; delivering it as a raw payload");
+                    CanonicalMessage::new(value.to_vec(), None)
+                })
+            })
+            .collect();
 
+        let inflight = self.delete_after_read.then(|| Inflight {
+            tree: self.tree.clone(),
+            inflight_tree: self.inflight_tree.clone(),
+            items,
+        });
         Ok(ReceivedBatch {
             messages,
             commit: Box::new(move |dispositions| {
                 Box::pin(async move {
-                    for (commit, disposition) in commits.into_iter().zip(dispositions) {
-                        commit(disposition).await?;
+                    match inflight {
+                        Some(inflight) => inflight.settle(dispositions),
+                        None => Ok(()),
                     }
-                    Ok(())
                 })
             }),
         })
@@ -408,7 +389,7 @@ impl MessageConsumer for SledConsumer {
 
     async fn status(&self) -> EndpointStatus {
         // Note: Tree::len() is O(n) in sled and can be expensive for large trees.
-        let (healthy, error, pending, inflight) = match self.tree.flush() {
+        let (healthy, error, pending, inflight) = match flush(&self.tree).await {
             Ok(_) => (
                 true,
                 None,
@@ -578,6 +559,27 @@ mod tests {
 
         assert_eq!(next_payload(&mut consumer).await, b"two");
         assert_eq!(next_payload(&mut consumer).await, b"three");
+        close_db(&path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_batch_is_settled_message_by_message() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().to_str().unwrap().to_string();
+        let publisher = SledPublisher::new(&queue(&path)).unwrap();
+        let mut consumer = SledConsumer::new(&queue(&path)).unwrap();
+        for payload in ["one", "two", "three"] {
+            publisher.send(payload.into()).await.unwrap();
+        }
+
+        let batch = consumer.receive_batch(10).await.unwrap();
+        assert_eq!(batch.messages.len(), 3);
+        use MessageDisposition::{Ack, Nack};
+        (batch.commit)(vec![Ack, Nack, Ack]).await.unwrap();
+
+        assert!(consumer.inflight_tree.is_empty());
+        assert_eq!(next_payload(&mut consumer).await, b"two");
+        assert!(consumer.tree.is_empty());
         close_db(&path).unwrap();
     }
 

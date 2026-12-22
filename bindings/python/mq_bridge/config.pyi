@@ -56,6 +56,7 @@ class AwsConfig(TypedDict, total=False):
     endpoint_url: Optional[str]
     max_messages: Optional[int]
     queue_url: Optional[str]
+    receive_concurrency: Optional[int]
     region: Optional[str]
     secret_key: Optional[str]
     session_token: Optional[str]

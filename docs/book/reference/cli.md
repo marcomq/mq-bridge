@@ -205,8 +205,10 @@ mqb copy \
 Currently supported mappings are Kafka consumer groups, MongoDB `capture_all`/`capture_new`
 cursors, persistent Postgres CDC slots, SQL cursor readers with an explicit monotonic
 `cursor_column`, and ClickHouse/object-store cursor readers with their required explicit
-external `checkpoint_store`. Explicit `group_id`, `cursor_id`, `slot_name`, and
-`checkpoint_store` URI settings remain advanced overrides.
+external `checkpoint_store`. A plugin source takes part if its schema says
+[`x-mqb-resumable`](https://github.com/marcomq/mq-bridge/blob/main/docs/PLUGINS.md); it needs a
+`checkpoint_store` too. Explicit `group_id`, `cursor_id`, `slot_name`, and `checkpoint_store` URI
+settings remain advanced overrides.
 
 File offsets are deliberately not accepted yet because partial batch failure can advance the
 current file offset past a failed record. NATS is also rejected because its generated durable
@@ -441,7 +443,8 @@ mqb mcp --transport http --bind 127.0.0.1:9092   # streamable HTTP
 | Flag | Default | Meaning |
 |---|---|---|
 | `--transport <stdio\|http>` | `stdio` | Transport. `stdio` for local clients (Claude Desktop/Code), `http` for streamable HTTP over hyper. |
-| `--bind <addr>` | `127.0.0.1:9092` | Bind address; `--transport http` only. |
+| `--bind <addr>` | `127.0.0.1:9092` | Bind address; `--transport http` only. For another address than localhost see [Serving other hosts](../MCP.md#serving-other-hosts). |
+| `--allowed-host <host>` | localhost only | Also accept this `Host`, as `name` or `name:port`; repeatable. `--transport http` only. |
 | `--report-to-ui` | off | Report running routes / publish targets to a local mq-bridge-app UI over a local IPC socket. Only names, connector types, health and counts are sent — never URLs or credentials. |
 
 ### `mcp install` / `uninstall` / `status`

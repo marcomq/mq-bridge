@@ -56,7 +56,8 @@ const QUEUE_MARKER: &str = "$ID";
 pub enum Check {
     /// Opening and closing repeatedly leaves the endpoint working.
     OpenClose,
-    /// A nacked message comes back, `message_id` unchanged where the endpoint promises it.
+    /// A nacked message comes back, `message_id` unchanged where the endpoint promises it,
+    /// also to a read that was already waiting.
     Nack,
     /// A message held by a consumer that died comes back.
     Crash,
@@ -1014,7 +1015,59 @@ async fn check_nack(ctx: &mut Ctx) -> Result<()> {
     if ctx.target.hop_keeps_id {
         ensure!(second == sent, "the id did not survive the hop");
     }
-    Ok(())
+    nack_while_a_read_waits(ctx).await
+}
+
+/// Nacks a message once the next read is waiting for more, as a route with a free worker does.
+async fn nack_while_a_read_waits(ctx: &mut Ctx) -> Result<()> {
+    const STEP: &str = "nacked while a read waits";
+    let payloads = ctx.labels("nack-waiting", 1);
+    ctx.publish(vec![ctx.message(&payloads[0])]).await?;
+    let source = ctx.source();
+    let (wait, idle_limit) = (source.limits.wait, source.limits.idle);
+    let is_ours = |message: &CanonicalMessage| text(message) == payloads[0];
+
+    let deadline = Instant::now() + wait;
+    let (count, nack) = loop {
+        ensure!(Instant::now() < deadline, "{STEP}: it did not arrive");
+        let consumer = source.open().await?;
+        match tokio::time::timeout(idle_limit, consumer.receive_batch(16)).await {
+            Ok(Ok(batch)) if batch.messages.iter().any(is_ours) => {
+                break (batch.messages.len(), batch.commit);
+            }
+            Ok(Ok(batch)) => {
+                (batch.commit)(vec![MessageDisposition::Ack; batch.messages.len()]).await?;
+            }
+            Ok(Err(_)) => source.reconnect().await,
+            Err(_) => {}
+        }
+    };
+
+    let consumer = source.open().await?;
+    let read = async {
+        loop {
+            let batch = consumer.receive_batch(16).await?;
+            let found = batch.messages.iter().any(is_ours);
+            (batch.commit)(vec![MessageDisposition::Ack; batch.messages.len()]).await?;
+            if found {
+                return Ok(());
+            }
+        }
+    };
+    let nack = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        nack(vec![MessageDisposition::Nack; count]).await
+    };
+    match tokio::time::timeout(wait, async { tokio::try_join!(read, nack) }).await {
+        Ok(Ok(_)) => Ok(()),
+        // A source may answer the nack with a failed read; a route then connects again.
+        Ok(Err(_)) => {
+            source.reconnect().await;
+            let ack = Some(MessageDisposition::Ack);
+            source.deliveries(STEP, &payloads, ack).await.map(drop)
+        }
+        Err(_) => bail!("{STEP}: it did not come back to that read"),
+    }
 }
 
 async fn check_crash(ctx: &mut Ctx) -> Result<()> {

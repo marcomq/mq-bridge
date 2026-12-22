@@ -15,6 +15,7 @@
 //! The confirmed LSN is cumulative (like Kafka offsets), so
 //! [`commit_requires_order`](MessageConsumer::commit_requires_order) is `true`.
 
+pub(crate) mod backfill;
 mod pgoutput;
 pub(crate) mod replication;
 mod state;
@@ -26,6 +27,7 @@ use crate::checkpoint::{
 };
 use crate::errors::ConsumerError;
 use crate::models::PostgresCdcConfig;
+use crate::support::nack_latch::NackLatch;
 use crate::traits::{BatchCommitFunc, MessageConsumer, MessageDisposition};
 use anyhow::anyhow;
 use async_trait::async_trait;
@@ -36,6 +38,7 @@ use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 use tracing::{debug, info, warn};
 
 use pgoutput::decoder::decode_message;
@@ -68,9 +71,14 @@ pub(crate) fn open_backfill_phase<'a>(
 }
 use state::{format_lsn, parse_lsn};
 
+/// How often a waiting source asks whether the server still serves its stream.
+const STREAM_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+
 /// A logical-replication CDC consumer for a single Postgres publication + slot.
 pub struct PostgresCdcConsumer {
     client: ReplicationClient,
+    /// Polled only while nothing arrives, see [`STREAM_CHECK_INTERVAL`].
+    stream_check: tokio::time::Interval,
     registry: RelationRegistry,
     /// Rows decoded within the currently-open transaction (flushed to `ready`
     /// on COMMIT, once their durable resume position — the commit `end_lsn` — is known).
@@ -240,14 +248,20 @@ impl PostgresCdcConsumer {
             "postgres_cdc: replication stream started"
         );
 
+        let mut stream_check = tokio::time::interval(STREAM_CHECK_INTERVAL);
+        stream_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        stream_check.reset();
         Ok(Self {
             client,
+            stream_check,
             registry: RelationRegistry::new(),
             tx_buffer: Vec::new(),
             ready: VecDeque::new(),
             handed_out: 0,
             in_transaction: false,
-            nacked: NackLatch::default(),
+            nacked: NackLatch::new(
+                "postgres_cdc: a change was nacked; reconnecting to replay from the confirmed position",
+            ),
             confirmed: Arc::new(AtomicU64::new(start_lsn.unwrap_or(0))),
             checkpoint,
             url: config.url.clone(),
@@ -418,45 +432,6 @@ impl PostgresCdcConsumer {
             Message::Begin(_) | Message::Commit(_) | Message::Origin | Message::Type => {}
         }
         Ok(())
-    }
-}
-
-/// The confirmed LSN is cumulative: confirming a later change also confirms every change
-/// before it, a nacked one included. So after a nack this consumer stops confirming and its
-/// next read fails, which makes the route reconnect and replay from the confirmed position.
-#[derive(Clone, Default)]
-struct NackLatch(Arc<NackLatchInner>);
-
-#[derive(Default)]
-struct NackLatchInner {
-    tripped: AtomicBool,
-    /// Wakes a read blocked on a quiet stream, so the replay doesn't wait for new changes.
-    notify: tokio::sync::Notify,
-}
-
-impl NackLatch {
-    fn trip(&self) {
-        self.0.tripped.store(true, Ordering::Release);
-        self.0.notify.notify_waiters();
-    }
-
-    fn is_tripped(&self) -> bool {
-        self.0.tripped.load(Ordering::Acquire)
-    }
-
-    fn error() -> ConsumerError {
-        ConsumerError::Connection(anyhow!(
-            "postgres_cdc: a change was nacked; reconnecting to replay from the confirmed position"
-        ))
-    }
-
-    async fn tripped(&self) {
-        let notified = self.0.notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if !self.is_tripped() {
-            notified.await;
-        }
     }
 }
 
@@ -663,9 +638,7 @@ impl MessageConsumer for PostgresCdcConsumer {
             });
         }
 
-        if self.nacked.is_tripped() {
-            return Err(NackLatch::error());
-        }
+        self.nacked.check()?;
         // Report the latest durably-acknowledged position before blocking.
         self.feedback();
 
@@ -687,8 +660,19 @@ impl MessageConsumer for PostgresCdcConsumer {
             // loses nothing.
             let latch = self.nacked.clone();
             let ev = tokio::select! {
-                _ = latch.tripped() => return Err(NackLatch::error()),
+                biased;
+                _ = latch.tripped() => return Err(latch.error()),
                 ev = crate::traits::drain_gated(self.exit_on_empty, self.client.recv()) => ev,
+                // An idle server sends nothing, so silence alone doesn't mean a lost connection.
+                _ = self.stream_check.tick() => {
+                    let in_use = replication::slot_in_use(&self.url, &self.slot_name, &self.tls);
+                    if in_use.await == Some(false) {
+                        return Err(ConsumerError::Connection(anyhow!(
+                            "postgres_cdc: the server has ended the replication stream"
+                        )));
+                    }
+                    continue;
+                }
             };
             let Some(ev) = ev else {
                 return Ok(ReceivedBatch::empty());

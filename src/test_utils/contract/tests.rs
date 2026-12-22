@@ -21,9 +21,11 @@ enum Fault {
     CorruptsLargePayloads,
     /// An ack also settles every earlier message still open, as an offset commit does.
     AcksPastOpenBatches,
+    /// A nack reaches only a read that starts after it.
+    NackMissesWaitingRead,
 }
 
-const FAULTS: [Fault; 9] = [
+const FAULTS: [Fault; 10] = [
     Fault::None,
     Fault::LosesMessages,
     Fault::NackActsAsAck,
@@ -33,11 +35,14 @@ const FAULTS: [Fault; 9] = [
     Fault::SwapsOrder,
     Fault::CorruptsLargePayloads,
     Fault::AcksPastOpenBatches,
+    Fault::NackMissesWaitingRead,
 ];
 
 struct Broker {
     fault: Fault,
     queue: Mutex<VecDeque<CanonicalMessage>>,
+    /// Nacked messages the next read puts back into the queue.
+    held_back: Mutex<Vec<CanonicalMessage>>,
     sent: AtomicUsize,
     replayed: Mutex<HashSet<u128>>,
 }
@@ -46,6 +51,10 @@ impl Broker {
     fn redeliver(&self, mut message: CanonicalMessage) {
         if self.fault == Fault::ChangesIdOnRedelivery {
             message.message_id = message.message_id.wrapping_add(1);
+        }
+        if self.fault == Fault::NackMissesWaitingRead {
+            self.held_back.lock().unwrap().push(message);
+            return;
         }
         self.queue.lock().unwrap().push_front(message);
     }
@@ -86,6 +95,7 @@ fn broker(config: &serde_json::Value) -> Arc<Broker> {
         Arc::new(Broker {
             fault,
             queue: Mutex::default(),
+            held_back: Mutex::default(),
             sent: AtomicUsize::new(0),
             replayed: Mutex::default(),
         })
@@ -120,6 +130,9 @@ impl Drop for FaultConsumer {
 #[async_trait::async_trait]
 impl MessageConsumer for FaultConsumer {
     async fn receive_batch(&mut self, max: usize) -> Result<ReceivedBatch, ConsumerError> {
+        for message in self.broker.held_back.lock().unwrap().drain(..) {
+            self.broker.queue.lock().unwrap().push_front(message);
+        }
         let mut messages = loop {
             let taken: Vec<CanonicalMessage> = {
                 let mut queue = self.broker.queue.lock().unwrap();
@@ -292,6 +305,7 @@ async fn every_fault_fails_exactly_its_checks() {
         (Fault::SwapsOrder, vec![Check::Order]),
         (Fault::CorruptsLargePayloads, vec![Check::PayloadFidelity]),
         (Fault::AcksPastOpenBatches, vec![Check::OutOfOrderCommits]),
+        (Fault::NackMissesWaitingRead, vec![Check::Nack]),
     ];
     let mut wrong = Vec::new();
     for (fault, expected) in cases {

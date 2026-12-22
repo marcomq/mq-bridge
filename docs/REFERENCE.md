@@ -222,7 +222,12 @@ drops and counts a handler's rejections, as it does without a `dlq`, and never r
 
 The DLQ endpoint
 is a full endpoint, so it can itself have middleware. If the DLQ send fails with a connection
-error that error propagates rather than silently dropping the message.
+error that error propagates rather than silently dropping the message. After any other DLQ
+failure only the messages the sink rejected are redelivered.
+
+When a sink refuses only some messages of a batch, they are dead-lettered as a `transform` listed
+ahead of the `dlq` left them. When it refuses the whole batch, the `dlq` takes the batch as it got
+it: untransformed, and including messages a `filter` listed ahead of it would have dropped.
 
 **Without a `dlq` middleware**, a message that fails permanently — a data/type
 error the sink rejects — is logged at `error` level and
@@ -362,6 +367,10 @@ the `mqb.transform_error` metadata key, which a [`switch`](#switch) can route on
 Schemas and paths compile once at startup; `schema_file` is read a single time. A `transform`
 with neither stage configured leaves the payload untouched without parsing it.
 
+On an output, a `retry` listed *after* a `transform` transforms messages again that the sink did not
+take, starting from the already transformed payload. List `retry` before the `transform` unless
+applying it twice gives the same result; it then repeats only the send.
+
 ### `id`
 
 Renders a template into the `mqb.id` metadata key, giving a message a **business identity**
@@ -431,13 +440,15 @@ message has already paid for the whole route.
 
 When filtering splits a full input batch, the consumer reads additional full source batches
 until it refills the requested batch size. A naturally short source batch remains a flush
-boundary, so live routes do not wait indefinitely merely to fill a batch. This lets sinks such
-as MongoDB continue using bulk writes after filtering without adding input buffer middleware.
+boundary, so live routes do not wait indefinitely merely to fill a batch. Messages already kept
+wait at most 5 ms for each further read; on `memory`, `http`, `websocket` and `grpc` inputs only
+what is already waiting is added. This lets sinks such as MongoDB continue using bulk writes after
+filtering without adding input buffer middleware.
 
 **What an expression can read:**
 
 - **Payload fields by bare name**, including nested paths — `amount`, `order.status`. The
-  payload must be a JSON object; anything else produces a per-message error and fails the batch.
+  payload must be a JSON object; anything else is an error (see below).
   Indexed paths such as `items[0].qty` are unsupported: an expression that uses one is
   rejected at startup rather than silently dropping every message.
 - **Metadata under the reserved `meta.` prefix** — `meta.http_status_code`,
@@ -460,8 +471,9 @@ metadata-only filter costs no JSON decode.
 A field that is absent is supplied to the expression as `null`, so an `or` branch or negation
 can still match. A `null` or non-scalar field (an array or object where the expression expects
 a scalar) logs a warning. A payload that is not a JSON object, or an
-expression that does not evaluate to a boolean, is an **error** and fails the batch; those
-are configuration mistakes, and dropping every message would hide them. Set `on_error: drop`
+expression that does not evaluate to a boolean, is an **error**: on an input it fails the
+batch, on an output only that message, as a `NonRetryable` failure that a `dlq` can take. Those
+are configuration mistakes, and dropping every message silently would hide them. Set `on_error: drop`
 when a source legitimately mixes in messages the expression cannot read.
 
 To send the non-matching messages somewhere instead of discarding them, use

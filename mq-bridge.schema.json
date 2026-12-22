@@ -2007,6 +2007,16 @@
           "minimum": 0,
           "maximum": 20
         },
+        "receive_concurrency": {
+          "description": "(Consumer only) Requests that fill a batch at the same time (1-32). Defaults to 1; more is faster, but can cost extra empty requests.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 1,
+          "maximum": 32
+        },
         "binary_payload_mode": {
           "description": "Use binary payloads in SQS/SNS messages.",
           "type": "boolean",
@@ -4824,7 +4834,7 @@
           "$ref": "#/$defs/LookupResult"
         },
         "select_query": {
-          "description": "(Consumer only) Optional. A custom SQL SELECT query to fetch messages. This is only supported for PostgreSQL and Microsoft SQL Server.\nThe query must include a placeholder for the batch size (`$1` for PostgreSQL, `@p1` for SQL Server).\nThe bridge will bind the route's `batch_size` to this placeholder.",
+          "description": "(Consumer only) Optional. A custom SQL SELECT query to fetch messages. This is only supported for PostgreSQL.\nThe query must include a placeholder for the batch size (`$1`).\nThe bridge will bind the route's `batch_size` to this placeholder.",
           "type": [
             "string",
             "null"

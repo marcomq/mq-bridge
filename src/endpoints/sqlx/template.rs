@@ -83,7 +83,7 @@ pub(super) enum ColumnSource {
 }
 
 /// A value ready to be bound, preserving JSON scalar type so strict dialects
-/// (Postgres/MSSQL) accept numeric/bool columns instead of erroring on text.
+/// (Postgres) accept numeric/bool columns instead of erroring on text.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum BindValue {
     Null,
@@ -97,7 +97,6 @@ pub(super) enum BindValue {
 pub(super) fn positional_placeholder(driver_name: &str, index: usize) -> String {
     match driver_name {
         "PostgreSQL" => format!("${}", index),
-        "Microsoft SQL Server" => format!("@p{}", index),
         _ => "?".to_string(),
     }
 }
@@ -177,13 +176,7 @@ pub(super) fn tuple_template<'a>(
                 0 => return None,
                 n => (tuple[i + 1..i + 1 + n].parse().ok()?, 1 + n),
             },
-            (b'@', "Microsoft SQL Server") if bytes.get(i + 1) == Some(&b'p') => {
-                match digits(i + 2) {
-                    0 => (0, 0),
-                    n => (tuple[i + 2..i + 2 + n].parse().ok()?, 2 + n),
-                }
-            }
-            (b'?', "PostgreSQL" | "Microsoft SQL Server") => (0, 0),
+            (b'?', "PostgreSQL") => (0, 0),
             (b'?', _) => (binds.len() + 1, 1),
             _ => (0, 0),
         };

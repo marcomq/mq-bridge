@@ -12,6 +12,7 @@ use aws_sdk_sns::Client as SnsClient;
 use aws_sdk_sns::config::Credentials;
 use aws_sdk_sqs::Client as SqsClient;
 use base64::{Engine as _, engine::general_purpose};
+use futures::stream::StreamExt;
 use std::any::Any;
 use std::collections::HashMap;
 use tracing::{error, trace};
@@ -21,6 +22,8 @@ const AWS_BINARY_ENCODED_METADATA_KEY: &str = "aws_binary_encoded";
 const SQS_MAX_ATTRIBUTES: usize = 10;
 const SQS_BATCH_ENTRIES: usize = 10;
 const SQS_BATCH_BYTES: usize = 256 * 1024;
+/// Batch requests one route batch has in flight at a time.
+const SQS_BATCH_CONCURRENCY: usize = 8;
 
 /// One received SQS message. A body marked `aws_binary_encoded` is decoded again.
 fn canonical_from_sqs(
@@ -149,6 +152,47 @@ pub struct AwsConsumer {
     queue_url: String,
     max_messages: i32,
     wait_time_seconds: i32,
+    receive_concurrency: usize,
+}
+
+/// Collects up to `max_messages` with requests of at most `per_request`: one alone, then
+/// `concurrency` at a time for as long as every request comes back full.
+async fn fill_batch<T, F: Future<Output = anyhow::Result<Vec<T>>>>(
+    max_messages: usize,
+    per_request: usize,
+    concurrency: usize,
+    request: impl Fn(usize, bool) -> F,
+) -> anyhow::Result<Vec<T>> {
+    let first_count = per_request.min(max_messages);
+    if first_count == 0 {
+        return Ok(Vec::new());
+    }
+    let mut received = request(first_count, true).await?;
+    let mut full = received.len() >= first_count;
+    while full && received.len() < max_messages {
+        let mut remaining = max_messages - received.len();
+        let mut counts = Vec::with_capacity(concurrency);
+        while remaining > 0 && counts.len() < concurrency {
+            counts.push(per_request.min(remaining));
+            remaining -= per_request.min(remaining);
+        }
+        let results =
+            futures::future::join_all(counts.iter().map(|&count| request(count, false))).await;
+        for (count, result) in counts.into_iter().zip(results) {
+            match result {
+                Ok(messages) => {
+                    full &= messages.len() >= count;
+                    received.extend(messages);
+                }
+                // The queue hides what was already received for a while, so it is kept.
+                Err(e) => {
+                    tracing::warn!(error = %e, "An SQS receive request failed; passing on what the others returned");
+                    full = false;
+                }
+            }
+        }
+    }
+    Ok(received)
 }
 
 impl AwsConsumer {
@@ -165,6 +209,7 @@ impl AwsConsumer {
             queue_url,
             max_messages: config.max_messages.unwrap_or(10).clamp(1, 10),
             wait_time_seconds: config.wait_time_seconds.unwrap_or(20).clamp(0, 20),
+            receive_concurrency: config.receive_concurrency.unwrap_or(1).clamp(1, 32),
         })
     }
 }
@@ -177,78 +222,57 @@ impl MessageConsumer for AwsConsumer {
         false
     }
     async fn receive_batch(&mut self, max_messages: usize) -> Result<ReceivedBatch, ConsumerError> {
-        let mut messages = Vec::with_capacity(max_messages);
-        let mut receipt_handles = Vec::with_capacity(max_messages);
-        let mut wait_time = self.wait_time_seconds;
+        let received = fill_batch(
+            max_messages,
+            self.max_messages as usize,
+            self.receive_concurrency,
+            |count, first| {
+                trace!(queue_url = %self.queue_url, count, "Receiving AWS messages");
+                let request = self
+                    .client
+                    .receive_message()
+                    .queue_url(&self.queue_url)
+                    .max_number_of_messages(count as i32)
+                    // Only the first request waits, the others take what is there.
+                    .wait_time_seconds(if first { self.wait_time_seconds } else { 0 })
+                    .message_attribute_names("All");
+                async move { Ok(request.send().await?.messages.unwrap_or_default()) }
+            },
+        )
+        .await
+        .map_err(ConsumerError::Connection)?;
 
-        loop {
-            let remaining = max_messages - messages.len();
-            if remaining == 0 {
-                break;
-            }
-            let max_to_fetch = (remaining as i32).min(self.max_messages);
+        let mut messages = Vec::with_capacity(received.len());
+        let mut receipt_handles = Vec::with_capacity(received.len());
+        for msg in received {
+            let receipt_handle = msg.receipt_handle;
+            let body_str = msg.body.unwrap_or_default();
 
-            trace!(
-                queue_url = %self.queue_url,
-                max_to_fetch,
-                current_count = messages.len(),
-                "Receiving AWS messages"
-            );
-
-            let resp = self
-                .client
-                .receive_message()
-                .queue_url(&self.queue_url)
-                .max_number_of_messages(max_to_fetch)
-                .wait_time_seconds(wait_time)
-                .message_attribute_names("All")
-                .send()
-                .await
-                .map_err(|e| ConsumerError::Connection(anyhow!(e)))?;
-
-            let sqs_messages = resp.messages.unwrap_or_default();
-            let count = sqs_messages.len();
-
-            if count == 0 {
-                break;
-            }
-
-            for msg in sqs_messages {
-                let receipt_handle = msg.receipt_handle;
-                let body_str = msg.body.unwrap_or_default();
-
-                if receipt_handle.is_none() {
-                    let preview = if body_str.len() > 50 {
-                        let cut = body_str
-                            .char_indices()
-                            .nth(50)
-                            .map(|(i, _)| i)
-                            .unwrap_or(body_str.len());
-                        format!("{}...", &body_str[..cut])
-                    } else {
-                        body_str.clone()
-                    };
-                    tracing::warn!(
-                        message_id = ?msg.message_id,
-                        len = body_str.len(),
-                        preview = %preview,
-                        "AWS SQS message missing receipt_handle. Processing payload but cannot acknowledge/delete."
-                    );
-                }
-
-                messages.push(canonical_from_sqs(
-                    body_str,
-                    msg.message_attributes,
-                    msg.message_id.as_deref(),
-                ));
-                receipt_handles.push(receipt_handle);
+            if receipt_handle.is_none() {
+                let preview = if body_str.len() > 50 {
+                    let cut = body_str
+                        .char_indices()
+                        .nth(50)
+                        .map(|(i, _)| i)
+                        .unwrap_or(body_str.len());
+                    format!("{}...", &body_str[..cut])
+                } else {
+                    body_str.clone()
+                };
+                tracing::warn!(
+                    message_id = ?msg.message_id,
+                    len = body_str.len(),
+                    preview = %preview,
+                    "AWS SQS message missing receipt_handle. Processing payload but cannot acknowledge/delete."
+                );
             }
 
-            if count < max_to_fetch as usize {
-                break;
-            }
-            // Don't wait for subsequent fetches to fill the batch
-            wait_time = 0;
+            messages.push(canonical_from_sqs(
+                body_str,
+                msg.message_attributes,
+                msg.message_id.as_deref(),
+            ));
+            receipt_handles.push(receipt_handle);
         }
 
         if messages.is_empty() {
@@ -349,9 +373,11 @@ async fn process_aws_batch(
     }
     let (delete_entries, nack_entries) = prepare_aws_entries(handles, dispositions);
 
-    process_aws_deletes(client, queue_url, delete_entries).await?;
-    process_aws_nacks(client, queue_url, nack_entries).await?;
-    Ok(())
+    let (deleted, nacked) = tokio::join!(
+        process_aws_deletes(client, queue_url, delete_entries),
+        process_aws_nacks(client, queue_url, nack_entries),
+    );
+    deleted.and(nacked)
 }
 
 fn prepare_aws_entries(
@@ -401,16 +427,32 @@ fn prepare_aws_entries(
     (delete_entries, nack_entries)
 }
 
+/// Runs `request` for every chunk of `entries`, a few at a time. A failure does not keep the
+/// other chunks from being sent; the first one is returned.
+async fn for_each_sqs_chunk<T: Clone, F: Future<Output = anyhow::Result<()>>>(
+    entries: Vec<T>,
+    request: impl Fn(Vec<T>) -> F,
+) -> anyhow::Result<()> {
+    let chunks: Vec<Vec<T>> = entries
+        .chunks(SQS_BATCH_ENTRIES)
+        .map(<[T]>::to_vec)
+        .collect();
+    futures::stream::iter(chunks.into_iter().map(request))
+        .buffer_unordered(SQS_BATCH_CONCURRENCY)
+        .fold(Ok(()), |all, one| async move { all.and(one) })
+        .await
+}
+
 async fn process_aws_deletes(
     client: &SqsClient,
     queue_url: &str,
     entries: Vec<aws_sdk_sqs::types::DeleteMessageBatchRequestEntry>,
 ) -> anyhow::Result<()> {
-    for chunk in entries.chunks(10) {
+    for_each_sqs_chunk(entries, |chunk| async move {
         match client
             .delete_message_batch()
             .queue_url(queue_url)
-            .set_entries(Some(chunk.to_vec()))
+            .set_entries(Some(chunk))
             .send()
             .await
         {
@@ -426,14 +468,15 @@ async fn process_aws_deletes(
                         count
                     ));
                 }
+                Ok(())
             }
             Err(e) => {
                 error!(queue_url = %queue_url, error = %e, "Failed to delete SQS message batch");
-                return Err(anyhow::anyhow!("Failed to delete SQS message batch: {}", e));
+                Err(anyhow::anyhow!("Failed to delete SQS message batch: {}", e))
             }
         }
-    }
-    Ok(())
+    })
+    .await
 }
 
 async fn process_aws_nacks(
@@ -441,22 +484,20 @@ async fn process_aws_nacks(
     queue_url: &str,
     entries: Vec<aws_sdk_sqs::types::ChangeMessageVisibilityBatchRequestEntry>,
 ) -> anyhow::Result<()> {
-    for chunk in entries.chunks(10) {
-        if let Err(e) = client
+    for_each_sqs_chunk(entries, |chunk| async move {
+        client
             .change_message_visibility_batch()
             .queue_url(queue_url)
-            .set_entries(Some(chunk.to_vec()))
+            .set_entries(Some(chunk))
             .send()
             .await
-        {
-            error!(queue_url = %queue_url, error = %e, "Failed to change visibility for Nacked SQS messages");
-            return Err(anyhow::anyhow!(
-                "Failed to change visibility for Nacked SQS messages: {}",
-                e
-            ));
-        }
-    }
-    Ok(())
+            .map(|_| ())
+            .map_err(|e| {
+                error!(queue_url = %queue_url, error = %e, "Failed to change visibility for Nacked SQS messages");
+                anyhow::anyhow!("Failed to change visibility for Nacked SQS messages: {}", e)
+            })
+    })
+    .await
 }
 
 pub struct AwsPublisher {
@@ -618,7 +659,7 @@ impl MessagePublisher for AwsPublisher {
                 }
             }
 
-            for chunk in sqs_chunks(outgoing) {
+            let requests = sqs_chunks(outgoing).into_iter().map(|chunk| {
                 let indices: Vec<usize> = chunk.iter().map(|(index, _)| *index).collect();
                 let mut entries = Vec::with_capacity(chunk.len());
                 for (index, out) in chunk {
@@ -638,13 +679,16 @@ impl MessagePublisher for AwsPublisher {
                     entries.push(entry.build().unwrap());
                 }
 
-                let resp_result = client
+                let request = client
                     .send_message_batch()
                     .queue_url(url)
-                    .set_entries(Some(entries))
-                    .send()
-                    .await;
+                    .set_entries(Some(entries));
+                async move { (indices, request.send().await) }
+            });
+            let mut results =
+                futures::stream::iter(requests).buffer_unordered(SQS_BATCH_CONCURRENCY);
 
+            while let Some((indices, resp_result)) = results.next().await {
                 match resp_result {
                     Ok(resp) => {
                         for failure in resp.failed {
@@ -731,7 +775,12 @@ impl MessagePublisher for AwsPublisher {
 }
 
 pub(crate) async fn load_aws_config(config: &AwsConfig) -> aws_config::SdkConfig {
-    let mut loader = aws_config::defaults(BehaviorVersion::latest());
+    // The SDK has no read timeout, so a connection that went silent would hang the route for
+    // good. SQS answers a long poll within 20 s.
+    let timeouts = aws_config::timeout::TimeoutConfig::builder()
+        .read_timeout(std::time::Duration::from_secs(40))
+        .build();
+    let mut loader = aws_config::defaults(BehaviorVersion::latest()).timeout_config(timeouts);
     if let Some(region) = &config.region {
         loader = loader.region(aws_config::Region::new(region.clone()));
     }
@@ -839,5 +888,57 @@ mod tests {
 
         let chunks = sqs_chunks((0..25).map(|i| (10, i)).collect());
         assert_eq!(sizes(chunks), [10, 10, 5]);
+    }
+
+    #[tokio::test]
+    async fn a_batch_is_filled_by_overlapping_requests() {
+        let queue = std::cell::Cell::new(100);
+        let requests = std::cell::RefCell::new(Vec::new());
+        let receive = |count: usize, first: bool| {
+            requests.borrow_mut().push((count, first));
+            let taken = count.min(queue.get());
+            queue.set(queue.get() - taken);
+            async move { Ok(vec![(); taken]) }
+        };
+        // Never more than asked for, and only the first request may wait.
+        assert_eq!(fill_batch(35, 10, 8, receive).await.unwrap().len(), 35);
+        assert_eq!(
+            requests.take(),
+            [(10, true), (10, false), (10, false), (5, false)]
+        );
+        // A request that is not full ends the batch.
+        assert_eq!(fill_batch(500, 10, 4, receive).await.unwrap().len(), 65);
+        assert_eq!(requests.take().len(), 9);
+    }
+
+    #[tokio::test]
+    async fn a_failed_receive_keeps_what_the_others_returned() {
+        let calls = std::cell::Cell::new(0);
+        let receive = |count: usize, _first: bool| {
+            calls.set(calls.get() + 1);
+            let failed = calls.get() == 3;
+            async move {
+                if failed {
+                    Err(anyhow!("refused"))
+                } else {
+                    Ok(vec![(); count])
+                }
+            }
+        };
+        assert_eq!(fill_batch(100, 10, 4, receive).await.unwrap().len(), 40);
+        assert_eq!(calls.get(), 5);
+    }
+
+    #[tokio::test]
+    async fn a_failed_request_does_not_keep_the_others_from_being_sent() {
+        let sent = std::sync::Mutex::new(Vec::new());
+        let result = for_each_sqs_chunk((0..25).collect(), |chunk: Vec<i32>| {
+            let failed = chunk[0] == 0;
+            sent.lock().unwrap().extend(chunk);
+            async move { if failed { Err(anyhow!("refused")) } else { Ok(()) } }
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(sent.into_inner().unwrap(), (0..25).collect::<Vec<_>>());
     }
 }

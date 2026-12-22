@@ -16,7 +16,8 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::time::Instant;
 use tracing::{error, info, instrument, trace, warn};
 
 mod memory;
@@ -543,9 +544,11 @@ fn lock_leases(table: &Mutex<LeaseTable>) -> std::sync::MutexGuard<'_, LeaseTabl
 struct Leases(Arc<Mutex<LeaseTable>>);
 
 impl Leases {
-    fn new(store: Arc<dyn DedupStore>) -> Self {
+    fn new(store: &Arc<dyn DedupStore>) -> Self {
         let table = Arc::new(Mutex::new(LeaseTable::default()));
         let weak = Arc::downgrade(&table);
+        // Weak too: a store kept open here would hold its file lock past the route's end.
+        let store = Arc::downgrade(store);
         tokio::spawn(async move {
             // A fixed cadence: a slow pass must not push the next one past the claim's TTL.
             let mut ticks = tokio::time::interval(LEASE_RENEW_INTERVAL);
@@ -558,6 +561,10 @@ impl Leases {
                     .flat_map(|keys| keys.iter().cloned())
                     .collect();
                 drop(table);
+                if keys.is_empty() {
+                    continue;
+                }
+                let Some(store) = store.upgrade() else { return };
                 // One call per chunk rather than per delivery, each stamped when it is sent.
                 for chunk in keys.chunks(LEASE_RENEW_BATCH) {
                     store.renew_many(chunk, unix_now()).await;
@@ -660,10 +667,13 @@ fn copy_replies_to_repeats(dispositions: &mut [MessageDisposition], first_of: &[
 }
 
 fn unix_now() -> u64 {
-    SystemTime::now()
+    let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+        .unwrap_or_default();
+    // Leases also lapse under a test's paused clock.
+    #[cfg(test)]
+    let now = now + Instant::now().into_std().saturating_duration_since(std::time::Instant::now());
+    now.as_secs()
 }
 
 /// Reserves `keys` into `states` and waits out any held elsewhere.
@@ -760,7 +770,7 @@ impl DeduplicationConsumer {
             .context("invalid deduplication `key` template")?;
         Ok(Self {
             inner,
-            leases: Leases::new(store.clone()),
+            leases: Leases::new(&store),
             store,
             key_template,
             deferred: DeferredCommits::new(),
@@ -799,7 +809,7 @@ impl DeduplicationConsumer {
     ) -> anyhow::Result<Self> {
         Ok(Self {
             inner,
-            leases: Leases::new(store.clone()),
+            leases: Leases::new(&store),
             store,
             key_template: key
                 .map(|k| CompiledTemplate::compile(k, None))
@@ -821,7 +831,7 @@ impl MessageConsumer for DeduplicationConsumer {
     fn on_disconnect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
         let inner_hook = self.inner.on_disconnect_hook();
         let store = self.store.clone();
-        let held = self.deferred.take_shared();
+        let held = self.deferred.take_at_disconnect();
 
         Some(Box::pin(async move {
             let mut first_error = None;
@@ -848,11 +858,7 @@ impl MessageConsumer for DeduplicationConsumer {
         loop {
             let received = self.inner.receive().await?;
 
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .context("System time is before UNIX EPOCH")?
-                .as_secs();
-
+            let now = unix_now();
             self.store.maybe_cleanup(now);
 
             let key = dedup_key(self.key_template.as_ref(), &received.message);
@@ -913,20 +919,20 @@ impl MessageConsumer for DeduplicationConsumer {
             let ReceivedBatch {
                 messages,
                 commit: inner_commit,
-            } = self.inner.receive_batch(max_messages).await?;
+            } = self
+                .deferred
+                .during(self.inner.receive_batch(max_messages))
+                .await
+                .map_err(ConsumerError::Connection)??;
 
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|e| ConsumerError::Connection(anyhow::anyhow!(e)))?
-                .as_secs();
-
+            let now = unix_now();
             self.store.maybe_cleanup(now);
 
             // An empty inner batch is how a drained source signals `exit_on_empty`
             // (see `traits::drain_gated`). Looping on it here would spin forever on
             // an already-drained source, so pass it through untouched.
             if messages.is_empty() {
-                run_all(self.deferred.take()).await.map_err(|error| {
+                self.deferred.run_held_if_due().await.map_err(|error| {
                     ConsumerError::Connection(error.context(
                         "failed to flush deferred deduplication acknowledgements on drain",
                     ))
@@ -1085,6 +1091,27 @@ mod tests {
         let first = dedup_key(Some(&template), &message(2, b"{}"));
         let second = dedup_key(Some(&template), &message(3, b"{}"));
         assert_ne!(first, second);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_consumer_frees_its_sled_store_at_once() {
+        let dir = tempdir().unwrap();
+        let config = DeduplicationMiddleware {
+            store: None,
+            sled_path: Some(dir.path().join("reopened").to_str().unwrap().to_string()),
+            ttl_seconds: 60,
+            key: None,
+            replay_response: false,
+        };
+        for _ in 0..2 {
+            let source = MemoryConsumer::new_local("dedup_reopen", 10);
+            let consumer = DeduplicationConsumer::new(Box::new(source), &config, "reopen")
+                .await
+                .unwrap();
+            // Lets the renewal task start and go to sleep.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(consumer);
+        }
     }
 
     #[tokio::test]

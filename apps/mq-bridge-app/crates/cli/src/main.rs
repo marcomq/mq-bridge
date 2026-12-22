@@ -271,6 +271,7 @@ async fn run_command(command: Command, args: Args) -> anyhow::Result<()> {
             mcp::run(
                 mcp_args.transport,
                 mcp_args.bind,
+                mcp_args.allowed_hosts,
                 mcp_args.report_to_ui && !mcp_args.no_report_to_ui,
                 mcp_args.agent_bus,
                 workspace_path,
@@ -351,13 +352,16 @@ async fn run_agent_listen(args: AgentListenArgs) -> anyhow::Result<()> {
     let inbox = mcp::agents_root()?.join(name);
     // The inbox has to exist before a consumer can hold it, and an agent that
     // listens before anyone has written to it is the normal first run.
-    std::fs::create_dir_all(&inbox)
+    mcp::create_inbox(&inbox)
         .with_context(|| format!("could not create agent inbox {}", inbox.display()))?;
 
     let to = match args.to {
         Some(to) => to,
         None => {
             let out = std::env::temp_dir().join(format!("mqb-agent-{name}.jsonl"));
+            mcp::create_mail_file(&out).with_context(|| {
+                format!("could not use {}; choose a file with --to", out.display())
+            })?;
             println!("writing mail to {}", out.display());
             // `raw` writes the sender's envelope as-is; the default format would
             // wrap it in a second JSON object with the payload as a string.

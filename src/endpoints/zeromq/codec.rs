@@ -11,6 +11,9 @@ use anyhow::anyhow;
 use bytes::Bytes;
 use tracing::{debug, warn};
 
+/// The metadata frame of a `raw_framed` message without metadata.
+const NO_METADATA: &[u8] = b"{}";
+
 /// Build the wire frames for one message in `raw`/`raw_framed` mode. `raw` sends
 /// the payload as a single frame; `raw_framed` prepends a JSON metadata frame so
 /// the payload stays binary-safe while headers still travel. (`Json` is a
@@ -22,9 +25,14 @@ pub(crate) fn encode_frames(
     if matches!(format, ZeroMqFormat::RawFramed) {
         // Source/provenance keys are per-hop context and must not be forwarded.
         message.strip_source_metadata();
-        let meta = serde_json::to_vec(&message.metadata)
-            .map_err(|e| PublisherError::NonRetryable(anyhow!(e)))?;
-        Ok(vec![Bytes::from(meta), message.payload.clone()])
+        let meta = if message.metadata_is_empty() {
+            Bytes::from_static(NO_METADATA)
+        } else {
+            serde_json::to_vec(&message.metadata)
+                .map_err(|e| PublisherError::NonRetryable(anyhow!(e)))?
+                .into()
+        };
+        Ok(vec![meta, message.payload.clone()])
     } else {
         Ok(vec![message.payload.clone()])
     }
@@ -100,6 +108,7 @@ pub(crate) fn decode_frames(
             let payload = framed.last().cloned().unwrap_or_default();
             let mut msg = CanonicalMessage::new_bytes(payload, None);
             if framed.len() > 1 {
+                if framed[0].as_ref() != NO_METADATA {
                 match serde_json::from_slice(framed[0].as_ref()) {
                     Ok(meta) => msg.metadata = meta,
                     Err(e) => warn!(
@@ -108,6 +117,7 @@ pub(crate) fn decode_frames(
                         error = %e,
                         "zeromq raw_framed: leading frame is not valid JSON metadata; treating the message as payload-only. Check the producer's framing."
                     ),
+                }
                 }
                 if framed.len() > 2 {
                     debug!(
@@ -125,7 +135,7 @@ pub(crate) fn decode_frames(
             } else if let Ok(message) = serde_json::from_slice::<CanonicalMessage>(&payload) {
                 vec![message]
             } else {
-                vec![CanonicalMessage::new(payload.to_vec(), None)]
+                vec![CanonicalMessage::new_bytes(payload, None)]
             }
         }
     };

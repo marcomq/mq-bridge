@@ -8,7 +8,7 @@ Explained in the book: [Batch database lookups in Python](https://marcomq.github
 
 ## Run it
 
-Needs Docker and Python 3.10 or later.
+Needs Docker and Python 3.11 or later.
 
 ```bash
 pip install -r requirements.txt

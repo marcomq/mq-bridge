@@ -327,6 +327,7 @@ export interface AwsConfig {
   session_token?: string | null;
   max_messages?: number | null;
   wait_time_seconds?: number | null;
+  receive_concurrency?: number | null;
   binary_payload_mode?: boolean;
 }
 
@@ -599,6 +600,7 @@ export interface WebSocketConfig {
   tls?: TlsConfig;
   basic_auth?: unknown[] | null;
   max_connections?: number | null;
+  error_replies?: boolean;
 }
 
 export type WebSocketExecutionMode = "auto" | "direct_only" | "routed";
@@ -637,6 +639,8 @@ export interface ZeroMqConfig {
   format?: ZeroMqFormat;
   backend?: ZeroMqBackend;
   request_timeout_ms?: number | null;
+  linger_ms?: number | null;
+  curve?: ZeroMqCurveConfig | null;
 }
 
 export type ZeroMqSocketType = "push" | "pull" | "pub" | "sub" | "req" | "rep";
@@ -644,6 +648,12 @@ export type ZeroMqSocketType = "push" | "pull" | "pub" | "sub" | "req" | "rep";
 export type ZeroMqFormat = "json" | "raw" | "raw_framed";
 
 export type ZeroMqBackend = "zmq" | "omq" | "try_omq";
+
+export interface ZeroMqCurveConfig {
+  secret_key: string;
+  server_key?: string | null;
+  allowed_clients?: string[];
+}
 
 export interface RedisStreamsConfig {
   url: string;

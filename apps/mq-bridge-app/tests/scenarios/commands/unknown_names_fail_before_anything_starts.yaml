@@ -1,0 +1,11 @@
+# yaml-language-server: $schema=../scenario.schema.json
+description: |
+  An unknown MCP transport and an unknown plugin name fail at once and name the choices.
+env: {TMPDIR: "{{dir}}", XDG_RUNTIME_DIR: "{{dir}}"}
+steps:
+  - run: [mcp, --transport, carrier-pigeon]
+    exit: {code: nonzero, within: 20, output_contains: ["expected 'stdio' or 'http'"]}
+  - run: [plugin, install, no-such-plugin]
+    exit: {code: 2, within: 20, output_contains: [unknown plugin, pulsar]}
+  - run: [plugin, install, ../../evil]
+    exit: {code: 2, within: 20, output_contains: ["expected `owner/repo` on GitHub"]}

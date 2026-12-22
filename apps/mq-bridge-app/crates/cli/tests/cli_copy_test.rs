@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
 mod common;
 
-use common::TestDir;
+use common::{
+    TestDir, assert_rows_eq, cli, copy_with_options, numbered_rows, raw_uri, read_rows, seed_rows,
+    sorted,
+};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -9,10 +12,6 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
-
-fn cli() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_mq-bridge-app"))
-}
 
 fn copy(from: &str, to: &str) -> Output {
     copy_with_options(from, to, &[])
@@ -49,13 +48,6 @@ fn accept_within(listener: &TcpListener, timeout: Duration) -> TcpStream {
             Err(error) => panic!("accept CLI request: {error}"),
         }
     }
-}
-
-fn copy_with_options(from: &str, to: &str, options: &[&str]) -> Output {
-    let mut command = cli();
-    command.args(["copy", "--from", from, "--to", to, "--drain"]);
-    command.args(options);
-    command.output().expect("run CLI copy")
 }
 
 fn copy_positional(from: &str, to: &str, options: &[&str]) -> Output {
@@ -108,43 +100,6 @@ fn read_raw_output(path: impl AsRef<Path>) -> Vec<u8> {
     payload
 }
 
-/// The rows a `format=raw` destination holds, one per line.
-///
-/// Returns empty rather than failing for a file that does not exist yet: the
-/// continuous tests poll this while the copy is still running.
-fn read_rows(path: impl AsRef<Path>) -> Vec<String> {
-    std::fs::read_to_string(path)
-        .map(|body| body.lines().map(str::to_string).collect())
-        .unwrap_or_default()
-}
-
-/// `count` distinct JSON rows, so a dropped, duplicated, or reordered row is
-/// visible in the assertion rather than hidden behind identical payloads.
-fn numbered_rows(count: usize) -> Vec<String> {
-    (0..count)
-        .map(|index| {
-            format!(
-                r#"{{"id":{index},"name":"row-{index}","amount":{}}}"#,
-                index * 10
-            )
-        })
-        .collect()
-}
-
-fn seed_rows(dir: &TestDir, name: &str, rows: &[String]) -> PathBuf {
-    let path = dir.path().join(name);
-    let mut body = rows.join("\n");
-    if !body.is_empty() {
-        body.push('\n');
-    }
-    std::fs::write(&path, body).expect("seed row source");
-    path
-}
-
-fn raw_uri(path: impl AsRef<Path>) -> String {
-    format!("file://{}?format=raw", path.as_ref().display())
-}
-
 /// Blocks until `ready` holds, so a test synchronises on the copy's own progress
 /// instead of on a sleep long enough to be slow and short enough to be flaky.
 fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
@@ -156,40 +111,6 @@ fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
         std::thread::sleep(Duration::from_millis(25));
     }
     panic!("timed out waiting for {what}");
-}
-
-/// Compares bulk rows, reporting the first difference and the count rather than
-/// dumping hundreds of rows into the panic message.
-///
-/// Order-sensitive: a route writes concurrently by default, so only a copy that
-/// pinned `--concurrency 1` may compare rows in order. Everything else sorts
-/// both sides first — see [`sorted`].
-fn assert_rows_eq<T: PartialEq + std::fmt::Debug>(actual: &[T], expected: &[T], case: &str) {
-    if let Some((index, (copied, wanted))) = actual
-        .iter()
-        .zip(expected)
-        .enumerate()
-        .find(|(_, (copied, wanted))| copied != wanted)
-    {
-        panic!("{case}: row {index} differs\n  copied:   {copied:?}\n  expected: {wanted:?}");
-    }
-    assert_eq!(
-        actual.len(),
-        expected.len(),
-        "{case}: copied {} rows, expected {}",
-        actual.len(),
-        expected.len()
-    );
-}
-
-/// Rows in a canonical order, for comparing what a concurrent copy delivered.
-///
-/// Several workers write batches in parallel, so which row lands first is not
-/// part of the contract; that every row lands exactly once is.
-fn sorted(rows: &[String]) -> Vec<String> {
-    let mut sorted = rows.to_vec();
-    sorted.sort();
-    sorted
 }
 
 fn wait_for_rows(path: impl AsRef<Path>, count: usize) {

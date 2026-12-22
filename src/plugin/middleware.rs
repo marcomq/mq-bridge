@@ -811,10 +811,15 @@ impl MessageConsumer for PluginMiddlewareConsumer {
         // batch here would be read as "the source is drained" and would end an
         // `exit_on_empty` route early; only the inner consumer may say that.
         loop {
-            let batch = self.inner.receive_batch(max_messages).await?;
+            let batch = self
+                .deferred
+                .during(self.inner.receive_batch(max_messages))
+                .await
+                .map_err(ConsumerError::Connection)??;
             if batch.messages.is_empty() {
                 // Nothing follows a drain signal to carry the held acks.
-                run_all(self.deferred.take())
+                self.deferred
+                    .run_held_if_due()
                     .await
                     .map_err(ConsumerError::Connection)?;
                 return Ok(batch);
@@ -888,7 +893,7 @@ impl MessageConsumer for PluginMiddlewareConsumer {
     /// Releases the acks still held for emptied batches, then runs the source's hook.
     fn on_disconnect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
         let inner_hook = self.inner.on_disconnect_hook();
-        let held = self.deferred.take_shared();
+        let held = self.deferred.take_at_disconnect();
         if held.is_empty() {
             return inner_hook;
         }
@@ -908,7 +913,9 @@ impl MessageConsumer for PluginMiddlewareConsumer {
     }
 
     async fn close(&mut self) -> anyhow::Result<()> {
-        self.inner.close().await
+        let released = run_all(self.deferred.take_at_disconnect()).await;
+        let closed = self.inner.close().await;
+        released.and(closed)
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -1571,10 +1578,17 @@ mod tests {
         }
     }
 
+    fn drop_marked() -> Arc<dyn CustomMiddlewareFactory> {
+        static REGISTER: std::sync::Once = std::sync::Once::new();
+        REGISTER.call_once(|| {
+            unsafe { crate::plugin::register_plugin_table(DROP_TABLE.as_ptr()) }.unwrap();
+        });
+        get_middleware_factory("drop-marked").unwrap()
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn an_emptied_batch_is_not_acked_ahead_of_an_uncommitted_one() {
-        unsafe { crate::plugin::register_plugin_table(DROP_TABLE.as_ptr()) }.unwrap();
-        let factory = get_middleware_factory("drop-marked").unwrap();
+        let factory = drop_marked();
         let committed = Arc::new(std::sync::Mutex::new(Vec::new()));
         let inner = Ordered {
             payloads: ["first", "drop", "second"].into(),
@@ -1596,6 +1610,26 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(*committed.lock().unwrap(), ["first", "drop", "second"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn closing_releases_the_ack_of_an_emptied_batch() {
+        let factory = drop_marked();
+        let committed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let inner = Ordered {
+            payloads: ["first", "drop"].into(),
+            committed: Arc::clone(&committed),
+        };
+        let mut consumer = factory
+            .apply_consumer(Box::new(inner), "r", &serde_json::json!({}))
+            .await
+            .unwrap();
+
+        let first = consumer.receive_batch(10).await.unwrap();
+        assert!(consumer.receive_batch(10).await.is_err());
+        (first.commit)(vec![MessageDisposition::Ack]).await.unwrap();
+        consumer.close().await.unwrap();
+        assert_eq!(*committed.lock().unwrap(), ["first", "drop"]);
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -6,6 +6,7 @@
 //! Checks run before a route starts: fault middleware, plugins, replay-safe sinks.
 
 use super::*;
+use crate::models::MAX_ENDPOINT_DEPTH;
 
 pub(super) fn check_fault_middleware_allowed(
     endpoint: &Endpoint,
@@ -14,12 +15,11 @@ pub(super) fn check_fault_middleware_allowed(
     depth: usize,
     visited: &mut std::collections::HashSet<String>,
 ) -> anyhow::Result<()> {
-    const MAX_DEPTH: usize = 16;
-    if depth > MAX_DEPTH {
+    if depth > MAX_ENDPOINT_DEPTH {
         return Err(anyhow::anyhow!(
             "[route:{}] Endpoint policy recursion depth exceeded limit of {}",
             route_name,
-            MAX_DEPTH
+            MAX_ENDPOINT_DEPTH
         ));
     }
 
@@ -85,8 +85,7 @@ pub(super) fn load_named_plugins(
     depth: usize,
     visited_refs: &mut HashSet<String>,
 ) -> anyhow::Result<()> {
-    const MAX_DEPTH: usize = 16;
-    if depth > MAX_DEPTH {
+    if depth > MAX_ENDPOINT_DEPTH {
         return Ok(());
     }
     for middleware in &endpoint.middlewares {
@@ -123,8 +122,7 @@ pub(super) fn check_named_factories(
     depth: usize,
     visited_refs: &mut HashSet<String>,
 ) -> anyhow::Result<()> {
-    const MAX_DEPTH: usize = 16;
-    if depth > MAX_DEPTH {
+    if depth > MAX_ENDPOINT_DEPTH {
         return Ok(());
     }
     for middleware in &endpoint.middlewares {
@@ -177,7 +175,7 @@ pub(super) fn endpoint_tree_full_replay_sink(
 /// itself. Nowhere else does a disconnect hook commit the load, so its rows would be lost.
 fn nested_load_mode_sink(endpoint: &Endpoint, visited_refs: &mut HashSet<String>) -> bool {
     let nested = |endpoint: &Endpoint, visited: &mut HashSet<String>| {
-        load_mode(endpoint).is_some() || nested_load_mode_sink(endpoint, visited)
+        endpoint.endpoint_type.load_mode().is_some() || nested_load_mode_sink(endpoint, visited)
     };
     if (endpoint.nested().into_iter()).any(|e| nested(e, visited_refs)) {
         return true;
@@ -194,7 +192,7 @@ fn nested_load_mode_sink(endpoint: &Endpoint, visited_refs: &mut HashSet<String>
 impl Route {
     /// The `load_mode` of an output that commits the whole drain at its end.
     pub(super) fn output_load_mode(&self) -> Option<crate::models::SqlLoadMode> {
-        load_mode(&self.output)
+        self.output.endpoint_type.load_mode()
     }
 
     pub(super) fn check_load_mode(&self, name: &str, no_resume: bool) -> anyhow::Result<()> {
@@ -209,7 +207,7 @@ impl Route {
                  llm_agent tool) or a middleware such as dlq."
             ));
         }
-        if load_mode(&self.input).is_some() {
+        if self.input.endpoint_type.load_mode().is_some() {
             return invalid(format!(
                 "Route '{name}': `load_mode` belongs on the output; the input does not use it."
             ));

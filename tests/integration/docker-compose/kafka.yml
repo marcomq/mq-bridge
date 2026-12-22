@@ -4,6 +4,7 @@ services:
     container_name: kafka-itest-mq-bridge
     ports:
       - "9092:9092"
+      - "19093:19093"
     environment:
       # KRaft settings
       KAFKA_BROKER_ID: 1
@@ -14,8 +15,10 @@ services:
       CLUSTER_ID: 'ci-cluster-id-for-mq-bridge-12345'
 
       # Listener settings
-      KAFKA_LISTENERS: 'PLAINTEXT://:9092,CONTROLLER://:9093'
-      KAFKA_ADVERTISED_LISTENERS: 'PLAINTEXT://localhost:9092'
+      KAFKA_LISTENERS: 'PLAINTEXT://:9092,PROXIED://:19093,CONTROLLER://:9093'
+      # PROXIED is for connection_loss.rs, whose proxy listens on 19092.
+      KAFKA_ADVERTISED_LISTENERS: 'PLAINTEXT://localhost:9092,PROXIED://127.0.0.1:19092'
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: 'CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PROXIED:PLAINTEXT'
       KAFKA_INTER_BROKER_LISTENER_NAME: 'PLAINTEXT'
 
       # Other settings

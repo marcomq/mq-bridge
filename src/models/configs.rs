@@ -748,6 +748,9 @@ pub struct AwsConfig {
     /// (Consumer only) Wait time for long polling in seconds (0-20).
     #[cfg_attr(feature = "schema", schemars(range(min = 0, max = 20)))]
     pub wait_time_seconds: Option<i32>,
+    /// (Consumer only) Requests that fill a batch at the same time (1-32). Defaults to 1; more is faster, but can cost extra empty requests.
+    #[cfg_attr(feature = "schema", schemars(range(min = 1, max = 32)))]
+    pub receive_concurrency: Option<usize>,
     /// Use binary payloads in SQS/SNS messages.
     #[serde(default)]
     pub binary_payload_mode: bool,
@@ -2739,8 +2742,8 @@ pub struct SqlxConfig {
     /// `all`: with an array of every row, `[]` when there is none; a batched query groups them by key.
     #[serde(default, skip_serializing_if = "LookupResult::is_first")]
     pub lookup_result: LookupResult,
-    /// (Consumer only) Optional. A custom SQL SELECT query to fetch messages. This is only supported for PostgreSQL and Microsoft SQL Server.
-    /// The query must include a placeholder for the batch size (`$1` for PostgreSQL, `@p1` for SQL Server).
+    /// (Consumer only) Optional. A custom SQL SELECT query to fetch messages. This is only supported for PostgreSQL.
+    /// The query must include a placeholder for the batch size (`$1`).
     /// The bridge will bind the route's `batch_size` to this placeholder.
     pub select_query: Option<String>,
     /// (Consumer only) If true, delete messages after processing.

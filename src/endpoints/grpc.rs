@@ -17,6 +17,7 @@ use crate::CanonicalMessage;
 use crate::models::{CaRoots, GrpcConfig};
 use anyhow::Result;
 use bytes::{Buf, BufMut};
+use futures::FutureExt as _;
 use std::collections::HashMap;
 use std::time::Duration;
 use tonic::Status;
@@ -96,7 +97,11 @@ pub(crate) fn status_code(error: &anyhow::Error) -> Option<tonic::Code> {
     statuses.next().map(GrpcStatusError::code)
 }
 
-pub(super) const GRPC_BATCH_POLL_MS: u64 = 15; // Increased for better batching in performance tests, and to reduce "poll timed out" warnings
+/// The next message if the stream already has it: fills a batch without waiting for more.
+fn next_ready<T>(stream: &mut tonic::Streaming<T>) -> Option<Result<Option<T>, tonic::Status>> {
+    // `unconstrained`: tokio's coop budget would otherwise end large batches early.
+    tokio::task::unconstrained(stream.message()).now_or_never()
+}
 /// Acks for one committed batch that may be in flight at once.
 pub(super) const GRPC_ACK_CONCURRENCY: usize = 64;
 
@@ -188,7 +193,7 @@ pub(super) async fn make_endpoint(
         .get(..8)
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"));
     if config.tls.required && !https {
-        anyhow::bail!("gRPC tls.required needs an https:// url, got '{url}'");
+        anyhow::bail!("gRPC tls.required needs an https:// url, got '{}'", crate::support::redact::url_password(url));
     }
     if config.tls.cert_file.is_some() != config.tls.key_file.is_some() {
         anyhow::bail!("gRPC tls.cert_file and tls.key_file must be set together");

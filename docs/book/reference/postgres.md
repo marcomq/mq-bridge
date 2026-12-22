@@ -33,7 +33,7 @@ Query parameters recognised as config fields for this connector. The object-type
 | `password` | string | no | `null` | Optional password. Takes precedence over any credentials embedded in the `url`. |
 | `polling_interval_ms` | integer | no | — | (Consumer only) Polling interval in milliseconds. Defaults to 100ms. |
 | `publication` | string | no | — | (Consumer only, PostgreSQL) If set, consume via logical-replication CDC instead of cursor polling: streams inserts/updates/deletes from this publication. Requires the `postgres-cdc` feature and a Postgres URL. For full control use the dedicated `postgres_cdc` endpoint. |
-| `select_query` | string | no | — | (Consumer only) Optional. A custom SQL SELECT query to fetch messages. This is only supported for PostgreSQL and Microsoft SQL Server. The query must include a placeholder for the batch size (`$1` for PostgreSQL, `@p1` for SQL Server). The bridge will bind the route's `batch_size` to this placeholder. |
+| `select_query` | string | no | — | (Consumer only) Optional. A custom SQL SELECT query to fetch messages. This is only supported for PostgreSQL. The query must include a placeholder for the batch size (`$1`). The bridge will bind the route's `batch_size` to this placeholder. |
 | `shared` | boolean | no | `true` | Share one connection pool per connection (default: true); false forces a dedicated pool. |
 | `slot_name` | string | no | — | (Consumer only, CDC) Replication slot name; created if missing. Defaults to `mq_bridge_slot`. |
 | `source_metadata` | boolean | no | `false` | (Consumer only) Include authoritative `mqb.src.sqlx_*` source positions; `cursor_column` must then be a unique integer. Defaults to false. |

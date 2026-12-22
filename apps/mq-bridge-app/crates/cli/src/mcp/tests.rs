@@ -261,3 +261,23 @@ fn tuning_precedence_is_argument_then_route_then_app_default() {
     );
     assert_eq!(resolve(None, None, DEFAULT_BATCH_SIZE), DEFAULT_BATCH_SIZE);
 }
+
+/// Together these decide whether `--transport http` warns that it has no authentication.
+#[test]
+fn an_http_server_for_other_hosts_needs_a_usable_token() {
+    let others = |address: &str, hosts: &[&str]| {
+        let hosts: Vec<_> = hosts.iter().map(|host| host.to_string()).collect();
+        serves_other_hosts(address.parse().unwrap(), &hosts)
+    };
+    assert!(!others("127.0.0.1:9092", &[]));
+    assert!(!others("[::1]:9092", &[]));
+    assert!(others("127.0.0.1:9092", &["bridge.test"]));
+    assert!(others("0.0.0.0:9092", &[]));
+    assert!(others("[::]:9092", &[]));
+
+    let token = |value: &str| usable_token(Some(value.to_string()));
+    assert_eq!(usable_token(None), None);
+    assert_eq!(token(""), None);
+    assert_eq!(token(" \n"), None);
+    assert_eq!(token("s3cret\n").as_deref(), Some("s3cret"));
+}

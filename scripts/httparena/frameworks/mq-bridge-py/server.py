@@ -293,10 +293,8 @@ async def _async_db(qs: dict[str, list[str]]) -> tuple[bytes, dict]:
         _query_int(qs, "max", 50),
         max(1, min(_query_int(qs, "limit", 50), 50)),
     )
-    try:
-        rows = await _fetch(_DB_ITEM_SQL, params)
-    except Exception:  # noqa: BLE001 - the profile wants an empty list without a database
-        rows = []
+    # The profile wants an empty list without a database; a failing one is a 500 from `_reply`.
+    rows = await _fetch(_DB_ITEM_SQL, params) if _POOL else []
     items = [
         {
             "id": r[0],
@@ -489,7 +487,8 @@ def _run_worker() -> None:
 
 def _worker_count() -> int:
     """`MQB_WORKERS`, or one process per CPU this container may run on: each has one GIL."""
-    return int(os.environ.get("MQB_WORKERS", "0")) or len(os.sched_getaffinity(0))
+    workers = int(os.environ.get("MQB_WORKERS", "0"))
+    return workers if workers > 0 else len(os.sched_getaffinity(0))
 
 
 def main() -> None:

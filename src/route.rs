@@ -128,7 +128,7 @@ use send::*;
 use senders::Senders;
 
 pub use crate::models::Route;
-use crate::models::{Endpoint, EndpointType};
+use crate::models::{Endpoint, EndpointType, MAX_ENDPOINT_DEPTH};
 use crate::traits::Handler;
 #[cfg(feature = "config")]
 pub use config::*;

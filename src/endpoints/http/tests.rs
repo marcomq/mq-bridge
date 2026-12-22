@@ -2904,6 +2904,35 @@ async fn a_decoded_upstream_response_is_not_labelled_as_encoded() {
 }
 
 #[tokio::test]
+async fn an_upstream_response_keeps_each_cookie_and_its_status() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let service = hyper::service::service_fn(|_req: Request<Incoming>| async {
+            let response = Response::builder()
+                .status(StatusCode::CREATED)
+                .header("set-cookie", "a=1; Path=/")
+                .header("x-kept", "yes")
+                .header("set-cookie", "b=2")
+                .header("content-encoding", "gzip");
+            Ok::<_, anyhow::Error>(response.body(full(gzip_http(b"made").unwrap())).unwrap())
+        });
+        let _ = AutoBuilder::new(TokioExecutor::new())
+            .serve_connection(TokioIo::new(stream), service)
+            .await;
+    });
+
+    let response = proxied(addr, &[]).await.unwrap();
+    assert_eq!(response.get_payload_str(), "made");
+    let metadata = |key: &str| response.get_metadata(key);
+    assert_eq!(metadata("set-cookie"), Some("a=1; Path=/\nb=2"));
+    assert_eq!(metadata("x-kept"), Some("yes"));
+    assert_eq!(metadata(HTTP_STATUS_CODE), Some("201"));
+    assert_eq!(metadata("content-encoding"), None);
+}
+
+#[tokio::test]
 async fn metadata_that_is_no_header_does_not_fail_the_request() {
     let addr = serve_host_echo().await;
     let response = proxied(addr, &[("note", "two\nlines"), ("not a header", "x")]).await;

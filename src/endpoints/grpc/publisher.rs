@@ -136,11 +136,11 @@ impl MessagePublisher for GrpcPublisher {
             .collect();
 
         // Process responses and enforce an overall timeout if configured.
-        let mut id_map: std::collections::HashMap<String, Vec<CanonicalMessage>> =
-            std::collections::HashMap::new();
-        for msg in &original_messages {
-            let id_str = fast_uuid_v7::format_uuid(msg.message_id).to_string();
-            id_map.entry(id_str).or_default().push(msg.clone());
+        // Per id: the messages sent under it, and whether a response named it.
+        let mut id_map: std::collections::HashMap<String, (Vec<usize>, bool)> =
+            std::collections::HashMap::with_capacity(original_messages.len());
+        for (index, msg) in bridge_messages_vec.iter().enumerate() {
+            id_map.entry(msg.id.clone()).or_default().0.push(index);
         }
         let total_messages = original_messages.len();
 
@@ -148,18 +148,21 @@ impl MessagePublisher for GrpcPublisher {
             let mut stream = self.publish_batch_stream(bridge_messages_vec).await?;
             let mut responses = Vec::new();
             let mut failed: Vec<(CanonicalMessage, PublisherError)> = Vec::new();
-            let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
 
             loop {
                 match stream.message().await {
                     Ok(Some(r)) => match r.result {
                         Some(proto::publish_response::Result::Ack(ack)) => {
-                            seen_ids.insert(ack.id.clone());
+                            let entry = id_map.get_mut(&ack.id);
+                            let indices = entry.map(|(indices, seen)| {
+                                *seen = true;
+                                &*indices
+                            });
                             if ack.status != 0 {
-                                if let Some(origs) = id_map.get(&ack.id) {
-                                    for orig in origs {
+                                if let Some(indices) = indices {
+                                    for index in indices {
                                         failed.push((
-                                            orig.clone(),
+                                            original_messages[*index].clone(),
                                             PublisherError::Retryable(anyhow::anyhow!(
                                                 ack.reason.clone()
                                             )),
@@ -173,7 +176,9 @@ impl MessagePublisher for GrpcPublisher {
                             }
                         }
                         Some(proto::publish_response::Result::Reply(reply)) => {
-                            seen_ids.insert(reply.id.clone());
+                            if let Some((_, seen)) = id_map.get_mut(&reply.id) {
+                                *seen = true;
+                            }
                             responses.push(bridge_to_canonical(reply));
                         }
                         Some(proto::publish_response::Result::Error(err)) => {
@@ -194,11 +199,11 @@ impl MessagePublisher for GrpcPublisher {
             }
 
             // Any ids that were not seen are treated as missing responses -> retryable.
-            for (id, origs) in &id_map {
-                if !seen_ids.contains(id) {
-                    for orig in origs {
+            for (indices, seen) in id_map.values() {
+                if !seen {
+                    for index in indices {
                         failed.push((
-                            orig.clone(),
+                            original_messages[*index].clone(),
                             PublisherError::Retryable(anyhow::anyhow!("missing response for id")),
                         ));
                     }

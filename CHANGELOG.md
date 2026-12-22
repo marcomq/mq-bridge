@@ -4,17 +4,210 @@ All notable changes to `mq-bridge`. Newest first.
 
 ## Unreleased
 
+Most fixes below come from a systematic search for rare failures: cancelled reads, lost and silent
+connections, failing disks, partly failed batches and middlewares in random combinations. The tests
+behind it stay: they now run in CI on every pull request and every night.
+
+### Testing
+
+- **Random middleware stacks.** 7,000 generated combinations per run, on inputs, on outputs and in whole
+  routes with `sequence`, `switch`, `fanout` and `request`, meet cancelled reads, nacks, read errors,
+  failed commits, reconnects, stops and drains. No message may get lost and no route may hang. The
+  nightly run tries new combinations each time.
+- **Lost connections against real servers.** A proxy cuts, halves, stalls and silences the
+  connections of a running route, for NATS, RabbitMQ, Kafka, Redis Streams, MongoDB, MQTT, MySQL,
+  MariaDB, Postgres, Postgres CDC and SQS.
+- **The delivery contract covers every input middleware,** not only the sources, and its `nack` check
+  now nacks while the next read waits. A custom endpoint tested with
+  `mq_bridge::test_utils::contract` that misses such a nack now fails.
+- **The unit tests that need Postgres, MySQL, MariaDB or MongoDB run in CI.** Before, they were only
+  run by hand.
+- How the guarantees are tested: [DELIVERY.md](docs/DELIVERY.md#how-this-is-tested).
+
+### Added
+
+- **`zeromq::curve` provisions CURVE keys** for an application that creates its own identity:
+  `generate_secret_z85`, `public_from_secret_z85` and `validate_public_z85`, as Z85 strings for
+  `ZeroMqCurveConfig`. No direct `omq-tokio` dependency is needed; errors never contain the key.
+  Only with `zeromq-omq`.
+- **`mq_bridge::omq_tokio` re-exports the omq.rs crate** with `zeromq-omq`, as the other
+  driver crates are.
+- **`mqb mcp --transport http` can serve other hosts.** With `MQB_MCP_TOKEN` set, clients need
+  `Authorization: Bearer <token>`; `--allowed-host` adds `Host` values besides localhost. Without
+  a token, both `--allowed-host` and a non-local `--bind` log a warning; the next major version
+  will refuse such a `--bind`.
+- **`mqb copy --resume` works with plugin sources** that declare `x-mqb-resumable` in their schema
+  (`CustomEndpointFactory::resumable_source`).
+
+- **`aws`: `receive_concurrency` fills a batch with several SQS requests at the same time.** SQS returns
+  at most ten messages per request. Default 1, as before; more can cost extra empty requests.
+
 ### Changed
 
 - **`websocket`: a direct route without a handler no longer copies the request headers** of
   each handshake into metadata that nothing reads.
+- **`sqlx`: the SQL Server code is removed.** The bundled drivers never included SQL Server, so
+  `mssql://` URLs always failed with "no driver found". Only an application that registered its own
+  driver with `use_host_sqlx_drivers` is affected. The
+  [faucet plugin](https://github.com/marcomq/mq-bridge-faucet) reads SQL Server.
+- **`aws`: batches are sent, deleted and returned to the queue about six times faster.** Up to
+  eight SQS requests of ten messages each now overlap instead of running one after the other.
+- **`zeromq` with `backend: zmq`: `raw` and `raw_framed` batches cross the socket together,** in both
+  directions, instead of one message at a time: 2.5 instead of 0.09 million messages/s (64 bytes,
+  PUSH → PULL). After a failed send, the rest of the batch is retried too, so its order is kept.
+- **`zeromq`: `raw_framed` messages without metadata skip the JSON step,** about 20 % more throughput
+  with the default backend.
+- **`sled` queue (`delete_after_read`): a batch is taken in one transaction** instead of one per
+  message. sled syncs to disk for every transaction, so after a large backlog was read, the next
+  write to the database could wait for minutes. Small batches still cause more syncs.
+- **`sled`, `grpc` and `ibmmq` inputs no longer wait to fill a batch.** The first message is handed
+  on at once, with whatever else has already arrived. Before, a single message was held back for
+  10 ms (`sled`), 15 ms (`grpc`) or `wait_timeout_ms`, 1 s by default (`ibmmq`).
+
+### Security
+
+- **`mqb mcp --transport http` checks the `Origin` header.** A web page from another origin than
+  `localhost`, `127.0.0.1` or `[::1]` gets 403, as the MCP specification requires. Clients that
+  send no `Origin`, so all that aren't browsers, are not affected.
+- **`mqb mcp install` keeps the permissions of a client config** and follows a symlink to it. A
+  config with mode 0600 became readable by others before. A new file is created with 0600.
+- **New agent inboxes are private to their user** (mode 0700 on Unix). Existing folders stay as
+  they are.
+- **Logs and errors no longer show more kinds of credentials in URLs.** `http`, `websocket`,
+  `mqtt` and others printed the signature of a presigned URL, `client_secret`, `key` and the like;
+  `object_store` and `grpc` printed the URL as configured.
+- **`mqb agent-listen` without `--to` writes a private file** (mode 0600 on Unix). It stops with an
+  error if the file is a symlink or belongs to another user.
 
 ### Fixed
 
+#### Messages lost
+
+- **`file` with `mode: consume` and `delete: true` no longer loses records when a read is
+  cancelled** at the moment it takes them from its reader. They stayed unread until a restart, and
+  acks of later records deleted the wrong lines.
+- **A drain of a `file` that can't be read fails.** After an I/O error it ended as if it had
+  reached the end of the file, so the run succeeded with records missing. The source now tries
+  again every second, and a drain (`exit_on_empty`) gives up after five errors in a row.
+- **A resumed CSV `file` source no longer takes a record for the header** when reading the header
+  fails with an I/O error.
+- **A drain (`exit_on_empty`, `--drain`) with `weak_join` no longer loses messages.** It ended at the
+  first batch that completed no group. The groups still open were not written, and with
+  `ack: on_receive` their messages were already acknowledged.
+- **`filter` on a source with ordered commits, such as Kafka, no longer acknowledges filtered-out
+  messages ahead of kept ones.** A batch that was dropped completely while the filter refilled an
+  output batch was committed at once, so a crash before delivery lost the messages kept before it.
+- **A stop or drain no longer acknowledges past messages that were not delivered yet.** On a source
+  with ordered commits, such as Kafka, the held-back acknowledgement of messages that `filter`,
+  `deduplication`, `parallel` or a plugin middleware had dropped was sent although an earlier batch
+  was still uncommitted. If that one failed, its messages were lost.
+- **`filter` on an output fails only the message its expression can't read.** The whole batch failed,
+  so without a `dlq` the route dropped the good messages too.
+- **`filter` hands out the messages it has kept before it reports a failed or ended source.** They
+  were dropped without an acknowledgement.
+
+- **`buffer`, `parallel` and `weak_join` on a source with ordered commits, such as Kafka, commit
+  nothing behind a failed commit.** A later one could move the source past the failed batch, and
+  messages in it that were nacked or not delivered were lost. The same goes for the route itself.
+- **A route reconnects when its source did not take a nack.** It went on, and the messages it should
+  have got again stayed away until the next restart.
+- **A `sequence` and a drain no longer move on while a message nacked behind `parallel` is open.** An
+  empty read from before the nack was taken for the end of the source.
+
+#### Messages delivered again
+
+- **A compressed or encrypted `file` source no longer repeats all records** when looking up the
+  file fails for a moment, as on a network mount: it took the file for truncated. A file that
+  was deleted and written again at the same length is now read; it was taken for the old one.
+- **An `object_store` source no longer reads an object twice** when the next read starts at the
+  moment the last commit of an object finishes.
+- **`dlq`: a failed DLQ send no longer repeats messages that were delivered.** When a sink rejected
+  part of a batch and the DLQ failed too, the whole batch was sent again; now only the rejected
+  messages are. If the DLQ lost its connection, the route restarts and still sends the whole batch
+  again.
+- **A `file` sink with `fsync: periodic` survives log rotation.** A file moved away before its next
+  sync failed that sync, so the route delivered the batch again. The moved file is now synced too.
+
+#### Messages held back, and routes that hung or did not stop
+
+- **A lost or silent connection no longer stops a route for good:**
+  - `kafka`: a consumer keeps its group membership when a connection breaks. The route restarted it
+    each time, and members left behind could hold partitions until their session timed out.
+  - `sqlx`: claims and commits of a queue on Postgres, MySQL and MariaDB end after the 60-second
+    lease when the server doesn't answer. An insert into a sink has no such limit; add a
+    [`timeout`](docs/REFERENCE.md#timeout) middleware for that.
+  - `postgres_cdc`: a waiting source asks the server once a minute whether its stream still runs. It
+    waited forever on a connection that the server had given up after its `wal_sender_timeout`. With
+    `wal_sender_timeout = 0` the server never gives one up.
+  - `aws`: a request ends after 40 seconds without an answer.
+- **`aws`: a failed request no longer hides messages already received for the same batch** until
+  their visibility timeout ends. They are now delivered.
+- **`filter` on an input no longer holds back messages** when the source goes quiet right after a
+  full batch. They waited until the next message arrived. On `ibmmq`, and in a drain of an
+  `object_store` source, the route could stop for good: the source waited for the commit of the
+  messages the filter was still holding.
+- **Stopping a route no longer keeps queue messages of `sqlx` and `mongodb` locked for 60 seconds.** A
+  read cancelled by the stop had often locked its rows already. They are now given back at once, so
+  a restarted route, or a drain started right after, gets them. The same goes for messages that a
+  middleware such as `filter`, `buffer`, `limiter`, `unpack`, `delay` or `weak_join` still held, for any
+  batch dropped without a commit, and
+  for a `mongodb` read that failed after it had locked its documents.
+- **`sqlx`: a deadlock no longer keeps nacked or undelivered queue rows locked for 60 seconds.** When
+  the database aborted the statement that unlocks them, it was not repeated.
+- **`parallel` and `weak_join` no longer block their own commit** on a source with a single
+  connection, such as a queue in SQLite. A read running between two batches kept the connection.
+- **A drain of an `object_store` source ends when its last messages are dropped** by
+  `deduplication`, `filter`, `parallel` or a plugin middleware. Their acknowledgement waited for a
+  next message, and the source for the acknowledgement. On a quiet Kafka topic the offsets of such
+  messages are now committed right after the ones before them, not with the next message.
+- **A drain of a growing `file` ends at the end of the file it reached,** also when records
+  appended since are already waiting. It went on to the next end of the file.
+- **A drain of a `file` that was deleted or whose mount is gone ends with an error** after five
+  tries. It waited for the file forever.
+- **A `file` source no longer leaves a nacked record waiting while the file is idle.** A record
+  nacked while the source already waited for new data was read again only once the file grew. It
+  is now read again at once.
+- **A `memory` or `file` source with subscribers no longer skips a nacked event.** An event nacked
+  while the next read already waited was read again only after a new event arrived, or not until
+  a reconnect. It is now read again at once. An event published just before a read began to wait
+  could also be noticed late.
+- **`memory` over IPC reads a nacked message again at once** (`enable_nack`), not only when the next
+  message arrives.
+- **`StreamCaller` can reconnect to a `stream_to` that allows only one consumer,** such as a bound
+  port. It kept the lost consumer open while connecting the next one.
+- **`deduplication` with a sled store can reopen it at once** after its route stopped or reconnected.
+  The file lock stayed held for up to 2.5 seconds, so the new start failed.
+- **`buffer`: closing the route no longer waits out `max_delay_ms`** for sends queued behind a
+  running one.
+- **The reader thread of a stopped `file` source ends.** With `mode: consume` and `delete: true`,
+  or a compressed or encrypted file, it polled an idle file for as long as the process ran.
+- **`ibmmq`: the thread of a stopped source ends** when its queue could not be opened. It kept
+  trying for as long as the process ran.
+
+#### Other
+
+- **`mqb` on Windows no longer deletes a config or secret file before replacing it**, so a crash in
+  between can't lose it.
+- **`mqb mcp --transport http` no longer spins** when it can't accept connections, for example
+  without free file descriptors.
 - **Python and Node.js: config errors name the field.** An error raised from the engine kept only
   its outermost message, so a typo in a route config read `config could not be parsed as a single
   route body`. It now carries the cause, such as ``unknown field `group`, expected one of …
   `group_id` …``.
+- **`file` with `delete: true` keeps the file's permissions and symbolic links** when it removes
+  consumed records. A file with mode `0600` came back readable for others, and a link was replaced
+  by a file, so its target was no longer read.
+- **Closing a `filter` or plugin middleware input acknowledges the messages it dropped,** as at the
+  end of a `sequence` phase or with `close()` in the bindings. They were read again after a restart.
+- **A failed write leaves no temporary file behind** in the `file` source with `delete: true`, the
+  `file` sink with `name_by: source_position` and the local `object_store` sink. On a full disk
+  each retry added another one.
+- **`weak_join` is no longer slowed down by open groups.** Each read looked through all of them.
+- **`parallel`: a batch read ahead no longer exceeds the maximum** of a later, smaller read.
+- **`dlq`: a message the DLQ didn't take comes back without the `mq_bridge.dlq.*` metadata.** A
+  `retry` listed after the `dlq` could deliver it to the sink with them.
+- **`sqlx`: MySQL no longer logs a failed index creation** on each reconnect to a queue table.
+- **`sled`: a status request no longer blocks other tasks** while it writes to disk.
 
 ## 2.1.0 (2026-12-17)
 

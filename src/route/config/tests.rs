@@ -1486,7 +1486,8 @@ impl MessagePublisher for RefuseThenPanic {
 }
 
 /// The sequencer commits a batch although the worker that sent it panicked on a later one, so
-/// the messages dropped in it must still be counted.
+/// the messages dropped in it must still be counted. A batch whose commit came too late for
+/// the sequencer is back in the source instead.
 async fn assert_drops_are_counted_when_a_later_send_panics(concurrency: usize) {
     let unique_id = fast_uuid_v7::gen_id().to_string();
     let stalled = format!("counted_stalled_{unique_id}");
@@ -1542,7 +1543,27 @@ async fn assert_drops_are_counted_when_a_later_send_panics(concurrency: usize) {
     })
     .await
     .expect("the route ends");
-    assert_eq!(handle.dropped().total, concurrency as u64);
+    let mut returned = 0;
+    // The commits of the panicked worker run on their own, so their count may come later.
+    let accounted = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            returned += input_channel
+                .drain_messages()
+                .iter()
+                .filter(|m| m.get_payload_str().parse::<usize>().unwrap() < concurrency)
+                .count() as u64;
+            if handle.dropped().total + returned >= concurrency as u64 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    let counted = handle.dropped().total;
+    assert!(
+        accounted.is_ok() && counted + returned == concurrency as u64,
+        "{counted} counted and {returned} returned of {concurrency}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1616,6 +1637,10 @@ impl CustomMiddlewareFactory for ReadAheadProbeFactory {
 
 #[async_trait::async_trait]
 impl MessageConsumer for ProbedConsumer {
+    fn commit_requires_order(&self) -> bool {
+        self.0.commit_requires_order()
+    }
+
     async fn receive_batch(&mut self, max_messages: usize) -> Result<ReceivedBatch, ConsumerError> {
         let mut batch = self.0.receive_batch(max_messages).await?;
         if batch.messages.is_empty() {

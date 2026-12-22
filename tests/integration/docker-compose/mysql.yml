@@ -1,6 +1,6 @@
 services:
   mysql:
-    image: mysql:8.1
+    image: mysql:8.4
     container_name: mysql-itest-mq-bridge
     ports:
       - "3306:3306"

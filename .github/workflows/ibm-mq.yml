@@ -6,6 +6,7 @@ on:
     paths:
       - 'src/endpoints/ibm_mq.rs'
       - 'tests/integration/ibm_mq*.rs'
+      - 'tests/integration/contract.rs'
       - 'tests/integration/scripts/**'
       - 'tests/integration/docker-compose/*.yml'
       - 'Cargo.toml'
@@ -15,6 +16,7 @@ on:
     paths:
       - 'src/endpoints/ibm_mq.rs'
       - 'tests/integration/ibm_mq*.rs'
+      - 'tests/integration/contract.rs'
       - 'tests/integration/scripts/**'
       - 'tests/integration/docker-compose/*.yml'
       - 'Cargo.toml'
@@ -206,6 +208,13 @@ jobs:
             test_all_performance_pipeline \
             test_ibm_mq_chaos \
             test_all_status
+
+      # ci.yml has no MQ client, so the contract skips itself there.
+      - name: Run IBM MQ delivery contract
+        if: steps.mqclient.outputs.available == 'true'
+        run: |
+          cargo test --test integration_test --features ibm-mq,test-utils,rustls-aws-lc -- \
+            --ignored --nocapture --exact integration::contract::test_ibm_mq_contract
 
       - name: Run IBM MQ TLS tests
         if: steps.mqclient.outputs.available == 'true'
