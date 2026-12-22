@@ -1519,6 +1519,23 @@ orders:
 }
 
 #[test]
+fn debug_hides_a_secret_header_that_contains_a_url() {
+    let mut config = HttpConfig::new("https://bob:hunter1@host/hook");
+    let cookie = "session=PRIVATE; next=https://h/?key=public";
+    config.custom_headers = HashMap::from([
+        ("Cookie".to_string(), cookie.to_string()),
+        ("X-Trace".to_string(), "kept".to_string()),
+    ]);
+    let shown = format!("{config:?}");
+    assert!(!shown.contains("PRIVATE"), "{shown}");
+    assert!(!shown.contains("hunter1"), "{shown}");
+    assert!(
+        shown.contains("@host/hook") && shown.contains("kept"),
+        "{shown}"
+    );
+}
+
+#[test]
 fn debug_of_http_bulk_auth_hides_its_secrets() {
     let oauth2 = HttpBulkOAuth2 {
         client_id: "app".into(),

@@ -135,7 +135,12 @@ impl SenderTask {
             match job {
                 PublisherJob::Send(msgs, ack_tx) => drop(ack_tx.send(self.send_all(msgs).await)),
                 PublisherJob::Request(msg, reply_tx) => {
-                    drop(reply_tx.send(self.request(msg).await));
+                    let (result, broken) = self.request(msg).await;
+                    // Answered first: closing and binding again may take a while.
+                    drop(reply_tx.send(result));
+                    if broken {
+                        self.replace_socket().await;
+                    }
                 }
             }
         }
@@ -189,12 +194,16 @@ impl SenderTask {
         (0, Ok(()))
     }
 
-    async fn request(&mut self, msg: ZmqMessage) -> zeromq::ZmqResult<ZmqMessage> {
+    /// The reply, and whether the socket has to be replaced before the next request.
+    async fn request(&mut self, msg: ZmqMessage) -> (zeromq::ZmqResult<ZmqMessage>, bool) {
         let (timeout, bind) = (self.request_timeout, self.bind);
-        let SenderSocket::Req(s) = self.socket().await? else {
-            return Err(zeromq::ZmqError::Other(
-                "Push/Pub socket received Request job, expected Send",
-            ));
+        let s = match self.socket().await {
+            Ok(SenderSocket::Req(s)) => s,
+            Ok(_) => {
+                let error = "Push/Pub socket received Request job, expected Send";
+                return (Err(zeromq::ZmqError::Other(error)), false);
+            }
+            Err(e) => return (Err(e), false),
         };
         // Bound, so an unresponsive REP peer cannot stall every queued job.
         let exchange = async {
@@ -203,18 +212,14 @@ impl SenderTask {
         };
         // REQ alternates strictly: once a request is out, a failed or cancelled exchange
         // leaves the socket waiting for its reply.
-        let (error, broken) = match tokio::time::timeout(timeout, exchange).await {
-            Ok(Ok(reply)) => return Ok(reply),
-            Ok(Err((e, sent))) => (e, sent || !bind),
-            Err(_) => (
-                zeromq::ZmqError::Other("ZeroMQ REQ/REP exchange timed out"),
-                true,
-            ),
-        };
-        if broken {
-            self.replace_socket().await;
+        match tokio::time::timeout(timeout, exchange).await {
+            Ok(Ok(reply)) => (Ok(reply), false),
+            Ok(Err((e, sent))) => (Err(e), sent || !bind),
+            Err(_) => {
+                let error = "ZeroMQ REQ/REP exchange timed out";
+                (Err(zeromq::ZmqError::Other(error)), true)
+            }
         }
-        Err(error)
     }
 }
 

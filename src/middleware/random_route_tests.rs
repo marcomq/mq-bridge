@@ -385,6 +385,8 @@ impl Builder<'_> {
 struct Driver {
     /// A `timeout` too short for the first batch rightly fails a drain.
     may_time_out: bool,
+    /// Why the last run failed.
+    failure: Option<String>,
     route: Route,
     name: String,
     output: Arc<Output>,
@@ -439,6 +441,7 @@ impl Driver {
         let ended = tokio::time::timeout(HANG, ended(&handle)).await;
         ended.map_err(|_| anyhow!("the route does not end, stopped: {stopped}"))?;
         let outcome = handle.outcome().expect("an outcome");
+        self.failure = handle.status().error;
         let joined = tokio::time::timeout(HANG, handle.join()).await;
         joined.map_err(|_| anyhow!("the join hangs"))??;
         self.output.trace.push(format!("ended: {outcome:?}"));
@@ -476,8 +479,10 @@ impl Driver {
             source.shared.lock().unwrap().faults = false;
         }
         let outcome = self.run(true, None).await?;
-        let failed = outcome == RouteOutcome::Failed && self.may_time_out;
-        anyhow::ensure!(failed || outcome == RouteOutcome::Completed, "the last drain: {outcome:?}");
+        let why = self.failure.as_deref().unwrap_or_default();
+        let timed_out = self.may_time_out && why.contains("send did not complete within");
+        let failed = outcome == RouteOutcome::Failed && timed_out;
+        anyhow::ensure!(failed || outcome == RouteOutcome::Completed, "the last drain: {outcome:?}, {why}");
         Ok(())
     }
 }
@@ -530,6 +535,7 @@ async fn run(seed: u64) -> Result<(), (String, String)> {
     let config = json!({ "input": input, "output": output_config, "concurrency": concurrency });
     let mut driver = Driver {
         may_time_out: config.to_string().contains(r#""timeout":"#),
+        failure: None,
         route: serde_json::from_value(config.clone()).expect("a valid route"),
         name: format!("random-route-{seed}"),
         output: output.clone(),

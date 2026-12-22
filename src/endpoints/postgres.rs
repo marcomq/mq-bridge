@@ -659,19 +659,25 @@ impl MessageConsumer for PostgresCdcConsumer {
             // background worker with its own resumable reader — so the timeout drop here
             // loses nothing.
             let latch = self.nacked.clone();
-            let ev = tokio::select! {
-                biased;
-                _ = latch.tripped() => return Err(latch.error()),
-                ev = crate::traits::drain_gated(self.exit_on_empty, self.client.recv()) => ev,
-                // An idle server sends nothing, so silence alone doesn't mean a lost connection.
-                _ = self.stream_check.tick() => {
-                    let in_use = replication::slot_in_use(&self.url, &self.slot_name, &self.tls);
-                    if in_use.await == Some(false) {
-                        return Err(ConsumerError::Connection(anyhow!(
-                            "postgres_cdc: the server has ended the replication stream"
-                        )));
+            let ev = {
+                // Kept over the stream checks, so they don't restart the idle timeout.
+                let next = crate::traits::drain_gated(self.exit_on_empty, self.client.recv());
+                tokio::pin!(next);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = latch.tripped() => return Err(latch.error()),
+                        ev = &mut next => break ev,
+                        // An idle server sends nothing, so silence alone doesn't mean a lost connection.
+                        _ = self.stream_check.tick() => {
+                            let in_use = replication::slot_in_use(&self.url, &self.slot_name, &self.tls);
+                            if in_use.await == Some(false) {
+                                return Err(ConsumerError::Connection(anyhow!(
+                                    "postgres_cdc: the server has ended the replication stream"
+                                )));
+                            }
+                        }
                     }
-                    continue;
                 }
             };
             let Some(ev) = ev else {

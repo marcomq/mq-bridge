@@ -25,6 +25,8 @@ const MESSAGES: usize = 3000;
 const FAULTS: usize = 24;
 /// With those sent after the open connections went silent.
 const TOTAL: usize = MESSAGES + 48;
+/// The message that shows that both routes run. Not part of the load.
+const WARM_UP: usize = TOTAL;
 /// A silent connection may be noticed by a lease of 60 s, and its claims end 60 s later.
 const SILENCE: Duration = Duration::from_secs(150);
 const STOP: Duration = Duration::from_secs(20);
@@ -249,18 +251,19 @@ impl Broker {
                 let number = payload["n"].as_u64().expect("number") as usize;
                 *arrived.entry(number).or_default() += 1;
             }
-            arrived.len()
+            arrived.len() - usize::from(arrived.contains_key(&WARM_UP))
         };
 
-        let first = CanonicalMessage::from(json!({ "n": 0 }).to_string());
+        let first = CanonicalMessage::from(json!({ "n": WARM_UP }).to_string());
         source.fill_messages(vec![first]).await.unwrap();
         let started = Instant::now();
-        while collect() == 0 {
+        while !arrived.lock().unwrap().contains_key(&WARM_UP) {
             assert!(
                 started.elapsed() < Duration::from_secs(30),
                 "{name}: no start"
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
+            collect();
         }
 
         // Load for as long as there are faults, one share of the messages before each.
@@ -290,6 +293,13 @@ impl Broker {
                     (last, progress) = (count, Instant::now());
                 }
             }
+            let arrived = arrived.lock().unwrap();
+            let missing: Vec<_> = (0..expected).filter(|n| !arrived.contains_key(n)).collect();
+            assert!(
+                missing.is_empty(),
+                "{name}, seed {seed}: missing {missing:?} while the routes run, still waiting to be sent: {}",
+                source.len()
+            );
             started.elapsed()
         };
         let healed = wait_for(MESSAGES, self.patience).await;

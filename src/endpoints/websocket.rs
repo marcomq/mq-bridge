@@ -1513,6 +1513,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_listener_with_a_ca_file_takes_only_clients_with_a_known_certificate() {
+        let (_server_dir, server_cert, server_key) = localhost_certificate();
+        let (_client_dir, client_cert, client_key) = localhost_certificate();
+        let (_stranger_dir, stranger_cert, stranger_key) = localhost_certificate();
+        let mut config = tls_listener_config(&server_cert, &server_key);
+        config.tls = config.tls.with_ca_file(&client_cert);
+        let mut consumer = listener_with(config).await;
+
+        let trusting = TlsConfig::new().with_ca_file(&server_cert);
+        let publisher = |tls| {
+            WebSocketPublisher::new(
+                &WebSocketConfig::new(consumer.url().to_string()).with_tls(tls),
+            )
+        };
+        let stranger = trusting
+            .clone()
+            .with_client_cert(stranger_cert, stranger_key);
+        for (client, tls) in [("anonymous", trusting.clone()), ("stranger", stranger)] {
+            let sent = publisher(tls).send(CanonicalMessage::from_vec(client)).await;
+            assert!(sent.is_err(), "{client} got through");
+        }
+
+        publisher(trusting.with_client_cert(client_cert, client_key))
+            .send(CanonicalMessage::from_vec("known"))
+            .await
+            .expect("a known client is let in");
+        let batch = consumer.receive_batch(10).await.expect("receives");
+        assert_eq!(batch.messages.len(), 1);
+        assert_eq!(batch.messages[0].get_payload_str(), "known");
+    }
+
+    #[tokio::test]
     async fn a_tls_listener_does_not_answer_a_plain_client() {
         let (_dir, cert, key) = localhost_certificate();
         let consumer = WebSocketConsumer::new(&tls_listener_config(&cert, &key))

@@ -18,8 +18,8 @@ use crate::traits::BoxFuture;
 /// How long a stop waits for rows to be given back, in case the database doesn't answer.
 const RELEASE_WAIT: Duration = Duration::from_secs(5);
 
-/// Until when an unused batch is given back. Safely below the leases of 60 seconds: after
-/// those the rows may belong to another consumer.
+/// How long after the start of a claim its rows may be given back. Safely below the leases of
+/// 60 seconds: after those the rows may belong to another consumer.
 const RELEASE_WITHIN: Duration = Duration::from_secs(50);
 
 /// The claims of one consumer.
@@ -27,6 +27,18 @@ const RELEASE_WITHIN: Duration = Duration::from_secs(50);
 pub(crate) struct Claims {
     /// How many releases are running.
     releasing: Releasing,
+    /// When the last claim began, so at the latest when its lease did.
+    claimed_at: Option<Instant>,
+}
+
+/// Runs `release` while the lease of a claim begun at `since` lasts for certain.
+async fn within_lease(since: Instant, release: impl Future<Output = ()>) {
+    let left = RELEASE_WITHIN.saturating_sub(since.elapsed());
+    if !left.is_zero() && tokio::time::timeout(left, release).await.is_err() {
+        tracing::warn!(
+            "Undelivered queue messages were not unlocked in time; they are read again once their lock expires"
+        );
+    }
 }
 
 #[derive(Clone, Default)]
@@ -62,6 +74,13 @@ impl Releasing {
 }
 
 impl Claims {
+    /// Waits for the releases of earlier claims, as [`Claims::run`] does. For a claim whose
+    /// lease is computed up front.
+    #[cfg_attr(not(feature = "mongodb"), allow(dead_code))]
+    pub(crate) async fn released(&self) {
+        self.releasing.done().await;
+    }
+
     /// Runs `claim`. If the caller is dropped meanwhile, `release` gets its result instead.
     pub(crate) async fn run<T, R>(&mut self, claim: BoxFuture<'static, T>, release: R) -> T
     where
@@ -70,8 +89,11 @@ impl Claims {
     {
         // Before the rows are free again, the queue would look empty.
         self.releasing.done().await;
+        let since = Instant::now();
+        self.claimed_at = Some(since);
         let mut pending = PendingClaim {
             claim,
+            since,
             release: Some(release),
             releasing: &self.releasing,
         };
@@ -89,7 +111,7 @@ impl Claims {
     {
         Unused {
             claimed: Some((claimed, release)),
-            since: Instant::now(),
+            since: self.claimed_at.unwrap_or_else(Instant::now),
             releasing: self.releasing.clone(),
         }
     }
@@ -141,7 +163,8 @@ where
     fn drop(&mut self) {
         if let Some((claimed, release)) = self.claimed.take() {
             if self.since.elapsed() < RELEASE_WITHIN {
-                self.releasing.spawn(release(claimed));
+                self.releasing
+                    .spawn(within_lease(self.since, release(claimed)));
             }
         }
     }
@@ -154,6 +177,7 @@ where
     R: FnOnce(T) -> BoxFuture<'static, ()> + Send + 'static,
 {
     claim: BoxFuture<'static, T>,
+    since: Instant,
     release: Option<R>,
     releasing: &'a Releasing,
 }
@@ -171,8 +195,11 @@ where
             return;
         }
         let claim = std::mem::replace(&mut self.claim, Box::pin(std::future::pending()));
-        self.releasing
-            .spawn(async move { release(claim.await).await });
+        let since = self.since;
+        self.releasing.spawn(async move {
+            let claimed = claim.await;
+            within_lease(since, release(claimed)).await;
+        });
     }
 }
 
@@ -340,6 +367,29 @@ pub(crate) mod tests {
         drop(late);
         claims.settle().await;
         assert_eq!(released.load(Ordering::SeqCst), 3, "may be claimed again");
+    }
+
+    #[tokio::test]
+    async fn the_lease_counts_from_the_start_of_the_claim() {
+        let released = Arc::new(AtomicU32::new(0));
+        let counter = Arc::clone(&released);
+        let release = move |rows: u32| -> BoxFuture<'static, ()> {
+            let released = Arc::clone(&counter);
+            Box::pin(async move {
+                released.fetch_add(rows, Ordering::SeqCst);
+            })
+        };
+        let mut claims = Claims::default();
+        read(&mut claims, &released).await;
+        claims.claimed_at = claims.claimed_at.map(|at| at - RELEASE_WITHIN);
+        drop(claims.until_used(3, release.clone()));
+        claims.settle().await;
+        assert_eq!(released.load(Ordering::SeqCst), 0, "a late answer");
+
+        within_lease(Instant::now() - RELEASE_WITHIN, release(3)).await;
+        assert_eq!(released.load(Ordering::SeqCst), 0, "a late cleanup");
+        within_lease(Instant::now(), release(3)).await;
+        assert_eq!(released.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test(start_paused = true)]

@@ -896,13 +896,23 @@ impl SecretExtractor for IbmTlsConfig {
 
 const REDACTED: &str = "***";
 
+/// [`mask_secrets`] for the field or map entry `key`. A secret such as a `Cookie` header is
+/// hidden whole, even with a URL in it.
+fn mask_field(key: &str, shown: &mut serde_json::Value, stripped: Option<&serde_json::Value>) {
+    if shown.is_string() && stripped != Some(&*shown) && is_sensitive_map_key(key) {
+        *shown = REDACTED.into();
+    } else {
+        mask_secrets(shown, stripped);
+    }
+}
+
 /// Replaces in `shown` whatever `extract_secrets` removed or changed in `stripped`.
 fn mask_secrets(shown: &mut serde_json::Value, stripped: Option<&serde_json::Value>) {
     use serde_json::Value;
     match (shown, stripped) {
         (Value::Object(shown), Some(Value::Object(stripped))) => {
             for (key, value) in shown.iter_mut() {
-                mask_secrets(value, stripped.get(key));
+                mask_field(key, value, stripped.get(key));
             }
         }
         (Value::Array(shown), Some(Value::Array(stripped))) if shown.len() == stripped.len() => {
@@ -963,7 +973,7 @@ where
     };
     let mut out = f.debug_struct(name);
     for (key, value) in shown.iter_mut() {
-        mask_secrets(value, stripped.get(key.as_str()));
+        mask_field(key, value, stripped.get(key.as_str()));
         out.field(key, &ShownValue(value));
     }
     out.finish()

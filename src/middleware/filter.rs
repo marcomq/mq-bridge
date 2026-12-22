@@ -22,6 +22,7 @@ use zen_expression::{Expression, Variable, compile_expression};
 
 use super::MessageView;
 use super::held_read::{HeldRead, Wait};
+use super::ongoing_read::split;
 use super::raw_json::RawPairs;
 use crate::CanonicalMessage;
 use crate::models::InputErrorPolicy;
@@ -1059,6 +1060,7 @@ impl MessageConsumer for FilterConsumer {
         let collected = collected.unwrap_or_else(PoisonError::into_inner).take();
         let (mut messages, mut commits) =
             collected.unwrap_or_else(|| (Vec::with_capacity(target), Vec::new()));
+        let restored = messages.len();
 
         while messages.len() < target {
             // Kept messages do not wait for a source that has gone quiet, or that waits for
@@ -1225,7 +1227,16 @@ impl MessageConsumer for FilterConsumer {
                 Ok(())
             })
         });
-        Ok(ReceivedBatch { messages, commit })
+        let batch = ReceivedBatch { messages, commit };
+        // The cancelled call may have been asked for more messages than this one.
+        if restored <= target {
+            return Ok(batch);
+        }
+        let (batch, rest) = split(batch, target);
+        let collected = self.collected.get_mut();
+        *collected.unwrap_or_else(PoisonError::into_inner) =
+            Some((rest.messages, vec![(restored - target, rest.commit)]));
+        Ok(batch)
     }
 
     fn set_exit_on_empty(&mut self, exit_on_empty: bool) {
@@ -1350,14 +1361,36 @@ impl MessagePublisher for FilterPublisher {
         }
         // `SentBatch::Partial.failed` carries the messages themselves, not
         // indices into the batch, so the dropped ones need no remapping.
-        let mut sent = self.inner.send_batch(kept).await?;
-        if !failed.is_empty() {
-            match &mut sent {
-                SentBatch::Ack => sent = SentBatch::from_failures(failed),
-                SentBatch::Partial { failed: unsent, .. } => unsent.extend(failed),
+        if failed.is_empty() {
+            return self.inner.send_batch(kept).await;
+        }
+        // An error for the whole batch would have the refused messages sent again as well.
+        let copies = kept.clone();
+        match self.inner.send_batch(kept).await {
+            Ok(SentBatch::Ack) => Ok(SentBatch::from_failures(failed)),
+            Ok(SentBatch::Partial {
+                responses,
+                failed: mut unsent,
+            }) => {
+                unsent.extend(failed);
+                Ok(SentBatch::Partial {
+                    responses,
+                    failed: unsent,
+                })
+            }
+            Err(error @ PublisherError::Connection(_)) => Err(error),
+            Err(error) => {
+                let reason = error.to_string();
+                failed.extend(copies.into_iter().map(|message| {
+                    let error = match &error {
+                        PublisherError::Retryable(_) => error.reworded(reason.clone()),
+                        _ => PublisherError::NonRetryable(anyhow!("{reason}")),
+                    };
+                    (message, error)
+                }));
+                Ok(SentBatch::from_failures(failed))
             }
         }
-        Ok(sent)
     }
 
     async fn lookup_each(
@@ -2201,6 +2234,90 @@ mod tests {
             Ok(SentBatch::Ack)
         ));
         assert_eq!(sent.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_message_keeps_its_error_when_the_sink_fails() {
+        struct FailingSink(fn() -> PublisherError);
+
+        #[async_trait]
+        impl MessagePublisher for FailingSink {
+            async fn send_batch(
+                &self,
+                _messages: Vec<CanonicalMessage>,
+            ) -> Result<SentBatch, PublisherError> {
+                Err((self.0)())
+            }
+
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        let send = async |error: fn() -> PublisherError| {
+            let filter = FilterPublisher::new(Box::new(FailingSink(error)), "amount > 100");
+            let batch = [r#"{"amount": 200}"#, "not json"].map(CanonicalMessage::from);
+            filter.unwrap().send_batch(batch.into()).await
+        };
+        let sent = send(|| PublisherError::Retryable(anyhow!("busy"))).await;
+        let Ok(SentBatch::Partial { failed, .. }) = sent else {
+            panic!("both messages fail on their own");
+        };
+        assert_eq!(failed.len(), 2);
+        for (message, error) in failed {
+            let retried = matches!(error, PublisherError::Retryable(_));
+            assert_eq!(retried, message.get_payload_str() != "not json", "{error}");
+        }
+
+        let sent = send(|| PublisherError::Connection(anyhow!("gone"))).await;
+        assert!(matches!(sent, Err(PublisherError::Connection(_))));
+    }
+
+    /// A read of four was cancelled with three kept; reads of one must not get all three.
+    #[tokio::test]
+    async fn what_a_cancelled_read_kept_is_handed_out_in_the_size_asked_for() {
+        struct OnceThenQuiet(Arc<Mutex<Vec<usize>>>, bool);
+
+        #[async_trait]
+        impl MessageConsumer for OnceThenQuiet {
+            async fn receive_batch(&mut self, _: usize) -> Result<ReceivedBatch, ConsumerError> {
+                if std::mem::replace(&mut self.1, true) {
+                    std::future::pending::<()>().await;
+                }
+                let amounts = [1, 200, 300, 400];
+                let committed = Arc::clone(&self.0);
+                Ok(ReceivedBatch {
+                    messages: amounts
+                        .map(|n| CanonicalMessage::from(format!("{{\"amount\": {n}}}")))
+                        .into(),
+                    commit: Box::new(move |dispositions| {
+                        Box::pin(async move {
+                            committed.lock().unwrap().push(dispositions.len());
+                            Ok(())
+                        })
+                    }),
+                })
+            }
+
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        let committed = Arc::new(Mutex::new(Vec::new()));
+        let source = OnceThenQuiet(Arc::clone(&committed), false);
+        let mut filter = FilterConsumer::new(Box::new(source), "amount > 100").unwrap();
+        assert!(filter.receive_batch(4).now_or_never().is_none());
+
+        for amount in [200, 300, 400] {
+            assert!(committed.lock().unwrap().is_empty(), "before {amount}");
+            let batch = filter.receive_batch(1).await.unwrap();
+            assert_eq!(batch.messages.len(), 1);
+            let expected = format!("{{\"amount\": {amount}}}");
+            assert_eq!(batch.messages[0].get_payload_str(), expected);
+            (batch.commit)(vec![MessageDisposition::Ack]).await.unwrap();
+        }
+        assert_eq!(*committed.lock().unwrap(), [4]);
     }
 
     /// The route runs the hooks of the outermost publisher only, so a filter that did not

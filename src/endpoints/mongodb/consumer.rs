@@ -132,7 +132,8 @@ impl MessageConsumer for MongoDbConsumer {
     async fn receive_batch(&mut self, max_messages: usize) -> Result<ReceivedBatch, ConsumerError> {
         let extra_filter = self.receive_query.clone().unwrap_or_default();
         loop {
-            // Always try to poll for a batch first.
+            // Always try to poll for a batch first. Its lease starts after the wait.
+            self.claims.released().await;
             let now = SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .context("System time is before UNIX EPOCH")?
@@ -325,6 +326,7 @@ impl MongoDbConsumer {
         &mut self,
         extra_filter: Document,
     ) -> anyhow::Result<Option<Received>> {
+        self.claims.released().await;
         let now = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)?
             .as_secs() as i64;

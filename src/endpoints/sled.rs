@@ -165,14 +165,19 @@ impl Inflight {
     /// Plain removes: every sled batch or transaction costs two disk syncs of its own.
     fn settle(mut self, dispositions: Vec<MessageDisposition>) -> anyhow::Result<()> {
         let mut dispositions = dispositions.into_iter();
-        for (key, value) in std::mem::take(&mut self.items) {
+        let mut open = std::mem::take(&mut self.items).into_iter();
+        while let Some((key, value)) = open.next() {
             match dispositions.next() {
                 Some(MessageDisposition::Nack) | None => self.items.push((key, value)),
                 Some(disposition) => {
                     if matches!(disposition, MessageDisposition::Reply(_)) {
                         tracing::debug!("Sled consumer cannot send a reply; dropping it");
                     }
-                    self.inflight_tree.remove(key)?;
+                    if let Err(error) = self.inflight_tree.remove(&key) {
+                        self.items.push((key, value));
+                        self.items.extend(open);
+                        return Err(error.into());
+                    }
                 }
             }
         }

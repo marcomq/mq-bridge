@@ -265,13 +265,6 @@ pub fn configure_resume(
             &state_id,
         ),
         EndpointType::Custom { name, config } if is_resumable_plugin(name, config) => {
-            if mq_bridge::extensions::get_endpoint_factory(name)
-                .is_some_and(|factory| !factory.acknowledges(config))
-            {
-                bail!(
-                    "source `{name}` does not redeliver messages, so a resumed copy could skip some"
-                );
-            }
             let has = |config: &serde_json::Value, key: &str| {
                 config.get(key).is_some_and(|value| !value.is_null())
             };
@@ -280,6 +273,14 @@ pub fn configure_resume(
             }
             if !has(config, "cursor_id") {
                 config["cursor_id"] = json!(state_id);
+            }
+            // The factory judges the config that the copy runs with.
+            if mq_bridge::extensions::get_endpoint_factory(name)
+                .is_some_and(|factory| !factory.acknowledges(config))
+            {
+                bail!(
+                    "source `{name}` does not redeliver messages, so a resumed copy could skip some"
+                );
             }
             Ok(ResumeCapability::ExternalCheckpoint)
         }
@@ -967,6 +968,33 @@ mod tests {
         });
         let error = configure_resume(&mut input, &endpoint(EndpointType::Null), None).unwrap_err();
         assert!(error.to_string().contains("does not redeliver"), "{error}");
+    }
+
+    #[test]
+    fn resume_asks_a_plugin_about_the_config_with_the_generated_cursor() {
+        #[derive(Debug)]
+        struct AcksWithCursor;
+        impl mq_bridge::traits::CustomEndpointFactory for AcksWithCursor {
+            fn config_schema(&self) -> Option<serde_json::Value> {
+                Some(json!({"x-mqb-resumable": true}))
+            }
+            fn acknowledges(&self, config: &serde_json::Value) -> bool {
+                config["cursor_id"].is_string()
+            }
+        }
+        mq_bridge::extensions::register_endpoint_factory(
+            "acks_with_cursor_probe",
+            std::sync::Arc::new(AcksWithCursor),
+        )
+        .unwrap();
+        let mut input = endpoint(EndpointType::Custom {
+            name: "acks_with_cursor_probe".to_string(),
+            config: json!({"checkpoint_store": "file:///tmp/c.json"}),
+        });
+        assert_eq!(
+            configure_resume(&mut input, &endpoint(EndpointType::Null), None).unwrap(),
+            ResumeCapability::ExternalCheckpoint
+        );
     }
 
     #[test]

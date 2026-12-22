@@ -17,9 +17,12 @@ behind it stay: they now run in CI on every pull request and every night.
 - **Lost connections against real servers.** A proxy cuts, halves, stalls and silences the
   connections of a running route, for NATS, RabbitMQ, Kafka, Redis Streams, MongoDB, MQTT, MySQL,
   MariaDB, Postgres, Postgres CDC and SQS.
-- **The delivery contract covers every input middleware,** not only the sources, and its `nack` check
+- **The delivery contract covers most input middlewares,** not only the sources, and its `nack` check
   now nacks while the next read waits. A custom endpoint tested with
   `mq_bridge::test_utils::contract` that misses such a nack now fails.
+- **Mutual TLS is tested against servers that refuse a client without a known certificate:** Kafka,
+  MongoDB, MySQL, MariaDB, Postgres, Postgres CDC, NATS, MQTT, HTTP, WebSocket, gRPC, `http_bulk`
+  and ClickHouse join RabbitMQ and Redis.
 - **The unit tests that need Postgres, MySQL, MariaDB or MongoDB run in CI.** Before, they were only
   run by hand.
 - How the guarantees are tested: [DELIVERY.md](docs/DELIVERY.md#how-this-is-tested).
@@ -54,7 +57,8 @@ behind it stay: they now run in CI on every pull request and every night.
   eight SQS requests of ten messages each now overlap instead of running one after the other.
 - **`zeromq` with `backend: zmq`: `raw` and `raw_framed` batches cross the socket together,** in both
   directions, instead of one message at a time: 2.5 instead of 0.09 million messages/s (64 bytes,
-  PUSH → PULL). After a failed send, the rest of the batch is retried too, so its order is kept.
+  PUSH → PULL). After a failed PUSH or PUB send, the rest of the batch is retried too, so its
+  order is kept.
 - **`zeromq`: `raw_framed` messages without metadata skip the JSON step,** about 20 % more throughput
   with the default backend.
 - **`sled` queue (`delete_after_read`): a batch is taken in one transaction** instead of one per
@@ -78,6 +82,9 @@ behind it stay: they now run in CI on every pull request and every night.
   `object_store` and `grpc` printed the URL as configured.
 - **`mqb agent-listen` without `--to` writes a private file** (mode 0600 on Unix). It stops with an
   error if the file is a symlink or belongs to another user.
+- **`mqtt` presents its client certificate on an `mqtts://` URL without `tls.required` too.** It
+  was left out without a word, so only the broker could notice. A `cert_file` without its
+  `key_file`, or the other way round, is now an error.
 
 ### Fixed
 
@@ -102,7 +109,8 @@ behind it stay: they now run in CI on every pull request and every night.
   `deduplication`, `parallel` or a plugin middleware had dropped was sent although an earlier batch
   was still uncommitted. If that one failed, its messages were lost.
 - **`filter` on an output fails only the message its expression can't read.** The whole batch failed,
-  so without a `dlq` the route dropped the good messages too.
+  so without a `dlq` the route dropped the good messages too. It also keeps its own error when the
+  sink fails the rest of the batch.
 - **`filter` hands out the messages it has kept before it reports a failed or ended source.** They
   were dropped without an acknowledgement.
 
@@ -125,8 +133,11 @@ behind it stay: they now run in CI on every pull request and every night.
   part of a batch and the DLQ failed too, the whole batch was sent again; now only the rejected
   messages are. If the DLQ lost its connection, the route restarts and still sends the whole batch
   again.
+- **`grpc`: a refused message no longer repeats others with the same id** in its batch, and one that the
+  server didn't answer is no longer taken for delivered because another with its id was.
 - **A `file` sink with `fsync: periodic` survives log rotation.** A file moved away before its next
-  sync failed that sync, so the route delivered the batch again. The moved file is now synced too.
+  sync failed that sync, so the route delivered the batch again. The moved file is now synced too,
+  except on Windows.
 
 #### Messages held back, and routes that hung or did not stop
 
@@ -135,11 +146,13 @@ behind it stay: they now run in CI on every pull request and every night.
     each time, and members left behind could hold partitions until their session timed out.
   - `sqlx`: claims and commits of a queue on Postgres, MySQL and MariaDB end after the 60-second
     lease when the server doesn't answer. An insert into a sink has no such limit; add a
-    [`timeout`](docs/REFERENCE.md#timeout) middleware for that.
+    [`timeout`](docs/REFERENCE.md#timeout) middleware for that. On Postgres, a claim given up is also
+    cancelled on the server; a drain could otherwise end while it still held the rows.
   - `postgres_cdc`: a waiting source asks the server once a minute whether its stream still runs. It
     waited forever on a connection that the server had given up after its `wal_sender_timeout`. With
     `wal_sender_timeout = 0` the server never gives one up.
-  - `aws`: a request ends after 40 seconds without an answer.
+  - `aws`: each attempt of a request waits at most 40 seconds for the first byte of the answer. With
+    retries, the whole request can take longer.
 - **`aws`: a failed request no longer hides messages already received for the same batch** until
   their visibility timeout ends. They are now delivered.
 - **`filter` on an input no longer holds back messages** when the source goes quiet right after a

@@ -230,7 +230,7 @@ tuning use the same settings in both.
 
 *   All endpoints showed **no data loss during in-flight broker restarts**; MQTT publish confirmation was hardened until a chaos test drove in-flight loss to **zero**.
 *   Postgres CDC has a **restart-safety test**: an un-acked, in-flight batch is redelivered after a database restart with no loss and no gap.
-*   A **delivery contract** of 17 checks (ack, nack, cancelled reads, restart, drain and more) runs against the sources on real servers, and through every input middleware.
+*   A **delivery contract** of 17 checks (ack, nack, cancelled reads, restart, drain and more) runs against the sources on real servers, and through most input middlewares.
 *   **Thousands of random middleware combinations** run on every pull request, with injected errors, cancellations and reconnects; none may lose a message or hang.
 *   A proxy **cuts, stalls and silences connections** of running routes to real brokers and databases.
 

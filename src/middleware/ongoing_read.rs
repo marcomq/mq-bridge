@@ -7,6 +7,7 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tracing::Instrument;
 
+use crate::route::RUN_POSITIONS;
 use crate::traits::{
     BatchCommitFunc, BoxFuture, ConsumerError, MessageConsumer, MessageDisposition, ReceivedBatch,
 };
@@ -37,6 +38,11 @@ impl OngoingRead {
                 return result;
             }
             let read = std::mem::replace(read, Box::pin(std::future::pending()));
+            // A task has no task-locals, and a source reads its position after a reconnect here.
+            let read = match RUN_POSITIONS.try_with(Arc::clone) {
+                Ok(positions) => RUN_POSITIONS.scope(positions, read).boxed(),
+                Err(_) => read,
+            };
             *self = Self::Task(tokio::spawn(read.in_current_span()));
         }
         let Self::Task(task) = self else {
@@ -127,6 +133,31 @@ pub(super) mod tests {
     use crate::CanonicalMessage;
     use async_trait::async_trait;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn a_read_that_became_a_task_still_sees_the_run_positions() {
+        struct SeesPositions;
+
+        #[async_trait]
+        impl MessageConsumer for SeesPositions {
+            async fn receive_batch(&mut self, _max: usize) -> ReadResult {
+                tokio::task::yield_now().await;
+                match RUN_POSITIONS.try_with(|_| ()) {
+                    Ok(()) => Err(ConsumerError::EndOfStream),
+                    Err(error) => Err(ConsumerError::Connection(error.into())),
+                }
+            }
+
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        let source: SharedSource = Arc::new(Mutex::new(Box::new(SeesPositions)));
+        let read = async { OngoingRead::new(&source, 1).finish().await };
+        let result = RUN_POSITIONS.scope(Default::default(), read).await;
+        assert!(matches!(result, Err(ConsumerError::EndOfStream)));
+    }
 
     pub(in crate::middleware) type Commits = Arc<StdMutex<Vec<Vec<MessageDisposition>>>>;
 
