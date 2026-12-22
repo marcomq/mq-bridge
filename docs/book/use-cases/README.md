@@ -1,4 +1,4 @@
-<!-- description: Problem-first guides for mq-bridge: keep a vector or search index in sync with Postgres or MongoDB, stream Postgres changes into a warehouse, classify and route messages with an LLM, enrich events and add per-key totals, implement the transactional outbox, test message handlers without a broker. Each has a runnable example. -->
+<!-- description: Problem-first guides for mq-bridge: keep a vector or search index in sync with Postgres or MongoDB, stream Postgres changes into a warehouse, classify and route messages with an LLM, enrich events and add per-key totals, enrich Kafka events from Postgres in Python, batch the database lookups of a Python service, implement the transactional outbox, test message handlers without a broker. Each has a runnable example. -->
 
 # Use cases
 
@@ -45,6 +45,18 @@ a database record and what is known about its key so far. A `lookup` adds the re
 `aggregate` with a Postgres store adds counts and sums per key that survive
 restarts and are shared by instances, and outliers go to a review table.
 Example: [`order-features`](https://github.com/marcomq/mq-bridge/tree/main/examples/order-features).
+
+**[Enrich Kafka events from Postgres in Python](kafka-enrich-python.md).** A Python consumer
+that adds a database record to each Kafka event has to commit at the right time, back off,
+keep bad records apart, absorb duplicates and batch its queries. One route, run from Python
+with a handler for your own rules, does all of that and is faster than the hand-batched version.
+Example: [`kafka-enrich-python`](https://github.com/marcomq/mq-bridge/tree/main/examples/kafka-enrich-python).
+
+**[Batch database lookups in Python](batch-lookups-python.md).** A FastAPI or GraphQL service
+runs one query per request, or a DataLoader with a batch function of its own. Each request
+awaits one call instead, and the calls awaited together are answered by one query: about twice
+the throughput of a DataLoader up to a few hundred concurrent requests.
+Example: [`batch-lookups-python`](https://github.com/marcomq/mq-bridge/tree/main/examples/batch-lookups-python).
 
 ## Reliable messaging in services
 

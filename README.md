@@ -11,6 +11,7 @@
 [![Crates.io](https://img.shields.io/crates/v/mq-bridge.svg)](https://crates.io/crates/mq-bridge)
 [![Docs.rs](https://docs.rs/mq-bridge/badge.svg)](https://docs.rs/mq-bridge)
 [![Book](https://img.shields.io/badge/docs-book-orange)](https://marcomq.github.io/mq-bridge/)
+[![CI](https://github.com/marcomq/mq-bridge/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/marcomq/mq-bridge/actions/workflows/ci.yml)
 [![Benchmark](https://github.com/marcomq/mq-bridge/actions/workflows/benchmark.yml/badge.svg)](https://marcomq.github.io/mq-bridge/dev/bench/)
 ![Linux](https://img.shields.io/badge/Linux-supported-green?logo=linux)
 ![Windows](https://img.shields.io/badge/Windows-supported-green?logo=windows)
@@ -229,6 +230,11 @@ tuning use the same settings in both.
 
 *   All endpoints showed **no data loss during in-flight broker restarts**; MQTT publish confirmation was hardened until a chaos test drove in-flight loss to **zero**.
 *   Postgres CDC has a **restart-safety test**: an un-acked, in-flight batch is redelivered after a database restart with no loss and no gap.
+*   A **delivery contract** of 17 checks (ack, nack, cancelled reads, restart, drain and more) runs against the sources on real servers, and through most input middlewares.
+*   **Thousands of random middleware combinations** run on every pull request, with injected errors, cancellations and reconnects; none may lose a message or hang.
+*   A proxy **cuts, stalls and silences connections** of running routes to real brokers and databases.
+
+What each of these covers, and what none does: [How this is tested](docs/DELIVERY.md#how-this-is-tested).
 
 It is used as rust library in [armature](https://github.com/quinnjr/armature) and as python lib in [omniload](https://github.com/panodata/omniload). 
 
@@ -238,7 +244,7 @@ Since 1.0 the Rust API follows semantic versioning: the crate root and the modul
 
 A minor release may add a configuration field, a variant of a configuration or error enum, and raise the minimum Rust version. Code that writes config structs with `..Default::default()` and gives a `match` on these enums a `_` arm compiles unchanged across such releases.
 
-The minimum Rust version is 1.91. The features `mongodb`, `aws`, `sqlx` and `postgres-cdc` need 1.94.1, `ibm-mq` and so `full` need 1.95; `zeromq-omq` needs 1.92.
+The minimum Rust version is 1.95, for the base crate and every feature set.
 
 `default-features = false` leaves only the core: messages, traits, handlers, and `Route` and `Endpoint` with endpoints and middlewares from factories or plugins. Add the feature `config` for typed configurations with the built-in endpoints and middlewares; the features for endpoints and middlewares and `plugin` turn it on themselves. `plugin-host` is `plugin` without it. Without default features the crate pulls 65 crates (67 with `plugin-host`), and with `config` 99 (101 with `plugin`). With `config`, pinning `idna_adapter = "=1.0.0"` in your own `Cargo.toml` drops that to 81 (ASCII-only host names in URLs, and `xn--` Punycode labels are no longer checked against UTS 46, so an invalid internationalized host name is accepted). Endpoints you don't compile in can come from the prebuilt full plugin at runtime, see [PLUGINS.md](docs/PLUGINS.md#all-built-in-endpoints-as-one-plugin).
 

@@ -112,9 +112,6 @@ pub fn write_private_file(path: &Path, contents: &[u8]) -> Result<()> {
         let _ = std::fs::remove_file(&temp_path);
         return Err(error.into());
     }
-    // Windows rejects a rename onto an existing file.
-    #[cfg(windows)]
-    let _ = std::fs::remove_file(path);
     std::fs::rename(&temp_path, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&temp_path);
     })?;

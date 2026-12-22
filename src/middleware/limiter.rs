@@ -1,12 +1,13 @@
+use super::ongoing_read::{nack_at_stop, split};
 use crate::CanonicalMessage;
 use crate::models::LimiterMiddleware;
 use crate::traits::{
-    ConsumerError, MessageConsumer, MessagePublisher, PublisherError, Received,
-    ReceivedBatch, Sent, SentBatch,
+    BoxFuture, ConsumerError, MessageConsumer, MessagePublisher, PublisherError, ReceivedBatch,
+    Sent, SentBatch,
 };
 use async_trait::async_trait;
 use std::any::Any;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use tokio::time::{Duration, Instant};
 
 const MAX_DELAY: Duration = Duration::from_secs(3600);
@@ -52,6 +53,9 @@ pub struct LimiterConsumer {
     inner: Box<dyn MessageConsumer>,
     per_message: Duration,
     state: RateState,
+    /// The batch waiting for its release, and when that is. Kept here so that a read cancelled
+    /// during the wait does not lose it. The lock is never contended.
+    waiting: Mutex<Option<(ReceivedBatch, Instant)>>,
 }
 
 impl LimiterConsumer {
@@ -68,30 +72,59 @@ impl LimiterConsumer {
             inner,
             per_message: per_message(config.messages_per_second),
             state: RateState::new(),
+            waiting: Mutex::new(None),
         })
-    }
-
-    async fn wait_for(&mut self, count: usize) {
-        let delay = self.state.reserve(count, self.per_message);
-        if !delay.is_zero() {
-            tokio::time::sleep(delay).await;
-        }
     }
 }
 
 #[async_trait]
 impl MessageConsumer for LimiterConsumer {
-    crate::traits::forward_consumer_meta!(inner);
+    crate::traits::forward_consumer_meta!(flags; inner);
 
-    async fn receive(&mut self) -> Result<Received, ConsumerError> {
-        let received = self.inner.receive().await?;
-        self.wait_for(1).await;
-        Ok(received)
+    fn on_connect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
+        self.inner.on_connect_hook()
+    }
+
+    /// Hands back a batch whose release a stop did not wait for.
+    fn on_disconnect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
+        let mut waiting = (self.waiting.lock()).unwrap_or_else(PoisonError::into_inner);
+        let Some((batch, _)) = waiting.take() else {
+            return self.inner.on_disconnect_hook();
+        };
+        Some(Box::pin(async move {
+            let nacked = nack_at_stop(self.commit_requires_order(), Some(batch)).await;
+            if let Some(hook) = self.inner.on_disconnect_hook() {
+                hook.await?;
+            }
+            nacked
+        }))
     }
 
     async fn receive_batch(&mut self, max_messages: usize) -> Result<ReceivedBatch, ConsumerError> {
-        let batch = self.inner.receive_batch(max_messages).await?;
-        self.wait_for(batch.messages.len()).await;
+        let waiting = (self.waiting.get_mut()).unwrap_or_else(PoisonError::into_inner);
+        if waiting.is_none() {
+            let batch = self.inner.receive_batch(max_messages).await?;
+            if batch.messages.is_empty() {
+                return Ok(batch);
+            }
+            let wait = (self.state).reserve(batch.messages.len(), self.per_message);
+            if wait.is_zero() {
+                return Ok(batch);
+            }
+            *waiting = Some((batch, Instant::now() + wait));
+        }
+        if let Some((_, release_at)) = waiting {
+            tokio::time::sleep_until(*release_at).await;
+        }
+        let Some((batch, release_at)) = waiting.take() else {
+            return Ok(ReceivedBatch::empty());
+        };
+        // Only after a cancelled read that had asked for more.
+        if batch.messages.len() > max_messages {
+            let (first, rest) = split(batch, max_messages);
+            *waiting = Some((rest, release_at));
+            return Ok(first);
+        }
         Ok(batch)
     }
 
@@ -165,7 +198,7 @@ impl MessagePublisher for LimiterPublisher {
 mod tests {
     use super::*;
     use crate::CanonicalMessage;
-    use crate::traits::MessagePublisher;
+    use crate::traits::{MessageDisposition, MessagePublisher};
     use async_trait::async_trait;
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex as StdMutex};
@@ -291,5 +324,53 @@ mod tests {
             elapsed >= Duration::from_millis(450),
             "10 messages at 20/s should take ~500ms, took {elapsed:?}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_waiting_for_its_release_survives_a_cancelled_read_and_a_stop() {
+        let commits = Arc::new(StdMutex::new(Vec::new()));
+        let batch = |texts: &[&str]| {
+            let commits = commits.clone();
+            ReceivedBatch {
+                messages: texts.iter().map(|text| CanonicalMessage::from(*text)).collect(),
+                commit: Box::new(move |dispositions| {
+                    commits.lock().unwrap().push(dispositions);
+                    Box::pin(async { Ok(()) })
+                }),
+            }
+        };
+        struct Batches(StdMutex<VecDeque<ReceivedBatch>>);
+        #[async_trait]
+        impl MessageConsumer for Batches {
+            fn commit_requires_order(&self) -> bool {
+                false
+            }
+            async fn receive_batch(&mut self, _: usize) -> Result<ReceivedBatch, ConsumerError> {
+                Ok(self.0.get_mut().unwrap().pop_front().expect("a batch"))
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+        let source = Batches(StdMutex::new([batch(&["1", "2"]), batch(&["3"])].into()));
+        let config = LimiterMiddleware {
+            messages_per_second: 1.0,
+        };
+        let mut limiter = LimiterConsumer::new(Box::new(source), &config).unwrap();
+
+        let stop = Duration::from_millis(10);
+        let cancelled = tokio::time::timeout(stop, limiter.receive_batch(10)).await;
+        assert!(cancelled.is_err());
+        for expected in ["1", "2"] {
+            let one = limiter.receive_batch(1).await.unwrap();
+            assert_eq!(one.messages[0].get_payload_str(), expected);
+            (one.commit)(vec![MessageDisposition::Ack]).await.unwrap();
+        }
+        let cancelled = tokio::time::timeout(stop, limiter.receive_batch(10)).await;
+        assert!(cancelled.is_err());
+        limiter.on_disconnect_hook().unwrap().await.unwrap();
+        let commits = commits.lock().unwrap();
+        assert!(matches!(commits[0][..], [MessageDisposition::Ack, MessageDisposition::Ack]));
+        assert!(matches!(commits[1][..], [MessageDisposition::Nack]));
     }
 }

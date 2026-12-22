@@ -127,6 +127,7 @@ const fn derived<T: schemars::JsonSchema>() -> Option<fn() -> Value> {
 }
 
 #[cfg(not(feature = "schema"))]
+#[allow(clippy::extra_unused_type_parameters)]
 const fn derived<T>() -> Option<fn() -> Value> {
     None
 }

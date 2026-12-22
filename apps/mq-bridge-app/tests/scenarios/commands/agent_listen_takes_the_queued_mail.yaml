@@ -1,0 +1,22 @@
+# yaml-language-server: $schema=../scenario.schema.json
+description: |
+  `agent-listen --wait 0` writes the mail that is already queued and exits. A second run finds
+  nothing, and a name that would leave the agent folder is refused. Without `--to` the mail goes to
+  a file in the temp folder.
+env: {MQB_AGENTS_DIR: "{{dir}}/agents", TMPDIR: "{{dir}}", TMP: "{{dir}}", XDG_RUNTIME_DIR: "{{dir}}"}
+files:
+  in.jsonl: {rows: 3}
+steps:
+  - run: [copy, "file://{{dir}}/in.jsonl?format=raw", "spool://{{dir}}/agents/bob?metadata_extension=", --drain]
+  - run: [agent-listen, bob, --wait, "0", --to, "file://{{dir}}/mail.jsonl?format=raw"]
+    exit: {output_contains: [copied 3 rows]}
+  - run: [agent-listen, bob, --wait, "0", --to, "file://{{dir}}/mail.jsonl?format=raw"]
+    exit: {output_contains: [copied 0 rows]}
+  - run: [copy, "file://{{dir}}/in.jsonl?format=raw", "spool://{{dir}}/agents/bob?metadata_extension=", --drain]
+  - run: [agent-listen, bob, --wait, "0"]
+    exit: {output_contains: [writing mail to, copied 3 rows]}
+  - run: [agent-listen, ../bob, --wait, "0"]
+    exit: {code: nonzero, output_contains: ["invalid agent name '../bob'"]}
+expect:
+  - {files: [mail.jsonl], ids: 3}
+  - {files: [mqb-agent-bob.jsonl], ids: 3}

@@ -331,4 +331,30 @@ mod tests {
         let trusted = crate::models::TlsConfig::new().with_ca_file(ca.to_string_lossy());
         assert_eq!(get(trusted).await.unwrap(), "ok");
     }
+
+    #[tokio::test]
+    async fn a_client_certificate_is_presented_to_the_server() {
+        let server = crate::support::tls::MutualTlsServer::start().await;
+        let get = |tls: crate::models::TlsConfig| {
+            let url = server.url.clone();
+            async move {
+                let mut config: HttpBulkConfig =
+                    serde_json::from_value(serde_json::json!({ "url": url }))?;
+                config.tls = tls;
+                let connection = Connection::new(&config)?;
+                anyhow::Ok(connection.http.get(url).send().await?.text().await?)
+            }
+        };
+        assert!(get(server.anonymous()).await.is_err());
+        assert!(get(server.presenting("stranger")).await.is_err());
+        assert_eq!(get(server.presenting("client")).await.unwrap(), "ok");
+
+        // `$.bundled` takes the rustls config built here instead of reqwest's own. It can't
+        // trust a private server, so only the client certificate is checked.
+        let bundled = |tls: crate::models::TlsConfig| {
+            get(tls.with_ca_file("$.bundled").with_insecure(true))
+        };
+        assert!(bundled(server.anonymous()).await.is_err());
+        assert_eq!(bundled(server.presenting("client")).await.unwrap(), "ok");
+    }
 }

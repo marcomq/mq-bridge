@@ -185,6 +185,24 @@ impl EndpointType {
         }
     }
 
+    /// The `load_mode` of a SQL or MongoDB endpoint.
+    pub fn load_mode(&self) -> Option<SqlLoadMode> {
+        match self {
+            Self::Sqlx(config) => config.load_mode,
+            Self::MongoDb(config) => config.load_mode,
+            _ => None,
+        }
+    }
+
+    /// The `load_mode` field, or `None` for an endpoint type without one.
+    pub fn load_mode_mut(&mut self) -> Option<&mut Option<SqlLoadMode>> {
+        match self {
+            Self::Sqlx(config) => Some(&mut config.load_mode),
+            Self::MongoDb(config) => Some(&mut config.load_mode),
+            _ => None,
+        }
+    }
+
     pub(crate) fn output_legs_mut(&mut self) -> Vec<&mut Endpoint> {
         match self {
             Self::Fanout(legs) => legs.iter_mut().collect(),
@@ -1132,7 +1150,7 @@ with_string_setters!(StaticConfig { with_body => body });
 with_value_setters!(EncryptionConfig { with_cipher => cipher: CipherKind, with_decrypt_keys => decrypt_keys: HashMap<String, String>, with_on_error => on_error: InputErrorPolicy });
 with_string_setters!(EncryptionConfig { with_key_id => key_id, with_key => key });
 
-with_optional_setters!(AwsConfig { with_max_messages => max_messages: i32, with_wait_time_seconds => wait_time_seconds: i32 });
+with_optional_setters!(AwsConfig { with_max_messages => max_messages: i32, with_wait_time_seconds => wait_time_seconds: i32, with_receive_concurrency => receive_concurrency: usize });
 with_value_setters!(AwsConfig { with_binary_payload_mode => binary_payload_mode: bool });
 with_value_setters!(KafkaConfig { with_tls => tls: TlsConfig, with_source_metadata => source_metadata: bool, with_delayed_ack => delayed_ack: bool });
 with_optional_setters!(KafkaConfig { with_shared => shared: bool, with_partitions => partitions: i32, with_create_topic => create_topic: bool });

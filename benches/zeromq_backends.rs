@@ -18,7 +18,7 @@ use mq_bridge::endpoints::zeromq::{
 use mq_bridge::models::{ZeroMqConfig, ZeroMqFormat, ZeroMqSocketType};
 use mq_bridge::traits::{MessageConsumer, MessagePublisher};
 
-const N: usize = 200_000;
+const N: usize = 1_000_000;
 const PAYLOAD_BYTES: usize = 64;
 const BATCH: usize = 1_000;
 
@@ -101,7 +101,11 @@ async fn main() {
     // every send through a per-job oneshot-ack actor, so Raw (one job per message)
     // exposes that serialization while Json (one job per batch) hides it. omq sends
     // direct (&self, no ack channel), so it is largely format-insensitive.
-    for format in [ZeroMqFormat::Json, ZeroMqFormat::Raw] {
+    for format in [
+        ZeroMqFormat::Json,
+        ZeroMqFormat::Raw,
+        ZeroMqFormat::RawFramed,
+    ] {
         println!("format = {format:?}");
 
         let (c, p) = configs(&next_url(), format.clone());

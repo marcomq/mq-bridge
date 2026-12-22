@@ -1,38 +1,31 @@
 //! the-benchmarker/web-frameworks server for mq-bridge (Rust).
 //!
-//! Implements the suite's v2 scenario on `0.0.0.0:3000`:
+//! Implements the v2 scenario (SCENARIO.md) on `0.0.0.0:3000`:
 //!
-//! | Method | Path                   | Response                                   |
-//! |--------|------------------------|--------------------------------------------|
-//! | GET    | `/`                    | 200, empty body                            |
-//! | GET    | `/user/:id`            | `{"id":"00000042"}`                        |
-//! | POST   | `/user`                | 200, empty body                            |
-//! | GET    | `/serialization?seed=` | array of 100 `{"seed":"abcdefgh"}`         |
-//! | POST   | `/deserialization`     | `{"count":100,"checksum":4950}`            |
+//! | Method | Path                   | Response                                    |
+//! |--------|------------------------|---------------------------------------------|
+//! | GET    | `/`                    | 200, empty body                             |
+//! | GET    | `/user/:id`            | `{"id":"00000042"}`                         |
+//! | POST   | `/user`                | 200, empty body                             |
+//! | GET    | `/serialization?seed=` | array of 100 `{"seed":"abcdefgh"}`          |
+//! | POST   | `/deserialization`     | `{"count":100,"checksum":4950}`             |
 //! | POST   | `/upload`              | first byte, last byte and SHA-256 of a file |
 //!
-//! Design notes
-//! ------------
-//! * mq-bridge's HTTP path filter is an exact match, so it can't express the
-//!   `/user/:id` path parameter. A single catch-all `http -> response` route
-//!   reaches the handler, which dispatches on the request's method and path.
-//! * The route uses the inline-response fast path: HTTP framing runs on the
-//!   Tokio multi-thread runtime, one task per connection, bypassing the route
-//!   worker/disposition pipeline.
-//! * The handler reads only `content-type`, so no other header is copied into
-//!   the metadata.
-//! * A `metadata` middleware on the output drops the `correlation_id` header.
+//! mq-bridge's HTTP path filter is an exact match, so it can't express `/user/:id`.
+//! A single catch-all `http -> response` route passes every request to `handle`,
+//! which dispatches on the method and path. The route runs on the inline-response
+//! fast path: one task per connection, without the route worker pipeline.
 
-use std::fmt::{self, Write};
+use std::fmt;
 use std::marker::PhantomData;
 
-use mq_bridge::endpoints::http::{HttpRequestExt, HTTP_STATUS_CODE};
+use mq_bridge::endpoints::http::{HTTP_STATUS_CODE, HttpRequestExt};
 use mq_bridge::models::{
     Endpoint, EndpointType, HttpConfig, HttpServerProtocol, MetadataMiddleware, Middleware,
 };
 use mq_bridge::{CanonicalMessage, Handled, HandlerError, Route};
-use serde::de::{Deserialize, Deserializer, Error, IgnoredAny, MapAccess, Visitor};
-use serde::Serialize;
+use serde::de::{Deserializer, MapAccess, Visitor, value::MapAccessDeserializer};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 #[global_allocator]
@@ -72,45 +65,32 @@ struct Upload {
     checksum: String,
 }
 
-#[derive(serde::Deserialize)]
-#[serde(field_identifier, rename_all = "lowercase")]
-enum Key {
-    Items,
-    Id,
-    #[serde(other)]
-    Other,
+#[derive(Deserialize)]
+struct Items {
+    items: Vec<Object<Item>>,
 }
 
-/// One field of a JSON object: `items` if `ITEMS`, else `id`. A derived struct
-/// would also accept a JSON array.
-struct Field<const ITEMS: bool, T>(T);
+#[derive(Deserialize)]
+struct Item {
+    id: f64,
+}
 
-type Items = Field<true, Vec<Field<false, f64>>>;
+/// A `T` read from a JSON object. A derived struct alone would also accept an array.
+struct Object<T>(T);
 
-impl<'de, const ITEMS: bool, T: Deserialize<'de>> Deserialize<'de> for Field<ITEMS, T> {
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ObjectVisitor<const ITEMS: bool, T>(PhantomData<T>);
+        struct ObjectVisitor<T>(PhantomData<T>);
 
-        impl<'de, const ITEMS: bool, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<ITEMS, T> {
-            type Value = Field<ITEMS, T>;
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
+            type Value = Object<T>;
 
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
                 f.write_str("a JSON object")
             }
 
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-                let mut found = None;
-                while let Some(key) = map.next_key()? {
-                    match (key, ITEMS) {
-                        (Key::Items, true) | (Key::Id, false) => found = Some(map.next_value()?),
-                        _ => {
-                            map.next_value::<IgnoredAny>()?;
-                        }
-                    }
-                }
-                found
-                    .map(Field)
-                    .ok_or_else(|| M::Error::missing_field(if ITEMS { "items" } else { "id" }))
+            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(Object)
             }
         }
 
@@ -123,20 +103,16 @@ fn empty() -> CanonicalMessage {
     CanonicalMessage::new(Vec::new(), None)
 }
 
-fn json<T: Serialize + ?Sized>(value: &T) -> Reply {
-    let body = serde_json::to_vec(value).map_err(|_| "500")?;
-    Ok(CanonicalMessage::new(body, None).with_metadata_kv("content-type", "application/json"))
+fn json(value: &impl Serialize) -> Reply {
+    let reply = CanonicalMessage::from_type(value).map_err(|_| "500")?;
+    Ok(reply.with_metadata_kv("content-type", "application/json"))
 }
 
 /// The `content-type` without its parameters, in lower case.
 fn media_type(msg: &CanonicalMessage) -> String {
     let value = msg.get_metadata("content-type").unwrap_or("");
-    value
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase()
+    let essence = value.split_once(';').map_or(value, |(essence, _)| essence);
+    essence.trim().to_ascii_lowercase()
 }
 
 fn user(raw_id: &str) -> Reply {
@@ -157,7 +133,7 @@ fn serialization(query: &str) -> Reply {
     if name != "seed" || seed.len() != 8 || !seed.bytes().all(|b| b.is_ascii_lowercase()) {
         return Err(BAD_REQUEST);
     }
-    json(&[Seed { seed: &seed }; ITEM_COUNT][..])
+    json(&[Seed { seed: &seed }; ITEM_COUNT].as_slice())
 }
 
 fn deserialization(msg: &CanonicalMessage) -> Reply {
@@ -172,14 +148,14 @@ fn deserialization(msg: &CanonicalMessage) -> Reply {
     if !msg.http_query().is_empty() {
         return Err(BAD_REQUEST);
     }
-    let Field(items): Items = serde_json::from_slice(&msg.payload).map_err(|_| BAD_REQUEST)?;
+    let Object(Items { items }) = msg.parse().map_err(|_| BAD_REQUEST)?;
     let valid = |id: f64| (0.0..=MAX_ID).contains(&id) && id.fract() == 0.0;
-    if items.len() != ITEM_COUNT || !items.iter().all(|item| valid(item.0)) {
+    if items.len() != ITEM_COUNT || !items.iter().all(|item| valid(item.0.id)) {
         return Err(BAD_REQUEST);
     }
     json(&Summary {
         count: items.len(),
-        checksum: items.iter().map(|item| item.0 as u64).sum(),
+        checksum: items.iter().map(|item| item.0.id as u64).sum(),
     })
 }
 
@@ -216,14 +192,10 @@ async fn upload(msg: &CanonicalMessage) -> Reply {
             last_byte = chunk.last().copied().or(last_byte);
             hash.update(&chunk);
         }
-        let mut checksum = String::with_capacity(64);
-        for byte in hash.finalize() {
-            let _ = write!(checksum, "{byte:02x}");
-        }
         reply = Some(Upload {
             first_byte,
             last_byte,
-            checksum,
+            checksum: base16ct::lower::encode_string(&hash.finalize()),
         });
     }
     json(&reply.ok_or(BAD_REQUEST)?)
@@ -247,25 +219,26 @@ async fn handle(msg: CanonicalMessage) -> Result<Handled, HandlerError> {
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> mq_bridge::anyhow::Result<()> {
     let listen = std::env::var("MQB_LISTEN").unwrap_or_else(|_| "0.0.0.0:3000".to_string());
 
     // No method/path filter: every request reaches the handler, which routes it.
     let mut http = HttpConfig::new(listen).with_inline_response_fast_path(true);
+    // The only request header the handler reads; no other becomes metadata.
     http.forward_headers = Some(vec!["content-type".to_string()]);
     http.server_protocol = HttpServerProtocol::Http1Only;
     http.concurrency_limit = Some(65_536);
-    http.internal_buffer_size = Some(16_384);
 
     let input = Endpoint::new(EndpointType::Http(http));
-    let output =
-        Endpoint::new_response().add_middleware(Middleware::Metadata(MetadataMiddleware {
-            remove: vec!["correlation_id".to_string()],
-            ..Default::default()
-        }));
+    // Otherwise every reply carries a generated `correlation_id` header.
+    let drop_correlation_id = MetadataMiddleware {
+        remove: vec!["correlation_id".to_string()],
+        ..Default::default()
+    };
+    let output = Endpoint::new_response().add_middleware(Middleware::Metadata(drop_correlation_id));
 
-    let route = Route::new(input, output).with_handler(|msg| handle(msg));
-    let handle = route.run("the-benchmarker").await?;
-    handle.join().await?;
+    let route = Route::new(input, output).with_handler(handle);
+    let running = route.run("the-benchmarker").await?;
+    running.join().await?;
     Ok(())
 }

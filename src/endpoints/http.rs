@@ -2452,6 +2452,7 @@ fn basic_auth_header_value(basic_auth: Option<&(String, String)>) -> Option<Stri
     })
 }
 
+pub(crate) mod inline_route;
 mod pool;
 mod publisher;
 mod static_files;

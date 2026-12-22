@@ -8,7 +8,7 @@
 use super::dynamic::reject_unsupported_call_metadata;
 use super::proto;
 use super::{
-    GRPC_ACK_CONCURRENCY, GRPC_BATCH_POLL_MS, bridge_to_canonical, configured_client, make_endpoint,
+    GRPC_ACK_CONCURRENCY, bridge_to_canonical, configured_client, make_endpoint, next_ready,
 };
 use crate::models::GrpcConfig;
 use crate::traits::{
@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tonic::Request;
 use tonic::transport::Channel;
-use tracing::{debug, error, info, trace, warn};
+use tracing::{debug, error, info, warn};
 
 use super::dynamic::DynamicConsumer;
 use super::server::ServerModeConsumer;
@@ -187,7 +187,7 @@ async fn subscribe(
 
 impl ClientModeConsumer {
     pub(super) async fn new(config: &GrpcConfig, url: &str) -> Result<Self> {
-        debug!(grpc_url = %url, "Creating gRPC client consumer (client mode)");
+        debug!(grpc_url = %crate::support::redact::url_password(url), "Creating gRPC client consumer (client mode)");
         reject_unsupported_call_metadata(config, "Bridge client")?;
         let endpoint = make_endpoint(config, url).await?;
         let channel = endpoint.connect().await?;
@@ -196,7 +196,7 @@ impl ClientModeConsumer {
             .topic
             .clone()
             .unwrap_or_else(|| "default".to_string());
-        debug!(grpc_url = %config.url, subscribe_topic = %topic, "gRPC client consumer subscribing to topic");
+        debug!(grpc_url = %crate::support::redact::url_password(&config.url), subscribe_topic = %topic, "gRPC client consumer subscribing to topic");
         // A fresh id per consumer, not the topic: competing consumers on one topic would
         // otherwise share a pending set, so the first ack would remove the entry and every
         // other consumer's ack for the same message would be rejected as unknown. Set
@@ -210,7 +210,7 @@ impl ClientModeConsumer {
             .or(config.timeout_ms)
             .map(Duration::from_millis);
         let stream = subscribe(&mut client, &topic, &consumer_id, request_timeout).await?;
-        info!(grpc_url = %url, "gRPC client consumer connected and subscription started");
+        info!(grpc_url = %crate::support::redact::url_password(url), "gRPC client consumer connected and subscription started");
         Ok(Self {
             client,
             stream,
@@ -228,7 +228,7 @@ impl MessageConsumer for ClientModeConsumer {
         self.exit_on_empty = exit_on_empty;
     }
 
-    /// Blocks on the first message; polls briefly for subsequent ones to fill the batch.
+    /// Waits for the first message; the rest of the batch is what has arrived already.
     async fn receive_batch(
         &mut self,
         max_messages: usize,
@@ -241,28 +241,27 @@ impl MessageConsumer for ClientModeConsumer {
             let result = if messages.is_empty() {
                 // Drain mode: a brief idle timeout on the first message yields an empty batch.
                 match crate::traits::drain_gated(self.exit_on_empty, self.stream.message()).await {
-                    Some(r) => Ok(r),
+                    Some(result) => result,
                     None => return Ok(crate::outcomes::ReceivedBatch::empty()),
                 }
             } else {
-                tokio::time::timeout(
-                    Duration::from_millis(GRPC_BATCH_POLL_MS),
-                    self.stream.message(),
-                )
-                .await
+                match next_ready(&mut self.stream) {
+                    Some(result) => result,
+                    None => break,
+                }
             };
             match result {
-                Ok(Ok(Some(msg))) => {
+                Ok(Some(msg)) => {
                     message_ids.push(msg.id.clone());
                     messages.push(bridge_to_canonical(msg));
                     if messages.len() >= max_messages {
                         break;
                     }
                 }
-                Ok(Ok(None)) if !messages.is_empty() => break,
+                Ok(None) if !messages.is_empty() => break,
                 // The server closes a subscriber that fell behind and replays what it
                 // retained to the next subscription under the same id.
-                Ok(Ok(None)) if !resubscribed => {
+                Ok(None) if !resubscribed => {
                     debug!(consumer_id = %self.consumer_id, "gRPC stream closed by server, subscribing again");
                     self.stream = subscribe(
                         &mut self.client,
@@ -274,16 +273,12 @@ impl MessageConsumer for ClientModeConsumer {
                     .map_err(ConsumerError::Connection)?;
                     resubscribed = true;
                 }
-                Ok(Ok(None)) => {
+                Ok(None) => {
                     return Err(ConsumerError::Connection(anyhow::anyhow!(
                         "gRPC server closed the subscription again right after it was opened"
                     )));
                 }
-                Err(_) => {
-                    trace!("gRPC stream poll timed out while filling batch (normal exit)");
-                    break;
-                }
-                Ok(Err(e)) => {
+                Err(e) => {
                     error!("gRPC stream returned error while receiving: {:?}", e);
                     return Err(ConsumerError::Connection(e.into()));
                 }

@@ -28,6 +28,7 @@ use tokio_rustls::TlsAcceptor;
 use tokio_websockets::{ClientBuilder, Connector, Message, ServerBuilder, WebSocketStream};
 use tracing::{debug, trace, warn};
 
+pub(crate) mod direct_route;
 mod reply_buffer;
 use reply_buffer::ReplyBuffer;
 
@@ -698,8 +699,15 @@ async fn handle_routed_connection(
     error_replies: bool,
 ) -> anyhow::Result<()> {
     let Some((ws_stream, metadata)) =
-        accept_websocket_connection(stream, tls, authorization, expected_path, message_id_header)
-            .await?
+        accept_websocket_connection(
+            stream,
+            tls,
+            authorization,
+            expected_path,
+            message_id_header,
+            true,
+        )
+        .await?
     else {
         return Ok(());
     };
@@ -895,6 +903,7 @@ async fn handle_direct_connection(
         server.admission.authorization.clone(),
         server.expected_path.clone(),
         server.message_id_header.clone(),
+        server.handler.is_some(),
     )
     .await?
     else {
@@ -1017,10 +1026,18 @@ async fn accept_websocket_connection(
     authorization: Option<Arc<str>>,
     expected_path: Option<String>,
     message_id_header: String,
+    with_headers: bool,
 ) -> anyhow::Result<Option<(ServerWebSocketStream, HandshakeMetadata)>> {
     tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
-        accept_websocket_handshake(stream, tls, authorization, expected_path, message_id_header),
+        accept_websocket_handshake(
+            stream,
+            tls,
+            authorization,
+            expected_path,
+            message_id_header,
+            with_headers,
+        ),
     )
     .await
     .map_err(|_| anyhow::anyhow!("WebSocket handshake timed out"))?
@@ -1032,6 +1049,8 @@ async fn accept_websocket_handshake(
     authorization: Option<Arc<str>>,
     expected_path: Option<String>,
     message_id_header: String,
+    // Only a handler reads the request headers.
+    with_headers: bool,
 ) -> anyhow::Result<Option<(ServerWebSocketStream, HandshakeMetadata)>> {
     let stream = if let Some(acceptor) = tls {
         // The request line is encrypted, so a wrong path is closed after the upgrade.
@@ -1084,7 +1103,7 @@ async fn accept_websocket_handshake(
         headers: HashMap::new(),
     };
 
-    for (name, value) in request.headers() {
+    for (name, value) in request.headers().iter().filter(|_| with_headers) {
         let name_str = name.as_str();
         if matches!(
             name_str,
@@ -1290,7 +1309,7 @@ mod tests {
 
         let accepted = tokio::time::timeout(
             HANDSHAKE_TIMEOUT * 2,
-            accept_websocket_connection(stream, None, None, None, "message-id".to_string()),
+            accept_websocket_connection(stream, None, None, None, "message-id".to_string(), true),
         )
         .await
         .expect("the handshake must not wait for ever");
@@ -1491,6 +1510,38 @@ mod tests {
             .await
             .expect_err("an unknown certificate must not be accepted");
         assert!(matches!(error, PublisherError::Connection(_)), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn a_listener_with_a_ca_file_takes_only_clients_with_a_known_certificate() {
+        let (_server_dir, server_cert, server_key) = localhost_certificate();
+        let (_client_dir, client_cert, client_key) = localhost_certificate();
+        let (_stranger_dir, stranger_cert, stranger_key) = localhost_certificate();
+        let mut config = tls_listener_config(&server_cert, &server_key);
+        config.tls = config.tls.with_ca_file(&client_cert);
+        let mut consumer = listener_with(config).await;
+
+        let trusting = TlsConfig::new().with_ca_file(&server_cert);
+        let publisher = |tls| {
+            WebSocketPublisher::new(
+                &WebSocketConfig::new(consumer.url().to_string()).with_tls(tls),
+            )
+        };
+        let stranger = trusting
+            .clone()
+            .with_client_cert(stranger_cert, stranger_key);
+        for (client, tls) in [("anonymous", trusting.clone()), ("stranger", stranger)] {
+            let sent = publisher(tls).send(CanonicalMessage::from_vec(client)).await;
+            assert!(sent.is_err(), "{client} got through");
+        }
+
+        publisher(trusting.with_client_cert(client_cert, client_key))
+            .send(CanonicalMessage::from_vec("known"))
+            .await
+            .expect("a known client is let in");
+        let batch = consumer.receive_batch(10).await.expect("receives");
+        assert_eq!(batch.messages.len(), 1);
+        assert_eq!(batch.messages[0].get_payload_str(), "known");
     }
 
     #[tokio::test]

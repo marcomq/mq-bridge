@@ -8,6 +8,10 @@ use super::*;
 /// How long a claim locks a document before another consumer may take it.
 const LEASE_SECS: i64 = 60;
 
+/// Collection, claim token and `locked_until`.
+type Claim = (Collection<Document>, String, i64);
+type UnusedClaim = Unused<Claim, fn(Claim) -> BoxFuture<'static, ()>>;
+
 /// A consumer that receives messages from a MongoDB collection, treating it like a queue (locking).
 pub struct MongoDbConsumer {
     collection: Collection<Document>,
@@ -18,6 +22,7 @@ pub struct MongoDbConsumer {
     receive_query: Option<Document>,
     exit_on_empty: bool,
     drain_deadline: Option<Instant>,
+    claims: Claims,
 }
 
 impl MongoDbConsumer {
@@ -83,6 +88,7 @@ impl MongoDbConsumer {
             receive_query,
             exit_on_empty: false,
             drain_deadline: None,
+            claims: Claims::default(),
         })
     }
 }
@@ -126,7 +132,8 @@ impl MessageConsumer for MongoDbConsumer {
     async fn receive_batch(&mut self, max_messages: usize) -> Result<ReceivedBatch, ConsumerError> {
         let extra_filter = self.receive_query.clone().unwrap_or_default();
         loop {
-            // Always try to poll for a batch first.
+            // Always try to poll for a batch first. Its lease starts after the wait.
+            self.claims.released().await;
             let now = SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .context("System time is before UNIX EPOCH")?
@@ -137,20 +144,34 @@ impl MessageConsumer for MongoDbConsumer {
             // this token distinguishes the documents this poll actually won.
             let claim_token = fast_uuid_v7::gen_id_string();
 
-            let claimed_docs = self
-                .find_and_claim_documents(
-                    extra_filter.clone(),
-                    max_messages,
-                    now,
-                    locked_until,
-                    &claim_token,
+            let claimed = self
+                .claims
+                .run(
+                    Box::pin(find_and_claim_documents(
+                        self.collection.clone(),
+                        extra_filter.clone(),
+                        max_messages,
+                        now,
+                        locked_until,
+                        claim_token.clone(),
+                    )),
+                    release_claim(&self.collection, locked_until, &claim_token),
                 )
-                .await?;
+                .await;
+            let claimed_docs = match claimed {
+                Ok(docs) => docs,
+                Err(error) => {
+                    // It may have locked documents before it failed.
+                    let release = release_claim(&self.collection, locked_until, &claim_token);
+                    self.claims.release(release(()));
+                    return Err(error.into());
+                }
+            };
 
             if !claimed_docs.is_empty() {
                 self.drain_deadline = None;
                 let (messages, commit) =
-                    self.process_claimed_documents(claimed_docs, claim_token)?;
+                    self.process_claimed_documents(claimed_docs, claim_token, locked_until)?;
                 return Ok(ReceivedBatch { messages, commit });
             }
 
@@ -230,6 +251,13 @@ impl MessageConsumer for MongoDbConsumer {
         self.exit_on_empty = exit_on_empty;
     }
 
+    fn on_disconnect_hook(&self) -> Option<BoxFuture<'_, anyhow::Result<()>>> {
+        Some(Box::pin(async {
+            self.claims.settle().await;
+            Ok(())
+        }))
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -293,67 +321,12 @@ impl MongoDbConsumer {
         }
     }
 
-    /// Atomically finds and claims one or more documents.
-    async fn find_and_claim_documents(
-        &self,
-        extra_filter: Document,
-        limit: usize,
-        now: i64,
-        locked_until: i64,
-        claim_token: &str,
-    ) -> anyhow::Result<Vec<Document>> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-
-        let base_filter = if extra_filter.is_empty() {
-            Self::available_message_filter(now)
-        } else {
-            doc! { "$and": [Self::available_message_filter(now), extra_filter] }
-        };
-
-        // 1. Find a batch of available documents.
-        let mut cursor = self
-            .collection
-            .find(base_filter.clone())
-            .limit(limit as i64)
-            .projection(doc! { "_id": 1 })
-            .sort(queue_order())
-            .await?;
-
-        // Any `_id` type is claimable — ObjectId, string, integer, UUID binary. Restricting
-        // this to UUIDs would silently skip documents `try_claim_document` picks up fine.
-        let mut ids_to_claim: Vec<Bson> = Vec::new();
-        while let Some(result) = cursor.next().await {
-            if let Ok(doc) = result {
-                if let Some(id) = doc.get("_id") {
-                    ids_to_claim.push(id.clone());
-                }
-            }
-        }
-
-        if ids_to_claim.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // 2. Attempt to atomically claim the batch of documents.
-        let mut update_filter = doc! { "_id": { "$in": &ids_to_claim } };
-        update_filter.extend(base_filter);
-
-        let update = doc! { "$set": { "locked_until": locked_until, "claim_token": claim_token } };
-        let update_result = self.collection.update_many(update_filter, update).await?;
-
-        // If we successfully modified any documents, retrieve their full content.
-        if update_result.modified_count > 0 {
-            self.get_documents_by_ids(&ids_to_claim, locked_until, claim_token)
-                .await
-        } else {
-            Ok(Vec::new())
-        }
-    }
-
     /// Atomically finds and locks a document matching the filter.
-    async fn try_claim_document(&self, extra_filter: Document) -> anyhow::Result<Option<Received>> {
+    async fn try_claim_document(
+        &mut self,
+        extra_filter: Document,
+    ) -> anyhow::Result<Option<Received>> {
+        self.claims.released().await;
         let now = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)?
             .as_secs() as i64;
@@ -375,12 +348,15 @@ impl MongoDbConsumer {
             .sort(queue_order()) // Oldest insert first
             .build();
 
-        match self
-            .collection
-            .find_one_and_update(filter, update)
-            .with_options(options)
-            .await
-        {
+        let collection = self.collection.clone();
+        let claim = Box::pin(async move {
+            collection
+                .find_one_and_update(filter, update)
+                .with_options(options)
+                .await
+        });
+        let release = release_claim(&self.collection, locked_until, &claim_token);
+        match self.claims.run(claim, release).await {
             Ok(Some(doc)) => {
                 let id_val = doc
                     .get("_id")
@@ -391,9 +367,10 @@ impl MongoDbConsumer {
 
                 let (reply_collection_name, correlation_id) = msg.reply_address();
                 let db = self.db.clone();
-                let collection_clone = self.collection.clone();
+                let unused = self.unused_claim(claim_token, locked_until);
 
                 let commit = Box::new(move |disposition: MessageDisposition| {
+                    let (collection_clone, claim_token, _) = unused.take();
                     Box::pin(async move {
                         match disposition {
                             MessageDisposition::Reply(resp) => {
@@ -453,39 +430,22 @@ impl MongoDbConsumer {
                 }))
             }
             Ok(None) => Ok(None), // No document found or claimed
-            Err(e) => Err(e.into()),
+            Err(e) => {
+                // It may have locked the document before it failed.
+                let release = release_claim(&self.collection, locked_until, &claim_token);
+                self.claims.release(release(()));
+                Err(e.into())
+            }
         }
     }
 
-    /// Retrieves the documents this claim locked.
-    ///
-    /// The candidate ids were gathered before the update, so a concurrent consumer may
-    /// have taken some of them. `locked_until` alone cannot separate the claims — two
-    /// consumers polling in the same second write the same value — so the unique
-    /// `claim_token` is what restricts the result to the documents this call won.
-    async fn get_documents_by_ids(
-        &self,
-        claimed_ids: &[Bson],
-        locked_until: i64,
-        claim_token: &str,
-    ) -> anyhow::Result<Vec<Document>> {
-        let filter = doc! {
-            "_id": { "$in": claimed_ids },
-            "locked_until": locked_until,
-            "claim_token": claim_token
-        };
-        let mut cursor = self
-            .collection
-            .find(filter)
-            .projection(doc! { "_id": 1, "payload": 1, "metadata": 1 })
-            .sort(queue_order())
-            .await?;
-
-        let mut documents = Vec::new();
-        while let Some(result) = cursor.next().await {
-            documents.push(result?);
-        }
-        Ok(documents)
+    /// What a commit needs of its claim, which ends if the commit is dropped unused.
+    fn unused_claim(&self, claim_token: String, locked_until: i64) -> UnusedClaim {
+        let claim = (self.collection.clone(), claim_token, locked_until);
+        self.claims
+            .until_used(claim, |(collection, claim_token, locked_until)| {
+                release_claim(&collection, locked_until, &claim_token)(())
+            })
     }
 
     /// Processes a vector of claimed BSON documents into canonical messages and a single batch commit function.
@@ -493,6 +453,7 @@ impl MongoDbConsumer {
         &self,
         docs: Vec<Document>,
         claim_token: String,
+        locked_until: i64,
     ) -> anyhow::Result<(Vec<CanonicalMessage>, BatchCommitFunc)> {
         let mut messages = Vec::with_capacity(docs.len());
         let mut ids = Vec::with_capacity(docs.len());
@@ -512,10 +473,11 @@ impl MongoDbConsumer {
         }
 
         trace!(count = messages.len(), collection = %self.collection_name, message_ids = ?LazyMessageIds(&messages), "Received batch of MongoDB documents");
-        let collection_clone = self.collection.clone();
+        let unused = self.unused_claim(claim_token, locked_until);
         let db = self.db.clone();
 
         let commit = Box::new(move |dispositions: Vec<MessageDisposition>| {
+            let (collection_clone, claim_token, _) = unused.take();
             Box::pin(async move {
                 if dispositions.len() != reply_infos.len() {
                     tracing::warn!(
@@ -537,6 +499,113 @@ impl MongoDbConsumer {
         });
 
         Ok((messages, commit))
+    }
+}
+
+/// Atomically finds and claims one or more documents.
+async fn find_and_claim_documents(
+    collection: Collection<Document>,
+    extra_filter: Document,
+    limit: usize,
+    now: i64,
+    locked_until: i64,
+    claim_token: String,
+) -> anyhow::Result<Vec<Document>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+
+    let base_filter = if extra_filter.is_empty() {
+        MongoDbConsumer::available_message_filter(now)
+    } else {
+        doc! { "$and": [MongoDbConsumer::available_message_filter(now), extra_filter] }
+    };
+
+    // 1. Find a batch of available documents.
+    let mut cursor = collection
+        .find(base_filter.clone())
+        .limit(limit as i64)
+        .projection(doc! { "_id": 1 })
+        .sort(queue_order())
+        .await?;
+
+    // Any `_id` type is claimable — ObjectId, string, integer, UUID binary. Restricting
+    // this to UUIDs would silently skip documents `try_claim_document` picks up fine.
+    let mut ids_to_claim: Vec<Bson> = Vec::new();
+    while let Some(result) = cursor.next().await {
+        if let Ok(doc) = result {
+            if let Some(id) = doc.get("_id") {
+                ids_to_claim.push(id.clone());
+            }
+        }
+    }
+
+    if ids_to_claim.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // 2. Attempt to atomically claim the batch of documents.
+    let mut update_filter = doc! { "_id": { "$in": &ids_to_claim } };
+    update_filter.extend(base_filter);
+
+    let update =
+        doc! { "$set": { "locked_until": locked_until, "claim_token": claim_token.as_str() } };
+    let update_result = collection.update_many(update_filter, update).await?;
+
+    // If we successfully modified any documents, retrieve their full content.
+    if update_result.modified_count > 0 {
+        get_documents_by_ids(&collection, &ids_to_claim, locked_until, &claim_token).await
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+/// Retrieves the documents this claim locked.
+///
+/// The candidate ids were gathered before the update, so a concurrent consumer may
+/// have taken some of them. `locked_until` alone cannot separate the claims — two
+/// consumers polling in the same second write the same value — so the unique
+/// `claim_token` is what restricts the result to the documents this call won.
+async fn get_documents_by_ids(
+    collection: &Collection<Document>,
+    claimed_ids: &[Bson],
+    locked_until: i64,
+    claim_token: &str,
+) -> anyhow::Result<Vec<Document>> {
+    let filter = doc! {
+        "_id": { "$in": claimed_ids },
+        "locked_until": locked_until,
+        "claim_token": claim_token
+    };
+    let mut cursor = collection
+        .find(filter)
+        .projection(doc! { "_id": 1, "payload": 1, "metadata": 1 })
+        .sort(queue_order())
+        .await?;
+
+    let mut documents = Vec::new();
+    while let Some(result) = cursor.next().await {
+        documents.push(result?);
+    }
+    Ok(documents)
+}
+
+/// Unlocks the documents of a claim that delivers none, so they are read again at once.
+fn release_claim<T: Send + 'static>(
+    collection: &Collection<Document>,
+    locked_until: i64,
+    claim_token: &str,
+) -> impl FnOnce(T) -> BoxFuture<'static, ()> + Send + 'static {
+    let collection = collection.clone();
+    // `locked_until` is the part with an index.
+    let filter = doc! { "locked_until": locked_until, "claim_token": claim_token };
+    move |_| {
+        Box::pin(async move {
+            let update = doc! { "$set": { "locked_until": null }, "$unset": { "claim_token": "" } };
+            if let Err(e) = collection.update_many(filter, update).await {
+                warn!(error = %e, "Failed to unlock undelivered documents; they are read again once their lock expires");
+            }
+        })
     }
 }
 

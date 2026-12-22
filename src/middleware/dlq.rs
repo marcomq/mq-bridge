@@ -39,6 +39,16 @@ fn tag_dlq_failure_at(message: &mut CanonicalMessage, error: &str, route_name: &
     message.set_metadata(DLQ_TIMESTAMP_KEY, now_ms);
 }
 
+/// A message the DLQ did not take goes back untagged, as a `retry` may still deliver it.
+fn untag(mut failed: Vec<(CanonicalMessage, PublisherError)>) -> Vec<(CanonicalMessage, PublisherError)> {
+    for (message, _) in &mut failed {
+        for key in [DLQ_ERROR_KEY, DLQ_ROUTE_KEY, DLQ_TIMESTAMP_KEY] {
+            message.remove_metadata(key);
+        }
+    }
+    failed
+}
+
 fn now_ms() -> String {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -81,6 +91,16 @@ impl DlqPublisher {
     }
 }
 
+/// Whether a failure goes to the DLQ: a refusal, or one the `retry` middleware gave up on.
+/// Anything else, a lost connection included, stays with the route for redelivery.
+fn is_final(error: &PublisherError) -> bool {
+    match error {
+        PublisherError::NonRetryable(_) => true,
+        PublisherError::Retryable(err) => err.to_string().contains("Retries exhausted"),
+        PublisherError::Connection(_) => false,
+    }
+}
+
 /// Sends each message with its own error to the DLQ; returns those it could not take.
 async fn dead_letter(
     target: &dyn MessagePublisher,
@@ -108,7 +128,7 @@ async fn dead_letter(
         }
         Ok(SentBatch::Partial { failed, .. }) => {
             super::note_dead_lettered(count.saturating_sub(failed.len()));
-            Ok(failed)
+            Ok(untag(failed))
         }
         Err(dlq_error @ PublisherError::Connection(_)) => Err(dlq_error),
         Err(dlq_error) => Ok(rejected
@@ -173,20 +193,10 @@ impl MessagePublisher for DlqPublisher {
         match self.inner.send(message.clone()).await {
             Ok(response) => Ok(response),
             Err(e) => {
-                let is_non_retryable = match &e {
-                    PublisherError::NonRetryable(_) => true,
-                    // If retries are exhausted, we treat it as a non-retryable error for DLQ purposes.
-                    PublisherError::Retryable(err) => err.to_string().contains("Retries exhausted"),
-                    PublisherError::Connection(_) => false, // Connection errors are always retryable
-                };
-
-                if !is_non_retryable {
-                    // It's a transient error that hasn't exhausted retries yet, propagate it.
+                if !is_final(&e) {
                     return Err(e);
                 }
 
-                // At this point, the error is either NonRetryable or an exhausted Retryable.
-                // Both should go to the DLQ.
                 let error_msg = e.to_string();
                 error!(
                     "Message send failed permanently, sending to DLQ: {}",
@@ -227,40 +237,24 @@ impl MessagePublisher for DlqPublisher {
                     return Ok(SentBatch::Partial { responses, failed });
                 }
 
-                // A connection failure is transient like on the whole-batch path: it stays
-                // with the route for redelivery and is never dead-lettered.
-                let (retryable, mut non_retryable): (Vec<_>, Vec<_>) =
-                    failed.into_iter().partition(|(_, e)| {
-                        matches!(
-                            e,
-                            PublisherError::Retryable(_) | PublisherError::Connection(_)
-                        )
-                    });
+                let (rejected, mut final_failed): (Vec<_>, Vec<_>) =
+                    failed.into_iter().partition(|(_, e)| is_final(e));
 
-                // Separate exhausted retries from still-retryable ones.
-                let (exhausted, still_retryable): (Vec<_>, Vec<_>) =
-                    retryable.into_iter().partition(|(_, e)| {
-                        matches!(e, PublisherError::Retryable(_))
-                            && e.to_string().contains("Retries exhausted")
-                    });
-
-                non_retryable.extend(exhausted);
-
-                if non_retryable.is_empty() {
+                if rejected.is_empty() {
                     return Ok(SentBatch::Partial {
                         responses,
-                        failed: still_retryable,
+                        failed: final_failed,
                     });
                 }
 
                 error!(
                     "{} messages failed with non-retryable errors. Sending to DLQ.",
-                    non_retryable.len()
+                    rejected.len()
                 );
 
                 // Each message keeps its own failure, not a shared summary.
                 let now = now_ms();
-                let messages_to_dlq: Vec<CanonicalMessage> = non_retryable
+                let messages_to_dlq: Vec<CanonicalMessage> = rejected
                     .iter()
                     .map(|(msg, err)| {
                         let mut msg = msg.clone();
@@ -268,8 +262,6 @@ impl MessagePublisher for DlqPublisher {
                         msg
                     })
                     .collect();
-
-                let final_failed = still_retryable;
 
                 let dlq_len = messages_to_dlq.len();
                 match self.dlq_publisher.send_batch(messages_to_dlq).await {
@@ -284,12 +276,11 @@ impl MessagePublisher for DlqPublisher {
                         failed: dlq_failed, ..
                     }) => {
                         super::note_dead_lettered(dlq_len.saturating_sub(dlq_failed.len()));
-                        let mut final_failed = final_failed;
                         error!(
                             "DLQ bulk send partially failed. {} messages could not be sent to DLQ.",
                             dlq_failed.len()
                         );
-                        final_failed.extend(dlq_failed);
+                        final_failed.extend(untag(dlq_failed));
                         Ok(SentBatch::Partial {
                             responses,
                             failed: final_failed,
@@ -304,29 +295,25 @@ impl MessagePublisher for DlqPublisher {
                             "DLQ send failed: {}. Propagating original errors.",
                             dlq_error
                         );
-                        Err(anyhow::anyhow!(
-                            "Primary send had non-retryable errors, but sending to DLQ also failed: {}",
-                            dlq_error
-                        )
-                        .into())
+                        // Only these are redelivered; the rest of the batch arrived.
+                        final_failed.extend(rejected.into_iter().map(|(msg, err)| {
+                            let error = anyhow::anyhow!(
+                                "Primary send failed: '{err}'. DLQ send also failed: {dlq_error}"
+                            );
+                            (msg, PublisherError::Retryable(error))
+                        }));
+                        Ok(SentBatch::Partial {
+                            responses,
+                            failed: final_failed,
+                        })
                     }
                 }
             }
             Err(e) => {
-                let is_non_retryable = match &e {
-                    PublisherError::NonRetryable(_) => true,
-                    // If retries are exhausted, we treat it as a non-retryable error for DLQ purposes.
-                    PublisherError::Retryable(err) => err.to_string().contains("Retries exhausted"),
-                    PublisherError::Connection(_) => false, // Connection errors are always retryable
-                };
-
-                if !is_non_retryable {
-                    // It's a transient error that hasn't exhausted retries yet, propagate it.
+                if !is_final(&e) {
                     return Err(e);
                 }
 
-                // At this point, the error is either NonRetryable or an exhausted Retryable.
-                // Both should go to the DLQ.
                 let error_msg = e.to_string();
                 error!(
                     "Batch send failed permanently ({} messages). Attempting to send all to DLQ. Error: {}",
@@ -357,7 +344,7 @@ impl MessagePublisher for DlqPublisher {
                         );
                         Ok(SentBatch::Partial {
                             responses: None,
-                            failed: dlq_failed,
+                            failed: untag(dlq_failed),
                         })
                     }
                     Err(dlq_error) => {
@@ -894,6 +881,70 @@ mod tests {
         assert_eq!(*target_calls.lock().unwrap(), 1);
         // Only the one failed message should go to DLQ
         assert_eq!(*dlq_calls.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_dlq_send_fails_only_the_rejected_messages() {
+        let failing = |partial_fail| MockFailingBatchPublisher {
+            calls: Arc::default(),
+            fail_on_call: 1,
+            partial_fail,
+        };
+        let publisher = DlqPublisher {
+            inner: Box::new(failing(true)),
+            dlq_publisher: Arc::new(failing(false)),
+            route_name: "test-route".to_string(),
+        };
+        let messages = vec![CanonicalMessage::from("1"), CanonicalMessage::from("2")];
+        let rejected = messages[0].message_id;
+        let Ok(SentBatch::Partial { failed, .. }) = publisher.send_batch(messages).await else {
+            panic!("the delivered message must not be reported as failed");
+        };
+        let [(message, error)] = failed.as_slice() else {
+            panic!("expected one failure, got {}", failed.len());
+        };
+        assert_eq!(message.message_id, rejected);
+        assert!(!message.has_metadata(DLQ_ERROR_KEY));
+        assert!(matches!(error, PublisherError::Retryable(_)));
+        let error = error.to_string();
+        assert!(error.contains("Partial batch fail") && error.contains("Batch send failed"));
+    }
+
+    #[tokio::test]
+    async fn a_message_the_dlq_did_not_take_comes_back_untagged() {
+        struct Rejecting(PublisherErrorKind);
+        type PublisherErrorKind = fn(anyhow::Error) -> PublisherError;
+
+        #[async_trait]
+        impl MessagePublisher for Rejecting {
+            async fn send_batch(
+                &self,
+                messages: Vec<CanonicalMessage>,
+            ) -> Result<SentBatch, PublisherError> {
+                let failed = messages
+                    .into_iter()
+                    .map(|message| (message, (self.0)(anyhow::anyhow!("no"))))
+                    .collect();
+                Ok(SentBatch::from_failures(failed))
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+
+        let publisher = DlqPublisher {
+            inner: Box::new(Rejecting(PublisherError::NonRetryable)),
+            dlq_publisher: Arc::new(Rejecting(PublisherError::Retryable)),
+            route_name: "test-route".to_string(),
+        };
+        let message = CanonicalMessage::from("1");
+        let Ok(SentBatch::Partial { failed, .. }) =
+            publisher.send_batch(vec![message.clone()]).await
+        else {
+            panic!("the message arrived nowhere");
+        };
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].0.metadata, message.metadata);
     }
 
     #[tokio::test]

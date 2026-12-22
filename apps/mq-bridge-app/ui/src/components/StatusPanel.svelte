@@ -29,7 +29,7 @@
   });
 </script>
 
-<div class:active={$activeMainTab === "status"} class="tab-content-panel" id="tab-status">
+<div class={["tab-content-panel", { active: $activeMainTab === "status" }]} id="tab-status">
   {#if rows.length === 0}
     <div class="empty-state">No running routes or consumers.</div>
   {:else}
@@ -51,7 +51,7 @@
         </thead>
         <tbody>
           {#each rows as row (row.id)}
-            <tr class:current={row.current}>
+            <tr class={{ current: row.current }}>
               <td>{row.instance}{row.current ? " (this)" : ""}</td>
               <td>{row.name}</td>
               <td>{row.flow}</td>

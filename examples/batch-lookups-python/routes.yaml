@@ -1,0 +1,12 @@
+# Calls awaited at the same moment reach the route as one batch, and one query answers them.
+customers:
+  batch_size: 256
+  input:
+    middlewares:
+      - lookup:
+          from:
+            sqlx:
+              url: "postgres://app:app@127.0.0.1:5432/app"
+              table: customers
+              lookup_query: "SELECT id, name, tier FROM customers WHERE id IN (%{payload:id}::bigint)"
+          into: $

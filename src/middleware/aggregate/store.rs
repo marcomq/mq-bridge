@@ -79,11 +79,9 @@ impl StateStore for MemoryStateStore {
         while self.paused.load(Ordering::Relaxed) {
             tokio::task::yield_now().await;
         }
-        // `try_update`, its replacement, is newer than the MSRV.
-        #[allow(deprecated)]
         let fail = self
             .failures
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
             .is_ok();
         if fail {
             anyhow::bail!("store unavailable");

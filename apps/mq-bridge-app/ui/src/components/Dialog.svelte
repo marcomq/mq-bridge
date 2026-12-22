@@ -77,7 +77,7 @@
           bind:value={inputValue}
           placeholder={placeholder}
           onkeydown={handleKeydown}
-          use:useFocus
+          {@attach useFocus}
         />
       {/if}
 

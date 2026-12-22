@@ -30,7 +30,7 @@ routes:
 
   aws_to_memory:
     concurrency: 4
-    batch_size: 10
+    batch_size: 100
     input:
       aws:
         queue_url: "http://localhost:4566/000000000000/test-queue"
@@ -39,6 +39,7 @@ routes:
         access_key: "test"
         secret_key: "test"
         wait_time_seconds: 1
+        receive_concurrency: 8
     output:
       memory: { topic: "aws-test-out", capacity: {out_capacity} }
 "#;

@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:19-alpine
     container_name: postgres-itest-mq-bridge
     ports:
       - "5432:5432"
@@ -9,7 +9,7 @@ services:
       - POSTGRES_PASSWORD=testpass
       - POSTGRES_DB=testdb
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U testuser -d testdb"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U testuser -d testdb"]
       interval: 5s
       timeout: 5s
       retries: 5

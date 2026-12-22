@@ -2452,6 +2452,57 @@ async fn https_round_trip_with_client_certificates() {
 }
 
 #[tokio::test]
+async fn an_https_server_with_a_ca_file_refuses_clients_without_a_known_certificate() {
+    init_crypto();
+    let dir = tempfile::tempdir().unwrap();
+    let certificate = |name: &str| {
+        let dir = dir.path().join(name);
+        std::fs::create_dir(&dir).unwrap();
+        self_signed_cert(&dir)
+    };
+    let (server_cert, server_key) = certificate("server");
+    let (client_cert, client_key) = certificate("client");
+    let (stranger_cert, stranger_key) = certificate("stranger");
+    let server = TlsConfig::new()
+        .with_client_cert(&server_cert, server_key)
+        .with_ca_file(&client_cert);
+    let anonymous = TlsConfig::new().with_ca_file(&server_cert);
+
+    let addr = format!("127.0.0.1:{}", get_free_port());
+    let mut consumer = HttpConsumer::new(&HttpConfig {
+        url: addr.clone(),
+        tls: server.clone(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let stranger = anonymous
+        .clone()
+        .with_client_cert(stranger_cert, stranger_key);
+    for (client, tls) in [("anonymous", anonymous.clone()), ("stranger", stranger)] {
+        let publisher = HttpPublisher::new(&HttpConfig {
+            url: format!("https://{addr}"),
+            tls,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let sent = tokio::time::timeout(
+            Duration::from_secs(10),
+            publisher.send(CanonicalMessage::new(b"ping".to_vec(), None)),
+        )
+        .await
+        .expect("a refused client gets an answer");
+        assert!(sent.is_err(), "{client} got through");
+    }
+    let received = tokio::time::timeout(Duration::from_millis(200), consumer.receive()).await;
+    assert!(received.is_err(), "a refused client delivered a message");
+
+    let known = anonymous.with_client_cert(client_cert, client_key);
+    tls_round_trip(server, known, HttpServerProtocol::Auto).await;
+}
+
+#[tokio::test]
 async fn https_accept_invalid_certs_skips_verification() {
     let dir = tempfile::tempdir().unwrap();
     let (cert, key) = self_signed_cert(dir.path());
@@ -2904,6 +2955,35 @@ async fn a_decoded_upstream_response_is_not_labelled_as_encoded() {
 }
 
 #[tokio::test]
+async fn an_upstream_response_keeps_each_cookie_and_its_status() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let service = hyper::service::service_fn(|_req: Request<Incoming>| async {
+            let response = Response::builder()
+                .status(StatusCode::CREATED)
+                .header("set-cookie", "a=1; Path=/")
+                .header("x-kept", "yes")
+                .header("set-cookie", "b=2")
+                .header("content-encoding", "gzip");
+            Ok::<_, anyhow::Error>(response.body(full(gzip_http(b"made").unwrap())).unwrap())
+        });
+        let _ = AutoBuilder::new(TokioExecutor::new())
+            .serve_connection(TokioIo::new(stream), service)
+            .await;
+    });
+
+    let response = proxied(addr, &[]).await.unwrap();
+    assert_eq!(response.get_payload_str(), "made");
+    let metadata = |key: &str| response.get_metadata(key);
+    assert_eq!(metadata("set-cookie"), Some("a=1; Path=/\nb=2"));
+    assert_eq!(metadata("x-kept"), Some("yes"));
+    assert_eq!(metadata(HTTP_STATUS_CODE), Some("201"));
+    assert_eq!(metadata("content-encoding"), None);
+}
+
+#[tokio::test]
 async fn metadata_that_is_no_header_does_not_fail_the_request() {
     let addr = serve_host_echo().await;
     let response = proxied(addr, &[("note", "two\nlines"), ("not a header", "x")]).await;
@@ -3293,6 +3373,37 @@ async fn error_answers_do_not_restart_the_route() {
         (Upstream, "500", 500, Some("ok")),
     ])
     .await;
+}
+
+/// A client sees a fixed text for a failure, never the handler's error or the upstream's body.
+#[tokio::test]
+async fn error_answers_do_not_show_the_cause() {
+    use AnsweredBy::*;
+    init_crypto();
+    let (upstream, upstream_handle) = start_fault_route(Inline, "").await;
+    let client = reqwest::Client::new();
+    for answered_by in [Inline, ReadLoop, Upstream] {
+        let (addr, handle) = start_fault_route(answered_by, &upstream).await;
+        for body in ["refused", "busy", "lost", "500"] {
+            // Below the upstream, "500" is the handler's own answer, not a failure.
+            if body == "500" && answered_by != Upstream {
+                continue;
+            }
+            let response = client
+                .post(format!("http://{addr}"))
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            let status = response.status().as_u16();
+            let text = response.text().await.unwrap();
+            let case = format!("{answered_by:?} {body}: {status} {text:?}");
+            assert!(status >= 500, "{case}");
+            assert!(!text.contains(body) && !text.contains("reply"), "{case}");
+        }
+        handle.stop().await;
+    }
+    upstream_handle.stop().await;
 }
 
 #[tokio::test]

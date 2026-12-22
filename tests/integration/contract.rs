@@ -132,10 +132,18 @@ fn mysql_contract(name: &'static str, url: &'static str) -> Contract {
         .unordered()
         .expire_locks(move |id| async move {
             let pool = sqlx::MySqlPool::connect(url).await.expect("mysql pool");
-            sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE contract_{id} SET locked_until = NOW() - INTERVAL 1 SECOND WHERE locked_until IS NOT NULL")))
-                .execute(&pool)
-                .await
-                .expect("expire locks");
+            let sql = format!("UPDATE contract_{id} SET locked_until = NOW() - INTERVAL 1 SECOND WHERE locked_until IS NOT NULL");
+            // The dropped consumer still gives rows back, which can end in a deadlock.
+            for _ in 0..5 {
+                match sqlx::query(sqlx::AssertSqlSafe(sql.clone())).execute(&pool).await {
+                    Err(e) if e.as_database_error().is_some_and(|e| e.code().as_deref() == Some("40001")) => continue,
+                    done => {
+                        done.expect("expire locks");
+                        return;
+                    }
+                }
+            }
+            panic!("expire locks: deadlock on every attempt");
         })
 }
 
@@ -155,6 +163,29 @@ async fn test_mariadb_contract() {
     check(compose("mariadb"), mysql_contract("mariadb", URL)).await;
 }
 
+/// Its visibility timeout is short, so that a redelivery doesn't take the default 30 s.
+#[cfg(feature = "aws")]
+pub(super) async fn create_sqs_queue(name: &str) {
+    let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
+        .region(aws_config::Region::new("us-east-1"))
+        .endpoint_url("http://localhost:4566")
+        .credentials_provider(aws_sdk_sqs::config::Credentials::new(
+            "test", "test", None, None, "test",
+        ))
+        .load()
+        .await;
+    aws_sdk_sqs::Client::new(&config)
+        .create_queue()
+        .queue_name(name)
+        .attributes(
+            aws_sdk_sqs::types::QueueAttributeName::VisibilityTimeout,
+            "2",
+        )
+        .send()
+        .await
+        .expect("create queue");
+}
+
 #[cfg(feature = "aws")]
 #[tokio::test]
 #[ignore = "requires docker compose"]
@@ -168,27 +199,7 @@ async fn test_aws_contract() {
     let contract = Contract::new("aws", sqs.clone(), sqs)
         .unordered()
         .id_not_kept()
-        .setup(|id| async move {
-            let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
-                .region(aws_config::Region::new("us-east-1"))
-                .endpoint_url("http://localhost:4566")
-                .credentials_provider(aws_sdk_sqs::config::Credentials::new(
-                    "test", "test", None, None, "test",
-                ))
-                .load()
-                .await;
-            // Short enough that the crash step does not wait out the 30 s default.
-            aws_sdk_sqs::Client::new(&config)
-                .create_queue()
-                .queue_name(format!("contract_{id}"))
-                .attributes(
-                    aws_sdk_sqs::types::QueueAttributeName::VisibilityTimeout,
-                    "2",
-                )
-                .send()
-                .await
-                .expect("create queue");
-        });
+        .setup(|id| async move { create_sqs_queue(&format!("contract_{id}")).await });
     check(compose("aws"), contract).await;
 }
 

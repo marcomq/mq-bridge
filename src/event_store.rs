@@ -394,14 +394,13 @@ impl EventStore {
     /// Waits for new events if none are currently available after last_known_offset.
     pub async fn wait_for_events(&self, last_known_offset: u64) {
         let mut rx = self.offset_update.subscribe();
-        if *rx.borrow() > last_known_offset {
-            return;
-        }
-        while rx.changed().await.is_ok() {
-            if *rx.borrow() > last_known_offset {
-                return;
-            }
-        }
+        // The channel's own value misses an append that found nobody waiting. The lock makes an
+        // append that runs now either visible here or see this subscription.
+        let appended = || {
+            let _events = self.events.read().unwrap();
+            self.next_offset.load(Ordering::SeqCst) > last_known_offset.saturating_add(1)
+        };
+        while !appended() && rx.changed().await.is_ok() {}
     }
 
     async fn run_gc(&self) {
@@ -503,10 +502,43 @@ impl EventStore {
         EventStoreConsumer {
             store: self.clone(),
             subscriber_id,
-            last_offset: Arc::new(AtomicU64::new(0)),
-            rewinds: Arc::new(AtomicU64::new(0)),
+            position: Arc::default(),
             exit_on_empty: false,
         }
+    }
+}
+
+/// Where a consumer reads on, shared with its commits.
+#[derive(Debug, Default)]
+struct Position {
+    last_offset: AtomicU64,
+    /// Bumped by every nack. A batch read before a rewind must not ack past it.
+    rewinds: AtomicU64,
+    /// Held while the two above change together.
+    moving: Mutex<()>,
+    /// Wakes a read that waits for new events.
+    rewound: tokio::sync::Notify,
+}
+
+impl Position {
+    fn rewind(&self, offset: u64) {
+        {
+            let _moving = self.moving.lock().unwrap_or_else(|e| e.into_inner());
+            self.last_offset.fetch_min(offset, Ordering::SeqCst);
+            self.rewinds.fetch_add(1, Ordering::SeqCst);
+        }
+        self.rewound.notify_one();
+    }
+
+    /// Moves on from `from` to `to` and returns the count of rewinds up to here, or `None` if
+    /// a nack moved the position back meanwhile.
+    fn advance(&self, from: u64, to: u64) -> Option<u64> {
+        let _moving = self.moving.lock().unwrap_or_else(|e| e.into_inner());
+        if self.last_offset.load(Ordering::SeqCst) != from {
+            return None;
+        }
+        self.last_offset.store(to, Ordering::SeqCst);
+        Some(self.rewinds.load(Ordering::SeqCst))
     }
 }
 
@@ -514,9 +546,7 @@ impl EventStore {
 pub struct EventStoreConsumer {
     store: Arc<EventStore>,
     subscriber_id: String,
-    last_offset: Arc<AtomicU64>,
-    /// Bumped by every nack. A batch read before a rewind must not ack past it.
-    rewinds: Arc<AtomicU64>,
+    position: Arc<Position>,
     /// Drain mode: only then does an idle wait time out into an empty batch.
     exit_on_empty: bool,
 }
@@ -534,48 +564,38 @@ impl MessageConsumer for EventStoreConsumer {
             .register_subscriber(self.subscriber_id.clone())
             .await;
 
-        let last_offset_val = self.last_offset.load(Ordering::SeqCst);
-
-        let stored_events = match self
-            .store
-            .get_events_since(last_offset_val, max_messages)
-            .await
-        {
-            Ok(ev) => ev,
-            Err(e) => return Err(e),
-        };
-
-        let stored_events = if stored_events.is_empty() {
-            // Wait for new events; drain mode times out into an empty batch.
-            if crate::traits::drain_gated(
-                self.exit_on_empty,
-                self.store.wait_for_events(last_offset_val),
-            )
-            .await
-            .is_none()
-            {
-                return Ok(ReceivedBatch::empty());
-            }
-            match self
-                .store
-                .get_events_since(last_offset_val, max_messages)
-                .await
-            {
-                Ok(ev) => ev,
-                Err(e) => return Err(e),
-            }
-        } else {
-            stored_events
-        };
-
-        let mut new_offset = last_offset_val;
-        if let Some(last) = stored_events.last() {
-            new_offset = last.offset;
-            self.store.delivered.fetch_max(new_offset, Ordering::SeqCst);
+        if max_messages == 0 {
+            return Ok(ReceivedBatch::empty());
         }
 
-        // Advance offset immediately to support async commit pipelines (like Route)
-        self.last_offset.store(new_offset, Ordering::SeqCst);
+        let (stored_events, last_offset_val, new_offset, read_at) = loop {
+            let last_offset = self.position.last_offset.load(Ordering::SeqCst);
+            let events = (self.store)
+                .get_events_since(last_offset, max_messages)
+                .await?;
+            let Some(new_offset) = events.last().map(|last| last.offset) else {
+                // Wait for new events or a nack; drain mode times out into an empty batch.
+                let wait = async {
+                    tokio::select! {
+                        _ = self.store.wait_for_events(last_offset) => {}
+                        _ = self.position.rewound.notified() => {}
+                    }
+                };
+                if crate::traits::drain_gated(self.exit_on_empty, wait)
+                    .await
+                    .is_none()
+                {
+                    return Ok(ReceivedBatch::empty());
+                }
+                continue;
+            };
+            // Advance immediately to support async commit pipelines (like Route), unless a
+            // nack moved the position back meanwhile.
+            if let Some(read_at) = self.position.advance(last_offset, new_offset) {
+                break (events, last_offset, new_offset, read_at);
+            }
+        };
+        self.store.delivered.fetch_max(new_offset, Ordering::SeqCst);
 
         // Convert to CanonicalMessage for the consumer
         let events: Vec<CanonicalMessage> = stored_events.into_iter().map(|e| e.message).collect();
@@ -583,9 +603,7 @@ impl MessageConsumer for EventStoreConsumer {
 
         let store = self.store.clone();
         let subscriber_id = self.subscriber_id.clone();
-        let last_offset_arc = self.last_offset.clone();
-        let rewinds = self.rewinds.clone();
-        let read_at = rewinds.load(Ordering::SeqCst);
+        let position = self.position.clone();
 
         let commit: BatchCommitFunc = Box::new(move |dispositions| {
             Box::pin(async move {
@@ -593,9 +611,8 @@ impl MessageConsumer for EventStoreConsumer {
                     .iter()
                     .any(|d| matches!(d, MessageDisposition::Nack))
                 {
-                    rewinds.fetch_add(1, Ordering::SeqCst);
-                    last_offset_arc.fetch_min(last_offset_val, Ordering::SeqCst);
-                } else if rewinds.load(Ordering::SeqCst) == read_at {
+                    position.rewind(last_offset_val);
+                } else if position.rewinds.load(Ordering::SeqCst) == read_at {
                     store.ack(&subscriber_id, new_offset).await;
                 }
                 Ok(())
@@ -609,7 +626,7 @@ impl MessageConsumer for EventStoreConsumer {
     }
 
     async fn status(&self) -> EndpointStatus {
-        let last = self.last_offset.load(Ordering::SeqCst);
+        let last = self.position.last_offset.load(Ordering::SeqCst);
         let next = self.store.next_offset.load(Ordering::SeqCst);
         // Offsets are 1-based. next_offset is the ID of the *next* event to be written.
         let pending = next.saturating_sub(last).saturating_sub(1) as usize;
@@ -921,5 +938,75 @@ mod tests {
 
         let again = consumer.receive_batch(10).await.unwrap();
         assert_eq!(again.messages.len(), 2);
+    }
+
+    /// Otherwise the ack of the replayed batch would be dropped as outdated.
+    #[test]
+    fn a_read_from_the_rewound_offset_counts_the_rewind() {
+        for _ in 0..2000 {
+            let position = Position::default();
+            position.last_offset.store(2, Ordering::SeqCst);
+            let read_at = std::thread::scope(|scope| {
+                scope.spawn(|| position.rewind(0));
+                loop {
+                    if let Some(read_at) = position.advance(0, 1) {
+                        break read_at;
+                    }
+                    std::hint::spin_loop();
+                }
+            });
+            assert_eq!(read_at, position.rewinds.load(Ordering::SeqCst));
+        }
+    }
+
+    /// The nack arrives while the next read waits for an event that never comes.
+    #[tokio::test]
+    async fn a_nack_wakes_a_waiting_read() {
+        let store = Arc::new(EventStore::new(RetentionPolicy::default()));
+        store.append(CanonicalMessage::from("msg1")).await;
+
+        let mut consumer = store.consumer("sub".to_string());
+        let first = consumer.receive_batch(1).await.unwrap();
+        let (again, nacked) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(5), consumer.receive_batch(1)),
+            async {
+                sleep(Duration::from_millis(50)).await;
+                (first.commit)(vec![MessageDisposition::Nack]).await
+            }
+        );
+        nacked.unwrap();
+        let again = again.expect("the nacked event comes back").unwrap();
+        assert_eq!(again.messages[0].get_payload_str(), "msg1");
+    }
+
+    /// A new event ends the wait after the nack: the read goes back to the nacked one first.
+    #[tokio::test]
+    async fn a_nack_during_a_waiting_read_is_not_skipped_by_a_new_event() {
+        let store = Arc::new(EventStore::new(RetentionPolicy::default()));
+        store.append(CanonicalMessage::from("msg1")).await;
+
+        let mut consumer = store.consumer("sub".to_string());
+        let first = consumer.receive_batch(1).await.unwrap();
+        let (again, _) = tokio::join!(consumer.receive_batch(10), async {
+            sleep(Duration::from_millis(50)).await;
+            (first.commit)(vec![MessageDisposition::Nack])
+                .await
+                .unwrap();
+            store.append(CanonicalMessage::from("msg2")).await;
+        });
+        let again = again.unwrap();
+        let seen: Vec<_> = (again.messages.iter())
+            .map(|m| m.get_payload_str())
+            .collect();
+        assert_eq!(seen, ["msg1", "msg2"]);
+    }
+
+    #[tokio::test]
+    async fn an_event_appended_before_the_wait_ends_it() {
+        let store = EventStore::new(RetentionPolicy::default());
+        store.append(CanonicalMessage::from("msg1")).await;
+        tokio::time::timeout(Duration::from_secs(5), store.wait_for_events(0))
+            .await
+            .expect("the event is already there");
     }
 }

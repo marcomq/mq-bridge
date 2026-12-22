@@ -26,6 +26,16 @@ fn not_built(what: &str, backend: &CheckpointBackend) -> anyhow::Error {
     )
 }
 
+/// The endpoint a `lookup` asks. An `http` one hands its status to the lookup, which decides:
+/// 404 is "not found", 401 and 403 are retried. Its own classification would drop those messages.
+pub(crate) fn lookup_source(from: &crate::models::Endpoint) -> crate::models::Endpoint {
+    let mut from = from.clone();
+    if let EndpointType::Http(http) = &mut from.endpoint_type {
+        http.pass_through_status = true;
+    }
+    from
+}
+
 /// A checkpoint store in a shared SQL table, MongoDB collection or object store.
 pub(crate) async fn checkpoint_store(
     backend: CheckpointBackend,

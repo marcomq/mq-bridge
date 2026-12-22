@@ -6,7 +6,7 @@
 //! Descriptor-driven gRPC: an arbitrary method described by a descriptor set or
 //! server reflection is used directly as a route's input or output.
 
-use super::{GRPC_BATCH_POLL_MS, GrpcStatusError, RawProtobufCodec, make_endpoint};
+use super::{GrpcStatusError, RawProtobufCodec, make_endpoint, next_ready};
 use crate::CanonicalMessage;
 use crate::models::GrpcConfig;
 use crate::traits::{ConsumerError, MessageConsumer, MessagePublisher, PublisherError, SentBatch};
@@ -473,7 +473,7 @@ impl MessageConsumer for DynamicConsumer {
                     let overall_remaining = overall_deadline.map(|deadline| {
                         deadline.saturating_duration_since(tokio::time::Instant::now())
                     });
-                    if overall_remaining == Some(Duration::ZERO) {
+                    if raw.is_empty() && overall_remaining == Some(Duration::ZERO) {
                         return Err(overall_deadline_exceeded());
                     }
                     let next_result = if raw.is_empty() {
@@ -505,13 +505,9 @@ impl MessageConsumer for DynamicConsumer {
                             None => return Ok(crate::outcomes::ReceivedBatch::empty()),
                         }
                     } else {
-                        let poll = Duration::from_millis(GRPC_BATCH_POLL_MS);
-                        let timeout =
-                            overall_remaining.map_or(poll, |remaining| poll.min(remaining));
-                        match tokio::time::timeout(timeout, stream.message()).await {
-                            Ok(result) => result,
-                            Err(_) if timeout == poll => break,
-                            Err(_) => return Err(overall_deadline_exceeded()),
+                        match next_ready(stream) {
+                            Some(result) => result,
+                            None => break,
                         }
                     };
                     match next_result {

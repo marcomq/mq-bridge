@@ -2,7 +2,7 @@
 name = "mq-bridge-app"
 version.workspace = true
 edition = "2024"
-rust-version = "1.94"
+rust-version = "1.95"
 build = "build.rs"
 authors = ["Marco Mengelkoch"]
 repository = "https://github.com/marcomq/mq-bridge"
@@ -81,6 +81,8 @@ tar = { version = "0.4", default-features = false, optional = true }
 # MCP server mode (`mqb mcp`). Streamable-HTTP is served over hyper (no axum).
 rmcp = { version = "3.12", features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
 hyper = { version = "1", features = ["server", "http1", "http2"] }
+http-body-util = "0.1"
+subtle = "2"
 hyper-util = { version = "0.1", features = ["server", "server-auto", "tokio", "service"] }
 
 # For `fcntl`, to put a regular-file stdout in append mode for `copy --to -`.

@@ -60,11 +60,27 @@ mqb mcp --transport http --bind 127.0.0.1:9092
 | --- | --- | --- |
 | `--transport` | `stdio` | `stdio` for local clients, `http` for streamable HTTP (served over hyper) |
 | `--bind` | `127.0.0.1:9092` | Listen address; `--transport http` only |
+| `--allowed-host` | localhost only | Also accept this `Host`, as `name` or `name:port`; repeatable |
 | `--report-to-ui` | off | Also report route/publisher activity to a running desktop or web UI |
 | `--agent-bus` | off | Offer the `agent_listen` / `agent_send` tools — [Agent messaging](#agent-messaging) |
 
 No web UI is started in this mode. Logs go to **stderr**, because `stdio`
 transport owns stdout for the protocol itself.
+
+### Serving other hosts
+
+The tools can read and write any endpoint, so set a token before you open the server to a network:
+
+```bash
+export MQB_MCP_TOKEN="$(openssl rand -hex 32)"
+mqb mcp --transport http --bind 0.0.0.0:9092 --allowed-host bridge.example.com
+```
+
+Clients send it as `Authorization: Bearer <token>`; anything else gets 401. A request whose `Host`
+is neither local nor given with `--allowed-host` gets 403, and so does a web page from another
+origin than localhost. Without a token, `--allowed-host` and a `--bind` to a non-local address log a
+warning; the next major version will refuse such a `--bind`. The server speaks plain HTTP: put a TLS
+proxy in front of it, or the token travels unencrypted.
 
 ## Tools
 
@@ -151,7 +167,8 @@ mqb agent-listen claude --wait 600    # blocks; exits when mail lands
 ```
 
 It is sugar for `copy --from spool://<inbox> --wait <secs>`, and writes each
-envelope as one line. Point it somewhere explicit with `--to`.
+envelope as one line. Without `--to` that is `mqb-agent-<name>.jsonl` in the system temp
+folder, which on Unix only you can read.
 
 Use `agent_listen` for a mailbox you poll during a session, and `agent-listen`
 when you want the arrival itself to interrupt you — but only one of them per

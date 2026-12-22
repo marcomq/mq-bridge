@@ -4,7 +4,7 @@ services:
     container_name: mongodb-itest-mq-bridge
     ports:
       - "27017:27017"
-    command: mongod --bind_ip_all
+    command: mongod --bind_ip_all --setParameter enableTestCommands=1
     healthcheck:
       test: echo 'db.runCommand("ping").ok' | mongosh localhost:27017/test --quiet
       interval: 5s

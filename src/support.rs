@@ -10,6 +10,8 @@
 
 pub mod base64_engine;
 pub mod change_op;
+#[cfg(any(feature = "sqlite", feature = "sqlx", feature = "mongodb"))]
+pub(crate) mod claim;
 #[cfg(feature = "compression")]
 pub(crate) mod compression;
 #[cfg(any(feature = "compression", feature = "http", feature = "http-bulk"))]
@@ -40,6 +42,8 @@ pub(crate) mod lookup_answer;
     feature = "mongodb"
 ))]
 pub(crate) mod lookup_batch;
+#[cfg(any(feature = "kafka", feature = "postgres-cdc"))]
+pub(crate) mod nack_latch;
 pub mod ndjson;
 #[cfg(feature = "rustls-native-certs")]
 pub(crate) mod os_roots;
@@ -70,17 +74,6 @@ pub mod stream_batch;
     feature = "http-bulk",
     feature = "clickhouse"
 ))]
-// An mqtt-only build uses just the root store.
-#[cfg_attr(
-    not(any(
-        feature = "http",
-        feature = "websocket",
-        feature = "nats",
-        feature = "http-bulk",
-        feature = "clickhouse"
-    )),
-    allow(dead_code)
-)]
 pub(crate) mod tls;
 #[cfg(any(
     feature = "amqp",

@@ -1,0 +1,11 @@
+# yaml-language-server: $schema=../scenario.schema.json
+description: |
+  `status` prints once and exits when its output is no terminal, also with no instance running.
+env: {TMPDIR: "{{dir}}", XDG_RUNTIME_DIR: "{{dir}}"}
+steps:
+  - run: [status]
+    exit: {within: 20}
+  - run: [status, --json]
+    exit: {within: 20, output_contains: ["[]"]}
+  - run: [status, --watch, --no-watch]
+    exit: {code: 2, output_contains: [cannot be used with]}

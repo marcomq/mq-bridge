@@ -1138,11 +1138,6 @@ impl SqlxCursorReader {
         let driver_name = conn.backend_name().to_string();
         drop(conn);
 
-        if driver_name == "Microsoft SQL Server" {
-            return Err(anyhow!(
-                "cursor_column mode is not supported for Microsoft SQL Server"
-            ));
-        }
         info!(table = %config.table, column = %cursor_column, driver = %driver_name, "SQLx cursor reader connected");
 
         let checkpoint: Option<Arc<dyn crate::checkpoint::CheckpointStore>> = if no_resume {

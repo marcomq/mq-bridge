@@ -291,7 +291,7 @@ impl RunKey {
             Some(group) => format!("file\n{path}\n{group}"),
             None => format!("file\n{path}"),
         };
-        let mut identity = super::run_identity(path);
+        let mut identity = super::records::run_identity(path);
         if identity.is_none() && std::path::Path::new(path).exists() {
             return None;
         }

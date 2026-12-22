@@ -13,6 +13,7 @@ Query parameters recognised as config fields for this connector. Unrecognised pa
 | `endpoint_url` | string | no | — | Custom endpoint URL (e.g., for LocalStack). |
 | `max_messages` | integer | no | — | (Consumer only) Maximum number of messages to receive in a batch (1-10). |
 | `queue_url` | string | no | — | The SQS queue URL. Required for Consumer. Optional for Publisher if `topic_arn` is set. If it contains userinfo, it will be treated as a secret. |
+| `receive_concurrency` | integer | no | — | (Consumer only) Requests that fill a batch at the same time (1-32). Defaults to 1; more is faster, but can cost extra empty requests. |
 | `region` | string | no | — | AWS Region (e.g., "us-east-1"). |
 | `secret_key` | string | no | — | AWS Secret Access Key. |
 | `session_token` | string | no | — | AWS Session Token. |

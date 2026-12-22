@@ -44,7 +44,7 @@ requirements:
       then: vs2022_win-64
       else: ${{ compiler('c') }}
     - if: win
-      then: rust >=1.94
+      then: rust >=1.95
       else: ${{ compiler('rust') }}
     - cargo-auditable
     - cargo-bundle-licenses

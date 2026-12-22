@@ -129,7 +129,7 @@
   }
 </script>
 
-<div class:active={$activeMainTab === "config"} class="tab-content-panel" id="tab-config">
+<div class={["tab-content-panel", { active: $activeMainTab === "config" }]} id="tab-config">
   <div id="form-tab-wrapper">
     <div
       class="settings-security-banner"

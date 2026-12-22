@@ -109,16 +109,116 @@ impl SenderSocket {
     }
 }
 
+/// How many messages of a job went out, and the error that stopped it.
+type Sent = (usize, zeromq::ZmqResult<()>);
+
 enum PublisherJob {
-    Send(ZmqMessage, oneshot::Sender<zeromq::ZmqResult<()>>),
+    /// One-way messages, sent in order up to the first failure.
+    Send(Vec<ZmqMessage>, oneshot::Sender<Sent>),
     Request(ZmqMessage, oneshot::Sender<zeromq::ZmqResult<ZmqMessage>>),
 }
 
-impl PublisherJob {
-    fn fail(self, error: zeromq::ZmqError) {
-        match self {
-            Self::Send(_, ack_tx) => drop(ack_tx.send(Err(error))),
-            Self::Request(_, reply_tx) => drop(reply_tx.send(Err(error))),
+/// Owns the socket of a publisher. zmq.rs reconnects no PUSH, PUB or REQ, so a broken
+/// one is replaced here.
+struct SenderTask {
+    /// `None` while the socket has to be rebuilt.
+    socket: Option<SenderSocket>,
+    socket_type: ZeroMqSocketType,
+    url: String,
+    bind: bool,
+    request_timeout: Duration,
+}
+
+impl SenderTask {
+    async fn run(mut self, rx: Receiver<PublisherJob>) {
+        while let Ok(job) = rx.recv().await {
+            match job {
+                PublisherJob::Send(msgs, ack_tx) => drop(ack_tx.send(self.send_all(msgs).await)),
+                PublisherJob::Request(msg, reply_tx) => {
+                    let (result, broken) = self.request(msg).await;
+                    // Answered first: closing and binding again may take a while.
+                    drop(reply_tx.send(result));
+                    if broken {
+                        self.replace_socket().await;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn socket(&mut self) -> zeromq::ZmqResult<&mut SenderSocket> {
+        if !self.bind && self.socket.as_mut().is_some_and(SenderSocket::lost_a_peer) {
+            self.socket = None;
+        }
+        if self.socket.is_none() {
+            let rebuilt = SenderSocket::open(&self.socket_type, &self.url, self.bind, true).await;
+            self.socket = Some(rebuilt.map_err(|e| {
+                tracing::error!(error = %e, "Failed to rebuild the ZeroMQ socket; retrying on the next send");
+                zeromq::ZmqError::Other("ZeroMQ socket reconstruction failed")
+            })?);
+        }
+        Ok(self.socket.as_mut().expect("opened above"))
+    }
+
+    async fn replace_socket(&mut self) {
+        if let Some(old) = self.socket.take() {
+            old.close().await;
+        }
+        if self.bind {
+            // At once: peers connect to this address between two sends.
+            self.socket = SenderSocket::open(&self.socket_type, &self.url, true, true)
+                .await
+                .ok();
+        }
+    }
+
+    async fn send_all(&mut self, msgs: Vec<ZmqMessage>) -> Sent {
+        for (sent, msg) in msgs.into_iter().enumerate() {
+            let result = match self.socket().await {
+                Ok(SenderSocket::Push(s)) => s.send(msg).await,
+                Ok(SenderSocket::Pub(s, _)) => s.send(msg).await,
+                Ok(SenderSocket::Req(_)) => {
+                    let error = "Req socket received Send job, expected Request";
+                    return (sent, Err(zeromq::ZmqError::Other(error)));
+                }
+                Err(e) => return (sent, Err(e)),
+            };
+            if result.is_err() {
+                // A bound socket is found again by its peers; a connecting one is not.
+                if !self.bind {
+                    self.replace_socket().await;
+                }
+                return (sent, result);
+            }
+        }
+        (0, Ok(()))
+    }
+
+    /// The reply, and whether the socket has to be replaced before the next request.
+    async fn request(&mut self, msg: ZmqMessage) -> (zeromq::ZmqResult<ZmqMessage>, bool) {
+        let (timeout, bind) = (self.request_timeout, self.bind);
+        let s = match self.socket().await {
+            Ok(SenderSocket::Req(s)) => s,
+            Ok(_) => {
+                let error = "Push/Pub socket received Request job, expected Send";
+                return (Err(zeromq::ZmqError::Other(error)), false);
+            }
+            Err(e) => return (Err(e), false),
+        };
+        // Bound, so an unresponsive REP peer cannot stall every queued job.
+        let exchange = async {
+            s.send(msg).await.map_err(|e| (e, false))?;
+            s.recv().await.map_err(|e| (e, true))
+        };
+        // REQ alternates strictly: once a request is out, a failed or cancelled exchange
+        // leaves the socket waiting for its reply.
+        match tokio::time::timeout(timeout, exchange).await {
+            Ok(Ok(reply)) => (Ok(reply), false),
+            Ok(Err((e, sent))) => (Err(e), sent || !bind),
+            Err(_) => {
+                let error = "ZeroMQ REQ/REP exchange timed out";
+                (Err(zeromq::ZmqError::Other(error)), true)
+            }
         }
     }
 }
@@ -148,88 +248,14 @@ impl ZeroMqPublisher {
 
         let buffer_size = config.internal_buffer_size.unwrap_or(128).max(1);
         let (tx, rx) = bounded::<PublisherJob>(buffer_size);
-        let request_timeout = Duration::from_millis(config.request_timeout_ms.unwrap_or(30_000));
-        let url = config.url.clone();
-        let bind = config.bind;
-        let task_socket_type = socket_type.clone();
-        tokio::spawn(async move {
-            // `None` while the socket has to be rebuilt: zmq.rs reconnects no PUSH, PUB or REQ.
-            let mut socket = Some(socket);
-            while let Ok(job) = rx.recv().await {
-                if !bind && socket.as_mut().is_some_and(SenderSocket::lost_a_peer) {
-                    socket = None;
-                }
-                let current = match &mut socket {
-                    Some(current) => current,
-                    None => match SenderSocket::open(&task_socket_type, &url, bind, true).await {
-                        Ok(rebuilt) => socket.insert(rebuilt),
-                        Err(e) => {
-                            tracing::error!(error = %e, "Failed to rebuild the ZeroMQ socket; retrying on the next send");
-                            job.fail(zeromq::ZmqError::Other(
-                                "ZeroMQ socket reconstruction failed",
-                            ));
-                            continue;
-                        }
-                    },
-                };
-                let broken = match job {
-                    PublisherJob::Send(msg, ack_tx) => {
-                        let result = match current {
-                            SenderSocket::Push(s) => s.send(msg).await,
-                            SenderSocket::Pub(s, _) => s.send(msg).await,
-                            SenderSocket::Req(_) => Err(zeromq::ZmqError::Other(
-                                "Req socket received Send job, expected Request",
-                            )),
-                        };
-                        // A bound socket is found again by its peers; a connecting one is not.
-                        let broken = result.is_err() && !bind;
-                        let _ = ack_tx.send(result);
-                        broken
-                    }
-                    PublisherJob::Request(msg, reply_tx) => match current {
-                        SenderSocket::Req(s) => {
-                            // Bound, so an unresponsive REP peer cannot stall every queued job.
-                            let exchange = async {
-                                s.send(msg).await.map_err(|e| (e, false))?;
-                                s.recv().await.map_err(|e| (e, true))
-                            };
-                            // REQ alternates strictly: once a request is out, a failed or
-                            // cancelled exchange leaves the socket waiting for its reply.
-                            let (result, broken) =
-                                match tokio::time::timeout(request_timeout, exchange).await {
-                                    Ok(Ok(reply)) => (Ok(reply), false),
-                                    Ok(Err((e, sent))) => (Err(e), sent || !bind),
-                                    Err(_) => (
-                                        Err(zeromq::ZmqError::Other(
-                                            "ZeroMQ REQ/REP exchange timed out",
-                                        )),
-                                        true,
-                                    ),
-                                };
-                            let _ = reply_tx.send(result);
-                            broken
-                        }
-                        _ => {
-                            let _ = reply_tx.send(Err(zeromq::ZmqError::Other(
-                                "Push/Pub socket received Request job, expected Send",
-                            )));
-                            false
-                        }
-                    },
-                };
-                if broken {
-                    if let Some(old) = socket.take() {
-                        old.close().await;
-                    }
-                    if bind {
-                        // At once: peers connect to this address between two sends.
-                        socket = SenderSocket::open(&task_socket_type, &url, bind, true)
-                            .await
-                            .ok();
-                    }
-                }
-            }
-        });
+        let task = SenderTask {
+            socket: Some(socket),
+            socket_type: socket_type.clone(),
+            url: config.url.clone(),
+            bind: config.bind,
+            request_timeout: Duration::from_millis(config.request_timeout_ms.unwrap_or(30_000)),
+        };
+        tokio::spawn(task.run(rx));
 
         Ok(Self {
             tx,
@@ -245,6 +271,20 @@ impl ZeroMqPublisher {
     fn frame_message(&self, message: &mut CanonicalMessage) -> Result<ZmqMessage, PublisherError> {
         let frames = codec::encode_frames(message, &self.format)?;
         Ok(frames_to_zmq(codec::with_topic(&self.topic, frames)))
+    }
+
+    /// Hands one-way messages to the socket task together. An error comes with the number of
+    /// messages sent before it.
+    async fn send_frames(&self, frames: Vec<ZmqMessage>) -> Result<(), (usize, anyhow::Error)> {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        self.tx
+            .send(PublisherJob::Send(frames, ack_tx))
+            .await
+            .map_err(|_| (0, anyhow!("ZeroMQ publisher task closed")))?;
+        let (sent, result) = ack_rx
+            .await
+            .map_err(|_| (0, anyhow!("ZeroMQ publisher task dropped ack channel")))?;
+        result.map_err(|e| (sent, anyhow!(e)))
     }
 
     /// Send each message as its own ZMQ message (one per message, not batched), used
@@ -307,37 +347,24 @@ impl ZeroMqPublisher {
                 failed,
             })
         } else {
+            let mut sent = Vec::with_capacity(messages.len());
+            let mut frames = Vec::with_capacity(messages.len());
             for mut message in messages {
-                let zmq_msg = match self.frame_message(&mut message) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        failed.push((message, e));
-                        continue;
+                match self.frame_message(&mut message) {
+                    Ok(m) => {
+                        frames.push(m);
+                        sent.push(message);
                     }
-                };
-                let (ack_tx, ack_rx) = oneshot::channel();
-                if self
-                    .tx
-                    .send(PublisherJob::Send(zmq_msg, ack_tx))
-                    .await
-                    .is_err()
-                {
-                    failed.push((
-                        message,
-                        PublisherError::Retryable(anyhow!("ZeroMQ publisher task closed")),
-                    ));
-                    continue;
+                    Err(e) => failed.push((message, e)),
                 }
-                match ack_rx.await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => failed.push((message, PublisherError::Retryable(anyhow!(e)))),
-                    Err(_) => failed.push((
-                        message,
-                        PublisherError::Retryable(anyhow!(
-                            "ZeroMQ publisher task dropped ack channel"
-                        )),
-                    )),
-                }
+            }
+            if let Err((count, error)) = self.send_frames(frames).await {
+                // Sent in order, so what follows the failed message did not go out either.
+                let error = error.to_string();
+                failed.extend(
+                    sent.drain(count..)
+                        .map(|m| (m, PublisherError::Retryable(anyhow!(error.clone())))),
+                );
             }
             Ok(SentBatch::from_failures(failed))
         }
@@ -381,17 +408,9 @@ impl MessagePublisher for ZeroMqPublisher {
                 failed: vec![],
             })
         } else {
-            let (ack_tx, ack_rx) = oneshot::channel();
-            self.tx
-                .send(PublisherJob::Send(zmq_msg, ack_tx))
+            self.send_frames(vec![zmq_msg])
                 .await
-                .map_err(|_| PublisherError::Retryable(anyhow!("ZeroMQ publisher task closed")))?;
-            ack_rx
-                .await
-                .map_err(|_| {
-                    PublisherError::Retryable(anyhow!("ZeroMQ publisher task dropped ack channel"))
-                })?
-                .map_err(|e| PublisherError::Retryable(anyhow!(e)))?;
+                .map_err(|(_, e)| PublisherError::Retryable(e))?;
             Ok(SentBatch::Ack)
         }
     }
@@ -520,6 +539,8 @@ pub struct ZeroMqConsumer {
     format: ZeroMqFormat,
     /// Drain mode: only then does an idle recv return without filling (empty batch).
     exit_on_empty: bool,
+    /// Found behind messages that were still good; the next read reports it.
+    failed: Option<ConsumerError>,
 }
 
 impl ZeroMqConsumer {
@@ -593,6 +614,7 @@ impl ZeroMqConsumer {
             is_sub,
             format,
             exit_on_empty: false,
+            failed: None,
         })
     }
 
@@ -604,13 +626,36 @@ impl ZeroMqConsumer {
         codec::decode_frames(zmq_msg.into_vec(), is_sub, format)
     }
 
-    async fn fill_buffer(&mut self) -> Result<(), ConsumerError> {
+    /// Waits for the first item only and takes what else is already queued, up to
+    /// `max_messages`.
+    async fn fill_buffer(&mut self, max_messages: usize) -> Result<(), ConsumerError> {
+        if let Some(error) = self.failed.take() {
+            return Err(error);
+        }
         // Drain mode: a brief idle timeout returns empty-handed so --drain can fire.
         let Some(item) = crate::traits::drain_gated(self.exit_on_empty, self.rx.recv()).await
         else {
             return Ok(());
         };
-        let item = item.map_err(|_| ConsumerError::EndOfStream)??;
+        self.buffer_item(item.map_err(|_| ConsumerError::EndOfStream)?)?;
+        while self.buffer.len() < max_messages {
+            let Ok(item) = self.rx.try_recv() else { break };
+            if let Err(error) = self.buffer_item(item) {
+                if self.buffer.is_empty() {
+                    return Err(error);
+                }
+                self.failed = Some(error);
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn buffer_item(
+        &mut self,
+        item: Result<ConsumerItem, ConsumerError>,
+    ) -> Result<(), ConsumerError> {
+        let item = item?;
         let msgs = Self::decode_batch(item.msg, self.is_sub, &self.format)
             .map_err(|e| ConsumerError::Connection(anyhow!(e)))?;
 
@@ -671,7 +716,7 @@ impl MessageConsumer for ZeroMqConsumer {
         }
 
         if self.buffer.is_empty() {
-            self.fill_buffer().await?;
+            self.fill_buffer(max_messages).await?;
         }
 
         let mut messages = Vec::with_capacity(max_messages);
@@ -902,6 +947,41 @@ mod tests {
             .unwrap();
         assert_eq!(received.message.payload.as_ref(), raw_bytes.as_slice());
         assert_eq!(received.message.get_metadata("kind"), Some("jpeg"));
+    }
+
+    #[tokio::test]
+    async fn queued_messages_come_as_one_batch_and_an_error_after_them() {
+        let (tx, rx) = bounded(8);
+        let mut consumer = ZeroMqConsumer {
+            rx,
+            buffer: VecDeque::new(),
+            is_sub: false,
+            format: ZeroMqFormat::Raw,
+            exit_on_empty: false,
+            failed: None,
+        };
+        let item = |payload: &'static str| {
+            Ok(ConsumerItem {
+                msg: ZmqMessage::from(payload),
+                reply_tx: None,
+            })
+        };
+        for payload in ["a", "b", "c"] {
+            tx.send(item(payload)).await.unwrap();
+        }
+        let error = ConsumerError::Connection(anyhow!("lost"));
+        tx.send(Err(error)).await.unwrap();
+        tx.send(item("d")).await.unwrap();
+
+        let mut read = async |max| {
+            let batch = consumer.receive_batch(max).await?;
+            let payloads = batch.messages.iter().map(|m| m.get_payload_str().into());
+            Ok::<Vec<String>, ConsumerError>(payloads.collect())
+        };
+        assert_eq!(read(2).await.unwrap(), ["a", "b"]);
+        assert_eq!(read(8).await.unwrap(), ["c"]);
+        assert!(read(8).await.is_err());
+        assert_eq!(read(8).await.unwrap(), ["d"]);
     }
 
     #[tokio::test]

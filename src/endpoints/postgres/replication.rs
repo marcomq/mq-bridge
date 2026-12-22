@@ -634,6 +634,32 @@ pub async fn advance_slot_when_inactive(
     Ok(())
 }
 
+/// False once the server has ended the stream, also when the connection is silent and the
+/// client can't tell. `None` if the server can't be asked.
+pub async fn slot_in_use(
+    url: &str,
+    slot_name: &str,
+    tls: &crate::models::TlsConfig,
+) -> Option<bool> {
+    let query = async {
+        let mut conn = control_conn(url, tls).await?;
+        let active: Option<bool> =
+            sqlx::query_scalar("SELECT active FROM pg_replication_slots WHERE slot_name = $1")
+                .bind(slot_name)
+                .fetch_optional(&mut conn)
+                .await?;
+        anyhow::Ok(active.unwrap_or(false))
+    };
+    match tokio::time::timeout(Duration::from_secs(10), query).await {
+        Ok(Ok(active)) => Some(active),
+        Ok(Err(e)) => {
+            debug!(error = %e, "postgres-cdc: could not check whether the slot is in use");
+            None
+        }
+        Err(_) => None,
+    }
+}
+
 /// The walsender renders values with the session's settings; a role default such as
 /// `DateStyle SQL, DMY` or `extra_float_digits 0` would make dates ambiguous or round
 /// floats, so the stream pins the output format.

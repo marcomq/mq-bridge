@@ -2,7 +2,7 @@
 name = "mq-bridge-app-desktop"
 version.workspace = true
 edition = "2024"
-rust-version = "1.94"
+rust-version = "1.95"
 authors = ["Marco Mengelkochs"]
 repository = "https://github.com/marcomq/mq-bridge"
 license = "MIT OR Apache-2.0"

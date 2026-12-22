@@ -10,6 +10,9 @@ on:
       - '.github/workflows/app.yml'
       - '.github/workflows/docs.yml'
   workflow_dispatch:
+  # Nightly on the default branch, also with random stacks no run has tried before.
+  schedule:
+    - cron: '23 2 * * *'
 
 # Only the tip of a PR branch is worth testing; superseded runs are cancelled so
 # they stop holding runner slots the integration jobs are waiting for.
@@ -109,10 +112,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - toolchain: "1.91.0"
-            features: "file,dir-spool,middleware,yaml,plugin,kafka,amqp,nats,mqtt,http,zeromq,redis-streams,sled,grpc,clickhouse,http-bulk,websocket,object-store,parquet,rustls-aws-lc"
-          - toolchain: "1.94.1"
-            features: "full-common,kafka-ssl"
           - toolchain: "1.95.0"
             features: "full"
     steps:
@@ -157,9 +156,23 @@ jobs:
       
       - name: Run unit tests
         run: cargo test --lib --features=full
+
+      - name: Random middleware stacks with new seeds
+        if: github.event_name != 'pull_request'
+        timeout-minutes: 15
+        run: |
+          start=$((GITHUB_RUN_NUMBER * 20000))
+          export MQB_RANDOM_SEED="$start..$((start + 20000))"
+          echo "MQB_RANDOM_SEED=$MQB_RANDOM_SEED"
+          cargo test --lib --features=full middleware::random_
+
 # currently - just random panic test
 #      - name: Run long-running unit tests
 #        run: cargo test --lib --features=full -- --ignored --nocapture
+
+      - name: Unit tests against real databases
+        timeout-minutes: 15
+        run: scripts/db-unit-tests.sh
 
       - name: Run non-Docker integration tests
         run: cargo test --test ref_test --test sqlite_test --test tls_example --test websocket_test --test perf_invariants --features=full
@@ -241,16 +254,22 @@ jobs:
           - name: Logic
             filter: 'binary(integration_test) & (test(=test_all_request_reply) | test(=test_all_subscriber_logic))'
           - name: Contract & CDC 1/2
-            filter: 'binary(integration_test) & (test(/^integration::contract::/) | test(/postgres_cdc/))'
+            filter: 'binary(integration_test) & (test(/^integration::(middleware_)?contract::/) | test(/postgres_cdc/)) & not test(/connection_loss/)'
             partition: 'slice:1/2'
           - name: Contract & CDC 2/2
-            filter: 'binary(integration_test) & (test(/^integration::contract::/) | test(/postgres_cdc/))'
+            filter: 'binary(integration_test) & (test(/^integration::(middleware_)?contract::/) | test(/postgres_cdc/)) & not test(/connection_loss/)'
+            partition: 'slice:2/2'
+          - name: Connection loss 1/2
+            filter: 'binary(integration_test) & test(/connection_loss/)'
+            partition: 'slice:1/2'
+          - name: Connection loss 2/2
+            filter: 'binary(integration_test) & test(/connection_loss/)'
             partition: 'slice:2/2'
           - name: Endpoints 1/2
-            filter: 'binary(integration_test) & not test(/^integration::contract::/) & not test(/postgres_cdc/) & not test(=test_all_status) & not test(=test_all_request_reply) & not test(=test_all_subscriber_logic) & not test(=test_all_performance_pipeline) & not test(=test_all_performance_direct)'
+            filter: 'binary(integration_test) & not test(/^integration::(middleware_)?contract::/) & not test(/connection_loss/) & not test(/postgres_cdc/) & not test(=test_all_status) & not test(=test_all_request_reply) & not test(=test_all_subscriber_logic) & not test(=test_all_performance_pipeline) & not test(=test_all_performance_direct)'
             partition: 'slice:1/2'
           - name: Endpoints 2/2
-            filter: 'binary(integration_test) & not test(/^integration::contract::/) & not test(/postgres_cdc/) & not test(=test_all_status) & not test(=test_all_request_reply) & not test(=test_all_subscriber_logic) & not test(=test_all_performance_pipeline) & not test(=test_all_performance_direct)'
+            filter: 'binary(integration_test) & not test(/^integration::(middleware_)?contract::/) & not test(/connection_loss/) & not test(/postgres_cdc/) & not test(=test_all_status) & not test(=test_all_request_reply) & not test(=test_all_subscriber_logic) & not test(=test_all_performance_pipeline) & not test(=test_all_performance_direct)'
             partition: 'slice:2/2'
           - name: Performance Pipeline
             filter: 'binary(integration_test) & test(=test_all_performance_pipeline)'
@@ -286,22 +305,9 @@ jobs:
           find tests/integration/docker-compose -name "*.yml" ! -name "ibm_mq*.yml" \
             | xargs -P 5 -I {} sh -c 'docker compose -f "$1" pull -q || echo "pre-pull failed (non-fatal): $1"' _ {}
 
-      - name: Install JRE (for keytool)
-        timeout-minutes: 5
-        run: |
-          # Runner images ship a JDK; only pay the 46 MB download if they didn't.
-          # A degraded apt mirror used to stall this step for hours.
-          if command -v keytool >/dev/null 2>&1; then exit 0; fi
-          sudo apt-get update -qq
-          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            -o Acquire::Retries=3 -o Acquire::http::Timeout=20 \
-            default-jre-headless
-
       - name: Generate TLS certs for integration services
         run: |
           chmod +x tests/integration/scripts/gen_certs.sh
-          ./tests/integration/scripts/gen_certs.sh mongodb
-          ./tests/integration/scripts/gen_certs.sh kafka
           ./tests/integration/scripts/gen_certs.sh ibm-mq
 
       - name: Run ${{ matrix.name }} integration tests
@@ -315,7 +321,7 @@ jobs:
             -E '${{ matrix.filter }}'
 
   # Armature clones an external repo and runs its test suite: no docker stacks, no
-  # TLS certs, no keytool. It used to pay ~1.3m of setup for 1.7m of tests.
+  # TLS certs. It used to pay ~1.3m of setup for 1.7m of tests.
   # Advisory: it builds armature's `develop` head unlocked, so their breakage shows here.
   # The test only shells out to git and cargo, so a debug build with default
   # features suffices and the job need not wait for integration-build.

@@ -130,6 +130,10 @@ Whether a restart continues where it stopped depends on `group_id`:
   commits the source, so a failed delivery is redelivered, not lost.
 - **`producer_options` override all of that.** With `acks` set to `0` or `1`, idempotence is
   switched off too, as librdkafka requires.
+- **One event at a time, each awaited:** every send waits out the 1 ms `linger.ms` first, so a
+  loop of single awaited sends stays below about 1,000 per second. Send a batch with
+  `send_batch` where you can. Where you can't, `producer_options: [["linger.ms", "0"]]` sends
+  each record at once, at the price of more requests to the broker and more CPU under load.
 
 ```yaml
 output:

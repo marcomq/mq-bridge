@@ -65,14 +65,25 @@ use crate::endpoints::memory::{MemoryChannel, get_or_create_channel};
 pub use crate::endpoints::structural::{
     fanout, null, reader, request, response, sequence, static_endpoint, stream_buffer, switch,
 };
+use self::capabilities::Capability;
 use crate::middleware::apply_middlewares_to_consumer;
 #[cfg(feature = "dir-spool")]
 use crate::models::SpoolDone;
 use crate::models::{
-    Endpoint, EndpointType, MemoryConfig, Middleware, NameBy, ResponseConfig, SequenceConfig,
+    MAX_ENDPOINT_DEPTH,
+    Endpoint, EndpointType, MemoryConfig, Middleware, ResponseConfig, SequenceConfig,
     StreamBufferConfig, TransformErrorPolicy,
 };
-use crate::route::{get_endpoint, get_endpoint_factory};
+use crate::route::get_endpoint_factory;
+pub use delivery::{
+    output_has_write_time_named_object_store, output_keys_on_source_position,
+    output_requires_source_metadata, relax_object_naming,
+};
+pub(crate) use delivery::{
+    check_distinct_files, check_source_position_available, output_passes_through_http_status,
+    supports_source_metadata,
+};
+use delivery::{source_metadata_requested, source_position_unavailable};
 pub(crate) use crate::route::resolve_endpoint;
 use crate::traits::{BoxFuture, CustomEndpointFactory, MessageConsumer, MessagePublisher};
 use anyhow::{Context, Result, anyhow};
@@ -297,11 +308,10 @@ fn check_consumer_recursive(
     depth: usize,
     allowed_types: Option<&[&str]>,
 ) -> Result<Vec<String>> {
-    const MAX_DEPTH: usize = 16;
-    if depth > MAX_DEPTH {
+    if depth > MAX_ENDPOINT_DEPTH {
         return Err(anyhow!(
             "Ref recursion depth exceeded limit of {}",
-            MAX_DEPTH
+            MAX_ENDPOINT_DEPTH
         ));
     }
     let mut warnings = Vec::new();
@@ -599,7 +609,7 @@ pub(crate) async fn pin_resume_position(route_name: &str, endpoint: &Endpoint) -
             EndpointType::PostgresCdc(cfg) => Some(std::borrow::Cow::Borrowed(cfg)),
             #[cfg(any(feature = "sqlite", feature = "sqlx"))]
             EndpointType::Sqlx(cfg) if cfg.publication.is_some() => {
-                Some(std::borrow::Cow::Owned(sqlx_cfg_to_cdc(cfg)?))
+                Some(std::borrow::Cow::Owned(postgres::backfill::sqlx_cfg_to_cdc(cfg)?))
             }
             _ => None,
         };
@@ -629,201 +639,6 @@ pub(crate) async fn pin_resume_position(route_name: &str, endpoint: &Endpoint) -
 
     let _ = &resolved;
     Ok(())
-}
-
-/// Builds the consumer for a `postgres_cdc` endpoint, desugaring `capture_all` / `snapshot`
-/// onto a `sequence` of per-table backfill phases.
-///
-/// The backfill is the existing `sqlx` cursor reader, one phase per published table, so
-/// nothing about paging or resuming is reimplemented here. `capture_all` appends the CDC
-/// phase, which `sequence` pins — creating the replication slot — before any backfill runs.
-#[cfg(feature = "postgres-cdc")]
-async fn postgres_cdc_consumer(
-    route_name: &str,
-    cfg: &crate::models::PostgresCdcConfig,
-    source_metadata: bool,
-) -> Result<Box<dyn MessageConsumer>> {
-    use crate::models::PostgresConsume;
-
-    let mode = cfg.resolved_consume();
-    if mode == PostgresConsume::CaptureNew {
-        return Ok(Box::new(
-            postgres::PostgresCdcConsumer::new_with_source_metadata(cfg, source_metadata).await?,
-        ));
-    }
-    let plan = postgres_backfill_sequence(route_name, cfg, mode, source_metadata).await?;
-    Ok(Box::new(
-        sequence::SequenceConsumer::new(route_name, &plan)
-            .await?
-            .with_phase_opener(std::sync::Arc::new(postgres::open_backfill_phase)),
-    ))
-}
-
-/// The `sequence` a `capture_all` / `snapshot` `postgres_cdc` endpoint expands to.
-#[cfg(all(feature = "postgres-cdc", feature = "sqlx"))]
-async fn postgres_backfill_sequence(
-    route_name: &str,
-    cfg: &crate::models::PostgresCdcConfig,
-    mode: crate::models::PostgresConsume,
-    source_metadata: bool,
-) -> Result<SequenceConfig> {
-    use crate::models::PostgresConsume;
-
-    // The publication has to exist before it can be asked which tables it covers, and in
-    // `capture_all` the CDC phase that would create it runs last.
-    if cfg.create_publication {
-        postgres::replication::ensure_publication(
-            &cfg.url,
-            &cfg.publication,
-            &cfg.publication_tables,
-            &cfg.tls,
-        )
-        .await?;
-    }
-
-    let tables = postgres::replication::snapshot_tables(&cfg.url, &cfg.publication, &cfg.tls)
-        .await
-        .map_err(|e| anyhow!("[route:{route_name}] {e}"))?;
-
-    let cursor_id = backfill_cursor_id(cfg);
-    let mut endpoints = Vec::with_capacity(tables.len() + 1);
-    let mut seen_cursor_ids = std::collections::HashSet::new();
-    for table in &tables {
-        let table_cursor_id = cursor_id
-            .as_ref()
-            .map(|id| backfill_table_cursor_id(id, table, &mut seen_cursor_ids))
-            .transpose()
-            .map_err(|e| anyhow!("[route:{route_name}] {e}"))?;
-        if source_metadata && !table.key_is_integer {
-            return Err(anyhow!(
-                "[route:{route_name}] cannot back fill {} with source positions — its primary \
-                 key `{}` is not an integer, and a source position needs a unique integer \
-                 cursor. Drop source_metadata, or spell the backfill out as a `sequence` input.",
-                table.qualified(),
-                table.key
-            ));
-        }
-        endpoints.push(Endpoint::new(EndpointType::Sqlx(
-            crate::models::SqlxConfig {
-                url: cfg.url.clone(),
-                table: table.qualified(),
-                cursor_column: Some(table.key.clone()),
-                // Per table, so each backfill phase resumes on its own.
-                cursor_id: table_cursor_id,
-                checkpoint_store: cfg.checkpoint_store.clone(),
-                source_metadata,
-                tls: cfg.tls.clone(),
-                ..Default::default()
-            },
-        )));
-    }
-
-    if mode == PostgresConsume::CaptureAll {
-        let mut cdc = cfg.clone();
-        // Pinned to `capture_new` so expanding this endpoint cannot recurse.
-        cdc.consume = Some(PostgresConsume::CaptureNew);
-        endpoints.push(Endpoint::new(EndpointType::PostgresCdc(cdc)));
-    }
-
-    // `sequence` wants both halves of the marker or neither; `postgres_cdc` allows a
-    // cursor_id on its own, so only pass them through as a pair.
-    let (cursor_id, checkpoint_store) = match (cursor_id, &cfg.checkpoint_store) {
-        (Some(id), Some(store)) => (Some(id), Some(store.clone())),
-        _ => (None, None),
-    };
-    Ok(SequenceConfig {
-        endpoints,
-        cursor_id,
-        checkpoint_store,
-    })
-}
-
-/// The cursor id of one table's backfill. `a_b.c` and `a.b_c` spell the same id, and two
-/// tables under one cursor would skip each other's rows, so the second one is refused.
-#[cfg(all(feature = "postgres-cdc", feature = "sqlx"))]
-fn backfill_table_cursor_id(
-    id: &str,
-    table: &postgres::replication::SnapshotTable,
-    seen: &mut std::collections::HashSet<String>,
-) -> Result<String> {
-    let cursor_id = format!("{id}_{}_{}", table.schema, table.table);
-    if !seen.insert(cursor_id.clone()) {
-        return Err(anyhow!(
-            "cannot back fill {}: its cursor id `{cursor_id}` is also that of another table \
-             in the publication. Spell the backfill out as a `sequence` input with a \
-             `cursor_id` per table.",
-            table.qualified()
-        ));
-    }
-    Ok(cursor_id)
-}
-
-/// The backfill's cursor id: with a `checkpoint_store` but no `cursor_id`, the slot name,
-/// as the CDC stream itself uses. Otherwise that store alone would persist nothing.
-#[cfg(all(feature = "postgres-cdc", feature = "sqlx"))]
-fn backfill_cursor_id(cfg: &crate::models::PostgresCdcConfig) -> Option<String> {
-    cfg.cursor_id
-        .clone()
-        .or_else(|| cfg.checkpoint_store.as_ref().map(|_| cfg.slot_name.clone()))
-}
-
-#[cfg(all(feature = "postgres-cdc", not(feature = "sqlx")))]
-async fn postgres_backfill_sequence(
-    route_name: &str,
-    _cfg: &crate::models::PostgresCdcConfig,
-    _mode: crate::models::PostgresConsume,
-    _source_metadata: bool,
-) -> Result<SequenceConfig> {
-    Err(anyhow!(
-        "[route:{route_name}] postgres_cdc `consume: capture_all`/`snapshot` backfills through the \
-         `sqlx` cursor reader, so it needs the 'sqlx' feature enabled"
-    ))
-}
-
-/// Map a `sqlx` consumer config that requested CDC (via `publication`) onto a
-/// `PostgresCdcConfig`, so a Postgres `sqlx` endpoint can transparently fall back
-/// to logical-replication CDC. Postgres-only; other drivers error.
-#[cfg(all(feature = "sqlx", feature = "postgres-cdc"))]
-fn sqlx_cfg_to_cdc(
-    cfg: &crate::models::SqlxConfig,
-) -> anyhow::Result<crate::models::PostgresCdcConfig> {
-    let url = cfg.url.trim();
-    if !(url.starts_with("postgres://") || url.starts_with("postgresql://")) {
-        return Err(anyhow!(
-            "sqlx `publication` (CDC) is only supported for PostgreSQL URLs; got '{}'. \
-             Use a postgres:// URL or the dedicated `postgres_cdc` endpoint.",
-            cfg.url
-        ));
-    }
-    if cfg.cursor_column.is_some() {
-        return Err(anyhow!(
-            "sqlx endpoint sets both `publication` (CDC) and `cursor_column` (polling); pick one."
-        ));
-    }
-    Ok(crate::models::PostgresCdcConfig {
-        url: cfg.url.clone(),
-        publication: cfg.publication.clone().unwrap_or_default(),
-        consume: None,
-        source_metadata: false,
-        slot_name: cfg
-            .slot_name
-            .clone()
-            .unwrap_or_else(|| "mq_bridge_slot".to_string()),
-        create_slot: true,
-        create_publication: cfg.create_publication,
-        publication_tables: if cfg.create_publication {
-            vec![cfg.table.clone()]
-        } else {
-            Vec::new()
-        },
-        temporary_slot: false,
-        cursor_id: cfg.cursor_id.clone(),
-        checkpoint_store: cfg.checkpoint_store.clone(),
-        status_interval_ms: 10_000,
-        tls: cfg.tls.clone(),
-        id_hash: Default::default(),
-        split_key_change: false,
-    })
 }
 
 /// Creates a `MessageConsumer` based on the route's "in" configuration.
@@ -863,403 +678,6 @@ pub(crate) async fn create_consumer_from_route_with_policy(
     apply_middlewares_to_consumer(consumer, &resolved_endpoint, route_name).await
 }
 
-fn source_position_unavailable(route_name: &str) -> anyhow::Error {
-    anyhow!(
-        "[route:{route_name}] 'name_by: source_position' on a file/object_store output requires an input that carries a replay position: kafka, postgres_cdc, sqlx, mongodb (change stream) or file"
-    )
-}
-
-/// Rejects a `name_by: source_position` output whose input cannot stamp one. The same check
-/// guards [`create_consumer_from_route_with_source_metadata`]; running it first keeps a route
-/// that is about to be rejected from opening the sink, which for `file` would create the part
-/// directory at `path`.
-/// Whether two paths name one file, through a symlink or a hard link too.
-fn is_same_file(a: &str, b: &str) -> bool {
-    let canonical = |path: &str| std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
-    if canonical(a) == canonical(b) {
-        return true;
-    }
-    #[cfg(unix)]
-    if let (Ok(a), Ok(b)) = (std::fs::metadata(a), std::fs::metadata(b)) {
-        use std::os::unix::fs::MetadataExt;
-        return a.dev() == b.dev() && a.ino() == b.ino();
-    }
-    false
-}
-
-/// A `file` route that reads the path it writes would feed itself.
-pub(crate) fn check_distinct_files(
-    route_name: &str,
-    input: &Endpoint,
-    output: &Endpoint,
-) -> Result<()> {
-    // An endpoint that does not resolve is reported where it is built.
-    let Ok(input) = resolve_endpoint(input, route_name) else {
-        return Ok(());
-    };
-    let EndpointType::File(source) = &input.endpoint_type else {
-        return Ok(());
-    };
-    let writes_source = output_has_sink(
-        route_name,
-        output,
-        &|sink| matches!(sink, EndpointType::File(sink) if is_same_file(&source.path, &sink.path)),
-    );
-    if matches!(writes_source, Ok(true)) {
-        return Err(crate::errors::InvalidConfig(anyhow!(
-            "route '{route_name}': the file source and sink are the same path '{}'; the route would read its own output",
-            source.path
-        ))
-        .into());
-    }
-    Ok(())
-}
-
-pub(crate) fn check_source_position_available(
-    route_name: &str,
-    input: &Endpoint,
-    source_metadata_required: bool,
-) -> Result<()> {
-    if !source_metadata_required {
-        return Ok(());
-    }
-    let resolved = resolve_endpoint(input, route_name)?;
-    if !supports_source_metadata(&resolved.endpoint_type) {
-        return Err(source_position_unavailable(route_name));
-    }
-    Ok(())
-}
-
-/// Sources whose `mqb.src.*` keys [`SourcePosition`](crate::support::source_ranges::SourcePosition)
-/// can turn into a replay position. NATS and AMQP also emit provenance under `source_metadata`,
-/// but a routing key is not a replayable offset, so they do not belong here — admitting them
-/// would start the route and then fail on the first message.
-pub(crate) fn supports_source_metadata(endpoint_type: &EndpointType) -> bool {
-    matches!(
-        endpoint_type,
-        EndpointType::Kafka(_) | EndpointType::PostgresCdc(_)
-    ) || matches!(endpoint_type, EndpointType::Sqlx(config) if config.publication.is_some())
-        // A polling cursor is itself a replay position, provided it is a unique integer;
-        // the reader rejects text and repeated values rather than naming records wrongly.
-        || matches!(endpoint_type, EndpointType::Sqlx(config) if config.cursor_column.is_some())
-        // The change-stream reader positions changes by cluster time and its initial
-        // snapshot by `_id` scan index. The `consumer`/`snapshot` readers have neither.
-        || matches!(
-            endpoint_type,
-            EndpointType::MongoDb(config) if matches!(
-                config.consume,
-                Some(crate::models::MongoConsume::CaptureNew)
-                    | Some(crate::models::MongoConsume::CaptureAll)
-                    | None
-            )
-        )
-        // Every file mode positions records by index. Only `consume` reproduces that index
-        // across runs; the others add a run epoch, which keeps them ordered and distinct
-        // but not deduplicated. That is a weaker guarantee, not an invalid setup.
-        || matches!(endpoint_type, EndpointType::File(_))
-}
-
-fn source_metadata_requested(endpoint_type: &EndpointType) -> bool {
-    match endpoint_type {
-        EndpointType::Kafka(config) => config.source_metadata,
-        EndpointType::Nats(config) => config.source_metadata,
-        EndpointType::Amqp(config) => config.source_metadata,
-        EndpointType::PostgresCdc(config) => config.source_metadata,
-        EndpointType::MongoDb(config) => config.source_metadata,
-        EndpointType::File(config) => config.source_metadata,
-        // Provenance only, not a replay position — so `dir_spool` is deliberately absent
-        // from `supports_source_metadata` above. A chunk name orders the queue but says
-        // nothing an idempotent sink could re-derive after the chunk has been drained.
-        EndpointType::DirSpool(config) => config.source_metadata,
-        EndpointType::Sqlx(config) => config.source_metadata,
-        _ => false,
-    }
-}
-
-/// Whether a route's resolved output contains a sink that names what it writes after the
-/// source position, and therefore needs the input to stamp one.
-pub fn output_requires_source_metadata(
-    route_name: &str,
-    endpoint: &Endpoint,
-    source_has_position: bool,
-) -> Result<bool> {
-    output_has_sink(route_name, endpoint, &|endpoint_type| {
-        let name_by = match endpoint_type {
-            EndpointType::File(config) => config.resolved_name_by(source_has_position),
-            EndpointType::ObjectStore(config) => config.resolved_name_by(source_has_position),
-            _ => return false,
-        };
-        name_by == NameBy::SourcePosition
-    })
-}
-
-/// Whether a keyed sink (Mongo `id_field`, SQL `insert_query`) reads a source position, the way
-/// Kafka Connect's JDBC sink keys rows on topic/partition/offset. Unlike positional naming this
-/// only asks for the metadata: it is never an error for an input without a position.
-pub fn output_keys_on_source_position(route_name: &str, endpoint: &Endpoint) -> Result<bool> {
-    const POSITION_KEYS: [&str; 5] = [
-        "mqb.src.kafka_",
-        "mqb.src.postgres_",
-        "mqb.src.mongodb_",
-        "mqb.src.file_",
-        "mqb.src.sqlx_",
-    ];
-    let reads_position = |template: &str| POSITION_KEYS.iter().any(|key| template.contains(key));
-    output_has_sink(route_name, endpoint, &|endpoint_type| match endpoint_type {
-        EndpointType::Sqlx(config) => config.insert_query.as_deref().is_some_and(reads_position),
-        EndpointType::MongoDb(config) => config.id_field.as_deref().is_some_and(reads_position),
-        _ => false,
-    })
-}
-
-/// Whether a route's resolved output contains an object-store sink that names objects by write
-/// time. Key order is the only order a bucket has, and above `concurrency: 1` write order is
-/// worker arrival order rather than source order.
-pub fn output_has_write_time_named_object_store(
-    route_name: &str,
-    endpoint: &Endpoint,
-    source_has_position: bool,
-) -> Result<bool> {
-    output_has_sink(
-        route_name,
-        endpoint,
-        &|endpoint_type| matches!(endpoint_type, EndpointType::ObjectStore(config) if config.resolved_name_by(source_has_position) == NameBy::WriteTime),
-    )
-}
-
-/// Names the middleware on `endpoint` that removes messages from a batch, if any.
-///
-/// Only a middleware that drops a message outright counts. One that delays, retries or
-/// rewrites a message leaves the batch dense, which is what matters here.
-fn row_dropping_middleware(endpoint: &Endpoint) -> Option<&'static str> {
-    endpoint
-        .middlewares
-        .iter()
-        .find_map(|middleware| match middleware {
-            Middleware::Filter(_) => Some("the `filter` middleware"),
-            Middleware::Deduplication(_) => Some("the `deduplication` middleware"),
-            // One message per group carrying the first member's position, so a group of
-            // four leaves three holes behind every survivor.
-            Middleware::WeakJoin(_) => Some("the `weak_join` middleware"),
-            // A transform with no configured stage never rejects anything.
-            Middleware::Transform(config)
-                if config.on_error == TransformErrorPolicy::Reject
-                    && !(config.mapping.is_empty()
-                        && config.expression.is_none()
-                        && config.schema.is_none()
-                        && config.schema_file.is_none()) =>
-            {
-                Some("`transform` with `on_error: reject`")
-            }
-            _ => None,
-        })
-}
-
-/// Takes a row-dropping route's object-store sinks off `source_position` naming.
-///
-/// `name_by: auto` resolves to `source_position` whenever the input stamps one, naming each
-/// object after a *contiguous* source range. A batch with holes in it is therefore written as
-/// one object per surviving run: a filter keeping 80% of rows at random turns one PUT into
-/// roughly a hundred, measured at a 220x slowdown. Renumbering positions to close the holes
-/// would forge the replay identity the naming exists to provide, so the honest move is to stop
-/// claiming it.
-///
-/// Only `auto` is relaxed — an explicit `source_position`, or the deprecated `idempotency`
-/// alias, is a request for replay-safe names, holes and all. The `file` sink is untouched:
-/// its `auto` never resolves to `source_position`. A sink behind a `ref` is also left alone,
-/// since the referenced endpoint is resolved from the registry when the publisher is built
-/// and never sees this copy.
-///
-/// Returns the rewritten output and the line to tell the operator, or `None` when nothing
-/// needed relaxing.
-pub fn relax_object_naming(
-    route_name: &str,
-    source_has_position: bool,
-    input: &Endpoint,
-    output: &Endpoint,
-) -> Result<Option<(Endpoint, String)>> {
-    if !source_has_position {
-        return Ok(None);
-    }
-
-    fn visit(
-        route_name: &str,
-        endpoint: &mut Endpoint,
-        dropped_by: Option<&'static str>,
-        depth: usize,
-        relaxed: &mut Option<String>,
-    ) -> Result<()> {
-        const MAX_DEPTH: usize = 16;
-        if depth > MAX_DEPTH {
-            return Err(anyhow!(
-                "[route:{route_name}] output recursion depth exceeded limit of {MAX_DEPTH}"
-            ));
-        }
-        // A dropper anywhere above a sink makes every batch beneath it sparse.
-        let mut dropped_by = dropped_by.or_else(|| row_dropping_middleware(endpoint));
-        if let EndpointType::Switch(config) = &endpoint.endpoint_type {
-            // Either switch mode without a `default` drops whatever matches nothing.
-            if config.default.is_none() && !(config.when.is_empty() && config.cases.is_empty()) {
-                dropped_by = dropped_by.or(Some("a `switch` with no `default`"));
-            }
-        }
-        match &mut endpoint.endpoint_type {
-            EndpointType::ObjectStore(config) => {
-                let Some(dropped_by) = dropped_by else {
-                    return Ok(());
-                };
-                if config.name_by != NameBy::Auto || config.idempotency.is_some() {
-                    return Ok(());
-                }
-                config.name_by = NameBy::WriteTime;
-                relaxed.get_or_insert_with(|| {
-                    format!(
-                        "{dropped_by} removes messages from each batch, which would leave every \
-                         object covering one contiguous source range and split each batch into \
-                         many small objects. Naming objects by write time instead; set \
-                         name_by: source_position to keep replay-safe names at that cost."
-                    )
-                });
-            }
-            EndpointType::Reader(output) => {
-                visit(route_name, output, dropped_by, depth + 1, relaxed)?;
-            }
-            other => {
-                for output in other.output_legs_mut() {
-                    visit(route_name, output, dropped_by, depth + 1, relaxed)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    let mut candidate = output.clone();
-    let mut relaxed = None;
-    let mut resolved_input = input.clone();
-    for _ in 0..16 {
-        let EndpointType::Ref(name) = &resolved_input.endpoint_type else {
-            break;
-        };
-        let Some(referenced) = get_endpoint(name) else {
-            break;
-        };
-        resolved_input = referenced;
-    }
-    visit(
-        route_name,
-        &mut candidate,
-        row_dropping_middleware(input).or_else(|| row_dropping_middleware(&resolved_input)),
-        0,
-        &mut relaxed,
-    )?;
-    Ok(relaxed.map(|reason| (candidate, reason)))
-}
-
-/// Walk a resolved output tree — through `fanout`, `switch`, `reader`, `request` and `ref` —
-/// and report whether any leaf sink matches.
-fn output_has_sink(
-    route_name: &str,
-    endpoint: &Endpoint,
-    matches_leaf: &dyn Fn(&EndpointType) -> bool,
-) -> Result<bool> {
-    fn visit(
-        route_name: &str,
-        endpoint: &Endpoint,
-        depth: usize,
-        visited_refs: &mut std::collections::HashSet<String>,
-        matches_leaf: &dyn Fn(&EndpointType) -> bool,
-    ) -> Result<bool> {
-        const MAX_DEPTH: usize = 16;
-        if depth > MAX_DEPTH {
-            return Err(anyhow!(
-                "[route:{route_name}] output recursion depth exceeded limit of {MAX_DEPTH}"
-            ));
-        }
-        match &endpoint.endpoint_type {
-            EndpointType::Fanout(outputs) => outputs
-                .iter()
-                .map(|output| visit(route_name, output, depth + 1, visited_refs, matches_leaf))
-                .collect::<Result<Vec<_>>>()
-                .map(|requirements| requirements.into_iter().any(|required| required)),
-            EndpointType::Switch(config) => {
-                let cases_required = config
-                    .cases
-                    .values()
-                    .chain(config.when.iter().map(|case| &case.to))
-                    .map(|output| visit(route_name, output, depth + 1, visited_refs, matches_leaf))
-                    .collect::<Result<Vec<_>>>()?
-                    .into_iter()
-                    .any(|required| required);
-                if cases_required {
-                    Ok(true)
-                } else {
-                    config.default.as_deref().map_or(Ok(false), |output| {
-                        visit(route_name, output, depth + 1, visited_refs, matches_leaf)
-                    })
-                }
-            }
-            EndpointType::Reader(output) => {
-                visit(route_name, output, depth + 1, visited_refs, matches_leaf)
-            }
-            EndpointType::Request(config) => Ok(visit(
-                route_name,
-                &config.to,
-                depth + 1,
-                visited_refs,
-                matches_leaf,
-            )? || visit(
-                route_name,
-                &config.forward_to,
-                depth + 1,
-                visited_refs,
-                matches_leaf,
-            )?),
-            EndpointType::Ref(name) => {
-                if !visited_refs.insert(name.clone()) {
-                    return Err(anyhow!(
-                        "[route:{route_name}] circular output reference detected for endpoint '{name}'"
-                    ));
-                }
-                let referenced = crate::route::get_endpoint(name).ok_or_else(|| {
-                    anyhow!("[route:{route_name}] referenced output endpoint '{name}' not found")
-                })?;
-                let required = visit(
-                    route_name,
-                    &referenced,
-                    depth + 1,
-                    visited_refs,
-                    matches_leaf,
-                );
-                visited_refs.remove(name);
-                required
-            }
-            leaf => Ok(matches_leaf(leaf)),
-        }
-    }
-
-    visit(
-        route_name,
-        endpoint,
-        0,
-        &mut std::collections::HashSet::new(),
-        matches_leaf,
-    )
-}
-
-pub(crate) fn output_passes_through_http_status(
-    route_name: &str,
-    endpoint: &Endpoint,
-) -> Result<bool> {
-    output_has_sink(
-        route_name,
-        endpoint,
-        &|endpoint_type| {
-            !matches!(endpoint_type, EndpointType::Http(cfg) if cfg.pass_through_status)
-        },
-    )
-    .map(|has_non_opted_in_sink| !has_non_opted_in_sink)
-}
-
 pub(crate) async fn try_run_fast_path_route(
     route: &crate::models::Route,
     name: &str,
@@ -1279,11 +697,11 @@ pub(crate) async fn try_run_fast_path_route(
             if output_is_inline
                 && cfg.inline_response_fast_path_enabled()
                 && route.input.middlewares.is_empty()
-                && output_middlewares_allow_http_inline_fast_path(&route.output.middlewares)
+                && http::inline_route::output_middlewares_allow_http_inline_fast_path(&route.output.middlewares)
                 && !cfg.fire_and_forget
             {
                 return Some(
-                    run_http_inline_response_fast_path(
+                    http::inline_route::run_http_inline_response_fast_path(
                         route,
                         name,
                         shutdown_rx,
@@ -1299,8 +717,8 @@ pub(crate) async fn try_run_fast_path_route(
     #[cfg(feature = "websocket")]
     {
         if let EndpointType::WebSocket(cfg) = &route.input.endpoint_type {
-            match websocket_direct_route_support(route) {
-                WebSocketDirectRouteSupport::Supported => {
+            match websocket::direct_route::websocket_direct_route_support(route) {
+                websocket::direct_route::WebSocketDirectRouteSupport::Supported => {
                     return Some(
                         websocket::run_direct_response_route(
                             name,
@@ -1312,7 +730,7 @@ pub(crate) async fn try_run_fast_path_route(
                         .await,
                     );
                 }
-                WebSocketDirectRouteSupport::Unsupported(reason) => match cfg.execution_mode {
+                websocket::direct_route::WebSocketDirectRouteSupport::Unsupported(reason) => match cfg.execution_mode {
                     crate::models::WebSocketExecutionMode::Auto => {
                         tracing::debug!(
                             route = name,
@@ -1348,146 +766,6 @@ fn handler_prefers_batches(output: &Endpoint) -> bool {
         .is_some_and(|handler| handler.prefers_batches())
 }
 
-#[cfg(feature = "websocket")]
-enum WebSocketDirectRouteSupport {
-    Supported,
-    Unsupported(&'static str),
-}
-
-#[cfg(feature = "websocket")]
-fn websocket_direct_route_support(route: &crate::models::Route) -> WebSocketDirectRouteSupport {
-    let EndpointType::WebSocket(cfg) = &route.input.endpoint_type else {
-        return WebSocketDirectRouteSupport::Unsupported("input is not websocket");
-    };
-
-    if cfg.execution_mode == crate::models::WebSocketExecutionMode::Routed {
-        return WebSocketDirectRouteSupport::Unsupported("execution_mode is routed");
-    }
-    if !matches!(route.output.endpoint_type, EndpointType::Response(_)) {
-        return WebSocketDirectRouteSupport::Unsupported("output is not response");
-    }
-    if !websocket_direct_route_options_allowed(&route.options) {
-        return WebSocketDirectRouteSupport::Unsupported(
-            "custom route options require routed mode",
-        );
-    }
-    if !route.input.middlewares.is_empty() || !route.output.middlewares.is_empty() {
-        return WebSocketDirectRouteSupport::Unsupported("middleware requires routed mode");
-    }
-    if cfg.execution_mode == crate::models::WebSocketExecutionMode::Auto
-        && handler_prefers_batches(&route.output)
-    {
-        return WebSocketDirectRouteSupport::Unsupported("handler prefers batches");
-    }
-
-    WebSocketDirectRouteSupport::Supported
-}
-
-#[cfg(feature = "websocket")]
-fn websocket_direct_route_options_allowed(options: &crate::models::RouteOptions) -> bool {
-    options.are_default()
-}
-
-#[cfg(feature = "http")]
-fn output_middlewares_allow_http_inline_fast_path(middlewares: &[Middleware]) -> bool {
-    middlewares.iter().all(|middleware| {
-        matches!(
-            middleware,
-            Middleware::Buffer(_)
-                | Middleware::Delay(_)
-                | Middleware::Limiter(_)
-                | Middleware::Metadata(_)
-                | Middleware::Metrics(_)
-        )
-    })
-}
-
-#[cfg(feature = "http")]
-async fn run_http_inline_response_fast_path(
-    route: &crate::models::Route,
-    name: &str,
-    shutdown_rx: async_channel::Receiver<()>,
-    ready_tx: Option<async_channel::Sender<()>>,
-    http_config: crate::models::HttpConfig,
-) -> anyhow::Result<bool> {
-    let publisher = create_publisher_from_route(name, &route.output).await?;
-    // A batching handler gets the requests that arrive while a batch is in flight as its next batch.
-    let publisher: Arc<dyn MessagePublisher> = if handler_prefers_batches(&route.output) {
-        let config = crate::models::BufferMiddleware::new(route.options.batch_size, 0);
-        Arc::new(crate::middleware::buffer::BufferPublisher::new(
-            Box::new(publisher),
-            &config,
-        )?)
-    } else {
-        publisher
-    };
-    let route_headers = (route.output.middlewares.iter())
-        .filter_map(|middleware| match middleware {
-            Middleware::Metadata(config) => Some(config.set_names()),
-            _ => None,
-        })
-        .flatten()
-        .collect();
-    let consumer =
-        http::HttpConsumer::new_inline(&http_config, Some(publisher.clone()), route_headers)
-            .await?;
-
-    if let Err(err) = crate::route::run_publisher_connect_hook(name, &publisher).await {
-        crate::route::run_publisher_disconnect_hook(
-            name,
-            &publisher,
-            crate::traits::DisconnectOutcome::Failed,
-        )
-        .await;
-        return Err(err);
-    }
-    if let Err(err) = crate::route::run_consumer_connect_hook(name, &consumer).await {
-        crate::route::run_consumer_disconnect_hook(name, &consumer).await;
-        crate::route::run_publisher_disconnect_hook(
-            name,
-            &publisher,
-            crate::traits::DisconnectOutcome::Failed,
-        )
-        .await;
-        return Err(err);
-    }
-
-    tracing::info!(
-        route = name,
-        has_output_handler = route.output.handler.is_some(),
-        output_middlewares = route.output.middlewares.len(),
-        "Running HTTP inline response fast path; bypassing the normal route consumer/worker/disposition pipeline while keeping the output publisher chain active"
-    );
-    tracing::debug!(
-        route = name,
-        "HTTP inline response fast path differences: no input middlewares, no fire-and-forget, only buffer/delay/limiter/metadata/metrics output middlewares allowed, and unchanged request metadata is not echoed back as response headers"
-    );
-    if let Some(tx) = ready_tx {
-        let _ = tx.send(()).await;
-    }
-
-    let stopped = shutdown_rx.recv().await.is_ok();
-    if stopped {
-        tracing::info!(
-            "Shutdown signal received in HTTP inline response runner for route '{}'.",
-            name
-        );
-    }
-    crate::route::run_consumer_disconnect_hook(name, &consumer).await;
-    // This runner only ever ends on shutdown: an HTTP listener has no natural end.
-    crate::route::run_publisher_disconnect_hook(
-        name,
-        &publisher,
-        crate::traits::DisconnectOutcome::Stopped,
-    )
-    .await;
-    Ok(true)
-}
-
-/// `_source_metadata` is honoured by the types [`supports_source_metadata`] admits and by the
-/// NATS and AMQP consumers, which stamp provenance that is not a replay position. The other
-/// branches ignore the flag. Startup only rejects an input for missing replay positions when
-/// `source_metadata_required` is set.
 /// Resolves a `custom` endpoint name, loading an installed plugin that provides
 /// it when no factory is registered under the name yet.
 fn custom_endpoint_factory(name: &str) -> Result<Arc<dyn CustomEndpointFactory>> {
@@ -1531,6 +809,10 @@ fn builtin_fallback(
     Ok(Some((factory, config)))
 }
 
+/// `_source_metadata` is honoured by the types [`supports_source_metadata`] admits and by the
+/// NATS and AMQP consumers, which stamp provenance that is not a replay position. The other
+/// branches ignore the flag. Startup only rejects an input for missing replay positions when
+/// `source_metadata_required` is set.
 async fn create_base_consumer(
     route_name: &str,
     endpoint: &Endpoint,
@@ -1618,7 +900,7 @@ async fn create_base_consumer(
                 {
                     Ok(boxed(
                         postgres::PostgresCdcConsumer::new_with_source_metadata(
-                            &sqlx_cfg_to_cdc(cfg)?,
+                            &postgres::backfill::sqlx_cfg_to_cdc(cfg)?,
                             _source_metadata,
                         )
                         .await?,
@@ -1664,7 +946,7 @@ async fn create_base_consumer(
         )),
         #[cfg(feature = "postgres-cdc")]
         EndpointType::PostgresCdc(cfg) => {
-            postgres_cdc_consumer(route_name, cfg, _source_metadata).await
+            postgres::backfill::consumer(route_name, cfg, _source_metadata).await
         }
         #[cfg(feature = "http")]
         EndpointType::Http(cfg) => Ok(boxed(http::HttpConsumer::new(cfg).await?)),
@@ -1782,60 +1064,25 @@ pub fn check_publisher(
     check_publisher_recursive(route_name, endpoint, 0, allowed_types)
 }
 
-/// Endpoint types whose publisher has no reply path under any setting.
-const NEVER_REPLIES: &[&str] = &[
-    "aws",
-    "kafka",
-    "file",
-    "dir_spool",
-    "object_store",
-    "sled",
-    "amqp",
-    "mqtt",
-    "websocket",
-    "ibmmq",
-    "redis_streams",
-    "stream_buffer",
-    "null",
-    "elasticsearch",
-    "meilisearch",
-    "qdrant",
-    "typesense",
-];
-
-/// Endpoint types that reply only with the named option set.
-const REPLIES_WITH: &[(&str, &str)] = &[
-    ("memory", "request_reply: true"),
-    ("nats", "request_reply: true"),
-    ("sqlx", "lookup_query"),
-    ("clickhouse", "lookup_query"),
-];
-
-/// The reply rules as data: the types that never reply, and those that need an option.
-#[cfg(test)]
-pub(crate) fn reply_rules() -> (
-    &'static [&'static str],
-    &'static [(&'static str, &'static str)],
-) {
-    (NEVER_REPLIES, REPLIES_WITH)
-}
-
 /// Why a publisher built from `endpoint` can never answer a send with a response, or `None`
 /// when it can or when that cannot be told from the config (`custom`, a registered publisher).
-/// The reply column of `docs/CAPABILITIES.md` lists the same rules.
+/// The `replies` column of the capability table has the rule for the plain endpoints.
 pub(crate) fn never_replies(endpoint: &Endpoint, depth: usize) -> Option<String> {
     // A custom middleware may answer on its own, whatever the endpoint below it does.
     let custom_middleware = endpoint
         .middlewares
         .iter()
         .any(|middleware| matches!(middleware, Middleware::Custom { .. }));
-    if custom_middleware || depth > 16 {
+    if custom_middleware || depth > MAX_ENDPOINT_DEPTH {
         return None;
     }
     let name = endpoint.endpoint_type.name();
-    let needs = || {
-        let option = REPLIES_WITH.iter().find(|(kind, _)| *kind == name)?.1;
-        Some(format!("a '{name}' endpoint replies only with `{option}`"))
+    let by_capability = |option_set: bool| match endpoint.endpoint_type.capabilities().replies {
+        Capability::No => Some(format!("a '{name}' endpoint does not reply")),
+        Capability::With(option) if !option_set => {
+            Some(format!("a '{name}' endpoint replies only with `{option}`"))
+        }
+        _ => None,
     };
     let first_replying = |legs: Vec<&Endpoint>| {
         let mut reason = Some(format!("the '{name}' has no destination"));
@@ -1848,11 +1095,10 @@ pub(crate) fn never_replies(endpoint: &Endpoint, depth: usize) -> Option<String>
         reason.map(|reason| format!("no destination of the '{name}' replies ({reason})"))
     };
     match &endpoint.endpoint_type {
-        _ if NEVER_REPLIES.contains(&name) => Some(format!("a '{name}' endpoint does not reply")),
-        EndpointType::Memory(cfg) if !cfg.request_reply => needs(),
-        EndpointType::Nats(cfg) if !cfg.request_reply => needs(),
-        EndpointType::Sqlx(cfg) if cfg.lookup_query.is_none() => needs(),
-        EndpointType::ClickHouse(cfg) if cfg.lookup_query.is_none() => needs(),
+        EndpointType::Memory(cfg) => by_capability(cfg.request_reply),
+        EndpointType::Nats(cfg) => by_capability(cfg.request_reply),
+        EndpointType::Sqlx(cfg) => by_capability(cfg.lookup_query.is_some()),
+        EndpointType::ClickHouse(cfg) => by_capability(cfg.lookup_query.is_some()),
         EndpointType::Ref(target) => crate::route::get_endpoint(target)
             .and_then(|referenced| never_replies(&referenced, depth + 1)),
         legs @ (EndpointType::Fanout(_) | EndpointType::Switch(_)) => {
@@ -1860,7 +1106,7 @@ pub(crate) fn never_replies(endpoint: &Endpoint, depth: usize) -> Option<String>
         }
         // A `request` passes the outcome of its forward leg up.
         EndpointType::Request(cfg) => never_replies(&cfg.forward_to, depth + 1),
-        _ => None,
+        _ => by_capability(true),
     }
 }
 
@@ -1886,11 +1132,10 @@ fn check_publisher_recursive(
             ));
         }
     }
-    const MAX_DEPTH: usize = 16;
-    if depth > MAX_DEPTH {
+    if depth > MAX_ENDPOINT_DEPTH {
         return Err(anyhow!(
             "Endpoint nesting depth exceeded limit of {} (a `ref` cycle?)",
-            MAX_DEPTH
+            MAX_ENDPOINT_DEPTH
         ));
     }
     check_middleware_endpoints(route_name, endpoint, depth, allowed_types)?;
@@ -2150,11 +1395,10 @@ fn create_publisher_with_depth(
     source_has_position: bool,
 ) -> BoxFuture<'static, Result<Arc<dyn MessagePublisher>>> {
     Box::pin(async move {
-        const MAX_DEPTH: usize = 16;
-        if depth > MAX_DEPTH {
+        if depth > MAX_ENDPOINT_DEPTH {
             return Err(anyhow!(
                 "Fanout/Ref recursion depth exceeded limit of {}",
-                MAX_DEPTH
+                MAX_ENDPOINT_DEPTH
             ));
         }
 
@@ -2475,28 +1719,12 @@ Fix: enable the `rustls-aws-lc` feature of mq-bridge, or call `rustls::crypto::C
 mod tests {
     use super::*;
     use crate::CanonicalMessage;
-    use crate::models::{Endpoint, EndpointType};
+    use crate::models::{Endpoint, EndpointType, NameBy};
 
     fn file_named_by(name_by: NameBy) -> Endpoint {
         let mut config = crate::models::FileConfig::new("/tmp/parts");
         config.name_by = name_by;
         Endpoint::new(EndpointType::File(config))
-    }
-
-    #[cfg(all(feature = "postgres-cdc", feature = "sqlx"))]
-    #[test]
-    fn a_backfill_checkpoint_store_alone_is_keyed_by_the_slot() {
-        let mut cfg = crate::models::PostgresCdcConfig {
-            slot_name: "mqb_meili".to_string(),
-            ..Default::default()
-        };
-        assert_eq!(backfill_cursor_id(&cfg), None);
-
-        cfg.checkpoint_store = Some("file:///tmp/phase.json".to_string());
-        assert_eq!(backfill_cursor_id(&cfg).as_deref(), Some("mqb_meili"));
-
-        cfg.cursor_id = Some("movies".to_string());
-        assert_eq!(backfill_cursor_id(&cfg).as_deref(), Some("movies"));
     }
 
     #[test]
@@ -2583,25 +1811,6 @@ mod tests {
 
         let by_position = Endpoint::new(EndpointType::Fanout(vec![bucket(NameBy::SourcePosition)]));
         assert!(!output_has_write_time_named_object_store("test", &by_position, false).unwrap());
-    }
-
-    #[cfg(all(feature = "postgres-cdc", feature = "sqlx"))]
-    #[test]
-    fn backfill_tables_that_spell_the_same_cursor_id_are_refused() {
-        let table = |schema: &str, table: &str| postgres::replication::SnapshotTable {
-            schema: schema.to_string(),
-            table: table.to_string(),
-            key: "id".to_string(),
-            key_is_integer: true,
-        };
-        let mut seen = std::collections::HashSet::new();
-        assert_eq!(
-            backfill_table_cursor_id("slot", &table("a_b", "c"), &mut seen).unwrap(),
-            "slot_a_b_c"
-        );
-        assert!(backfill_table_cursor_id("slot", &table("a", "d"), &mut seen).is_ok());
-        let err = backfill_table_cursor_id("slot", &table("a", "b_c"), &mut seen).unwrap_err();
-        assert!(err.to_string().contains("a.b_c"), "{err}");
     }
 
     /// A polling cursor is a replay position, so an idempotent sink accepts it — where a
@@ -2845,45 +2054,6 @@ mod tests {
         serde_json::from_value::<crate::models::KafkaConfig>(seen[0].clone()).unwrap();
     }
 
-    #[cfg(feature = "websocket")]
-    #[test]
-    fn websocket_direct_route_support_requires_default_route_options() {
-        let mut options = crate::models::RouteOptions::default();
-        assert!(websocket_direct_route_options_allowed(&options));
-
-        options.batch_size = 128;
-        assert!(!websocket_direct_route_options_allowed(&options));
-    }
-
-    #[cfg(feature = "websocket")]
-    #[test]
-    fn websocket_direct_route_support_respects_execution_mode_and_output() {
-        let input = Endpoint::new(EndpointType::WebSocket(
-            crate::models::WebSocketConfig::new("127.0.0.1:0"),
-        ));
-        let response_route = crate::models::Route::new(input.clone(), Endpoint::new_response());
-        assert!(matches!(
-            websocket_direct_route_support(&response_route),
-            WebSocketDirectRouteSupport::Supported
-        ));
-
-        let memory_route = crate::models::Route::new(input.clone(), Endpoint::new_memory("ws", 1));
-        assert!(matches!(
-            websocket_direct_route_support(&memory_route),
-            WebSocketDirectRouteSupport::Unsupported("output is not response")
-        ));
-
-        let routed_input = Endpoint::new(EndpointType::WebSocket(
-            crate::models::WebSocketConfig::new("127.0.0.1:0")
-                .with_execution_mode(crate::models::WebSocketExecutionMode::Routed),
-        ));
-        let routed_route = crate::models::Route::new(routed_input, Endpoint::new_response());
-        assert!(matches!(
-            websocket_direct_route_support(&routed_route),
-            WebSocketDirectRouteSupport::Unsupported("execution_mode is routed")
-        ));
-    }
-
     #[test]
     fn test_endpoint_middleware_ordering_helpers() {
         let endpoint = Endpoint::new_memory("test", 10)
@@ -2896,29 +2066,6 @@ mod tests {
         assert!(matches!(endpoint.middlewares[0], Middleware::Retry(_)));
         assert!(matches!(endpoint.middlewares[1], Middleware::Dlq(_)));
         assert!(matches!(endpoint.middlewares[2], Middleware::Metrics(_)));
-    }
-
-    #[cfg(feature = "http")]
-    #[test]
-    fn test_http_inline_fast_path_allows_simple_output_publisher_middlewares() {
-        assert!(output_middlewares_allow_http_inline_fast_path(&[
-            Middleware::Buffer(crate::models::BufferMiddleware {
-                max_messages: 16,
-                max_delay_ms: 0,
-            }),
-            Middleware::Delay(crate::models::DelayMiddleware { delay_ms: 0 }),
-            Middleware::Limiter(crate::models::LimiterMiddleware {
-                messages_per_second: 1_000_000.0,
-            }),
-            Middleware::Metadata(Default::default()),
-        ]));
-
-        assert!(!output_middlewares_allow_http_inline_fast_path(&[
-            Middleware::Retry(crate::models::RetryMiddleware::default()),
-        ]));
-        assert!(!output_middlewares_allow_http_inline_fast_path(&[
-            Middleware::Dlq(Box::default()),
-        ]));
     }
 
     #[test]

@@ -2078,7 +2078,7 @@
           ]
         },
         "select_query": {
-          "description": "(Consumer only) Optional. A custom SQL SELECT query to fetch messages. This is only supported for PostgreSQL and Microsoft SQL Server.\nThe query must include a placeholder for the batch size (`$1` for PostgreSQL, `@p1` for SQL Server).\nThe bridge will bind the route's `batch_size` to this placeholder.",
+          "description": "(Consumer only) Optional. A custom SQL SELECT query to fetch messages. This is only supported for PostgreSQL.\nThe query must include a placeholder for the batch size (`$1`).\nThe bridge will bind the route's `batch_size` to this placeholder.",
           "type": [
             "string",
             "null"

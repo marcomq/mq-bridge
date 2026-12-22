@@ -722,6 +722,28 @@ pub struct MemoryQueueConsumer {
     exit_on_empty: bool,
 }
 
+/// Nacked messages of a [`TransportQueueConsumer`].
+#[derive(Default)]
+struct Requeue {
+    messages: Mutex<Vec<CanonicalMessage>>,
+    /// Wakes a read that waits for a frame.
+    added: tokio::sync::Notify,
+}
+
+impl Requeue {
+    fn add(&self, nacked: Vec<CanonicalMessage>) {
+        self.messages.lock().unwrap().extend(nacked);
+        self.added.notify_one();
+    }
+
+    /// Moves up to `max` messages to `into`.
+    fn take(&self, max: usize, into: &mut Vec<CanonicalMessage>) {
+        let mut messages = self.messages.lock().unwrap();
+        let count = messages.len().min(max);
+        into.extend(messages.drain(..count));
+    }
+}
+
 #[derive(Clone)]
 pub struct TransportQueueConsumer {
     topic: String,
@@ -734,7 +756,7 @@ pub struct TransportQueueConsumer {
     /// would strand and eventually block the commit on a full socket buffer.
     /// Redelivery is therefore consumer-local, and does not survive a consumer
     /// crash. Shared with the commit closure, which has no access to `&mut self`.
-    requeue: Arc<Mutex<Vec<CanonicalMessage>>>,
+    requeue: Arc<Requeue>,
     enable_nack: bool,
     /// Drain mode: only then does an idle recv time out into an empty batch.
     exit_on_empty: bool,
@@ -816,7 +838,7 @@ impl MemoryConsumer {
                     topic: url.display_name(),
                     transport,
                     buffer: Vec::new(),
-                    requeue: Arc::new(Mutex::new(Vec::new())),
+                    requeue: Arc::default(),
                     enable_nack: config.enable_nack,
                     exit_on_empty: false,
                 }))
@@ -1162,13 +1184,7 @@ impl MessageConsumer for TransportQueueConsumer {
         let mut messages = Vec::with_capacity(max_messages);
 
         // Nacked messages get redelivered ahead of anything new.
-        {
-            let mut requeue = self.requeue.lock().unwrap();
-            let take = requeue.len().min(max_messages);
-            if take > 0 {
-                messages.extend(requeue.drain(..take));
-            }
-        }
+        self.requeue.take(max_messages, &mut messages);
 
         if messages.len() < max_messages && !self.buffer.is_empty() {
             let buffered = self.buffer.len().min(max_messages - messages.len());
@@ -1177,21 +1193,28 @@ impl MessageConsumer for TransportQueueConsumer {
 
         // Only block on the transport when nothing was already pending, so a
         // redelivery is never held up waiting for a new frame to arrive.
-        if messages.is_empty() {
-            // Drain mode: a brief idle timeout leaves the batch empty so --drain can fire.
-            if let Some(r) =
-                crate::traits::drain_gated(self.exit_on_empty, self.transport.recv_batch()).await
-            {
-                let mut received = r.map_err(|e| {
-                    ConsumerError::Connection(anyhow!(
-                        "Failed to receive via memory transport: {}",
-                        e
-                    ))
-                })?;
-                messages.append(&mut received);
-                if messages.len() > max_messages {
-                    self.buffer = messages.split_off(max_messages);
+        while messages.is_empty() && max_messages > 0 {
+            let receive = async {
+                tokio::select! {
+                    biased;
+                    received = self.transport.recv_batch() => Some(received),
+                    _ = self.requeue.added.notified(), if self.enable_nack => None,
                 }
+            };
+            // Drain mode: a brief idle timeout leaves the batch empty so --drain can fire.
+            let Some(received) = crate::traits::drain_gated(self.exit_on_empty, receive).await
+            else {
+                break;
+            };
+            let Some(received) = received else {
+                self.requeue.take(max_messages, &mut messages);
+                continue;
+            };
+            messages = received.map_err(|e| {
+                ConsumerError::Connection(anyhow!("Failed to receive via memory transport: {}", e))
+            })?;
+            if messages.len() > max_messages {
+                self.buffer = messages.split_off(max_messages);
             }
         }
 
@@ -1241,7 +1264,7 @@ impl MessageConsumer for TransportQueueConsumer {
                     // Redeliver locally. Sending back down the socket would push
                     // these at a publisher that never reads.
                     let count = to_requeue.len();
-                    requeue.lock().unwrap().extend(to_requeue);
+                    requeue.add(to_requeue);
                     tracing::debug!(topic = %topic, count, "Requeued nacked IPC messages for local redelivery");
                 }
 
@@ -1260,7 +1283,7 @@ impl MessageConsumer for TransportQueueConsumer {
             // locally plus whole frames already buffered by the transport.
             pending: Some(
                 self.buffer.len()
-                    + self.requeue.lock().map(|q| q.len()).unwrap_or(0)
+                    + self.requeue.messages.lock().map(|q| q.len()).unwrap_or(0)
                     + self.transport.len(),
             ),
             capacity: self.transport.capacity(),
@@ -1588,6 +1611,33 @@ mod tests {
         let result =
             tokio::time::timeout(std::time::Duration::from_millis(200), consumer.receive()).await;
         assert!(result.is_err(), "acked message must not be redelivered");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_ipc_nack_wakes_a_waiting_read() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let socket_path = temp_dir.path().join("nack_wait.sock");
+        let url = format!("unix://{}", socket_path.display());
+        let config = MemoryConfig::new_with_url(url, Some(10));
+        let mut consumer = MemoryConsumer::new_async(&config).await.unwrap();
+        let publisher = MemoryPublisher::new_async(&config).await.unwrap();
+        publisher
+            .send(CanonicalMessage::from_vec(b"nacked"))
+            .await
+            .unwrap();
+
+        let first = consumer.receive().await.unwrap();
+        let (again, nacked) = tokio::join!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), consumer.receive()),
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                (first.commit)(MessageDisposition::Nack).await
+            }
+        );
+        nacked.unwrap();
+        let again = again.expect("the nacked message comes back").unwrap();
+        assert_eq!(again.message.get_payload_str(), "nacked");
     }
 
     /// A nack must not block even when nothing is draining the socket, and the

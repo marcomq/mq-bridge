@@ -74,6 +74,7 @@ mqb copy \
 | `access_key` / `secret_key` / `session_token` | Explicit credentials (otherwise the AWS provider chain is used). |
 | `max_messages` | Consumer-only: batch size per receive (1–10). |
 | `wait_time_seconds` | Consumer-only: long-poll wait (0–20). |
+| `receive_concurrency` | Consumer-only: how many requests fill a batch at the same time (1–32, default 1). SQS returns at most 10 messages per request, so more is faster with a large `batch_size`; when the queue runs low, some requests come back empty and are billed too. |
 | `binary_payload_mode` | Publisher-only: send the payload as base64 with the attribute `aws_binary_encoded`; a consumer decodes it. Needed for payloads that are not UTF-8 text. |
 
 Metadata travels as message attributes. SQS carries at most 10 per message; an entry with

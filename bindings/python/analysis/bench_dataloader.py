@@ -9,6 +9,7 @@ lookup bench's Postgres (1M rows, `benches/lookup/docker-compose.yml`). Variants
 - `mqb-caller`: `Caller.call(path=key)` from one thread per client into a route with a
   batched `lookup` and `parallel`, the same route as `benches/lookup/caller`.
 - `mqb-caller-async`: the same route through `await Caller.acall(path=key)`.
+- `mqb-caller-async-plain`: `acall` into the route without `concurrency` and `parallel`.
 
 The asyncio variants (incl. `mqb-caller-async`) run one event loop (uvloop when installed)
 with one task per client; `mqb-caller` runs one OS thread per client. Every answer is checked.
@@ -31,7 +32,8 @@ import time
 PG_URL = os.environ.get("POSTGRES_URL", "postgres://bench:bench@127.0.0.1:55432/bench")
 POOL = 8
 BATCH = 256
-TARGETS = ["asyncpg-direct", "strawberry-dataloader", "aiodataloader", "mqb-caller", "mqb-caller-async"]
+TARGETS = ["asyncpg-direct", "strawberry-dataloader", "aiodataloader", "mqb-caller", "mqb-caller-async",
+           "mqb-caller-async-plain"]
 BY_KEY = "SELECT path, id, name, tier FROM users WHERE path = $1"
 BY_KEYS = "SELECT path, id, name, tier FROM users WHERE path = ANY($1::text[])"
 
@@ -65,7 +67,7 @@ def run_asyncio(clients: int, duration: float, warmup: float, variant: str) -> d
 
     async def main() -> dict:
         pool = None
-        if variant != "mqb-caller-async":
+        if not variant.startswith("mqb-caller-async"):
             pool = await asyncpg.create_pool(PG_URL, min_size=POOL, max_size=POOL)
 
         async def batch_fn(keys):
@@ -73,8 +75,8 @@ def run_asyncio(clients: int, duration: float, warmup: float, variant: str) -> d
             by_path = {r["path"]: dict(r) for r in rows}
             return [by_path.get(k) for k in keys]
 
-        if variant == "mqb-caller-async":
-            users = users_caller()
+        if variant.startswith("mqb-caller-async"):
+            users = users_caller(plain=variant.endswith("-plain"))
 
             def lookup(k):
                 return users.acall(path=k)
@@ -129,7 +131,7 @@ def run_asyncio(clients: int, duration: float, warmup: float, variant: str) -> d
 # mq-bridge Caller, one thread per client
 
 
-def users_caller():
+def users_caller(plain: bool = False):
     from mq_bridge import Caller
 
     route = {
@@ -144,7 +146,7 @@ def users_caller():
                                 "url": PG_URL,
                                 "table": "users",
                                 "max_connections": POOL,
-                                "lookup_query": "SELECT path, id, name, tier FROM users WHERE path IN (${payload:path})",
+                                "lookup_query": "SELECT path, id, name, tier FROM users WHERE path IN (%{payload:path})",
                             }
                         },
                         "into": "$",
@@ -154,6 +156,9 @@ def users_caller():
             ]
         },
     }
+    if plain:
+        del route["concurrency"]
+        route["input"]["middlewares"].pop()
     return Caller.from_config(route, "users")
 
 

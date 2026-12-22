@@ -22,7 +22,6 @@ fn only_an_enforcing_ssl_mode_counts_as_encrypted() {
     assert!(enforces("postgres://db/app?sslmode=verify-full"));
     assert!(enforces("postgres://db/app?sslmode=require"));
     assert!(enforces("mysql://db/app?ssl-mode=VERIFY_IDENTITY"));
-    assert!(enforces("mssql://db/app?encrypt=strict"));
     assert!(!enforces("postgres://db/app"));
     assert!(!enforces("postgres://db/app?sslmode=prefer"));
     assert!(!enforces("mysql://db/app?ssl-mode=PREFERRED"));
@@ -34,8 +33,6 @@ fn only_an_enforcing_ssl_mode_counts_as_encrypted() {
     // An option another driver reads does not encrypt this one.
     assert!(!enforces("postgres://db/app?encrypt=true"));
     assert!(!enforces("mysql://db/app?encrypt=strict"));
-    assert!(!enforces("mssql://db/app?sslmode=require"));
-    assert!(!enforces("sqlserver://db/app?ssl-mode=VERIFY_IDENTITY"));
     // Keys the driver ignores neither enforce TLS nor override an earlier mode.
     assert!(!enforces("mysql://db/app?SSL-MODE=REQUIRED"));
     assert!(!enforces("postgres://db/app?ssl_mode=require"));
@@ -797,6 +794,234 @@ async fn test_sqlx_roundtrip_delete() {
 }
 
 #[tokio::test]
+async fn a_cancelled_read_leaves_no_row_locked() {
+    let (_dir, url) = setup_db_file().await;
+    let config = SqlxConfig {
+        url,
+        table: "messages".to_string(),
+        delete_after_read: true,
+        ..Default::default()
+    };
+    let publisher = SqlxPublisher::new(&config).await.unwrap();
+    for i in 0..3 {
+        let message = CanonicalMessage::from(format!(r#"{{"n":{i}}}"#));
+        publisher.send(message).await.unwrap();
+    }
+    let mut consumer = SqlxConsumer::new(&config).await.unwrap();
+    crate::support::claim::tests::cancel_reads_everywhere(&mut consumer, 10, 3).await;
+
+    // Full with the first two, it keeps one of them and reads on.
+    #[cfg(feature = "filter")]
+    {
+        let mut filter =
+            crate::middleware::filter::FilterConsumer::new(Box::new(consumer), "n > 0").unwrap();
+        crate::support::claim::tests::cancel_reads_everywhere(&mut filter, 2, 2).await;
+    }
+}
+
+fn weak_join_queue(url: String) -> crate::models::Endpoint {
+    crate::models::Endpoint::new(crate::models::EndpointType::Sqlx(SqlxConfig {
+        url,
+        table: format!("weak_join_{}", fast_uuid_v7::gen_id()),
+        delete_after_read: true,
+        auto_create_table: true,
+        ..Default::default()
+    }))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_weak_join_leaves_no_row_locked() {
+    let (_dir, url) = setup_db_file().await;
+    crate::support::claim::tests::weak_join_stop_frees_open_members(weak_join_queue(url)).await;
+}
+
+/// Each run leaves its empty `weak_join_*` table behind.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a Postgres, MySQL or MariaDB at MQB_SQL_TEST_URL"]
+async fn a_stopped_weak_join_leaves_no_server_row_locked() {
+    let url = std::env::var("MQB_SQL_TEST_URL").expect("MQB_SQL_TEST_URL is set");
+    crate::support::claim::tests::weak_join_stop_frees_open_members(weak_join_queue(url)).await;
+}
+
+/// The database aborts the release: another transaction holds its second row and wants its first.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a Postgres, MySQL or MariaDB at MQB_SQL_TEST_URL"]
+async fn a_deadlock_leaves_no_released_server_row_locked() {
+    let table = format!("release_deadlock_{}", fast_uuid_v7::gen_id());
+    let config = SqlxConfig {
+        url: std::env::var("MQB_SQL_TEST_URL").expect("MQB_SQL_TEST_URL is set"),
+        table: table.clone(),
+        auto_create_table: true,
+        delete_after_read: true,
+        ..Default::default()
+    };
+    let publisher = SqlxPublisher::new(&config).await.unwrap();
+    let rows = (0..20).map(|_| CanonicalMessage::new(b"x".to_vec(), None));
+    publisher.send_batch(rows.collect()).await.unwrap();
+    let queue = SqlxConsumer::new(&config).await.unwrap().queue;
+
+    let lock = |ids: &str| format!("UPDATE {table} SET locked_until = NOW() WHERE id {ids}");
+    let probe = format!("SELECT id FROM {table} WHERE id = 1 FOR UPDATE SKIP LOCKED");
+    let mut aborted = false;
+    // The database picks which of the two it aborts, so again if it was the other one.
+    for _ in 0..5 {
+        assert!(!queue.claim(20).await.unwrap().is_empty());
+        let mut other = queue.pool.begin().await.unwrap();
+        sqlx::query(audited_sql(&lock("> 1")))
+            .execute(&mut *other)
+            .await
+            .unwrap();
+        let released = Arc::clone(&queue);
+        let release = tokio::spawn(async move { released.release(&[1, 2]).await });
+        // Once it holds row 1, its statement can only end with row 2, or aborted.
+        let holds_row_1 = async {
+            while sqlx::query(audited_sql(&probe))
+                .fetch_optional(&queue.pool)
+                .await
+                .unwrap()
+                .is_some()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), holds_row_1)
+            .await
+            .expect("the release locks row 1");
+        let row_1 = sqlx::query(audited_sql(&lock("= 1")))
+            .execute(&mut *other)
+            .await;
+        match row_1 {
+            // Row 2 is still locked, so the release lost row 1 to an abort, not to its end.
+            Ok(_) => aborted = true,
+            Err(e) => assert!(is_deadlock_error(&e), "{e}"),
+        }
+        other.rollback().await.unwrap();
+        release.await.unwrap();
+        if aborted {
+            break;
+        }
+    }
+    assert!(aborted, "the database never aborted the release");
+
+    let free = queue.get_pending_count().await.unwrap();
+    sqlx::query(audited_sql(&format!("DROP TABLE {table}")))
+        .execute(&queue.pool)
+        .await
+        .unwrap();
+    assert_eq!(free, 2);
+}
+
+/// A replacement for a claim given up must not take the queue for empty while the server still
+/// runs that claim.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a Postgres at MQB_SQL_TEST_URL"]
+async fn a_claim_given_up_ends_on_the_server() {
+    let table = format!("stuck_claim_{}", fast_uuid_v7::gen_id());
+    let config = SqlxConfig {
+        url: std::env::var("MQB_SQL_TEST_URL").expect("MQB_SQL_TEST_URL is set"),
+        table: table.clone(),
+        auto_create_table: true,
+        delete_after_read: true,
+        ..Default::default()
+    };
+    let publisher = SqlxPublisher::new(&config).await.unwrap();
+    let row = CanonicalMessage::new(b"x".to_vec(), None);
+    publisher.send(row).await.unwrap();
+    let queue = SqlxConsumer::new(&config).await.unwrap().queue;
+    let run = async |sql: String| {
+        sqlx::raw_sql(audited_sql(&sql))
+            .execute(&queue.pool)
+            .await
+            .unwrap();
+    };
+    run(format!(
+        "CREATE FUNCTION {table}() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN PERFORM pg_sleep(30); RETURN NEW; END $$; \
+         CREATE TRIGGER stuck BEFORE UPDATE ON {table} FOR EACH ROW EXECUTE FUNCTION {table}()"
+    ))
+    .await;
+
+    let given_up = queue.claim_postgres(Duration::from_secs(2), 10).await;
+    assert!(matches!(given_up, Err(ConsumerError::Connection(_))));
+    run(format!("ALTER TABLE {table} DISABLE TRIGGER stuck")).await;
+    let replacement = SqlxConsumer::new(&config).await.unwrap().queue;
+    let claimed = replacement.claim(10).await.unwrap().len();
+    run(format!("DROP TABLE {table}; DROP FUNCTION {table}()")).await;
+    assert_eq!(claimed, 1);
+}
+
+/// The claim of another consumer has the same SQL and may be as old, but is not given up.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a Postgres at MQB_SQL_TEST_URL"]
+async fn a_claim_given_up_leaves_other_consumers_alone() {
+    let table = format!("slow_claim_{}", fast_uuid_v7::gen_id());
+    let config = SqlxConfig {
+        url: std::env::var("MQB_SQL_TEST_URL").expect("MQB_SQL_TEST_URL is set"),
+        table: table.clone(),
+        auto_create_table: true,
+        delete_after_read: true,
+        ..Default::default()
+    };
+    let publisher = SqlxPublisher::new(&config).await.unwrap();
+    let rows = ["a", "b"].map(CanonicalMessage::from).into();
+    publisher.send_batch(rows).await.unwrap();
+    let queue = SqlxConsumer::new(&config).await.unwrap().queue;
+    let other = SqlxConsumer::new(&config).await.unwrap().queue;
+    let run = async |sql: String| {
+        sqlx::raw_sql(audited_sql(&sql))
+            .execute(&queue.pool)
+            .await
+            .unwrap();
+    };
+    run(format!(
+        "CREATE FUNCTION {table}() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN PERFORM pg_sleep(5); RETURN NEW; END $$; \
+         CREATE TRIGGER slow BEFORE UPDATE ON {table} FOR EACH ROW EXECUTE FUNCTION {table}()"
+    ))
+    .await;
+
+    let (given_up, claimed) = tokio::join!(
+        queue.claim_postgres(Duration::from_secs(2), 1),
+        other.claim_postgres(LEASE, 1)
+    );
+    run(format!("DROP TABLE {table}; DROP FUNCTION {table}()")).await;
+    assert!(matches!(given_up, Err(ConsumerError::Connection(_))));
+    assert_eq!(claimed.unwrap().len(), 1);
+}
+
+/// A batch dropped too late to unlock its rows must not make the queue look empty, which would
+/// end a drain.
+#[tokio::test]
+async fn a_read_waits_for_rows_that_were_not_unlocked() {
+    let (_dir, url) = setup_db_file().await;
+    let config = SqlxConfig {
+        url,
+        table: "messages".to_string(),
+        delete_after_read: true,
+        ..Default::default()
+    };
+    let publisher = SqlxPublisher::new(&config).await.unwrap();
+    publisher.send("late".into()).await.unwrap();
+    let mut consumer = SqlxConsumer::new(&config).await.unwrap();
+    let batch = consumer.receive_batch(1).await.unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(55)).await;
+    tokio::time::resume();
+    drop(batch);
+
+    let pool = consumer.queue.pool.clone();
+    let lease_ends = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        sqlx::query("UPDATE messages SET locked_until = NULL")
+            .execute(&pool)
+            .await
+            .unwrap();
+    };
+    let (batch, ()) = tokio::join!(consumer.receive_batch(1), lease_ends);
+    assert_eq!(batch.unwrap().messages.len(), 1);
+}
+
+#[tokio::test]
 async fn test_sqlx_roundtrip_no_delete() {
     let (_dir, url) = setup_db_file().await;
 
@@ -854,10 +1079,6 @@ fn test_parse_insert_template_mixed_dialects() {
 
     let (q, s) = parse_insert_template(tpl, "PostgreSQL").unwrap();
     assert_eq!(q, "INSERT INTO t (a, b) VALUES ($1, $2)");
-    assert_eq!(s, expected);
-
-    let (q, s) = parse_insert_template(tpl, "Microsoft SQL Server").unwrap();
-    assert_eq!(q, "INSERT INTO t (a, b) VALUES (@p1, @p2)");
     assert_eq!(s, expected);
 
     let (q, s) = parse_insert_template(tpl, "MySQL").unwrap();
@@ -1677,10 +1898,6 @@ fn values_tuple_repeats_per_row_with_its_expressions() {
         row("(?, unhex(?))", "SQLite", 2, 2).as_deref(),
         Some("(?, unhex(?))")
     );
-    assert_eq!(
-        row("(@p1, @p2)", "Microsoft SQL Server", 2, 2).as_deref(),
-        Some("(@p3, @p4)")
-    );
     // Placeholders other than exactly 1..=per_row, or SQL the scan does not follow.
     assert_eq!(row("($1, $1)", "PostgreSQL", 2, 0), None);
     assert_eq!(row("($1)", "PostgreSQL", 2, 0), None);
@@ -2094,7 +2311,9 @@ async fn lookup_result_all_collects_the_rows_a_writing_lookup_returns() {
         .with_lookup_result(LookupResult::All);
     let publisher = SqlxPublisher::new(&config).await.unwrap();
     let ask = |c: &str| CanonicalMessage::from_json(serde_json::json!({ "c": c })).unwrap();
-    let answers = publisher.lookup_batch(&[ask("a"), ask("a"), ask("b")]).await;
+    let answers = publisher
+        .lookup_batch(&[ask("a"), ask("a"), ask("b")])
+        .await;
     assert_eq!(
         answers.unwrap().unwrap(),
         [

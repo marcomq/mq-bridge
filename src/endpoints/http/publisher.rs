@@ -28,6 +28,34 @@ fn error_body_excerpt(body: &[u8]) -> String {
     )
 }
 
+/// The version, headers and status of `response` as metadata, and its content encoding.
+fn read_response_head<B>(response: &Response<B>) -> (Metadata, Option<String>) {
+    let mut response_metadata = Metadata::new();
+    response_metadata.reserve(response.headers().len() + 2);
+    response_metadata.insert(HTTP_VERSION, super::http_version_str(response.version()));
+    let mut content_encoding = None;
+    for (key, value) in response.headers() {
+        if let Ok(value_str) = value.to_str() {
+            if key.as_str().eq_ignore_ascii_case("content-encoding") {
+                content_encoding = Some(value_str.to_string());
+            }
+            // One line per cookie: a response may carry several `Set-Cookie` headers.
+            if key == hyper::header::SET_COOKIE {
+                if let Some(cookies) = response_metadata.get(key.as_str()) {
+                    let cookies = format!("{cookies}\n{value_str}");
+                    response_metadata.insert(key, cookies);
+                    continue;
+                }
+            }
+            response_metadata.insert(key, value_str);
+        }
+    }
+    // Expose the response status alongside the headers/version — mirrors the consumer
+    // side (which records http_method/http_path/…) so responses carry their status code.
+    response_metadata.insert(HTTP_STATUS_CODE, response.status().as_str());
+    (response_metadata, content_encoding)
+}
+
 /// Returns a shared connection pool for this origin and these client-level settings, building
 /// one on first use.
 async fn create_shared_http_pool(
@@ -160,15 +188,12 @@ impl HttpPublisher {
         })
     }
 
-    /// Core send that borrows `message`, so `send_batch` needn't clone every message just to
-    /// keep it available for error reporting — this body only ever reads from it.
-    async fn send_ref(&self, message: &CanonicalMessage) -> Result<Sent, PublisherError> {
-        trace!(
-            message_id = %format!("{:032x}", message.message_id),
-            url = %self.url,
-            "Sending HTTP request"
-        );
-
+    /// The request `message` stands for: its metadata as headers, then the configured ones, and
+    /// its payload, compressed where that pays off.
+    fn build_request(
+        &self,
+        message: &CanonicalMessage,
+    ) -> Result<Request<http_body_util::Full<Bytes>>, PublisherError> {
         let method = message
             .get_metadata(HTTP_METHOD)
             .and_then(|m| hyper::Method::from_bytes(m.as_bytes()).ok())
@@ -261,9 +286,21 @@ impl HttpPublisher {
         }
 
         let body = http_body_util::Full::from(payload_out);
-        let request = request_builder.body(body).map_err(|e| {
+        request_builder.body(body).map_err(|e| {
             PublisherError::NonRetryable(anyhow::anyhow!("Failed to build request: {}", e))
-        })?;
+        })
+    }
+
+    /// Core send that borrows `message`, so `send_batch` needn't clone every message just to
+    /// keep it available for error reporting — this body only ever reads from it.
+    async fn send_ref(&self, message: &CanonicalMessage) -> Result<Sent, PublisherError> {
+        trace!(
+            message_id = %format!("{:032x}", message.message_id),
+            url = %self.url,
+            "Sending HTTP request"
+        );
+
+        let request = self.build_request(message)?;
 
         // Total wall-time budget for the whole send: header exchange plus body collection
         // must together fit within request_timeout, so body collection gets only the time
@@ -288,29 +325,7 @@ impl HttpPublisher {
         let stream_response_format = self.stream_response_sink.as_ref().and_then(|_| {
             super::stream::streaming_response_format_from_headers(response.headers())
         });
-        let mut response_metadata = Metadata::new();
-        response_metadata.reserve(response.headers().len() + 2);
-        response_metadata.insert(HTTP_VERSION, super::http_version_str(response.version()));
-        let mut content_encoding = None;
-        for (key, value) in response.headers() {
-            if let Ok(value_str) = value.to_str() {
-                if key.as_str().eq_ignore_ascii_case("content-encoding") {
-                    content_encoding = Some(value_str.to_string());
-                }
-                // One line per cookie: a response may carry several `Set-Cookie` headers.
-                if key == hyper::header::SET_COOKIE {
-                    if let Some(cookies) = response_metadata.get(key.as_str()) {
-                        let cookies = format!("{cookies}\n{value_str}");
-                        response_metadata.insert(key, cookies);
-                        continue;
-                    }
-                }
-                response_metadata.insert(key, value_str);
-            }
-        }
-        // Expose the response status alongside the headers/version — mirrors the consumer
-        // side (which records http_method/http_path/…) so responses carry their status code.
-        response_metadata.insert(HTTP_STATUS_CODE, response_status.as_str());
+        let (mut response_metadata, content_encoding) = read_response_head(&response);
 
         if response_status.is_success() {
             if let (Some(stream_response_sink), Some(stream_response_format)) =

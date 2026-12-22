@@ -1493,6 +1493,24 @@ mod tests {
         assert!(missing.unwrap().contains("/no/c.pem"));
     }
 
+    #[tokio::test]
+    async fn a_client_certificate_is_presented_to_the_server() {
+        let server = crate::support::tls::MutualTlsServer::start().await;
+        let get = |tls: crate::models::TlsConfig| {
+            let url = server.url.clone();
+            async move {
+                let mut config: ClickHouseConfig =
+                    serde_json::from_value(serde_json::json!({ "url": url, "table": "orders" }))?;
+                config.tls = tls;
+                let client = ChClient::from_config(&config)?;
+                anyhow::Ok(client.http.get(url).send().await?.text().await?)
+            }
+        };
+        assert!(get(server.anonymous()).await.is_err());
+        assert!(get(server.presenting("stranger")).await.is_err());
+        assert_eq!(get(server.presenting("client")).await.unwrap(), "ok");
+    }
+
     /// Same class as SQLX-02: a later commit must not confirm or overwrite an earlier nack.
     #[tokio::test]
     async fn a_later_commit_does_not_move_the_cursor_past_a_nacked_row() {

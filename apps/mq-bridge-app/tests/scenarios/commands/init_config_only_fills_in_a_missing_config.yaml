@@ -1,0 +1,21 @@
+# yaml-language-server: $schema=../scenario.schema.json
+description: |
+  `--init-config` and `--init-config-str` stand in for a config file that does not exist yet.
+  With an existing one they are ignored.
+files:
+  in.jsonl: {rows: 5}
+  template.yaml: |
+    input: {file: {path: "{{dir}}/in.jsonl", format: raw}}
+    output: {file: {path: "{{dir}}/template.jsonl", format: raw}}
+  existing.yaml: |
+    input: {file: {path: "{{dir}}/in.jsonl", format: raw}}
+    output: {file: {path: "{{dir}}/existing.jsonl", format: raw}}
+steps:
+  - run: [--config, missing.yaml, --init-config, template.yaml, --drain, --no-metrics]
+  - run: [--config, missing.yaml, --init-config-str, '{"input": {"file": {"path": "{{dir}}/in.jsonl", "format": "raw"}}, "output": {"file": {"path": "{{dir}}/string.jsonl", "format": "raw"}}}', --drain, --no-metrics]
+  - run: [--config, existing.yaml, --init-config, template.yaml, --drain, --no-metrics]
+    exit: {output_contains: [Ignoring initialization options]}
+expect:
+  - {files: [template.jsonl], ids: 5}
+  - {files: [string.jsonl], ids: 5}
+  - {files: [existing.jsonl], ids: 5}

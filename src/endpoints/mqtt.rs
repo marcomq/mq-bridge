@@ -15,7 +15,7 @@ use rumqttc::v5::mqttbytes::v5::{Publish as PublishV5, PublishProperties};
 use rumqttc::v5::{
     AsyncClient as AsyncClientV5, EventLoop as EventLoopV5, MqttOptions as MqttOptionsV5,
 };
-use rumqttc::{AsyncClient, MqttOptions, QoS, Transport, tokio_rustls::rustls};
+use rumqttc::{AsyncClient, MqttOptions, QoS, Transport};
 use std::any::Any;
 use std::collections::HashSet;
 use std::fmt::Debug;
@@ -973,7 +973,7 @@ async fn create_client_and_eventloop(
             }
 
             if use_tls {
-                let tls_config = build_tls_config(config).await?;
+                let tls_config = crate::support::tls::client_config(&config.tls)?;
                 mqttoptions.set_transport(Transport::tls_with_config(tls_config.into()));
             }
 
@@ -1000,7 +1000,7 @@ async fn create_client_and_eventloop(
             }
 
             if use_tls {
-                let tls_config = build_tls_config(config).await?;
+                let tls_config = crate::support::tls::client_config(&config.tls)?;
                 mqttoptions.set_transport(Transport::tls_with_config(tls_config.into()));
             }
 
@@ -1066,13 +1066,12 @@ async fn run_eventloop(
                             EventWrapper::V3(rumqttc::Event::Incoming(incoming)) => match incoming {
                                 rumqttc::Incoming::Publish(p) => {
                                     if let Some(tx) = &message_tx {
-                                        let topic = p.topic.clone();
                                         let msg = publish_to_canonical_message_v3(&p);
+                                        trace!(message_id = %format!("{:032x}", msg.message_id), topic = %p.topic, "Received MQTT v3 message");
                                         let ack = if acks.is_some() && p.qos != QoS::AtMostOnce { MqttAck::V3(p) } else { MqttAck::None };
                                         let internal = MqttInternalMessage {
                                             msg, ack
                                         };
-                                        trace!(message_id = %format!("{:032x}", internal.msg.message_id), %topic, "Received MQTT v3 message");
                                         // A closed receiver means the consumer is closing: unacked, the
                                         // broker redelivers it, and the stop branch ends the loop.
                                         let _ = tx.send(internal).await;
@@ -1323,93 +1322,6 @@ fn sanitize_for_client_id(input: &str) -> String {
         .chars()
         .map(|c| if c.is_alphanumeric() { c } else { '-' })
         .collect()
-}
-
-async fn build_tls_config(config: &MqttConfig) -> anyhow::Result<rustls::ClientConfig> {
-    let root_cert_store = crate::support::tls::root_store(&config.tls)?;
-
-    let client_config_builder =
-        rustls::ClientConfig::builder_with_provider(crate::endpoints::get_crypto_provider()?)
-            .with_safe_default_protocol_versions()?
-            .with_root_certificates(root_cert_store);
-
-    let mut client_config = if config.tls.is_mtls_client_configured() {
-        let cert_file = config.tls.cert_file.as_ref().unwrap();
-        let key_file = config.tls.key_file.as_ref().unwrap();
-        let cert_chain = load_certs(cert_file)?;
-        let key_der = load_private_key(key_file)?;
-        client_config_builder.with_client_auth_cert(cert_chain, key_der)?
-    } else {
-        client_config_builder.with_no_client_auth()
-    };
-
-    if config.tls.accept_invalid_certs {
-        warn!(
-            "MQTT TLS is configured to accept invalid certificates. This is insecure and should not be used in production."
-        );
-        let mut dangerous_config = client_config.dangerous();
-        let schemes = crate::endpoints::get_crypto_provider()?
-            .signature_verification_algorithms
-            .supported_schemes();
-        let verifier = NoopServerCertVerifier {
-            supported_schemes: schemes,
-        };
-        dangerous_config.set_certificate_verifier(Arc::new(verifier));
-    }
-    Ok(client_config)
-}
-
-fn load_certs(path: &str) -> anyhow::Result<Vec<rustls::pki_types::CertificateDer<'static>>> {
-    let mut cert_buf = std::io::BufReader::new(std::fs::File::open(path)?);
-    Ok(rustls_pemfile::certs(&mut cert_buf).collect::<Result<Vec<_>, _>>()?)
-}
-
-fn load_private_key(path: &str) -> anyhow::Result<rustls::pki_types::PrivateKeyDer<'static>> {
-    let mut key_buf = std::io::BufReader::new(std::fs::File::open(path)?);
-    let key = rustls_pemfile::private_key(&mut key_buf)?
-        .ok_or_else(|| anyhow!("No private key found in {}", path))?;
-    Ok(key)
-}
-
-/// A rustls certificate verifier that does not perform any validation.
-#[derive(Debug)]
-struct NoopServerCertVerifier {
-    supported_schemes: Vec<rustls::SignatureScheme>,
-}
-
-impl rustls::client::danger::ServerCertVerifier for NoopServerCertVerifier {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &rustls::pki_types::CertificateDer<'_>,
-        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        _server_name: &rustls::pki_types::ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.supported_schemes.clone()
-    }
 }
 
 fn parse_url(url: &str) -> anyhow::Result<(String, u16)> {

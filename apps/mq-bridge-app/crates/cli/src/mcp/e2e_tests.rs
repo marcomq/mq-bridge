@@ -559,3 +559,82 @@ mod start_failure_tests {
         assert!(!server.metrics.sequences().await.contains_key("stalled"));
     }
 }
+
+#[cfg(test)]
+mod http_transport_tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    /// The status line of an `initialize` request sent with these extra headers.
+    async fn initialize(address: std::net::SocketAddr, headers: &str) -> String {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "0" },
+            },
+        })
+        .to_string();
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let request = format!(
+            "POST / HTTP/1.1\r\nContent-Type: application/json\r\n\
+             Accept: application/json, text/event-stream\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).await.unwrap();
+        assert!(line.ends_with('\n'), "incomplete status line: {line:?}");
+        line.trim_end().to_string()
+    }
+
+    /// Serves with these options and checks the status each set of request headers gets.
+    async fn check(allowed_hosts: &[&str], token: Option<&str>, cases: &[(&str, &str)]) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let hosts = allowed_hosts.iter().map(|host| host.to_string()).collect();
+        let token = token.map(str::to_string);
+        let server = tokio::spawn(serve_http(BridgeMcp::new(), listener, hosts, token));
+        for (headers, status) in cases {
+            let line = initialize(address, headers).await;
+            assert!(line.contains(status), "{headers:?}: {line:?}");
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_token_and_allowed_hosts_open_the_server_to_other_hosts() {
+        let cases = [
+            (
+                "Host: bridge.test:9092\r\nAuthorization: Bearer s3cret\r\n",
+                "200",
+            ),
+            ("Host: localhost\r\nAuthorization: bearer s3cret\r\n", "200"),
+            ("Host: bridge.test\r\n", "401"),
+            ("Host: localhost\r\nAuthorization: Bearer s3cre\r\n", "401"),
+            ("Host: localhost\r\nAuthorization: Basic s3cret\r\n", "401"),
+            ("Host: evil.test\r\nAuthorization: Bearer s3cret\r\n", "403"),
+        ];
+        check(&["bridge.test"], Some("s3cret"), &cases).await;
+    }
+
+    #[tokio::test]
+    async fn only_local_hosts_and_origins_are_served() {
+        let cases = [
+            ("Host: localhost\r\n", "200"),
+            (
+                "Host: localhost\r\nOrigin: http://localhost:3000\r\n",
+                "200",
+            ),
+            (
+                "Host: localhost\r\nOrigin: http://127.0.0.1:8080\r\n",
+                "200",
+            ),
+            ("Host: localhost\r\nOrigin: https://evil.test\r\n", "403"),
+            ("Host: localhost\r\nOrigin: null\r\n", "403"),
+            ("Host: evil.test\r\n", "403"),
+        ];
+        check(&[], None, &cases).await;
+    }
+}

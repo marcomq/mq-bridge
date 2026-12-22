@@ -4,6 +4,8 @@ pub mod amqp;
 pub mod aws;
 #[cfg(feature = "clickhouse")]
 pub mod clickhouse;
+#[cfg(all(feature = "full", feature = "test-utils"))]
+pub mod connection_loss;
 pub mod contract;
 #[cfg(feature = "grpc")]
 pub mod grpc;
@@ -19,6 +21,8 @@ pub mod ibm_mq_tls;
 pub mod kafka;
 #[cfg(feature = "sqlx")]
 pub mod mariadb;
+#[cfg(all(feature = "full", feature = "test-utils"))]
+pub mod middleware_contract;
 #[cfg(feature = "mongodb")]
 pub mod mongodb;
 #[cfg(feature = "mongodb")]

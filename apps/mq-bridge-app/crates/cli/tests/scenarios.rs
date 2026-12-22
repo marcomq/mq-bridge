@@ -389,7 +389,10 @@ impl Runner {
                 Seed::Rows(rows) => numbered(rows),
             };
             let path = self.dir.file(name);
-            std::fs::write(&path, body).map_err(|e| (0, format!("write {name}: {e}")))?;
+            let folder = path.parent().expect("a seeded file has a folder");
+            std::fs::create_dir_all(folder)
+                .and_then(|()| std::fs::write(&path, body))
+                .map_err(|e| (0, format!("write {name}: {e}")))?;
         }
         for (index, step) in scenario.steps.iter().enumerate() {
             self.step(step, &scenario.env)
@@ -457,7 +460,7 @@ impl Runner {
             .current_dir(self.dir.path())
             .env("MQB_PLUGIN_DISCOVERY", "0")
             .env("NO_COLOR", "1")
-            .envs(env)
+            .envs(env.iter().map(|(key, value)| (key, self.expand(value))))
             .stdin(Stdio::null())
             .stdout(log)
             .stderr(both);

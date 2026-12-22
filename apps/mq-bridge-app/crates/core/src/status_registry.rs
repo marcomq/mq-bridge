@@ -250,8 +250,8 @@ pub fn workspace_identity(path: &str) -> (String, String) {
     (id, sanitize_text(label))
 }
 
-/// A builder for owner-only directories, on the platforms that have a mode.
-fn private_dir_builder() -> fs::DirBuilder {
+/// Creates folders that, on Unix, only their owner can enter.
+pub fn private_dir_builder() -> fs::DirBuilder {
     #[allow(unused_mut)]
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -338,6 +338,7 @@ impl LocalStatusRegistry {
             // Ownership before permissions: a directory another user pre-created
             // (or symlinked into place) can be mode 0700 and still be theirs, and
             // the mode check alone would wave it through.
+            // SAFETY: `getuid` takes no arguments, touches no memory and cannot fail.
             if metadata.uid() != unsafe { libc::getuid() } {
                 return Err(anyhow!(
                     "status registry directory is owned by another user"

@@ -2226,6 +2226,7 @@ fn finish_run(run_state: &Arc<Mutex<RouteRunState>>, name: &str) {
     }
 }
 
+/// The alternate form keeps an `anyhow` error's causes, such as the field a config typo names.
 fn to_napi_error(err: impl std::fmt::Display) -> Error {
-    Error::from_reason(err.to_string())
+    Error::from_reason(format!("{err:#}"))
 }

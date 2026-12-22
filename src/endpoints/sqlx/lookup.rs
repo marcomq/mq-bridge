@@ -304,8 +304,7 @@ impl SqlxPublisher {
                         if let Some(row) = &row {
                             JsonRowSchema::from_row(row).encode_row(row, &mut payload);
                         }
-                        let mut response =
-                            CanonicalMessage::new(payload, Some(message.message_id));
+                        let mut response = CanonicalMessage::new(payload, Some(message.message_id));
                         response.set_metadata(FOUND_KEY, row.is_some().to_string());
                         return Ok(Sent::Response(response));
                     }
@@ -471,16 +470,14 @@ impl SqlxPublisher {
                 },
                 Err(e) => Err(e),
             };
-            answers.push(
-                match row.and_then(|rows| rows.json()) {
-                    Ok(answer) => answer,
-                    Err(PublisherError::NonRetryable(e)) => {
-                        warn!(error = %e, "SQLx lookup rejected; answering not found");
-                        lookup_batch::nothing(self.lookup_result)
-                    }
-                    Err(e) => return Err(e),
-                },
-            );
+            answers.push(match row.and_then(|rows| rows.json()) {
+                Ok(answer) => answer,
+                Err(PublisherError::NonRetryable(e)) => {
+                    warn!(error = %e, "SQLx lookup rejected; answering not found");
+                    lookup_batch::nothing(self.lookup_result)
+                }
+                Err(e) => return Err(e),
+            });
         }
         Ok(answers)
     }

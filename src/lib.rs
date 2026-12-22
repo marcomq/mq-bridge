@@ -241,6 +241,8 @@ pub use async_nats;
 pub use lapin;
 #[cfg(feature = "mongodb")]
 pub use mongodb;
+#[cfg(feature = "zeromq-omq")]
+pub use omq_tokio;
 #[cfg(feature = "otel")]
 pub use opentelemetry;
 #[cfg(feature = "kafka")]

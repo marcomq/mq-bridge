@@ -1,0 +1,9 @@
+# yaml-language-server: $schema=../scenario.schema.json
+description: |
+  `--schema -` prints the config schema, and `--schema PATH` writes it, creating the folder.
+steps:
+  - run: [--schema, "-"]
+    exit: {output_contains: ['"$schema"', '"routes"']}
+  - run: [--schema, new/folder/schema.json]
+  - run: [copy, "file://{{dir}}/new/folder/schema.json?format=raw", "-", --drain]
+    exit: {output_contains: ['"$schema"', '"routes"']}
