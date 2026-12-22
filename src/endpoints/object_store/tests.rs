@@ -2034,6 +2034,30 @@ async fn a_batch_dropped_without_a_commit_is_read_again() {
     assert_eq!(again.messages.len(), 2);
 }
 
+/// A commit moves the cursor before it lets go of the object: a read in between would list the
+/// object again.
+#[tokio::test]
+async fn an_object_stays_in_flight_until_the_cursor_moved() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    store
+        .put(&ObjPath::from("data/a.jsonl"), b"1\n".to_vec().into())
+        .await
+        .unwrap();
+    let mut consumer =
+        ObjectStoreConsumer::from_store(store, ObjPath::from("data"), FileFormat::Raw, None, None);
+    let (last_key, progress) = (consumer.last_key.clone(), consumer.progress.clone());
+    let batch = consumer.receive_batch(10).await.unwrap();
+    let held = last_key.lock().await;
+    let mut commit = (batch.commit)(vec![MessageDisposition::Ack]);
+    assert!(futures::poll!(&mut commit).is_pending());
+    // Locked by the commit, or not cleared yet.
+    assert!(progress.try_lock().map_or(true, |p| p.is_some()));
+    drop(held);
+    commit.await.unwrap();
+    assert_eq!(last_key.lock().await.as_deref(), Some("data/a.jsonl"));
+    assert!(progress.lock().await.is_none());
+}
+
 #[tokio::test]
 async fn a_drain_reads_every_object() {
     assert_eq!(drain_through_a_route(6, false).await, 6);

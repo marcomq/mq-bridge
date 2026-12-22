@@ -1828,10 +1828,12 @@ impl MessageConsumer for ObjectStoreConsumer {
                                     return Err(anyhow!(e).context("persist object-store cursor"));
                                 }
                             }
+                            // The cursor moves first: a read that sees no object in flight
+                            // must not list this one again.
+                            let mut last_key = last_key_arc.lock().await;
                             unsettled.take();
+                            *last_key = Some(key);
                             *prog = None;
-                            drop(prog);
-                            *last_key_arc.lock().await = Some(key);
                         }
                     }
                 }

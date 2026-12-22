@@ -127,7 +127,7 @@ impl BufferCore {
 
             if state.pending.is_empty() {
                 (waiters, None, false)
-            } else if state.pending.len() >= self.max_messages {
+            } else if state.pending.len() >= self.max_messages || !state.flush_waiters.is_empty() {
                 (waiters, None, true)
             } else {
                 state.timer_generation = state.timer_generation.wrapping_add(1);
@@ -770,6 +770,45 @@ mod tests {
             }
             SentBatch::Ack => panic!("expected partial batch result"),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flush_does_not_wait_out_the_delay_for_sends_queued_behind_a_running_one() {
+        let release = Arc::new(Notify::new());
+        let publisher = Arc::new(
+            BufferPublisher::new(
+                Box::new(BlockingPublisher {
+                    batches: Arc::default(),
+                    release: release.clone(),
+                }),
+                &BufferMiddleware {
+                    max_messages: 8,
+                    max_delay_ms: 60_000,
+                },
+            )
+            .unwrap(),
+        );
+        let started = Instant::now();
+        let send = |payload: &'static str| {
+            let publisher = publisher.clone();
+            tokio::spawn(async move { publisher.send(CanonicalMessage::from(payload)).await })
+        };
+        let first = send("one");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let flush = tokio::spawn({
+            let publisher = publisher.clone();
+            async move { publisher.flush().await }
+        });
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let second = send("two");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        release.notify_one();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        release.notify_one();
+        flush.await.unwrap().unwrap();
+        first.await.unwrap().unwrap();
+        second.await.unwrap().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[tokio::test]

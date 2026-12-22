@@ -25,6 +25,8 @@ struct Group {
 }
 
 struct JoinState {
+    /// No open group is older than this, so nothing can time out earlier.
+    oldest: Option<Instant>,
     pending: HashMap<String, Group>,
     ready_buffer: VecDeque<(CanonicalMessage, Vec<Slot>)>,
 }
@@ -151,6 +153,7 @@ impl WeakJoinConsumer {
             exit_on_empty_forwarded: true,
             config: config.clone(),
             state: Arc::new(Mutex::new(JoinState {
+                oldest: None,
                 pending: HashMap::new(),
                 ready_buffer: VecDeque::new(),
             })),
@@ -282,6 +285,12 @@ impl WeakJoinConsumer {
     ) {
         let now = Instant::now();
         let timeout = Duration::from_millis(self.config.timeout_ms);
+        if state
+            .oldest
+            .is_none_or(|oldest| now.duration_since(oldest) < timeout)
+        {
+            return;
+        }
         let expired: Vec<String> = state
             .pending
             .iter()
@@ -292,6 +301,7 @@ impl WeakJoinConsumer {
             let group = state.pending.remove(&key).expect("key just listed");
             self.close_group(&key, group, ready, discarded);
         }
+        state.oldest = state.pending.values().map(|g| g.started).min();
     }
 
     /// Drains every remaining pending group, used when the upstream is exhausted (drain
@@ -355,6 +365,115 @@ impl WeakJoinConsumer {
         };
         ReceivedBatch { messages, commit }
     }
+
+    /// One read from the source, or one group timeout. The flag tells that the source had
+    /// nothing left.
+    async fn receive_once(
+        &mut self,
+        max_messages: usize,
+    ) -> Result<(ReceivedBatch, bool), ConsumerError> {
+        let mut state = self.state.lock().await;
+        if !state.ready_buffer.is_empty() {
+            return Ok((self.take_ready(&mut state, max_messages), false));
+        }
+        if state.pending.is_empty() {
+            state.oldest = None;
+        }
+        let now = Instant::now();
+        let next_timeout = match state.oldest {
+            Some(oldest) => oldest + Duration::from_millis(self.config.timeout_ms),
+            None => now + Duration::from_secs(3600),
+        };
+        let sleep_duration = next_timeout.saturating_duration_since(now);
+        drop(state);
+
+        if !self.exit_on_empty_forwarded {
+            self.forward_exit_on_empty();
+        }
+        let pending = self
+            .pending_receive
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let received = {
+            let receive = pending.get_or_insert_with(|| {
+                let inner = Arc::clone(&self.inner);
+                Box::pin(async move { inner.lock_owned().await.receive_batch(max_messages).await })
+            });
+            tokio::select! {
+                res = receive => Some(res),
+                _ = tokio::time::sleep(sleep_duration) => None,
+            }
+        };
+
+        let mut ready = Vec::new();
+        let mut discarded = Vec::new();
+        let mut drained = false;
+        if let Some(res) = received {
+            *pending = None;
+            let batch = res?;
+            let count = batch.messages.len();
+            drained = count == 0;
+            let seq = match &self.tracker {
+                Some(tracker) if count > 0 => {
+                    Some(tracker.lock().await.register(batch.commit, count))
+                }
+                Some(_) => None,
+                None => {
+                    if count > 0 {
+                        (batch.commit)(vec![MessageDisposition::Ack; count])
+                            .await
+                            .map_err(ConsumerError::Connection)?;
+                    }
+                    None
+                }
+            };
+
+            let mut state = self.state.lock().await;
+            // Flush expired groups before admitting new messages, so a
+            // fresh message for an expired key starts a new group rather
+            // than joining a stale one.
+            self.check_timeouts(&mut state, &mut ready, &mut discarded);
+
+            // An empty upstream batch under exit_on_empty means the source is
+            // drained: flush every remaining pending group so none is stranded,
+            // and only then let an empty batch propagate up to end the route.
+            if drained && self.exit_on_empty {
+                self.flush_all_pending(&mut state, &mut ready, &mut discarded);
+            }
+
+            let now = Instant::now();
+            for (idx, msg) in batch.messages.into_iter().enumerate() {
+                let key = msg
+                    .get_metadata(&self.config.group_by)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| "default".to_string());
+                let group = state.pending.entry(key.clone()).or_insert_with(|| Group {
+                    started: now,
+                    messages: Vec::new(),
+                    slots: Vec::new(),
+                });
+                group.messages.push(msg);
+                if let Some(seq) = seq {
+                    group.slots.push(Slot { seq, idx });
+                }
+
+                if self.is_complete(&group.messages) {
+                    let group = state.pending.remove(&key).expect("entry just used");
+                    ready.push((self.emit_join(&key, &group.messages), group.slots));
+                }
+            }
+            if !state.pending.is_empty() {
+                state.oldest.get_or_insert(now);
+            }
+            state.ready_buffer.extend(ready);
+        } else {
+            let mut state = self.state.lock().await;
+            self.check_timeouts(&mut state, &mut ready, &mut discarded);
+            state.ready_buffer.extend(ready);
+        }
+        let batch = self.ack_then_take_ready(discarded, max_messages).await?;
+        Ok((batch, drained))
+    }
 }
 
 /// Deserializes a message payload as JSON, falling back to a lossy UTF-8 string.
@@ -409,109 +528,11 @@ impl MessageConsumer for WeakJoinConsumer {
     }
 
     async fn receive_batch(&mut self, max_messages: usize) -> Result<ReceivedBatch, ConsumerError> {
-        let mut state = self.state.lock().await;
-
-        if !state.ready_buffer.is_empty() {
-            return Ok(self.take_ready(&mut state, max_messages));
-        }
-
-        let now = Instant::now();
-        let timeout_duration = Duration::from_millis(self.config.timeout_ms);
-        let next_timeout = state
-            .pending
-            .values()
-            .map(|g| g.started + timeout_duration)
-            .min()
-            .unwrap_or(now + Duration::from_secs(3600));
-
-        let sleep_duration = next_timeout.saturating_duration_since(now);
-        drop(state);
-
-        if !self.exit_on_empty_forwarded {
-            self.forward_exit_on_empty();
-        }
-        let pending = self
-            .pending_receive
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let received = {
-            let receive = pending.get_or_insert_with(|| {
-                let inner = Arc::clone(&self.inner);
-                Box::pin(async move { inner.lock_owned().await.receive_batch(max_messages).await })
-            });
-            tokio::select! {
-                res = receive => Some(res),
-                _ = tokio::time::sleep(sleep_duration) => None,
-            }
-        };
-
-        let mut ready = Vec::new();
-        let mut discarded = Vec::new();
-        match received {
-            Some(res) => {
-                *pending = None;
-                let batch = res?;
-                let count = batch.messages.len();
-                let seq = match &self.tracker {
-                    Some(tracker) if count > 0 => {
-                        Some(tracker.lock().await.register(batch.commit, count))
-                    }
-                    Some(_) => None,
-                    None => {
-                        if count > 0 {
-                            (batch.commit)(vec![MessageDisposition::Ack; count])
-                                .await
-                                .map_err(ConsumerError::Connection)?;
-                        }
-                        None
-                    }
-                };
-
-                let mut state = self.state.lock().await;
-                // Flush expired groups before admitting new messages, so a
-                // fresh message for an expired key starts a new group rather
-                // than joining a stale one.
-                self.check_timeouts(&mut state, &mut ready, &mut discarded);
-
-                // An empty upstream batch under exit_on_empty means the source is
-                // drained: flush every remaining pending group so none is stranded,
-                // and only then let an empty batch propagate up to end the route.
-                if count == 0 && self.exit_on_empty {
-                    self.flush_all_pending(&mut state, &mut ready, &mut discarded);
-                }
-
-                let now = Instant::now();
-                for (idx, msg) in batch.messages.into_iter().enumerate() {
-                    let key = msg
-                        .get_metadata(&self.config.group_by)
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| "default".to_string());
-                    let group = state.pending.entry(key.clone()).or_insert_with(|| Group {
-                        started: now,
-                        messages: Vec::new(),
-                        slots: Vec::new(),
-                    });
-                    group.messages.push(msg);
-                    if let Some(seq) = seq {
-                        group.slots.push(Slot { seq, idx });
-                    }
-
-                    if self.is_complete(&group.messages) {
-                        let group = state.pending.remove(&key).expect("entry just used");
-                        ready.push((self.emit_join(&key, &group.messages), group.slots));
-                    }
-                }
-
-                state.ready_buffer.extend(ready);
-                drop(state);
-                self.ack_then_take_ready(discarded, max_messages).await
-            }
-            None => {
-                let mut state = self.state.lock().await;
-                self.check_timeouts(&mut state, &mut ready, &mut discarded);
-                state.ready_buffer.extend(ready);
-                drop(state);
-                self.ack_then_take_ready(discarded, max_messages).await
+        loop {
+            let (batch, drained) = self.receive_once(max_messages).await?;
+            // An empty batch ends a draining route, but open groups still wait for the source.
+            if !batch.messages.is_empty() || drained || !self.exit_on_empty {
+                return Ok(batch);
             }
         }
     }
@@ -1000,5 +1021,31 @@ mod tests {
             }
         }
         assert_eq!(values, vec![1, 2]);
+    }
+
+    /// The route ends on an empty batch, so a group that is still open must not cause one.
+    #[tokio::test]
+    async fn a_drain_reads_on_while_groups_are_open() {
+        for ack in [WeakJoinAck::OnJoin, WeakJoinAck::OnReceive] {
+            let batches = vec![vec![member("A")], vec![member("B")], vec![member("A")]];
+            let (source, _) = ScriptedSource::new(batches, false);
+            let config = pair_config(ack, WeakJoinTimeout::Fire, 10_000);
+            let mut join = WeakJoinConsumer::new(Box::new(source), &config);
+            join.set_exit_on_empty(true);
+
+            let mut members = 0;
+            loop {
+                let batch = join.receive_batch(10).await.unwrap();
+                if batch.messages.is_empty() {
+                    break;
+                }
+                for joined in batch.messages {
+                    members += serde_json::from_slice::<Vec<Value>>(&joined.payload)
+                        .unwrap()
+                        .len();
+                }
+            }
+            assert_eq!(members, 3);
+        }
     }
 }

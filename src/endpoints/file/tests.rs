@@ -1794,8 +1794,14 @@ async fn test_file_records_do_not_run_into_each_other() {
     // The record before ends in `a`, so `b` alone must not complete the delimiter `ab`.
     let mut buf = b"1a".to_vec();
     let csv = super::CsvDialect::default();
-    let n = super::read_record_sync(&mut &b"b2ab"[..], b"ab", &FileFormat::Raw, &csv, &mut buf)
-        .unwrap();
+    let n = super::records::read_record_sync(
+        &mut &b"b2ab"[..],
+        b"ab",
+        &FileFormat::Raw,
+        &csv,
+        &mut buf,
+    )
+    .unwrap();
     assert_eq!((n, &buf[..]), (4, &b"1ab2ab"[..]));
 
     // The blank line must not take the `\r` at the end of the record before it.
@@ -2157,7 +2163,7 @@ mod csv_reference {
 
 /// Decodes one header + one data record through the production path.
 fn csv_decode(header: &[u8], record: &[u8]) -> Vec<u8> {
-    use crate::endpoints::file::parse_message;
+    use crate::codec::format::parse_message;
     let mut state = None;
     assert!(
         parse_message(header, &FileFormat::Csv, &mut state).is_none(),
@@ -2356,7 +2362,7 @@ fn csv_write_then_frame(
 
 /// Frames `file` into records exactly as the file consumer does.
 fn csv_frame(file: &[u8], delimiter: &[u8], csv: &super::CsvDialect) -> Vec<Vec<u8>> {
-    use super::read_record_sync;
+    use super::records::read_record_sync;
     let mut reader = std::io::Cursor::new(file);
     let mut records = Vec::new();
     loop {
@@ -2382,8 +2388,8 @@ fn csv_rows(
     records: &[Vec<u8>],
     csv: &super::CsvDialect,
 ) -> Vec<std::collections::BTreeMap<String, String>> {
-    use crate::endpoints::file::parse_message;
-    let mut state = Some(super::CsvHeader::unread(csv.clone()));
+    use crate::codec::format::parse_message;
+    let mut state = Some(crate::codec::csv::CsvHeader::unread(csv.clone()));
     records
         .iter()
         .filter_map(|record| parse_message(record, &FileFormat::Csv, &mut state))
@@ -2640,7 +2646,7 @@ async fn test_file_sink_fsync_modes() {
         .unwrap();
         let sink = FilePublisher::new(&config).await.unwrap();
         sink.send_batch(vec![msg!("one")]).await.unwrap();
-        if let super::FsyncPolicy::Periodic(state) = &sink.fsync {
+        if let super::publisher::FsyncPolicy::Periodic(state) = &sink.fsync {
             assert_eq!(
                 sink.deferred_commit_interval(),
                 Some(std::time::Duration::from_millis(20))
@@ -2672,7 +2678,7 @@ async fn test_file_sink_fsync_modes() {
     .unwrap();
     let sink = FilePublisher::new(&slow).await.unwrap();
     sink.send_batch(vec![msg!("one")]).await.unwrap();
-    let super::FsyncPolicy::Periodic(state) = &sink.fsync else {
+    let super::publisher::FsyncPolicy::Periodic(state) = &sink.fsync else {
         panic!("expected periodic fsync");
     };
     assert!(state.dirty.load(std::sync::atomic::Ordering::Acquire));
@@ -3414,7 +3420,7 @@ async fn test_file_csv_compressed_restart_writes_no_second_header() {
 /// to agree with what the previous `serde_json::Value` decode produced.
 #[test]
 fn test_parse_message_payload_shapes() {
-    use crate::endpoints::file::parse_message;
+    use crate::codec::format::parse_message;
 
     let line = |payload: &str| {
         format!(r#"{{"message_id":"019f9b12-d786-7ebe-a7ec-a1aa71bc47ae","payload":{payload}}}"#)
@@ -3479,7 +3485,7 @@ fn test_parse_message_payload_shapes() {
 /// `serde_json::Value` round trip would quietly normalise stays put.
 #[test]
 fn test_json_format_payload_is_copied_verbatim() {
-    use crate::endpoints::file::parse_message;
+    use crate::codec::format::parse_message;
 
     let decoded = |payload: &str| -> Vec<u8> {
         let line = format!(
@@ -3516,7 +3522,8 @@ fn test_json_format_payload_is_copied_verbatim() {
 #[test]
 fn test_json_format_round_trip_preserves_payload_bytes() {
     use crate::CanonicalMessage;
-    use crate::endpoints::file::{parse_message, tests::encode_record};
+    use crate::codec::format::parse_message;
+    use crate::endpoints::file::tests::encode_record;
 
     for payload in [
         r#"{"b":1,"a":2}"#,
@@ -3856,7 +3863,8 @@ mod at_rest_codec_mismatch {
 /// *textual* byte array `[40,181,47,…]`, so the reader's first byte was `[` (91).
 #[test]
 fn binary_payload_round_trips_through_json_and_text_formats() {
-    use crate::endpoints::file::{parse_message, tests::encode_record};
+    use crate::codec::format::parse_message;
+    use crate::endpoints::file::tests::encode_record;
 
     let payload = vec![0x28u8, 0xb5, 0x2f, 0xfd, 0x00, 0xff, 0xfe];
     let msg = crate::CanonicalMessage::new(payload.clone(), Some(7));
@@ -3880,7 +3888,7 @@ fn binary_payload_round_trips_through_json_and_text_formats() {
 /// really is a byte array — a producer's own key of that name must not redirect decoding.
 #[test]
 fn byte_payload_marker_is_only_honoured_when_it_is_ours() {
-    use crate::endpoints::file::parse_message;
+    use crate::codec::format::parse_message;
 
     // A marked *string* payload is not ours: it stays the JSON text it was.
     let line =
@@ -3904,7 +3912,8 @@ fn byte_payload_marker_is_only_honoured_when_it_is_ours() {
 /// `mq_bridge.retry.attempt`, a value a producer puts there is ours to overwrite.
 #[test]
 fn pre_existing_marker_does_not_break_a_binary_round_trip() {
-    use crate::endpoints::file::{parse_message, tests::encode_record};
+    use crate::codec::format::parse_message;
+    use crate::endpoints::file::tests::encode_record;
 
     let payload = vec![0x28u8, 0xb5, 0x2f, 0xfd, 0x00];
     let mut msg = crate::CanonicalMessage::new(payload.clone(), Some(9));
@@ -3940,7 +3949,7 @@ fn frame_and_parse(
     delimiter: &[u8],
     format: &FileFormat,
 ) -> Vec<crate::CanonicalMessage> {
-    use crate::endpoints::file::parse_message;
+    use crate::codec::format::parse_message;
     let mut records: Vec<&[u8]> = Vec::new();
     let mut rest = file;
     while let Some(at) = memchr::memmem::find(rest, delimiter) {
@@ -4833,12 +4842,13 @@ fn the_first_record_skips_leading_blank_lines() {
     let dir = tempdir().unwrap();
     let input = dir.path().join("rows.csv");
     std::fs::write(&input, "\r\n\nid,name\r\n1,a\n").unwrap();
-    let first = super::read_first_record(
+    let first = super::tail::read_first_record(
         &std::fs::File::open(&input).unwrap(),
         b"\n",
         &FileFormat::Csv,
         &super::CsvDialect::default(),
-    );
+    )
+    .unwrap();
     assert_eq!(first.as_deref(), Some(&b"id,name"[..]));
 }
 
@@ -5247,5 +5257,529 @@ async fn a_tail_reads_what_the_writer_appends_to_a_rotated_file() {
                 .unwrap();
         }
         assert_eq!(seen, ["a1", "a2", "a3", "a4"], "{mode:?}");
+    }
+}
+
+/// A consumer of an empty file in `mode`.
+async fn idle_consumer(dir: &std::path::Path, mode: FileConsumerMode) -> FileConsumer {
+    let path = dir.join("in.log");
+    std::fs::write(&path, "").unwrap();
+    let config = FileConfig {
+        mode: Some(mode),
+        ..FileConfig::new(path.to_str().unwrap())
+    };
+    FileConsumer::new(&config).await.unwrap()
+}
+
+/// Replaces the reader thread of a consumer by a channel the test feeds. `""` is the
+/// end-of-file marker, anything else a chunk of one record.
+enum Feed {
+    Tail(async_channel::Sender<super::tail::Chunk>),
+    Queue(async_channel::Sender<Vec<crate::CanonicalMessage>>),
+}
+
+impl Feed {
+    fn take_over(consumer: &mut FileConsumer) -> Self {
+        match &mut consumer.backend {
+            super::ConsumerBackend::Tail(c) => {
+                let (tx, rx) = async_channel::unbounded();
+                c.msg_rx = rx;
+                Feed::Tail(tx)
+            }
+            super::ConsumerBackend::Queue(c) => {
+                let (tx, rx) = async_channel::unbounded();
+                c.msg_rx = rx;
+                Feed::Queue(tx)
+            }
+            super::ConsumerBackend::EventStore(..) => panic!("no channel to feed"),
+        }
+    }
+
+    fn send(&self, payload: &str) {
+        let messages: Vec<_> = (!payload.is_empty())
+            .then(|| crate::CanonicalMessage::from(payload))
+            .into_iter()
+            .collect();
+        match self {
+            Feed::Tail(tx) => {
+                let ends = vec![0; messages.len()];
+                let chunk = super::tail::Chunk {
+                    messages,
+                    ends,
+                    seam: None,
+                };
+                assert!(tx.try_send(chunk).is_ok());
+            }
+            Feed::Queue(tx) => assert!(tx.try_send(messages).is_ok()),
+        }
+    }
+}
+
+fn payloads(batch: &crate::traits::ReceivedBatch) -> Vec<String> {
+    let text = |m: &crate::CanonicalMessage| String::from_utf8_lossy(&m.payload).into_owned();
+    batch.messages.iter().map(text).collect()
+}
+
+/// The end-of-file marker is a batch of its own, wherever it is among the waiting records:
+/// a drain ends there, and a reader that goes on gets every record once.
+#[tokio::test]
+async fn the_end_of_the_file_is_reported_between_waiting_records() {
+    use crate::traits::MessageDisposition::Ack;
+    let cases: [(&[&str], usize, &[&str]); 4] = [
+        (&["", "B"], 10, &["", "B"]),
+        (&["A", "", "B"], 10, &["A", "", "B"]),
+        (&["A", "B", ""], 1, &["A", "B", ""]),
+        (&["A", "B", ""], 10, &["A,B", ""]),
+    ];
+    for mode in [
+        FileConsumerMode::Subscribe { delete: false },
+        FileConsumerMode::Consume { delete: true },
+    ] {
+        for drain in [false, true] {
+            for (fed, limit, expected) in cases {
+                let dir = tempdir().unwrap();
+                let mut consumer = idle_consumer(dir.path(), mode.clone()).await;
+                consumer.set_exit_on_empty(drain);
+                let feed = Feed::take_over(&mut consumer);
+                fed.iter().for_each(|payload| feed.send(payload));
+
+                let mut got = Vec::new();
+                for _ in expected {
+                    let read = consumer.receive_batch(limit);
+                    let batch = tokio::time::timeout(std::time::Duration::from_secs(5), read)
+                        .await
+                        .unwrap_or_else(|_| panic!("{mode:?}, {fed:?}: only {got:?}"))
+                        .unwrap();
+                    got.push(payloads(&batch).join(","));
+                    let acks = vec![Ack; batch.messages.len()];
+                    (batch.commit)(acks).await.unwrap();
+                }
+                assert_eq!(got, expected, "{mode:?}, drain: {drain}, {fed:?}");
+            }
+        }
+    }
+}
+
+/// A route drops a waiting `receive_batch` on shutdown: what it took from the reader by then
+/// is served by the next call, behind records nacked meanwhile, and keeps its place in the file.
+#[tokio::test]
+async fn a_cancelled_queue_read_keeps_what_it_took_from_the_reader() {
+    use crate::traits::MessageDisposition::{Ack, Nack};
+    use std::sync::atomic::Ordering;
+
+    for nack_meanwhile in [false, true] {
+        let dir = tempdir().unwrap();
+        let mode = FileConsumerMode::Consume { delete: true };
+        let mut consumer = idle_consumer(dir.path(), mode).await;
+        let feed = Feed::take_over(&mut consumer);
+        let path = dir.path().join("in.log");
+        std::fs::write(&path, "A\nB\nC\n").unwrap();
+        let super::ConsumerBackend::Queue(queue) = &mut consumer.backend else {
+            panic!("a queue");
+        };
+        queue.file_id = Default::default();
+        *queue.file_id.lock().unwrap() = super::records::path_identity(path.to_str().unwrap());
+        queue.lines_in_memory = Default::default();
+        queue.lines_in_memory.store(3, Ordering::SeqCst);
+        let buffer = queue.buffer.clone();
+
+        feed.send("A");
+        let first = consumer.receive_batch(10).await.unwrap();
+        assert_eq!(payloads(&first), ["A"]);
+
+        let mut read = consumer.receive_batch(10);
+        assert!(futures::poll!(&mut read).is_pending());
+        let held = buffer.lock().await;
+        feed.send("B");
+        assert!(futures::poll!(&mut read).is_pending());
+        drop(read);
+        drop(held);
+
+        let mut expected = vec!["B", "C"];
+        if nack_meanwhile {
+            (first.commit)(vec![Nack]).await.unwrap();
+            expected.insert(0, "A");
+        } else {
+            (first.commit)(vec![Ack]).await.unwrap();
+        }
+        feed.send("C");
+        let mut got = Vec::new();
+        while got.len() < expected.len() {
+            let read = consumer.receive_batch(1);
+            let batch = tokio::time::timeout(std::time::Duration::from_secs(5), read)
+                .await
+                .unwrap_or_else(|_| panic!("nack: {nack_meanwhile}, only {got:?}"))
+                .unwrap();
+            got.extend(payloads(&batch));
+            (batch.commit)(vec![Ack]).await.unwrap();
+            let left = std::fs::read_to_string(&path).unwrap();
+            let open: String = expected[got.len()..]
+                .iter()
+                .map(|p| format!("{p}\n"))
+                .collect();
+            assert_eq!(left, open, "nack: {nack_meanwhile}, after {got:?}");
+        }
+        assert_eq!(got, expected);
+    }
+}
+
+/// The reader thread of a dropped queue consumer ends although the file stays idle.
+#[tokio::test]
+async fn the_queue_reader_ends_with_its_consumer() {
+    let dir = tempdir().unwrap();
+    let mode = FileConsumerMode::Consume { delete: true };
+    let mut consumer = idle_consumer(dir.path(), mode).await;
+    assert!(consumer.receive_batch(1).await.unwrap().messages.is_empty());
+    let super::ConsumerBackend::Queue(queue) = &consumer.backend else {
+        panic!("a queue");
+    };
+    let shared = std::sync::Arc::downgrade(&queue.lines_in_memory);
+    drop(consumer);
+    for _ in 0..100 {
+        if shared.strong_count() == 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("the reader still polls the file");
+}
+
+/// A nack that arrives while the next read already waits on an idle file is served again.
+#[tokio::test]
+async fn a_nack_wakes_a_waiting_read() {
+    use crate::traits::MessageDisposition::Nack;
+    for mode in [
+        FileConsumerMode::Subscribe { delete: false },
+        FileConsumerMode::Consume { delete: true },
+    ] {
+        let dir = tempdir().unwrap();
+        let mut consumer = idle_consumer(dir.path(), mode.clone()).await;
+        let feed = Feed::take_over(&mut consumer);
+        feed.send("A");
+        let first = consumer.receive_batch(10).await.unwrap();
+        let mut read = consumer.receive_batch(10);
+        assert!(futures::poll!(&mut read).is_pending());
+        (first.commit)(vec![Nack]).await.unwrap();
+        let again = tokio::time::timeout(std::time::Duration::from_secs(1), read)
+            .await
+            .unwrap_or_else(|_| panic!("{mode:?}: the nacked record waits"))
+            .unwrap();
+        assert_eq!(payloads(&again), ["A"]);
+    }
+}
+
+/// Files whose reads fail, as on a broken disk or mount.
+static UNREADABLE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+pub(super) fn is_unreadable(path: &str) -> bool {
+    UNREADABLE.lock().unwrap().iter().any(|p| p == path)
+}
+
+fn set_unreadable(path: &str, unreadable: bool) {
+    let mut paths = UNREADABLE.lock().unwrap();
+    paths.retain(|p| p != path);
+    paths.extend(unreadable.then(|| path.to_string()));
+}
+
+const READ_ERROR_MODES: [FileConsumerMode; 3] = [
+    FileConsumerMode::Consume { delete: false },
+    FileConsumerMode::Consume { delete: true },
+    FileConsumerMode::Subscribe { delete: true },
+];
+
+/// A drain that can't read its file fails: ending like at the end of the file would report
+/// unread records as copied.
+#[tokio::test]
+async fn a_drain_fails_when_the_file_cannot_be_read() {
+    for mode in READ_ERROR_MODES {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("in.log").to_str().unwrap().to_string();
+        std::fs::write(&path, "a\nb\n").unwrap();
+        set_unreadable(&path, true);
+        let config = FileConfig {
+            mode: Some(mode.clone()),
+            ..FileConfig::new(&path)
+        };
+        let mut source = FileConsumer::new(&config).await.unwrap();
+        source.set_exit_on_empty(true);
+
+        let read = source.receive_batch(16);
+        let read = tokio::time::timeout(std::time::Duration::from_secs(10), read)
+            .await
+            .unwrap_or_else(|_| panic!("{mode:?}: the drain hangs"));
+        match read {
+            Err(crate::traits::ConsumerError::Permanent(e)) => {
+                assert!(e.to_string().contains("Error reading"), "{mode:?}: {e}")
+            }
+            Err(e) => panic!("{mode:?}: {e}"),
+            Ok(batch) => panic!("{mode:?}: ended with {:?}", payloads(&batch)),
+        }
+        set_unreadable(&path, false);
+    }
+}
+
+/// A live source reports no end of the file while reads fail, and goes on once they work.
+#[tokio::test]
+async fn a_live_source_goes_on_after_read_errors() {
+    for mode in READ_ERROR_MODES {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("in.log").to_str().unwrap().to_string();
+        std::fs::write(&path, "a\nb\n").unwrap();
+        set_unreadable(&path, true);
+        let config = FileConfig {
+            mode: Some(mode.clone()),
+            ..FileConfig::new(&path)
+        };
+        let mut source = FileConsumer::new(&config).await.unwrap();
+
+        let early = std::time::Duration::from_millis(300);
+        let read = tokio::time::timeout(early, source.receive_batch(16)).await;
+        assert!(read.is_err(), "{mode:?}: read an unreadable file");
+        set_unreadable(&path, false);
+        let read = source.receive_batch(16);
+        let batch = tokio::time::timeout(std::time::Duration::from_secs(10), read)
+            .await
+            .unwrap_or_else(|_| panic!("{mode:?}: the source stopped"))
+            .unwrap();
+        assert_eq!(payloads(&batch), ["a", "b"], "{mode:?}");
+    }
+}
+
+/// A resumed CSV reader that can't read the header must not take a record for it.
+#[tokio::test]
+async fn a_resumed_csv_source_waits_for_its_header() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("in.csv").to_str().unwrap().to_string();
+    std::fs::write(&path, "id,name\n1,a\n").unwrap();
+    set_unreadable(&path, true);
+    let config = FileConfig {
+        mode: Some(FileConsumerMode::Subscribe { delete: false }),
+        format: FileFormat::Csv,
+        ..FileConfig::new(&path)
+    };
+    let mut source = FileConsumer::new(&config).await.unwrap();
+    let early = std::time::Duration::from_millis(100);
+    assert!(
+        tokio::time::timeout(early, source.receive_batch(16))
+            .await
+            .is_err()
+    );
+    set_unreadable(&path, false);
+
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    file.write_all(b"2,b\n3,c\n").unwrap();
+    let mut seen = Vec::new();
+    while seen.len() < 2 {
+        let read = source.receive_batch(16);
+        let batch = tokio::time::timeout(std::time::Duration::from_secs(10), read)
+            .await
+            .unwrap()
+            .unwrap();
+        seen.extend(payloads(&batch));
+    }
+    assert_eq!(
+        seen,
+        [r#"{"id":"2","name":"b"}"#, r#"{"id":"3","name":"c"}"#]
+    );
+}
+
+/// A file that can't be opened any more ends a drain with an error instead of hanging it.
+#[tokio::test]
+async fn a_drain_fails_when_the_file_can_no_longer_be_opened() {
+    let consume = |delete| FileConsumerMode::Consume { delete };
+    for (mode, compression) in [
+        (consume(false), Compression::None),
+        (consume(true), Compression::None),
+        #[cfg(feature = "compression")]
+        (consume(false), Compression::Gzip),
+    ] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("in.log").to_str().unwrap().to_string();
+        let config = FileConfig {
+            mode: Some(mode.clone()),
+            compression,
+            ..FileConfig::new(&path)
+        };
+        let mut source = FileConsumer::new(&config).await.unwrap();
+        // As if the file had been there at the start and was deleted since.
+        source.startup_open_error = None;
+        source.set_exit_on_empty(true);
+
+        let read = source.receive_batch(16);
+        let read = tokio::time::timeout(std::time::Duration::from_secs(10), read)
+            .await
+            .unwrap_or_else(|_| panic!("{mode:?}, {compression:?}: the drain hangs"));
+        match read {
+            Err(crate::traits::ConsumerError::Permanent(e)) => {
+                assert!(e.to_string().contains("Error reading"), "{mode:?}: {e}")
+            }
+            Err(e) => panic!("{mode:?}, {compression:?}: {e}"),
+            Ok(batch) => panic!("{mode:?}: ended with {:?}", payloads(&batch)),
+        }
+    }
+}
+
+/// A compressed file that can't be looked up for a moment was not truncated.
+#[cfg(all(unix, feature = "compression"))]
+#[tokio::test]
+async fn a_failed_stat_does_not_repeat_a_compressed_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    let inner = dir.path().join("mount");
+    std::fs::create_dir(&inner).unwrap();
+    let path = inner.join("in.gz").to_str().unwrap().to_string();
+    let config = FileConfig {
+        compression: Compression::Gzip,
+        format: FileFormat::Raw,
+        ..FileConfig::new(&path)
+    };
+    let sink = FilePublisher::new(&config).await.unwrap();
+    sink.send_batch(vec![msg!("a")]).await.unwrap();
+    let mut source = FileConsumer::new(&config).await.unwrap();
+    let first = source.receive_batch(16).await.unwrap();
+    assert_eq!(first.messages.len(), 1);
+
+    let set_mode = |mode| {
+        std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set_mode(0o000);
+    let blocked = std::fs::metadata(&path).is_err();
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    set_mode(0o755);
+    if !blocked {
+        return; // root may look into any directory
+    }
+    sink.send_batch(vec![msg!("b")]).await.unwrap();
+    assert_eq!(next_records(&mut source).await, ["b"]);
+}
+
+/// The payloads of the next batch that has any.
+#[cfg(feature = "compression")]
+async fn next_records(source: &mut FileConsumer) -> Vec<String> {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let batch = source.receive_batch(16).await.unwrap();
+            if !batch.messages.is_empty() {
+                return payloads(&batch);
+            }
+        }
+    })
+    .await
+    .expect("no record arrived")
+}
+
+/// A compressed file that was deleted and written again is new, also at the same length.
+#[cfg(feature = "compression")]
+#[tokio::test]
+async fn a_replaced_compressed_file_of_the_same_length_is_read() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("in.gz").to_str().unwrap().to_string();
+    let config = FileConfig {
+        compression: Compression::Gzip,
+        format: FileFormat::Raw,
+        ..FileConfig::new(&path)
+    };
+    let gzipped = |text: &str| {
+        crate::support::compression::compress_member(Compression::Gzip, text.as_bytes()).unwrap()
+    };
+    assert_eq!(gzipped("a\n").len(), gzipped("b\n").len());
+    std::fs::write(&path, gzipped("a\n")).unwrap();
+    let mut source = FileConsumer::new(&config).await.unwrap();
+    assert_eq!(next_records(&mut source).await, ["a"]);
+
+    // Longer than the reader sleeps between two looks at an idle file.
+    std::fs::remove_file(&path).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    std::fs::write(&path, gzipped("b\n")).unwrap();
+    assert_eq!(next_records(&mut source).await, ["b"]);
+}
+
+/// Removing consumed records keeps what the file is: its permissions, and a link to it.
+#[cfg(unix)]
+#[tokio::test]
+async fn removing_records_keeps_the_permissions_and_a_link() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    let (file, link) = (dir.path().join("real.log"), dir.path().join("in.log"));
+    std::fs::write(&file, "a\nb\n").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+
+    let (raw, csv) = (FileFormat::Raw, super::CsvDialect::default());
+    super::records::remove_lines_from_file(link.to_str().unwrap(), 0, 1, b"\n", &raw, &csv)
+        .await
+        .unwrap();
+    assert!(link.is_symlink());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "b\n");
+    let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+/// A failed write leaves no temporary file: on a full disk each retry would add one.
+#[tokio::test]
+async fn a_failed_rewrite_leaves_no_temporary_file() {
+    let dir = tempdir().unwrap();
+    let blocked = dir.path().join("in.log");
+    // Opens but can't be read, and can't be replaced by a file either.
+    std::fs::create_dir(&blocked).unwrap();
+    let (raw, csv) = (FileFormat::Raw, super::CsvDialect::default());
+    let path = blocked.to_str().unwrap();
+    assert!(
+        super::records::remove_lines_from_file(path, 0, 1, b"\n", &raw, &csv)
+            .await
+            .is_err()
+    );
+    assert!(
+        super::publisher::write_finalized_file(&blocked, b"x")
+            .await
+            .is_err()
+    );
+    let names: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["in.log"]);
+}
+
+/// Log rotation moves the file away between a write and its sync: the sync still covers it, and
+/// the file written next.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_periodic_sync_covers_a_rotated_file() {
+    for compression in [
+        Compression::None,
+        #[cfg(feature = "compression")]
+        Compression::Gzip,
+    ] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("out.log");
+        let config = FileConfig {
+            compression,
+            fsync: crate::models::FileFsync::Periodic,
+            fsync_interval_ms: Some(3_600_000),
+            ..FileConfig::new(path.to_str().unwrap())
+        };
+        let sink = FilePublisher::new(&config).await.unwrap();
+        let super::publisher::FsyncPolicy::Periodic(state) = &sink.fsync else {
+            panic!("not periodic");
+        };
+        let unsynced = || state.written.lock().unwrap().len();
+
+        sink.send_batch(vec![msg!("a")]).await.unwrap();
+        sink.send_batch(vec![msg!("b")]).await.unwrap();
+        assert_eq!(unsynced(), 1, "{compression:?}: one handle per file");
+        std::fs::rename(&path, dir.path().join("out.log.1")).unwrap();
+        sink.flush().await.expect("the moved file is synced");
+
+        sink.send_batch(vec![msg!("c")]).await.unwrap();
+        std::fs::rename(&path, dir.path().join("out.log.2")).unwrap();
+        sink.send_batch(vec![msg!("d")]).await.unwrap();
+        assert_eq!(unsynced(), 2, "{compression:?}");
+        sink.flush().await.unwrap();
+        assert_eq!(unsynced(), 0, "{compression:?}: synced files are let go");
     }
 }

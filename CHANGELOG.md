@@ -46,6 +46,61 @@ All notable changes to `mq-bridge`. Newest first.
   its outermost message, so a typo in a route config read `config could not be parsed as a single
   route body`. It now carries the cause, such as ``unknown field `group`, expected one of …
   `group_id` …``.
+- **A `file` source no longer leaves a nacked record waiting while the file is idle.** A record
+  nacked while the source already waited for new data was read again only once the file grew. It
+  is now read again at once.
+- **`file` with `mode: consume` and `delete: true` no longer loses records when a read is
+  cancelled** at the moment it takes them from its reader. They stayed unread until a restart, and
+  acks of later records deleted the wrong lines.
+- **The reader thread of a stopped `file` source ends.** With `mode: consume` and `delete: true`,
+  or a compressed or encrypted file, it polled an idle file for as long as the process ran.
+- **A drain of a growing `file` ends at the end of the file it reached,** also when records
+  appended since are already waiting. It went on to the next end of the file.
+- **A drain of a `file` that can't be read fails.** After an I/O error it ended as if it had
+  reached the end of the file, so the run succeeded with records missing. The source now tries
+  again every second, and a drain (`exit_on_empty`) gives up after five errors in a row.
+- **A drain of a `file` that was deleted or whose mount is gone ends with an error** after five
+  tries. It waited for the file forever.
+- **A compressed or encrypted `file` source no longer repeats all records** when looking up the
+  file fails for a moment, as on a network mount: it took the file for truncated. A file that
+  was deleted and written again at the same length is now read; it was taken for the old one.
+- **`file` with `delete: true` keeps the file's permissions and symbolic links** when it removes
+  consumed records. A file with mode `0600` came back readable for others, and a link was replaced
+  by a file, so its target was no longer read.
+- **A failed write leaves no temporary file behind** in the `file` source with `delete: true`, the
+  `file` sink with `name_by: source_position` and the local `object_store` sink. On a full disk
+  each retry added another one.
+- **A `file` sink with `fsync: periodic` survives log rotation.** A file moved away before its next
+  sync failed that sync, so the route delivered the batch again. The moved file is now synced too.
+- **An `object_store` source no longer reads an object twice** when the next read starts at the
+  moment the last commit of an object finishes.
+- **A resumed CSV `file` source no longer takes a record for the header** when reading the header
+  fails with an I/O error.
+- **A `memory` or `file` source with subscribers no longer skips a nacked event.** An event nacked
+  while the next read already waited was read again only after a new event arrived, or not until
+  a reconnect. It is now read again at once. An event published just before a read began to wait
+  could also be noticed late.
+- **`memory` over IPC reads a nacked message again at once** (`enable_nack`), not only when the next
+  message arrives.
+- **`ibmmq`: the thread of a stopped source ends** when its queue could not be opened. It kept
+  trying for as long as the process ran.
+- **A drain (`exit_on_empty`, `--drain`) with `weak_join` no longer loses messages.** It ended at the
+  first batch that completed no group. The groups still open were not written, and with
+  `ack: on_receive` their messages were already acknowledged.
+- **`weak_join` is no longer slowed down by open groups.** Each read looked through all of them.
+- **`dlq`: a failed DLQ send no longer repeats messages that were delivered.** When a sink rejected
+  part of a batch and the DLQ failed too, the whole batch was sent again; now only the rejected
+  messages are.
+- **`deduplication` with a sled store can reopen it at once** after its route stopped or reconnected.
+  The file lock stayed held for up to 2.5 seconds, so the new start failed.
+- **`buffer`: closing the route no longer waits out `max_delay_ms`** for sends queued behind a
+  running one.
+- **`filter` on a `memory`, `http`, `websocket` or `grpc` input no longer holds back messages** when
+  the source goes quiet right after a full batch. They waited until the next message arrived.
+- **`StreamCaller` can reconnect to a `stream_to` that allows only one consumer,** such as a bound
+  port. It kept the lost consumer open while connecting the next one.
+- **The delivery contract checks a nack while the next read waits,** as part of its `nack` check
+  (`mq_bridge::test_utils::contract`). A custom endpoint that misses such a nack now fails it.
 
 ## 2.1.0 (2026-12-17)
 

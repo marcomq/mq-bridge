@@ -153,10 +153,30 @@ impl DeferredCommits {
         }
         queue.push_back((commit, emptied));
         if idle {
-            // Popped one at a time, so a cancelled caller loses at most the one running.
-            while let Some((commit, emptied)) = self.queue().pop_front() {
-                commit(emptied.into_dispositions()).await?;
-            }
+            self.run_held().await?;
+        }
+        Ok(())
+    }
+
+    async fn run_held(&mut self) -> anyhow::Result<()> {
+        // Popped one at a time, so a cancelled caller loses at most the one running.
+        while let Some((commit, emptied)) = self.queue().pop_front() {
+            commit(emptied.into_dispositions()).await?;
+        }
+        Ok(())
+    }
+
+    /// Whether commits wait for a retained delivery.
+    #[cfg_attr(not(feature = "filter"), allow(dead_code))]
+    pub(crate) fn has_held(&mut self) -> bool {
+        !self.queue().is_empty()
+    }
+
+    /// Runs the held commits if no retained delivery is uncommitted any more.
+    #[cfg_attr(not(feature = "filter"), allow(dead_code))]
+    pub(crate) async fn flush_if_idle(&mut self) -> anyhow::Result<()> {
+        if !self.has_in_flight() {
+            self.run_held().await?;
         }
         Ok(())
     }

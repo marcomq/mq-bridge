@@ -543,9 +543,11 @@ fn lock_leases(table: &Mutex<LeaseTable>) -> std::sync::MutexGuard<'_, LeaseTabl
 struct Leases(Arc<Mutex<LeaseTable>>);
 
 impl Leases {
-    fn new(store: Arc<dyn DedupStore>) -> Self {
+    fn new(store: &Arc<dyn DedupStore>) -> Self {
         let table = Arc::new(Mutex::new(LeaseTable::default()));
         let weak = Arc::downgrade(&table);
+        // Weak too: a store kept open here would hold its file lock past the route's end.
+        let store = Arc::downgrade(store);
         tokio::spawn(async move {
             // A fixed cadence: a slow pass must not push the next one past the claim's TTL.
             let mut ticks = tokio::time::interval(LEASE_RENEW_INTERVAL);
@@ -558,6 +560,10 @@ impl Leases {
                     .flat_map(|keys| keys.iter().cloned())
                     .collect();
                 drop(table);
+                if keys.is_empty() {
+                    continue;
+                }
+                let Some(store) = store.upgrade() else { return };
                 // One call per chunk rather than per delivery, each stamped when it is sent.
                 for chunk in keys.chunks(LEASE_RENEW_BATCH) {
                     store.renew_many(chunk, unix_now()).await;
@@ -760,7 +766,7 @@ impl DeduplicationConsumer {
             .context("invalid deduplication `key` template")?;
         Ok(Self {
             inner,
-            leases: Leases::new(store.clone()),
+            leases: Leases::new(&store),
             store,
             key_template,
             deferred: DeferredCommits::new(),
@@ -799,7 +805,7 @@ impl DeduplicationConsumer {
     ) -> anyhow::Result<Self> {
         Ok(Self {
             inner,
-            leases: Leases::new(store.clone()),
+            leases: Leases::new(&store),
             store,
             key_template: key
                 .map(|k| CompiledTemplate::compile(k, None))
@@ -1085,6 +1091,27 @@ mod tests {
         let first = dedup_key(Some(&template), &message(2, b"{}"));
         let second = dedup_key(Some(&template), &message(3, b"{}"));
         assert_ne!(first, second);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_consumer_frees_its_sled_store_at_once() {
+        let dir = tempdir().unwrap();
+        let config = DeduplicationMiddleware {
+            store: None,
+            sled_path: Some(dir.path().join("reopened").to_str().unwrap().to_string()),
+            ttl_seconds: 60,
+            key: None,
+            replay_response: false,
+        };
+        for _ in 0..2 {
+            let source = MemoryConsumer::new_local("dedup_reopen", 10);
+            let consumer = DeduplicationConsumer::new(Box::new(source), &config, "reopen")
+                .await
+                .unwrap();
+            // Lets the renewal task start and go to sleep.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(consumer);
+        }
     }
 
     #[tokio::test]

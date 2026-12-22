@@ -804,6 +804,9 @@ async fn spawn_consumer_thread(
                         let _ = tx.send(Err(ConsumerError::Connection(e)));
                         return;
                     }
+                    if rx.is_closed() {
+                        return; // consumer dropped
+                    }
                     thread::sleep(Duration::from_secs(RECONNECT_DELAY_SECS));
                     continue;
                 }

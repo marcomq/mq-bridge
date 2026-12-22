@@ -305,6 +305,8 @@ async fn read_tokens(
             }
             (Err(ConsumerError::Connection(error)), Some(endpoint)) => {
                 tracing::warn!("StreamCaller '{name}': stream_to lost, reconnecting: {error:#}");
+                // Its port, client id or file lock must be free for the next one.
+                drop(tokens);
                 tokens = loop {
                     tokio::time::sleep(wait).await;
                     wait = (wait * 2).min(RECONNECT_MAX);
@@ -886,6 +888,72 @@ mod tests {
         let tokens = read_all(&caller).await;
         assert_eq!(tokens[0].text(), "back");
         assert_eq!(tokens[1].end(), Some(StreamEnd::Complete));
+    }
+
+    /// Allows one consumer at a time, like a bound port or a broker client id.
+    #[derive(Debug, Default)]
+    struct Exclusive(Arc<std::sync::atomic::AtomicBool>);
+
+    struct Held(Disconnected, Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.1.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    impl MessageConsumer for Held {
+        async fn receive_batch(
+            &mut self,
+            max_messages: usize,
+        ) -> Result<crate::traits::ReceivedBatch, ConsumerError> {
+            self.0.receive_batch(max_messages).await
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[async_trait]
+    impl crate::traits::CustomEndpointFactory for Exclusive {
+        async fn create_consumer(
+            &self,
+            route_name: &str,
+            _config: &serde_json::Value,
+        ) -> anyhow::Result<Box<dyn MessageConsumer>> {
+            if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("in use");
+            }
+            let endpoint = Endpoint::new_memory("stream_caller.exclusive", 8);
+            create_consumer_from_route(route_name, &endpoint).await
+        }
+    }
+
+    #[tokio::test]
+    async fn the_lost_consumer_is_gone_before_its_successor_connects() {
+        let in_use = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        crate::extensions::register_endpoint_factory(
+            "stream_caller_exclusive",
+            Arc::new(Exclusive(in_use.clone())),
+        )
+        .unwrap();
+        let stream_to = serde_json::from_value(serde_json::json!({"custom": {
+            "name": "stream_caller_exclusive", "config": {},
+        }}))
+        .unwrap();
+        let endpoint = Endpoint::new_memory("stream_caller.exclusive", 8);
+        let requests = Publisher::from(Scripted {
+            tokens: Publisher::new(endpoint).await.unwrap(),
+            script: vec![StreamToken::last("t", 0, StreamEnd::Complete, "")],
+            fails: false,
+        });
+        let lost = Box::new(Held(Disconnected, in_use));
+        let caller = StreamCaller::connect("test", requests, lost, None, Some(stream_to));
+        let tokens = tokio::time::timeout(Duration::from_secs(2), read_all(&caller)).await;
+        let tokens = tokens.expect("the reconnect never succeeds");
+        assert_eq!(tokens[0].end(), Some(StreamEnd::Complete));
     }
 
     #[tokio::test]

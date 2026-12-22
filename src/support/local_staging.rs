@@ -101,7 +101,11 @@ impl LocalStaging {
         let this = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
             std::fs::create_dir_all(&dir)?;
-            File::create(&staged)?.write_all(&body)?;
+            if let Err(error) = File::create(&staged).and_then(|mut f| f.write_all(&body)) {
+                // On a full disk each retry would leave another part behind.
+                let _ = std::fs::remove_file(&staged);
+                return Err(error);
+            }
             this.pending
                 .lock()
                 .expect("staging list mutex poisoned")

@@ -49,6 +49,8 @@ mod dlq;
 pub(crate) mod encryption;
 #[cfg(feature = "filter")]
 pub(crate) mod filter;
+#[cfg(feature = "filter")]
+mod held_read;
 mod id;
 mod limiter;
 pub(crate) mod lookup;

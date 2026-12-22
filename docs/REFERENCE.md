@@ -222,7 +222,8 @@ drops and counts a handler's rejections, as it does without a `dlq`, and never r
 
 The DLQ endpoint
 is a full endpoint, so it can itself have middleware. If the DLQ send fails with a connection
-error that error propagates rather than silently dropping the message.
+error that error propagates rather than silently dropping the message. After any other DLQ
+failure only the messages the sink rejected are redelivered.
 
 **Without a `dlq` middleware**, a message that fails permanently — a data/type
 error the sink rejects — is logged at `error` level and
@@ -431,7 +432,8 @@ message has already paid for the whole route.
 
 When filtering splits a full input batch, the consumer reads additional full source batches
 until it refills the requested batch size. A naturally short source batch remains a flush
-boundary, so live routes do not wait indefinitely merely to fill a batch. This lets sinks such
+boundary, so live routes do not wait indefinitely merely to fill a batch. On `memory`, `http`,
+`websocket` and `grpc` inputs only what is already waiting is added. This lets sinks such
 as MongoDB continue using bulk writes after filtering without adding input buffer middleware.
 
 **What an expression can read:**

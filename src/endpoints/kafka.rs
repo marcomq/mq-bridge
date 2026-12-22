@@ -1214,10 +1214,13 @@ struct BudgetSlot {
 
 impl Drop for BudgetSlot {
     fn drop(&mut self) {
-        self.budget
-            .used
-            .fetch_sub(self.bytes, std::sync::atomic::Ordering::AcqRel);
-        self.budget.released.notify_waiters();
+        let budget = &self.budget;
+        let used = (budget.used).fetch_sub(self.bytes, std::sync::atomic::Ordering::AcqRel);
+        // The reader waits only while the budget is used up, so only the release that ends that
+        // has to take the lock in `notify_waiters`.
+        if used >= budget.limit && used - self.bytes < budget.limit {
+            budget.released.notify_waiters();
+        }
     }
 }
 

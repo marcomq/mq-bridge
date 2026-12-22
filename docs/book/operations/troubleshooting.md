@@ -25,6 +25,9 @@ messages and the last rejection cause.
 - `--drain` (CLI) / `exit_on_empty` (MCP/route) exits once the source yields an **empty batch** —
   right for finite sources (a file, a full-table read). For brokers and CDC sources that never
   "end", omit it and run continuously.
+- **A drained `file` source fails on I/O errors**: after five failed tries in a row to open or
+  read the file the run ends with `Error reading <path>`. Without `exit_on_empty` it tries again
+  every second.
 - **A drained Redis Streams source reports an error** at the end: `"healthy": false` with
   `Redis XREAD failed: timed out`, even though every message moved. Cosmetic — verify the sink,
   not the final status. NATS does not behave this way.
