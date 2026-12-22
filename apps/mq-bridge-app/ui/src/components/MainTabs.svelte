@@ -29,8 +29,7 @@
 
 <div class="main-tabs" id="mainTabs">
   <button
-    class:active={$activeMainTab === "publishers"}
-    class="main-tab"
+    class={["main-tab", { active: $activeMainTab === "publishers" }]}
     id="mtab-publishers"
     type="button"
     onclick={() => switchMain("publishers")}
@@ -38,8 +37,7 @@
     <span class="tab-icon">↑</span> Publishers
   </button>
   <button
-    class:active={$activeMainTab === "consumers"}
-    class="main-tab"
+    class={["main-tab", { active: $activeMainTab === "consumers" }]}
     id="mtab-consumers"
     type="button"
     onclick={() => switchMain("consumers")}
@@ -47,8 +45,7 @@
     <span class="tab-icon">↓</span> Consumers
   </button>
   <button
-    class:active={$activeMainTab === "config"}
-    class="main-tab"
+    class={["main-tab", { active: $activeMainTab === "config" }]}
     id="mtab-config"
     type="button"
     onclick={() => switchMain("config")}
@@ -56,8 +53,7 @@
     <span class="tab-icon">⚙</span> App Config
   </button>
   <button
-    class:active={$activeMainTab === "status"}
-    class="main-tab"
+    class={["main-tab", { active: $activeMainTab === "status" }]}
     id="mtab-status"
     type="button"
     onclick={() => switchMain("status")}
@@ -69,9 +65,10 @@
   <div class="topbar">
     <div class="topbar-spacer"></div>
     <div
-      class:topbar-status-live={isRuntimeConnected($runtimeStatusStore)}
-      class:topbar-status-idle={!isRuntimeConnected($runtimeStatusStore)}
-      class="topbar-status"
+      class={["topbar-status", {
+        "topbar-status-live": isRuntimeConnected($runtimeStatusStore),
+        "topbar-status-idle": !isRuntimeConnected($runtimeStatusStore),
+      }]}
       id="runtime-status"
       hidden={!isRuntimeConnected($runtimeStatusStore)}
     >
@@ -80,8 +77,7 @@
     </div>
     {#if peers.instances > 0}
       <div
-        class="topbar-status topbar-status--peer"
-        class:topbar-status-live={peers.running > 0}
+        class={["topbar-status topbar-status--peer", { "topbar-status-live": peers.running > 0 }]}
         id="peer-status"
         title="Routes and consumers running in other mq-bridge instances on this machine"
       >
@@ -102,9 +98,9 @@
 
       {#if themeSelectorOpen}
         <div class="theme-menu">
-          <button class:active={theme === "light"} onclick={() => setTheme("light")}>Light</button>
-          <button class:active={theme === "auto"} onclick={() => setTheme("auto")}>Auto</button>
-          <button class:active={theme === "dark"} onclick={() => setTheme("dark")}>Dark</button>
+          <button class={{ active: theme === "light" }} onclick={() => setTheme("light")}>Light</button>
+          <button class={{ active: theme === "auto" }} onclick={() => setTheme("auto")}>Auto</button>
+          <button class={{ active: theme === "dark" }} onclick={() => setTheme("dark")}>Dark</button>
         </div>
       {/if}
     </div>

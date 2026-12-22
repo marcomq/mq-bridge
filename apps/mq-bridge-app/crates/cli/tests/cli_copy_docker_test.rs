@@ -619,8 +619,9 @@ struct TlsContainer {
 
 #[cfg(unix)]
 impl TlsContainer {
-    /// Mounts a directory holding `server.pem`, `server.key` and `files` at `/tls`
-    /// and waits for `ready` in the container's log.
+    /// Mounts a directory at `/tls` and waits for `ready` in the container's log. It holds
+    /// `server.pem` and `server.key`, a client certificate (`client.pem`, `client.key`, both in
+    /// `client-with-key.pem`) with the CA that signed it (`client-ca.pem`), and `files`.
     fn start(
         dir: &TestDir,
         name: &str,
@@ -643,7 +644,15 @@ impl TlsContainer {
             generated.signing_key.serialize_pem(),
         )
         .expect("write key");
-        for (file, body) in files {
+        let (client_ca, client_pem, client_key) = signed_client_certificate();
+        let client_with_key = format!("{client_key}{client_pem}");
+        let client_files = [
+            ("client-ca.pem", client_ca.as_str()),
+            ("client.pem", &client_pem),
+            ("client.key", &client_key),
+            ("client-with-key.pem", &client_with_key),
+        ];
+        for (file, body) in client_files.iter().chain(files) {
             std::fs::write(mount.join(file), body).expect("write broker file");
         }
         // The broker runs as its own user inside the container.
@@ -697,6 +706,19 @@ impl TlsContainer {
     /// The `tls={...}` URI parameter that trusts this broker.
     fn trusting(&self) -> String {
         format!(r#"tls={{"ca_file":"{}"}}"#, self.ca_file.display())
+    }
+
+    /// The path of a file in the `/tls` directory, as the client sees it.
+    fn file(&self, name: &str) -> String {
+        self.ca_file.with_file_name(name).display().to_string()
+    }
+
+    /// The client certificate as the fields of a `tls` block.
+    fn client_certificate(&self) -> Vec<(&'static str, String)> {
+        vec![
+            ("cert_file", self.file("client.pem")),
+            ("key_file", self.file("client.key")),
+        ]
     }
 }
 
@@ -758,12 +780,76 @@ fn mqtt_tls_delivers_only_from_clients_that_trust_the_broker() {
         "running",
     );
 
-    let topic = unique("cli_mqtt_tls");
+    let url = "mqtts://localhost:8883";
+    let trusted = format!("{url}?{}", broker.trusting());
+    let refused = [
+        ("a client without TLS", "mqtt://localhost:8883?".to_string()),
+        ("a client that cannot verify the broker", format!("{url}?")),
+    ];
+    assert_mqtt_delivers_only_from("mqtt tls", &dir, &broker, &refused, &trusted);
+}
+
+/// An `mqtts://` URL is enough to turn TLS on, so the client certificate has to be presented
+/// without `tls.required` too.
+#[cfg(all(unix, any(feature = "full", feature = "mqtt")))]
+#[test]
+#[ignore = "requires docker"]
+fn mqtt_tls_takes_only_clients_with_a_known_certificate() {
+    backend!("mqtt");
+    let dir = TestDir::new();
+    let broker = TlsContainer::start(
+        &dir,
+        "mqb-cli-mqtt-mtls",
+        8884,
+        &[(
+            "mosquitto.conf",
+            "listener 8884\nallow_anonymous true\ncertfile /tls/server.pem\nkeyfile /tls/server.key\n\
+             cafile /tls/client-ca.pem\nrequire_certificate true\n",
+        )],
+        &[
+            "eclipse-mosquitto:2.0.22",
+            "mosquitto",
+            "-c",
+            "/tls/mosquitto.conf",
+        ],
+        "running",
+    );
+
+    let url = "mqtts://localhost:8884";
+    let ca = broker.ca_file.display();
+    let certificate = format!(
+        r#""cert_file":"{}","key_file":"{}""#,
+        broker.file("client.pem"),
+        broker.file("client.key")
+    );
+    let refused = [
+        ("a client without TLS", "mqtt://localhost:8884?".to_string()),
+        (
+            "a client that cannot verify the broker",
+            format!("{url}?tls={{{certificate}}}"),
+        ),
+        (
+            "a client without a certificate",
+            format!("{url}?{}", broker.trusting()),
+        ),
+    ];
+    let known = format!(r#"{url}?tls={{"ca_file":"{ca}",{certificate}}}"#);
+    assert_mqtt_delivers_only_from("mqtt mutual tls", &dir, &broker, &refused, &known);
+}
+
+/// None of the `refused` clients `(who, uri)` can publish; what `trusted` publishes arrives.
+#[cfg(all(unix, any(feature = "full", feature = "mqtt")))]
+fn assert_mqtt_delivers_only_from(
+    case: &str,
+    dir: &TestDir,
+    broker: &TlsContainer,
+    refused: &[(&str, String)],
+    trusted: &str,
+) {
+    let query = format!("topic={}&qos=1", unique("cli_mqtt_tls"));
     let out = dir.path().join("out.jsonl");
-    let query = format!("topic={topic}&qos=1");
-    let trusted = format!("mqtts://localhost:8883?{query}&{}", broker.trusting());
-    let source = format!("{trusted}&client_id={}", unique("sub"));
-    let client = |base: &str| format!("{base}&client_id={}", unique("pub"));
+    let source = format!("{trusted}&{query}&client_id={}", unique("sub"));
+    let client = |base: &str| format!("{base}&{query}&client_id={}", unique("pub"));
 
     let _reader = BackgroundCopy(
         cli()
@@ -775,29 +861,17 @@ fn mqtt_tls_delivers_only_from_clients_that_trust_the_broker() {
     );
 
     let seeded = numbered_rows(40);
-    let input = raw_uri(seed_rows(&dir, "input.jsonl", &seeded));
-    let limit = Duration::from_secs(15);
-    assert!(
-        !copy_succeeds_within(
-            &input,
-            &client(&format!("mqtt://localhost:8883?{query}")),
-            limit
-        ),
-        "a plain mqtt:// client published to a TLS listener"
-    );
-    assert!(
-        !copy_succeeds_within(
-            &input,
-            &client(&format!("mqtts://localhost:8883?{query}")),
-            limit
-        ),
-        "a client published to a broker whose certificate it cannot verify"
-    );
+    let input = raw_uri(seed_rows(dir, "input.jsonl", &seeded));
+    let refused: Vec<(&str, String)> = refused
+        .iter()
+        .map(|(who, uri)| (*who, client(uri)))
+        .collect();
+    assert_refused(case, &input, &refused);
 
     // As in the plain test: republish until the subscription is established.
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        copy_ok("mqtt tls: publish", &input, &client(&trusted), &[]);
+        copy_ok(&format!("{case}: publish"), &input, &client(trusted), &[]);
         let settle = Instant::now() + Duration::from_millis(500);
         while Instant::now() < settle && distinct(&read_rows(&out)).len() < seeded.len() {
             std::thread::sleep(Duration::from_millis(25));
@@ -807,14 +881,14 @@ fn mqtt_tls_delivers_only_from_clients_that_trust_the_broker() {
         }
         assert!(
             Instant::now() < deadline,
-            "the MQTT subscriber never received the rows over TLS: {}",
+            "{case}: the subscriber never received the rows: {}",
             broker.logs()
         );
     }
     assert_rows_eq(
         &distinct(&read_rows(&out)),
         &sorted(&seeded),
-        "mqtt tls: what the subscriber received",
+        &format!("{case}: what the subscriber received"),
     );
 }
 
@@ -847,6 +921,309 @@ fn assert_only_trusting_tls_clients_get_through(
         &sorted(&read_rows(&out)),
         &sorted(&seeded),
         &format!("{case}: only the trusted client's rows are there"),
+    );
+}
+
+/// `uri` with a `tls` block that has `required` set and `fields`.
+#[cfg(unix)]
+fn with_tls_block(uri: &str, fields: &[(&'static str, String)]) -> String {
+    let mut tls = serde_json::json!({ "required": true });
+    for (name, value) in fields {
+        tls[*name] = value.clone().into();
+    }
+    format!("{uri}&tls={tls}")
+}
+
+/// Every one of `(who, uri)` fails to write to a server that refuses it.
+#[cfg(unix)]
+fn assert_refused(case: &str, input: &str, clients: &[(&str, String)]) {
+    // Each is one more process waiting for its limit, so they wait together.
+    std::thread::scope(|scope| {
+        for (who, uri) in clients {
+            scope.spawn(move || {
+                assert!(
+                    !copy_succeeds_within(input, uri, Duration::from_secs(15)),
+                    "{case}: {who} got through"
+                );
+            });
+        }
+    });
+}
+
+/// Against a server that wants a client certificate: `sink` works with the CA and
+/// `certificate`, and with neither of them missing. `source` then reads the rows back.
+#[cfg(unix)]
+fn assert_mutual_tls(
+    case: &str,
+    server: &TlsContainer,
+    dir: &TestDir,
+    plain: &str,
+    sink: &str,
+    source: &str,
+    certificate: Vec<(&'static str, String)>,
+) {
+    let seeded = numbered_rows(40);
+    let input = raw_uri(seed_rows(dir, "input.jsonl", &seeded));
+    let ca = vec![("ca_file", server.ca_file.display().to_string())];
+    let known = [ca.clone(), certificate.clone()].concat();
+    assert_refused(
+        case,
+        &input,
+        &[
+            ("a client without TLS", plain.to_string()),
+            (
+                "a client that cannot verify the server",
+                with_tls_block(sink, &certificate),
+            ),
+            ("a client without a certificate", with_tls_block(sink, &ca)),
+        ],
+    );
+
+    copy_ok(
+        &format!("{case}: write"),
+        &input,
+        &with_tls_block(sink, &known),
+        &[],
+    );
+    let out = dir.path().join("out.jsonl");
+    copy_ok(
+        &format!("{case}: read back"),
+        &with_tls_block(source, &known),
+        &raw_uri(&out),
+        &[],
+    );
+    assert_eq!(
+        read_rows(&out).len(),
+        seeded.len(),
+        "{case}: only the known client's rows are there"
+    );
+}
+
+/// The client certificate is checked on both sides of the route: a produce and a group read.
+#[cfg(all(unix, any(feature = "full", feature = "kafka")))]
+#[test]
+#[ignore = "requires docker"]
+fn kafka_tls_takes_only_clients_with_a_known_certificate() {
+    backend!("kafka");
+    let dir = TestDir::new();
+    let server = TlsContainer::start(
+        &dir,
+        "mqb-cli-kafka-mtls",
+        9094,
+        &[],
+        // The image wants JKS files for a listener named SSL, so this one has another name.
+        &[
+            "-e",
+            "KAFKA_NODE_ID=1",
+            "-e",
+            "KAFKA_PROCESS_ROLES=broker,controller",
+            "-e",
+            "KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9093",
+            "-e",
+            "KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER",
+            "-e",
+            "CLUSTER_ID=ci-cluster-id-for-mq-bridge-12345",
+            "-e",
+            "KAFKA_LISTENERS=INNER://:9092,CONTROLLER://:9093,SECURE://:9094",
+            "-e",
+            "KAFKA_ADVERTISED_LISTENERS=INNER://localhost:9092,SECURE://localhost:9094",
+            "-e",
+            "KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=INNER:PLAINTEXT,CONTROLLER:PLAINTEXT,SECURE:SSL",
+            "-e",
+            "KAFKA_INTER_BROKER_LISTENER_NAME=INNER",
+            "-e",
+            "KAFKA_SSL_KEYSTORE_TYPE=PEM",
+            "-e",
+            "KAFKA_SSL_KEYSTORE_LOCATION=/tmp/server-with-key.pem",
+            "-e",
+            "KAFKA_SSL_TRUSTSTORE_TYPE=PEM",
+            "-e",
+            "KAFKA_SSL_TRUSTSTORE_LOCATION=/tls/client-ca.pem",
+            "-e",
+            "KAFKA_SSL_CLIENT_AUTH=required",
+            "-e",
+            "KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1",
+            "-e",
+            "KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1",
+            "-e",
+            "KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1",
+            "-e",
+            "KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0",
+            "confluentinc/cp-kafka:7.9.5",
+            "sh",
+            "-c",
+            "cat /tls/server.key /tls/server.pem > /tmp/server-with-key.pem \
+             && exec /etc/confluent/docker/run",
+        ],
+        "Kafka Server started",
+    );
+
+    let topic = unique("cli_kafka_mtls");
+    let sink = format!("kafka://localhost:9094?topic={topic}");
+    assert_mutual_tls(
+        "kafka mutual tls",
+        &server,
+        &dir,
+        &sink,
+        &sink,
+        &format!("{sink}&group_id=g_{topic}"),
+        server.client_certificate(),
+    );
+}
+
+/// The driver takes one file, so `cert_file` holds the certificate and its key.
+#[cfg(all(unix, any(feature = "full", feature = "mongodb")))]
+#[test]
+#[ignore = "requires docker"]
+fn mongodb_tls_takes_only_clients_with_a_known_certificate() {
+    backend!("mongodb");
+    let dir = TestDir::new();
+    let server = TlsContainer::start(
+        &dir,
+        "mqb-cli-mongodb-mtls",
+        27018,
+        &[],
+        &[
+            "mongo:8.2",
+            "sh",
+            "-c",
+            "cat /tls/server.key /tls/server.pem > /tmp/server-with-key.pem \
+             && exec docker-entrypoint.sh mongod --port 27018 --bind_ip_all --tlsMode requireTLS \
+             --tlsCertificateKeyFile /tmp/server-with-key.pem --tlsCAFile /tls/client-ca.pem",
+        ],
+        "Waiting for connections",
+    );
+
+    let sink = format!(
+        "mongodb://localhost:27018?database=testdb&collection={}&format=raw",
+        unique("cli_mongo_mtls")
+    );
+    assert_mutual_tls(
+        "mongodb mutual tls",
+        &server,
+        &dir,
+        &sink,
+        &sink,
+        &format!("{sink}&consume=snapshot"),
+        vec![("cert_file", server.file("client-with-key.pem"))],
+    );
+}
+
+/// MySQL and MariaDB: the server takes TLS only, and the user needs a client certificate.
+#[cfg(all(unix, any(feature = "full", feature = "sqlx")))]
+fn mysql_mutual_tls(case: &str, name: &str, port: u16, image: &str, client: &str) {
+    let dir = TestDir::new();
+    let server = TlsContainer::start(
+        &dir,
+        name,
+        port,
+        &[],
+        &[
+            "-e",
+            "MYSQL_ROOT_PASSWORD=rootpass",
+            "-e",
+            "MYSQL_DATABASE=testdb",
+            "-e",
+            "MYSQL_USER=testuser",
+            "-e",
+            "MYSQL_PASSWORD=testpass",
+            image,
+            &format!("--port={port}"),
+            "--ssl-ca=/tls/client-ca.pem",
+            "--ssl-cert=/tls/server.pem",
+            "--ssl-key=/tls/server.key",
+            "--require-secure-transport=ON",
+        ],
+        // The server of the init phase has no port.
+        &format!("port: {port}"),
+    );
+    let altered = Command::new("docker")
+        .args(["exec", name, client, "-uroot", "-prootpass", "-e"])
+        .arg("ALTER USER 'testuser'@'%' REQUIRE X509")
+        .output()
+        .expect("run the SQL client");
+    assert!(
+        altered.status.success(),
+        "{case}: {}",
+        String::from_utf8_lossy(&altered.stderr)
+    );
+
+    let table = unique("cli_mtls");
+    let base = format!("mysql://testuser:testpass@localhost:{port}/testdb?table={table}");
+    let sink = format!("{base}&auto_create_table=true");
+    assert_mutual_tls(
+        case,
+        &server,
+        &dir,
+        &format!("{sink}&ssl-mode=DISABLED"),
+        &sink,
+        &format!("{base}&cursor_column=id"),
+        server.client_certificate(),
+    );
+}
+
+#[cfg(all(unix, any(feature = "full", feature = "sqlx")))]
+#[test]
+#[ignore = "requires docker"]
+fn mysql_tls_takes_only_clients_with_a_known_certificate() {
+    backend!("mysql");
+    mysql_mutual_tls(
+        "mysql mutual tls",
+        "mqb-cli-mysql-mtls",
+        3316,
+        "mysql:8.4",
+        "mysql",
+    );
+}
+
+#[cfg(all(unix, any(feature = "full", feature = "sqlx")))]
+#[test]
+#[ignore = "requires docker"]
+fn mariadb_tls_takes_only_clients_with_a_known_certificate() {
+    backend!("mariadb");
+    mysql_mutual_tls(
+        "mariadb mutual tls",
+        "mqb-cli-mariadb-mtls",
+        3317,
+        "mariadb:11",
+        "mariadb",
+    );
+}
+
+#[cfg(all(unix, any(feature = "full", feature = "nats")))]
+#[test]
+#[ignore = "requires docker"]
+fn nats_tls_takes_only_clients_with_a_known_certificate() {
+    backend!("nats");
+    let dir = TestDir::new();
+    let server = TlsContainer::start(
+        &dir,
+        "mqb-cli-nats-mtls",
+        4224,
+        &[],
+        &[
+            "nats:2.12.2-alpine3.22",
+            "-js",
+            "-p",
+            "4224",
+            "--tlsverify",
+            "--tlscert=/tls/server.pem",
+            "--tlskey=/tls/server.key",
+            "--tlscacert=/tls/client-ca.pem",
+        ],
+        "Server is ready",
+    );
+
+    let stream = unique("CLI_NATS_MTLS");
+    let uri = format!("nats://localhost:4224?subject={stream}.data&stream={stream}");
+    assert_mutual_tls(
+        "nats mutual tls",
+        &server,
+        &dir,
+        &uri,
+        &uri,
+        &uri,
+        server.client_certificate(),
     );
 }
 
@@ -933,23 +1310,17 @@ fn amqp_tls_takes_only_clients_that_trust_the_broker() {
 fn amqp_tls_presents_a_pem_client_certificate() {
     backend!("amqp");
     let dir = TestDir::new();
-    let (ca_pem, client_pem, client_key) = signed_client_certificate();
     let broker = TlsContainer::start(
         &dir,
         "mqb-cli-amqp-mtls",
         5671,
-        &[
-            ("client-ca.pem", &ca_pem),
-            ("client.pem", &client_pem),
-            ("client.key", &client_key),
-            (
-                "rabbitmq.conf",
-                "listeners.tcp = none\nlisteners.ssl.default = 5671\n\
+        &[(
+            "rabbitmq.conf",
+            "listeners.tcp = none\nlisteners.ssl.default = 5671\n\
                  ssl_options.cacertfile = /tls/client-ca.pem\nssl_options.certfile = /tls/server.pem\n\
                  ssl_options.keyfile = /tls/server.key\nssl_options.verify = verify_peer\n\
                  ssl_options.fail_if_no_peer_cert = true\nloopback_users = none\n",
-            ),
-        ],
+        )],
         &[
             "-e",
             "RABBITMQ_CONFIG_FILE=/tls/rabbitmq.conf",
@@ -1057,7 +1428,6 @@ fn redis_tls_takes_only_clients_that_trust_the_server() {
 fn redis_tls_presents_a_client_certificate() {
     backend!("redis");
     let dir = TestDir::new();
-    let (ca_pem, client_pem, client_key) = signed_client_certificate();
     let mut command = REDIS_TLS.to_vec();
     command.extend([
         "--tls-auth-clients",
@@ -1069,11 +1439,7 @@ fn redis_tls_presents_a_client_certificate() {
         &dir,
         "mqb-cli-redis-mtls",
         6380,
-        &[
-            ("client-ca.pem", &ca_pem),
-            ("client.pem", &client_pem),
-            ("client.key", &client_key),
-        ],
+        &[],
         &command,
         "Ready to accept connections",
     );
@@ -1095,18 +1461,26 @@ fn redis_tls_presents_a_client_certificate() {
     );
 }
 
-/// A Postgres that takes TLS connections only, for SQL and for replication. The key is
+/// A Postgres that takes TLS connections only, for SQL and for replication, and with
+/// `client_certificate` only from clients that present a known one. The key is
 /// copied inside the container, as the server refuses one a bind mount leaves readable.
 #[cfg(all(unix, any(feature = "full", feature = "sqlx")))]
-fn postgres_tls(dir: &TestDir, name: &str) -> TlsContainer {
+fn postgres_tls(dir: &TestDir, name: &str, client_certificate: bool) -> TlsContainer {
+    let check = if client_certificate {
+        " clientcert=verify-ca"
+    } else {
+        ""
+    };
     let server = TlsContainer::start(
         dir,
         name,
         5433,
         &[(
             "pg_hba.conf",
-            "local all all trust\nhostssl all all all scram-sha-256\n\
-             hostssl replication all all scram-sha-256\n",
+            &format!(
+                "local all all trust\nhostssl all all all scram-sha-256{check}\n\
+                 hostssl replication all all scram-sha-256{check}\n"
+            ),
         )],
         &[
             "-e",
@@ -1125,6 +1499,7 @@ fn postgres_tls(dir: &TestDir, name: &str) -> TlsContainer {
              && exec docker-entrypoint.sh postgres -p 5433 -c ssl=on \
              -c ssl_cert_file=/var/lib/postgresql/server.pem \
              -c ssl_key_file=/var/lib/postgresql/server.key \
+             -c ssl_ca_file=/tls/client-ca.pem \
              -c hba_file=/var/lib/postgresql/pg_hba.conf -c wal_level=logical",
         ],
         // The server of the init phase listens on its socket only.
@@ -1156,7 +1531,7 @@ const POSTGRES_TLS: &str = "testuser:testpass@localhost:5433/testdb";
 fn postgres_tls_takes_only_clients_that_trust_the_server() {
     backend!("postgres");
     let dir = TestDir::new();
-    let server = postgres_tls(&dir, "mqb-cli-postgres-tls");
+    let server = postgres_tls(&dir, "mqb-cli-postgres-tls", false);
 
     let table = unique("cli_pg_tls");
     let sink = format!("postgres://{POSTGRES_TLS}?table={table}&auto_create_table=true");
@@ -1192,6 +1567,26 @@ fn postgres_tls_takes_only_clients_that_trust_the_server() {
     );
 }
 
+#[cfg(all(unix, any(feature = "full", feature = "sqlx")))]
+#[test]
+#[ignore = "requires docker"]
+fn postgres_tls_takes_only_clients_with_a_known_certificate() {
+    backend!("postgres");
+    let dir = TestDir::new();
+    let server = postgres_tls(&dir, "mqb-cli-postgres-mtls", true);
+    let base = format!("postgres://{POSTGRES_TLS}?table={}", unique("cli_pg_mtls"));
+    let sink = format!("{base}&auto_create_table=true");
+    assert_mutual_tls(
+        "postgres mutual tls",
+        &server,
+        &dir,
+        &format!("{sink}&sslmode=disable"),
+        &sink,
+        &format!("{base}&cursor_column=id"),
+        server.client_certificate(),
+    );
+}
+
 /// The replication stream is a second connection with its own TLS setup: the server
 /// here refuses a plain one, so the changes can only arrive when the stream uses TLS.
 #[cfg(all(
@@ -1203,18 +1598,64 @@ fn postgres_tls_takes_only_clients_that_trust_the_server() {
 fn postgres_cdc_tls_streams_only_to_clients_that_trust_the_server() {
     backend!("postgres");
     let dir = TestDir::new();
-    let server = postgres_tls(&dir, "mqb-cli-postgres-cdc-tls");
+    let server = postgres_tls(&dir, "mqb-cli-postgres-cdc-tls", false);
 
-    let trusting = format!(
-        r#"tls={{"required":true,"ca_file":"{}"}}"#,
-        server.ca_file.display()
-    );
+    let trusting = vec![("ca_file", server.ca_file.display().to_string())];
+    let refused = [
+        ("a client without TLS", None),
+        ("a client that cannot verify the server", Some(vec![])),
+    ];
+    assert_cdc_streams_only_to(&dir, &refused, &trusting);
+}
+
+#[cfg(all(
+    unix,
+    any(feature = "full", all(feature = "sqlx", feature = "postgres-cdc"))
+))]
+#[test]
+#[ignore = "requires docker"]
+fn postgres_cdc_tls_streams_only_to_clients_with_a_known_certificate() {
+    backend!("postgres");
+    let dir = TestDir::new();
+    let server = postgres_tls(&dir, "mqb-cli-postgres-cdc-mtls", true);
+    let ca = vec![("ca_file", server.ca_file.display().to_string())];
+    let known = [ca.clone(), server.client_certificate()].concat();
+    let refused = [
+        ("a client without TLS", None),
+        (
+            "a client that cannot verify the server",
+            Some(server.client_certificate()),
+        ),
+        ("a client without a certificate", Some(ca)),
+    ];
+    assert_cdc_streams_only_to(&dir, &refused, &known);
+}
+
+#[cfg(all(
+    unix,
+    any(feature = "full", all(feature = "sqlx", feature = "postgres-cdc"))
+))]
+type TlsBlock = Vec<(&'static str, String)>;
+
+/// None of the `refused` clients `(who, tls block)` can stream; `trusting` gets the changes.
+#[cfg(all(
+    unix,
+    any(feature = "full", all(feature = "sqlx", feature = "postgres-cdc"))
+))]
+fn assert_cdc_streams_only_to(
+    dir: &TestDir,
+    refused: &[(&str, Option<TlsBlock>)],
+    trusting: &[(&'static str, String)],
+) {
     let table = unique("cli_cdc_tls");
-    let sink = format!("postgres://{POSTGRES_TLS}?table={table}&auto_create_table=true&{trusting}");
+    let sink = with_tls_block(
+        &format!("postgres://{POSTGRES_TLS}?table={table}&auto_create_table=true"),
+        trusting,
+    );
     let seed = |name: &str, rows: &[String]| {
         copy_ok(
             &format!("postgres cdc tls: {name}"),
-            &raw_uri(seed_rows(&dir, name, rows)),
+            &raw_uri(seed_rows(dir, name, rows)),
             &sink,
             &[],
         );
@@ -1227,22 +1668,19 @@ fn postgres_cdc_tls_streams_only_to_clients_that_trust_the_server() {
         "postgres-cdc://{POSTGRES_TLS}?publication={stem}_pub&slot_name={stem}_slot\
          &create_publication=true&consume=capture_new"
     );
-    let limit = Duration::from_secs(15);
     let ignored = raw_uri(dir.path().join("ignored.jsonl"));
-    assert!(
-        !copy_succeeds_within(&cdc, &ignored, limit),
-        "a client without TLS streamed from a server that takes TLS only"
-    );
-    assert!(
-        !copy_succeeds_within(
-            &format!(r#"{cdc}&tls={{"required":true}}"#),
-            &ignored,
-            limit
-        ),
-        "a client streamed from a server whose certificate it cannot verify"
-    );
+    for (who, tls) in refused {
+        let source = match tls {
+            Some(tls) => with_tls_block(&cdc, tls),
+            None => cdc.clone(),
+        };
+        assert!(
+            !copy_succeeds_within(&source, &ignored, Duration::from_secs(15)),
+            "postgres cdc tls: {who} streamed the changes"
+        );
+    }
 
-    let trusted = format!("{cdc}&{trusting}");
+    let trusted = with_tls_block(&cdc, trusting);
     // Creates the publication and the slot; nothing has changed yet.
     copy_ok("postgres cdc tls: create the slot", &trusted, &ignored, &[]);
     let changed: Vec<String> = (5..45).map(row).collect();

@@ -178,7 +178,7 @@ integration-certs:
     #!/usr/bin/env bash
     set -euo pipefail
     chmod +x tests/integration/scripts/gen_certs.sh
-    for svc in mongodb kafka ibm-mq; do ./tests/integration/scripts/gen_certs.sh "$svc"; done
+    ./tests/integration/scripts/gen_certs.sh ibm-mq
 
 # --- Build variants -----------------------------------------------------------
 #

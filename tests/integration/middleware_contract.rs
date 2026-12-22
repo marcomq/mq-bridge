@@ -162,18 +162,17 @@ fn contract(source: &str, stack: Stack, dir: &str) -> Contract {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "delivery contract, run with the broker contracts"]
 async fn test_middleware_contract() {
-    let only = |variable: &str, name: &str| {
-        std::env::var(variable).map_or(true, |wanted| name.contains(&wanted))
-    };
+    let only_stack = std::env::var("MQB_CONTRACT_STACK").unwrap_or_default();
+    let only_stack = only_stack.as_str();
     let dir = tempfile::tempdir().expect("source dir");
     let path = dir.path().to_str().expect("utf-8 path");
     let contracts: Vec<Contract> = SOURCES
         .into_iter()
-        .filter(|source| only("MQB_TEST_BACKEND", source))
+        .filter(|source| mq_bridge::test_utils::should_run(source))
         .flat_map(|source| {
             stacks()
                 .into_iter()
-                .filter(|stack| only("MQB_CONTRACT_STACK", stack.name))
+                .filter(|stack| stack.name.contains(only_stack))
                 .map(move |stack| contract(source, stack, path))
         })
         .collect();

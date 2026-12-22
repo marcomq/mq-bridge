@@ -1690,6 +1690,57 @@ mod server {
         assert_eq!(total, COUNT, "every message must arrive");
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_repeated_id_fails_only_the_refused_message() {
+        use crate::traits::SentBatch;
+
+        let mut consumer = GrpcConsumer::new(&GrpcConfig {
+            url: "http://127.0.0.1:0".into(),
+            topic: Some("repeated".into()),
+            server_mode: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let publisher = GrpcPublisher::new(&GrpcConfig {
+            url: format!("http://{}", consumer.bound_addr.unwrap()),
+            topic: Some("repeated".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let mut send = async |refused: &[&str]| {
+            let messages = ["a", "b", "c"].map(|text| CanonicalMessage {
+                message_id: 7,
+                ..CanonicalMessage::from(text)
+            });
+            let serve = async {
+                let mut left = messages.len();
+                while left > 0 {
+                    let batch = consumer.receive_batch(8).await.unwrap();
+                    left -= batch.messages.len();
+                    let settle = |m: &CanonicalMessage| match refused.contains(&&*m.get_payload_str())
+                    {
+                        true => MessageDisposition::Nack,
+                        false => MessageDisposition::Ack,
+                    };
+                    let dispositions = batch.messages.iter().map(settle).collect();
+                    // A nack may end the commit with an error; the client gets it either way.
+                    let _ = (batch.commit)(dispositions).await;
+                }
+            };
+            tokio::join!(publisher.send_batch(messages.to_vec()), serve).0
+        };
+
+        let Ok(SentBatch::Partial { failed, .. }) = send(&["b"]).await else {
+            panic!("not a partial failure");
+        };
+        let failed: Vec<_> = failed.iter().map(|(m, _)| m.get_payload_str()).collect();
+        assert_eq!(failed, ["b"]);
+        let error = send(&["a", "b", "c"]).await.err().unwrap().to_string();
+        assert!(error.contains("All messages in batch failed"), "{error}");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn server_mode_partial_batch_does_not_linger_before_commit() {
         let (tx, rx) = mpsc::channel(1);
@@ -2260,6 +2311,65 @@ mod server {
             },
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn a_server_with_a_ca_file_takes_only_clients_with_a_known_certificate() {
+        use crate::models::TlsConfig;
+        let dir = tempfile::tempdir().unwrap();
+        let certificate = |name: &str| {
+            let made = rcgen::generate_simple_self_signed(vec![name.to_string()]).unwrap();
+            let file = |extension| dir.path().join(format!("{name}.{extension}"));
+            std::fs::write(file("pem"), made.cert.pem()).unwrap();
+            std::fs::write(file("key"), made.signing_key.serialize_pem()).unwrap();
+            let text = |extension| file(extension).to_string_lossy().into_owned();
+            (text("pem"), text("key"))
+        };
+        let (client_cert, client_key) = certificate("client");
+        let (stranger_cert, stranger_key) = certificate("stranger");
+
+        let mut config = tls_server_config("mtls");
+        config.tls.ca_file = Some(client_cert.clone());
+        let mut server = server_consumer_on_free_port(config).await;
+        let url = format!("https://{}", server.bound_addr.unwrap());
+        let send = |tls: TlsConfig, payload: &'static str| {
+            let config = GrpcConfig {
+                url: url.clone(),
+                topic: Some("mtls".into()),
+                tls,
+                ..Default::default()
+            };
+            async move {
+                let publisher = GrpcPublisher::new(&config).await?;
+                let sent = publisher.send_batch(vec![CanonicalMessage::from(payload)]).await?;
+                anyhow::ensure!(!matches!(sent, crate::traits::SentBatch::Partial { .. }), "not delivered");
+                anyhow::Ok(())
+            }
+        };
+
+        let ca = super::dynamic::grpc_cert_dir().join("ca.pem");
+        let anonymous = TlsConfig::new().with_ca_file(ca.to_string_lossy());
+        let stranger = anonymous
+            .clone()
+            .with_client_cert(stranger_cert, stranger_key);
+        for (client, tls) in [("anonymous", anonymous.clone()), ("stranger", stranger)] {
+            let sent = tokio::time::timeout(Duration::from_secs(10), send(tls, client))
+                .await
+                .expect("a refused client gets an answer");
+            assert!(sent.is_err(), "{client} got through");
+        }
+
+        let known = tokio::spawn(send(
+            anonymous.with_client_cert(client_cert, client_key),
+            "known",
+        ));
+        let batch = tokio::time::timeout(Duration::from_secs(10), server.receive_batch(1))
+            .await
+            .expect("the known client delivers")
+            .unwrap();
+        assert_eq!(batch.messages[0].payload.as_ref(), b"known");
+        (batch.commit)(vec![MessageDisposition::Ack]).await.unwrap();
+        known.await.unwrap().expect("publish with a certificate");
     }
 
     /// The client names no `tls.required`: an `https://` url with `tls.ca_file` is enough.

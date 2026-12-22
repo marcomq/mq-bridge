@@ -227,7 +227,8 @@ failure only the messages the sink rejected are redelivered.
 
 When a sink refuses only some messages of a batch, they are dead-lettered as a `transform` listed
 ahead of the `dlq` left them. When it refuses the whole batch, the `dlq` takes the batch as it got
-it: untransformed, and including messages a `filter` listed ahead of it would have dropped.
+it: with the changes of a `transform` listed after the `dlq`, which runs first, but not of one listed
+ahead of it, and including messages a `filter` listed ahead of it would have dropped.
 
 **Without a `dlq` middleware**, a message that fails permanently — a data/type
 error the sink rejects — is logged at `error` level and
@@ -432,7 +433,7 @@ The value is a bare expression string, or a map when you need `on_error`:
 | Field | Type | Default | |
 |---|---|---|---|
 | `expression` | string | required | The expression. |
-| `on_error` | `fail` \| `drop` | `fail` | What to do with a message the expression cannot evaluate. `fail` stops the route; `drop` logs a warning and drops the message like a non-matching one. |
+| `on_error` | `fail` \| `drop` | `fail` | What to do with a message the expression cannot evaluate. `fail` fails the batch on an input. On an output it fails only that message, for good: a `dlq` takes it, without one it is dropped, and the route goes on. `drop` logs a warning and drops the message like a non-matching one. |
 
 **Put it on the input whenever you can.** A filter on the input drops the message before the
 rest of the pipeline touches it, and acknowledges it at the source; on the output the

@@ -2452,6 +2452,57 @@ async fn https_round_trip_with_client_certificates() {
 }
 
 #[tokio::test]
+async fn an_https_server_with_a_ca_file_refuses_clients_without_a_known_certificate() {
+    init_crypto();
+    let dir = tempfile::tempdir().unwrap();
+    let certificate = |name: &str| {
+        let dir = dir.path().join(name);
+        std::fs::create_dir(&dir).unwrap();
+        self_signed_cert(&dir)
+    };
+    let (server_cert, server_key) = certificate("server");
+    let (client_cert, client_key) = certificate("client");
+    let (stranger_cert, stranger_key) = certificate("stranger");
+    let server = TlsConfig::new()
+        .with_client_cert(&server_cert, server_key)
+        .with_ca_file(&client_cert);
+    let anonymous = TlsConfig::new().with_ca_file(&server_cert);
+
+    let addr = format!("127.0.0.1:{}", get_free_port());
+    let mut consumer = HttpConsumer::new(&HttpConfig {
+        url: addr.clone(),
+        tls: server.clone(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let stranger = anonymous
+        .clone()
+        .with_client_cert(stranger_cert, stranger_key);
+    for (client, tls) in [("anonymous", anonymous.clone()), ("stranger", stranger)] {
+        let publisher = HttpPublisher::new(&HttpConfig {
+            url: format!("https://{addr}"),
+            tls,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let sent = tokio::time::timeout(
+            Duration::from_secs(10),
+            publisher.send(CanonicalMessage::new(b"ping".to_vec(), None)),
+        )
+        .await
+        .expect("a refused client gets an answer");
+        assert!(sent.is_err(), "{client} got through");
+    }
+    let received = tokio::time::timeout(Duration::from_millis(200), consumer.receive()).await;
+    assert!(received.is_err(), "a refused client delivered a message");
+
+    let known = anonymous.with_client_cert(client_cert, client_key);
+    tls_round_trip(server, known, HttpServerProtocol::Auto).await;
+}
+
+#[tokio::test]
 async fn https_accept_invalid_certs_skips_verification() {
     let dir = tempfile::tempdir().unwrap();
     let (cert, key) = self_signed_cert(dir.path());

@@ -165,7 +165,7 @@
     <div id={`${id}-items`} class="mqb-array-items">
       {#each list as item, index (index)}
         {#if itemKind.kind === "tagged"}
-          {@const variant = variantOf(itemKind.variants, item)}
+          {const variant = $derived(variantOf(itemKind.variants, item))}
           <FieldGroup label={variant?.label ?? `${singular} ${index + 1}`} description={variant?.description}>
             {#snippet actions()}{@render removeButton(() => remove(index), "Remove")}{/snippet}
             {#if variant?.schema}

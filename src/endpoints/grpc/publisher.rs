@@ -121,6 +121,13 @@ impl GrpcPublisher {
     }
 }
 
+/// The first message of an id without a response yet, which counts as answered from now on.
+fn next_unanswered((indices, answered): &mut (Vec<usize>, usize)) -> Option<usize> {
+    let index = indices.get(*answered).copied()?;
+    *answered += 1;
+    Some(index)
+}
+
 #[async_trait]
 impl MessagePublisher for GrpcPublisher {
     async fn send_batch(
@@ -136,8 +143,9 @@ impl MessagePublisher for GrpcPublisher {
             .collect();
 
         // Process responses and enforce an overall timeout if configured.
-        // Per id: the messages sent under it, and whether a response named it.
-        let mut id_map: std::collections::HashMap<String, (Vec<usize>, bool)> =
+        // Per id: the messages sent under it, and how many of them were answered. The server
+        // answers each message, in order, so the responses to a repeated id go to its messages in turn.
+        let mut id_map: std::collections::HashMap<String, (Vec<usize>, usize)> =
             std::collections::HashMap::with_capacity(original_messages.len());
         for (index, msg) in bridge_messages_vec.iter().enumerate() {
             id_map.entry(msg.id.clone()).or_default().0.push(index);
@@ -153,21 +161,15 @@ impl MessagePublisher for GrpcPublisher {
                 match stream.message().await {
                     Ok(Some(r)) => match r.result {
                         Some(proto::publish_response::Result::Ack(ack)) => {
-                            let entry = id_map.get_mut(&ack.id);
-                            let indices = entry.map(|(indices, seen)| {
-                                *seen = true;
-                                &*indices
-                            });
+                            let index = id_map.get_mut(&ack.id).and_then(next_unanswered);
                             if ack.status != 0 {
-                                if let Some(indices) = indices {
-                                    for index in indices {
-                                        failed.push((
-                                            original_messages[*index].clone(),
-                                            PublisherError::Retryable(anyhow::anyhow!(
-                                                ack.reason.clone()
-                                            )),
-                                        ));
-                                    }
+                                if let Some(index) = index {
+                                    failed.push((
+                                        original_messages[index].clone(),
+                                        PublisherError::Retryable(anyhow::anyhow!(
+                                            ack.reason.clone()
+                                        )),
+                                    ));
                                 } else {
                                     return Err(PublisherError::Retryable(anyhow::anyhow!(
                                         ack.reason.clone()
@@ -176,9 +178,7 @@ impl MessagePublisher for GrpcPublisher {
                             }
                         }
                         Some(proto::publish_response::Result::Reply(reply)) => {
-                            if let Some((_, seen)) = id_map.get_mut(&reply.id) {
-                                *seen = true;
-                            }
+                            id_map.get_mut(&reply.id).and_then(next_unanswered);
                             responses.push(bridge_to_canonical(reply));
                         }
                         Some(proto::publish_response::Result::Error(err)) => {
@@ -198,15 +198,13 @@ impl MessagePublisher for GrpcPublisher {
                 }
             }
 
-            // Any ids that were not seen are treated as missing responses -> retryable.
-            for (indices, seen) in id_map.values() {
-                if !seen {
-                    for index in indices {
-                        failed.push((
-                            original_messages[*index].clone(),
-                            PublisherError::Retryable(anyhow::anyhow!("missing response for id")),
-                        ));
-                    }
+            // Messages without a response are retryable.
+            for (indices, answered) in id_map.values() {
+                for index in indices.iter().skip(*answered) {
+                    failed.push((
+                        original_messages[*index].clone(),
+                        PublisherError::Retryable(anyhow::anyhow!("missing response for id")),
+                    ));
                 }
             }
 

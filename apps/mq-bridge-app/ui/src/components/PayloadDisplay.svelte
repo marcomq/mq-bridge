@@ -206,11 +206,11 @@
   <div class="payload-toolbar">
     <div class="view-mode-selector">
       {#if label}<span class="toolbar-label">{label}</span>{/if}
-      <button class:active={currentViewMode === 'auto'} type="button" onclick={() => setViewMode('auto')}>Auto</button>
-      <button class:active={currentViewMode === 'text'} type="button" onclick={() => setViewMode('text')}>Text</button>
-      <button class:active={currentViewMode === 'json'} type="button" onclick={() => setViewMode('json')}>JSON</button>
-      <button class:active={currentViewMode === 'xml'} type="button" onclick={() => setViewMode('xml')}>XML</button>
-      <button class:active={currentViewMode === 'hex'} type="button" onclick={() => setViewMode('hex')}>Hex</button>
+      <button class={{ active: currentViewMode === 'auto' }} type="button" onclick={() => setViewMode('auto')}>Auto</button>
+      <button class={{ active: currentViewMode === 'text' }} type="button" onclick={() => setViewMode('text')}>Text</button>
+      <button class={{ active: currentViewMode === 'json' }} type="button" onclick={() => setViewMode('json')}>JSON</button>
+      <button class={{ active: currentViewMode === 'xml' }} type="button" onclick={() => setViewMode('xml')}>XML</button>
+      <button class={{ active: currentViewMode === 'hex' }} type="button" onclick={() => setViewMode('hex')}>Hex</button>
     </div>
 
     <div class="display-options">

@@ -11,6 +11,8 @@ package mqbridge;
 // - breaking changes use a new package (mqbridge.v2), leaving this one in place.
 service Bridge {
     rpc Publish (BridgeMessage) returns (PublishResponse);
+    // One response per message. Several messages may share an id: the responses for that id
+    // must then come in the order of those messages, as nothing else tells them apart.
     rpc PublishBatch (stream BridgeMessage) returns (stream PublishResponse);
     rpc Subscribe (SubscribeRequest) returns (stream BridgeMessage);
     rpc Acknowledge (Ack) returns (AckResponse);

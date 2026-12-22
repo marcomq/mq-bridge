@@ -74,17 +74,6 @@ pub mod stream_batch;
     feature = "http-bulk",
     feature = "clickhouse"
 ))]
-// An mqtt-only build uses just the root store.
-#[cfg_attr(
-    not(any(
-        feature = "http",
-        feature = "websocket",
-        feature = "nats",
-        feature = "http-bulk",
-        feature = "clickhouse"
-    )),
-    allow(dead_code)
-)]
 pub(crate) mod tls;
 #[cfg(any(
     feature = "amqp",

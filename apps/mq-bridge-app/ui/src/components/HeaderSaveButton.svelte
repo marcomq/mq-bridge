@@ -30,8 +30,7 @@
 <button
   id="workspace-save-button"
   type="button"
-  class:dirty={$workspaceDirtyStore}
-  class="header-save-button"
+  class={["header-save-button", { dirty: $workspaceDirtyStore }]}
   data-icon-only="true"
   disabled={$workspaceSavingStore}
   title={`${$workspaceDirtyStore ? dirtyLabel : idleLabel} (${shortcut})`}

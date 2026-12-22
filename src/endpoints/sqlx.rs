@@ -1416,10 +1416,14 @@ pub struct SqlxConsumer {
 const LEASE: Duration = Duration::from_secs(60);
 
 async fn within_lease<T>(query: impl Future<Output = T>) -> Result<T, sqlx::Error> {
-    tokio::time::timeout(LEASE, query).await.map_err(|_| {
+    within(LEASE, query).await
+}
+
+async fn within<T>(limit: Duration, query: impl Future<Output = T>) -> Result<T, sqlx::Error> {
+    tokio::time::timeout(limit, query).await.map_err(|_| {
         sqlx::Error::Io(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
-            format!("no answer from the database within {LEASE:?}"),
+            format!("no answer from the database within {limit:?}"),
         ))
     })
 }
@@ -1491,6 +1495,14 @@ SELECT id, payload FROM updated"#,
                 _ => format!("SELECT id, payload FROM {}", config.table),
             }
         };
+        // Tells the claims of this consumer from the same query of others, see `cancel_claims`.
+        // In front, as the server cuts off a long query.
+        let select_query = if driver_name == "PostgreSQL" {
+            let consumer = fast_uuid_v7::gen_id_string();
+            format!("/* mq-bridge {consumer} */ {select_query}")
+        } else {
+            select_query
+        };
         Ok(Self {
             queue: Arc::new(SqlQueue {
                 pool,
@@ -1509,16 +1521,63 @@ SELECT id, payload FROM updated"#,
 }
 
 impl SqlQueue {
+    /// Claims with one statement, which is given up after `lease`.
+    async fn claim_postgres(
+        &self,
+        lease: Duration,
+        limit: usize,
+    ) -> Result<Vec<sqlx::any::AnyRow>, ConsumerError> {
+        // The limit starts with the query, so its age on the server tells who gave it up.
+        let mut conn = self.pool.acquire().await.map_err(classify_queue_read_error)?;
+        let query = sqlx::query(audited_sql(&self.select_query)).bind(limit as i64);
+        match within(lease, query.fetch_all(&mut *conn)).await {
+            Ok(claimed) => claimed.map_err(classify_queue_read_error),
+            Err(e) => {
+                if let Err(error) = self.cancel_claims(lease).await {
+                    warn!(%error, "Could not cancel a claim that the database didn't answer; its rows may stay locked");
+                }
+                Err(ConsumerError::Connection(e.into()))
+            }
+        }
+    }
+
+    /// Ends the Postgres claims of this consumer that ran into `lease`, and waits until they have. The
+    /// rows of a claim still running are skipped by the next one, to which the queue looks empty.
+    async fn cancel_claims(&self, lease: Duration) -> Result<(), sqlx::Error> {
+        use sqlx::{ConnectOptions, Connection};
+        let cancel = async {
+            // Not from the pool, whose only connection may be the one that waits.
+            let mut conn = self.pool.connect_options().connect().await?;
+            // The server cuts off a long `query`.
+            let running = "SELECT pg_cancel_backend(pid) FROM pg_stat_activity \
+                 WHERE state = 'active' AND usename = current_user \
+                 AND datname = current_database() \
+                 AND query <> '' AND query = left($1, length(query)) \
+                 AND query_start < clock_timestamp() - $2 * interval '1 millisecond'";
+            // A bit less than the lease, as the query reached the server after its start here.
+            let age = (lease * 9 / 10).as_millis() as i64;
+            loop {
+                let query = sqlx::query(running).bind(&self.select_query).bind(age);
+                if query.fetch_all(&mut conn).await?.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            conn.close().await
+        };
+        within(Duration::from_secs(10), cancel).await.flatten()
+    }
+
     /// Locks up to `limit` rows for the lease and returns them.
     async fn claim(&self, limit: usize) -> Result<Vec<sqlx::any::AnyRow>, ConsumerError> {
         match self.driver_name.as_str() {
-            "PostgreSQL" => sqlx::query(audited_sql(&self.select_query))
-                .bind(limit as i64)
-                .fetch_all(&self.pool)
+            "PostgreSQL" => self.claim_postgres(LEASE, limit).await,
+            "MySQL" | "MariaDB" => within_lease(self.fetch_and_lock_mysql(limit))
                 .await
-                .map_err(classify_queue_read_error),
-            "MySQL" | "MariaDB" => self.fetch_and_lock_mysql(limit).await,
-            "SQLite" => self.fetch_and_lock_sqlite(limit).await,
+                .map_err(|e| ConsumerError::Connection(e.into()))?,
+            "SQLite" => within_lease(self.fetch_and_lock_sqlite(limit))
+                .await
+                .map_err(|e| ConsumerError::Connection(e.into()))?,
             _ => {
                 // Fallback for unknown drivers with a simple, non-locking read.
                 warn!(
@@ -1744,27 +1803,31 @@ impl MessageConsumer for SqlxConsumer {
                 commit: Box::new(|_| Box::pin(async { Ok(()) })),
             });
         }
-        let queue = Arc::clone(&self.queue);
-        let claimed_by = Arc::clone(&self.queue);
-        let rows = self
-            .claims
-            .run(
-                Box::pin(async move {
-                    let claimed = within_lease(queue.claim(max_messages)).await;
-                    claimed.map_err(|e| ConsumerError::Connection(e.into()))?
-                }),
-                move |claimed| {
-                    Box::pin(async move {
-                        let rows = claimed.unwrap_or_default();
-                        let ids: Vec<i64> = rows
-                            .iter()
-                            .filter_map(|row| row.try_get("id").ok())
-                            .collect();
-                        claimed_by.release(&ids).await;
-                    })
-                },
-            )
-            .await?;
+        let rows = loop {
+            let queue = Arc::clone(&self.queue);
+            let claimed_by = Arc::clone(&self.queue);
+            let rows = self
+                .claims
+                .run(
+                    Box::pin(async move { queue.claim(max_messages).await }),
+                    move |claimed| {
+                        Box::pin(async move {
+                            let rows = claimed.unwrap_or_default();
+                            let ids: Vec<i64> = rows
+                                .iter()
+                                .filter_map(|row| row.try_get("id").ok())
+                                .collect();
+                            claimed_by.release(&ids).await;
+                        })
+                    },
+                )
+                .await?;
+            // An empty batch ends a drain, so not while rows of an earlier read are still locked.
+            if !rows.is_empty() || !self.claims.may_have_missed_rows() {
+                break rows;
+            }
+            tokio::time::sleep(self.backoff.idle_delay()).await;
+        };
 
         if rows.is_empty() {
             // Source is drained: sleep to preserve the DB polling cadence (backing off if

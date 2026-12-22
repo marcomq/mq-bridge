@@ -16,7 +16,17 @@ use tracing::warn;
 
 /// A server config from `tls`: `cert_file` and `key_file`, and client certificates
 /// checked against `ca_file` if that is set. ALPN is left to the caller.
-#[cfg(any(feature = "http", feature = "websocket"))]
+#[cfg(any(
+    feature = "http",
+    feature = "websocket",
+    all(
+        test,
+        any(
+            feature = "clickhouse",
+            all(feature = "http-bulk", feature = "plugin-host", feature = "test-utils")
+        )
+    )
+))]
 pub(crate) fn server_config(tls_config: &TlsConfig) -> anyhow::Result<rustls::ServerConfig> {
     let cert_file = tls_config
         .cert_file
@@ -73,7 +83,12 @@ pub(crate) fn server_config(tls_config: &TlsConfig) -> anyhow::Result<rustls::Se
 }
 
 /// A client config from `tls`: its CA or the public roots, and a client certificate if given.
-#[cfg(any(feature = "http", feature = "websocket", feature = "nats"))]
+#[cfg(any(
+    feature = "http",
+    feature = "websocket",
+    feature = "nats",
+    feature = "mqtt"
+))]
 pub(crate) fn client_config(tls_config: &TlsConfig) -> anyhow::Result<rustls::ClientConfig> {
     check_client_pair(tls_config)?;
     if tls_config.accept_invalid_certs {
@@ -289,12 +304,91 @@ pub(crate) fn load_private_key(path: &str) -> anyhow::Result<PrivateKeyDer<'stat
     rustls_pemfile::private_key(&mut key_file)?.context("No private key found in file")
 }
 
+/// An HTTPS server that answers `ok`, but only to a client with the certificate it knows.
+#[cfg(all(
+    test,
+    any(
+        feature = "clickhouse",
+        all(feature = "http-bulk", feature = "plugin-host", feature = "test-utils")
+    )
+))]
+pub(crate) struct MutualTlsServer {
+    pub(crate) url: String,
+    dir: tempfile::TempDir,
+}
+
+#[cfg(all(
+    test,
+    any(
+        feature = "clickhouse",
+        all(feature = "http-bulk", feature = "plugin-host", feature = "test-utils")
+    )
+))]
+impl MutualTlsServer {
+    pub(crate) async fn start() -> Self {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        #[cfg(feature = "rustls-aws-lc")]
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["server", "client", "stranger"] {
+            let made = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+            let file = |extension| dir.path().join(format!("{name}.{extension}"));
+            std::fs::write(file("pem"), made.cert.pem()).unwrap();
+            std::fs::write(file("key"), made.signing_key.serialize_pem()).unwrap();
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = Self {
+            url: format!("https://{}/", listener.local_addr().unwrap()),
+            dir,
+        };
+        let tls = TlsConfig::new()
+            .with_client_cert(server.file("server.pem"), server.file("server.key"))
+            .with_ca_file(server.file("client.pem"));
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config(&tls).unwrap()));
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let Ok(mut tls) = acceptor.accept(socket).await else {
+                    continue;
+                };
+                let mut buffer = [0u8; 4096];
+                let _ = tls.read(&mut buffer).await;
+                let answer = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+                let _ = tls.write_all(answer.as_bytes()).await;
+                let _ = tls.shutdown().await;
+            }
+        });
+        server
+    }
+
+    fn file(&self, name: &str) -> String {
+        self.dir.path().join(name).to_string_lossy().into_owned()
+    }
+
+    /// Trusts the server and presents no certificate.
+    pub(crate) fn anonymous(&self) -> TlsConfig {
+        TlsConfig::new().with_ca_file(self.file("server.pem"))
+    }
+
+    /// Presents the certificate of `client` (known to the server) or `stranger` (not known).
+    pub(crate) fn presenting(&self, name: &str) -> TlsConfig {
+        self.anonymous().with_client_cert(
+            self.file(&format!("{name}.pem")),
+            self.file(&format!("{name}.key")),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// With one of the pair missing no certificate was sent, and only the server said so.
-    #[cfg(any(feature = "http", feature = "websocket", feature = "nats"))]
+    #[cfg(any(
+        feature = "http",
+        feature = "websocket",
+        feature = "nats",
+        feature = "mqtt"
+    ))]
     #[test]
     fn half_a_client_certificate_is_refused() {
         for (cert_file, key_file) in [(Some("c.pem"), None), (None, Some("k.pem"))] {

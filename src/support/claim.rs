@@ -9,35 +9,65 @@
 //! a batch dropped before its commit, as on a stop of a route, would leave them locked until
 //! the lease ends. Here they are given back in the background instead.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 use crate::traits::BoxFuture;
 
 /// How long a stop waits for rows to be given back, in case the database doesn't answer.
 const RELEASE_WAIT: Duration = Duration::from_secs(5);
 
-/// Until when an unused batch is given back. Safely below the leases of 60 seconds: after
-/// those the rows may belong to another consumer.
+/// How long after the start of a claim its rows may be given back. Safely below the leases of
+/// 60 seconds: after those the rows may belong to another consumer.
 const RELEASE_WITHIN: Duration = Duration::from_secs(50);
+
+/// How long after its answer a claim may still lock rows: the lease, and what databases with
+/// whole seconds add to it.
+const LOCKED_AT_MOST: Duration = Duration::from_secs(62);
 
 /// The claims of one consumer.
 #[derive(Default)]
 pub(crate) struct Claims {
     /// How many releases are running.
     releasing: Releasing,
+    /// When the last claim began, so at the latest when its lease did.
+    claimed_at: Option<Instant>,
+}
+
+/// Runs `release` while the lease of a claim begun at `since` lasts for certain. False if it
+/// was too late for that, so the rows may stay locked until their lease ends.
+async fn within_lease(since: Instant, release: impl Future<Output = ()>) -> bool {
+    let left = RELEASE_WITHIN.saturating_sub(since.elapsed());
+    if left.is_zero() {
+        return false;
+    }
+    let released = tokio::time::timeout(left, release).await.is_ok();
+    if !released {
+        tracing::warn!(
+            "Undelivered queue messages were not unlocked in time; they are read again once their lock expires"
+        );
+    }
+    released
+}
+
+#[derive(Default)]
+struct Releases {
+    running: usize,
+    /// When the last rows that were not given back are free for certain.
+    locked_until: Option<Instant>,
 }
 
 #[derive(Clone, Default)]
-struct Releasing(watch::Sender<usize>);
+struct Releasing(watch::Sender<Releases>);
 
 /// Counts one release until it ended, however it ended.
 struct Running(Releasing);
 
 impl Drop for Running {
     fn drop(&mut self) {
-        self.0.0.send_modify(|running| *running -= 1);
+        self.0.0.send_modify(|releases| releases.running -= 1);
     }
 }
 
@@ -46,7 +76,7 @@ impl Releasing {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        self.0.send_modify(|running| *running += 1);
+        self.0.send_modify(|releases| releases.running += 1);
         let running = Running(self.clone());
         runtime.spawn(async move {
             let _running = running;
@@ -55,13 +85,30 @@ impl Releasing {
     }
 
     async fn done(&self) {
-        if *self.0.borrow() > 0 {
-            let _ = self.0.subscribe().wait_for(|running| *running == 0).await;
+        if self.0.borrow().running > 0 {
+            let mut releases = self.0.subscribe();
+            let _ = releases.wait_for(|releases| releases.running == 0).await;
+        }
+    }
+
+    /// Gives the rows of a claim back, or notes how long they may stay locked.
+    async fn give_back(&self, since: Instant, answered: Instant, release: BoxFuture<'static, ()>) {
+        if !within_lease(since, release).await {
+            let until = Some(answered + LOCKED_AT_MOST);
+            self.0
+                .send_modify(|releases| releases.locked_until = releases.locked_until.max(until));
         }
     }
 }
 
 impl Claims {
+    /// Waits for the releases of earlier claims, as [`Claims::run`] does. For a claim whose
+    /// lease is computed up front.
+    #[cfg_attr(not(feature = "mongodb"), allow(dead_code))]
+    pub(crate) async fn released(&self) {
+        self.releasing.done().await;
+    }
+
     /// Runs `claim`. If the caller is dropped meanwhile, `release` gets its result instead.
     pub(crate) async fn run<T, R>(&mut self, claim: BoxFuture<'static, T>, release: R) -> T
     where
@@ -70,14 +117,24 @@ impl Claims {
     {
         // Before the rows are free again, the queue would look empty.
         self.releasing.done().await;
+        let since = Instant::now();
+        self.claimed_at = Some(since);
         let mut pending = PendingClaim {
             claim,
+            since,
             release: Some(release),
             releasing: &self.releasing,
         };
         let claimed = (&mut pending.claim).await;
         pending.release = None;
         claimed
+    }
+
+    /// Whether the last claim may have missed rows that were not given back in time. If it found
+    /// none, the queue is not known to be empty.
+    #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+    pub(crate) fn may_have_missed_rows(&self) -> bool {
+        self.releasing.0.borrow().locked_until > self.claimed_at
     }
 
     /// Keeps what the commit of a batch needs. Dropped before [`Unused::take`], so with the
@@ -89,7 +146,8 @@ impl Claims {
     {
         Unused {
             claimed: Some((claimed, release)),
-            since: Instant::now(),
+            since: self.claimed_at.unwrap_or_else(Instant::now),
+            answered: Instant::now(),
             releasing: self.releasing.clone(),
         }
     }
@@ -119,6 +177,7 @@ where
 {
     claimed: Option<(T, R)>,
     since: Instant,
+    answered: Instant,
     releasing: Releasing,
 }
 
@@ -140,9 +199,11 @@ where
 {
     fn drop(&mut self) {
         if let Some((claimed, release)) = self.claimed.take() {
-            if self.since.elapsed() < RELEASE_WITHIN {
-                self.releasing.spawn(release(claimed));
-            }
+            let releasing = self.releasing.clone();
+            let (since, answered) = (self.since, self.answered);
+            self.releasing.spawn(async move {
+                releasing.give_back(since, answered, release(claimed)).await;
+            });
         }
     }
 }
@@ -154,6 +215,7 @@ where
     R: FnOnce(T) -> BoxFuture<'static, ()> + Send + 'static,
 {
     claim: BoxFuture<'static, T>,
+    since: Instant,
     release: Option<R>,
     releasing: &'a Releasing,
 }
@@ -171,8 +233,14 @@ where
             return;
         }
         let claim = std::mem::replace(&mut self.claim, Box::pin(std::future::pending()));
-        self.releasing
-            .spawn(async move { release(claim.await).await });
+        let since = self.since;
+        let releasing = self.releasing.clone();
+        self.releasing.spawn(async move {
+            let claimed = claim.await;
+            releasing
+                .give_back(since, Instant::now(), release(claimed))
+                .await;
+        });
     }
 }
 
@@ -205,13 +273,19 @@ pub(crate) mod tests {
             let done = finished.is_some();
             drop(finished);
             consumer.on_disconnect_hook().unwrap().await.unwrap();
-            let batch = consumer.receive_batch(max).await.unwrap();
-            assert_eq!(
-                batch.messages.len(),
-                count,
-                "read dropped after {polls} polls"
-            );
-            drop(batch);
+            // A slow source may hand them out in several batches, but none of them empty.
+            let mut batches = Vec::new();
+            let mut readable = 0;
+            while readable < count {
+                let batch = consumer.receive_batch(max).await.unwrap();
+                if batch.messages.is_empty() {
+                    break;
+                }
+                readable += batch.messages.len();
+                batches.push(batch);
+            }
+            assert_eq!(readable, count, "read dropped after {polls} polls");
+            drop(batches);
             if done {
                 break;
             }
@@ -340,6 +414,55 @@ pub(crate) mod tests {
         drop(late);
         claims.settle().await;
         assert_eq!(released.load(Ordering::SeqCst), 3, "may be claimed again");
+    }
+
+    #[tokio::test]
+    async fn the_lease_counts_from_the_start_of_the_claim() {
+        let released = Arc::new(AtomicU32::new(0));
+        let counter = Arc::clone(&released);
+        let release = move |rows: u32| -> BoxFuture<'static, ()> {
+            let released = Arc::clone(&counter);
+            Box::pin(async move {
+                released.fetch_add(rows, Ordering::SeqCst);
+            })
+        };
+        let mut claims = Claims::default();
+        read(&mut claims, &released).await;
+        claims.claimed_at = claims.claimed_at.map(|at| at - RELEASE_WITHIN);
+        drop(claims.until_used(3, release.clone()));
+        claims.settle().await;
+        assert_eq!(released.load(Ordering::SeqCst), 0, "a late answer");
+
+        assert!(!within_lease(Instant::now() - RELEASE_WITHIN, release(3)).await);
+        assert_eq!(released.load(Ordering::SeqCst), 0, "a late cleanup");
+        assert!(within_lease(Instant::now(), release(3)).await);
+        assert_eq!(released.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rows_not_given_back_count_as_locked_until_their_lease_ends() {
+        let released = Arc::new(AtomicU32::new(0));
+        let mut claims = Claims::default();
+        read(&mut claims, &released).await;
+        drop(claims.until_used(3, |_| Box::pin(async {})));
+        read(&mut claims, &released).await;
+        assert!(!claims.may_have_missed_rows(), "given back in time");
+
+        // An answer after 55 seconds, too late to give the rows back: once for a batch dropped
+        // unused, once for a cancelled read.
+        let slow = || Box::pin(tokio::time::sleep(Duration::from_secs(55)));
+        claims.run(slow(), |()| Box::pin(async {})).await;
+        drop(claims.until_used((), |()| Box::pin(async {})));
+        read(&mut claims, &released).await;
+        assert!(claims.may_have_missed_rows());
+        tokio::time::sleep(LOCKED_AT_MOST).await;
+        read(&mut claims, &released).await;
+        assert!(!claims.may_have_missed_rows());
+
+        let cancelled = claims.run(slow(), |()| Box::pin(async {}));
+        assert!(cancelled.now_or_never().is_none());
+        read(&mut claims, &released).await;
+        assert!(claims.may_have_missed_rows());
     }
 
     #[tokio::test(start_paused = true)]

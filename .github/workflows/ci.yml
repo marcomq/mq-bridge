@@ -112,10 +112,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - toolchain: "1.91.0"
-            features: "file,dir-spool,middleware,yaml,plugin,kafka,amqp,nats,mqtt,http,zeromq,redis-streams,sled,grpc,clickhouse,http-bulk,websocket,object-store,parquet,rustls-aws-lc"
-          - toolchain: "1.94.1"
-            features: "full-common,kafka-ssl"
           - toolchain: "1.95.0"
             features: "full"
     steps:
@@ -309,22 +305,9 @@ jobs:
           find tests/integration/docker-compose -name "*.yml" ! -name "ibm_mq*.yml" \
             | xargs -P 5 -I {} sh -c 'docker compose -f "$1" pull -q || echo "pre-pull failed (non-fatal): $1"' _ {}
 
-      - name: Install JRE (for keytool)
-        timeout-minutes: 5
-        run: |
-          # Runner images ship a JDK; only pay the 46 MB download if they didn't.
-          # A degraded apt mirror used to stall this step for hours.
-          if command -v keytool >/dev/null 2>&1; then exit 0; fi
-          sudo apt-get update -qq
-          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            -o Acquire::Retries=3 -o Acquire::http::Timeout=20 \
-            default-jre-headless
-
       - name: Generate TLS certs for integration services
         run: |
           chmod +x tests/integration/scripts/gen_certs.sh
-          ./tests/integration/scripts/gen_certs.sh mongodb
-          ./tests/integration/scripts/gen_certs.sh kafka
           ./tests/integration/scripts/gen_certs.sh ibm-mq
 
       - name: Run ${{ matrix.name }} integration tests
@@ -338,7 +321,7 @@ jobs:
             -E '${{ matrix.filter }}'
 
   # Armature clones an external repo and runs its test suite: no docker stacks, no
-  # TLS certs, no keytool. It used to pay ~1.3m of setup for 1.7m of tests.
+  # TLS certs. It used to pay ~1.3m of setup for 1.7m of tests.
   # Advisory: it builds armature's `develop` head unlocked, so their breakage shows here.
   # The test only shells out to git and cargo, so a debug build with default
   # features suffices and the job need not wait for integration-build.

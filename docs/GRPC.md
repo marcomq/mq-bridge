@@ -22,6 +22,10 @@ Compatibility rules for `mqbridge`:
 The package deliberately carries no version suffix: `mqbridge` is the contract mq-bridge has always
 shipped, and renaming it would mean serving both names forever for no gain.
 
+A `PublishBatch` server sends one response per message. If several messages in a stream share an
+`id`, their responses must come in the order of those messages; the publisher matches them that way
+when it reports which message was refused. Responses for different ids may come in any order.
+
 Generate a client from the checked-in contract (the exact plugin installation mechanism is owned
 by each language ecosystem):
 

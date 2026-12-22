@@ -152,10 +152,11 @@ pub(crate) use order::PublishTurn;
 #[cfg(test)]
 pub(crate) use order::with_publish_turn;
 pub(crate) use order::{OrderTicket, TURN, Turn, send_in_turn};
+pub(crate) use reconnect::RUN_POSITIONS;
+#[cfg(any(feature = "sqlite", feature = "sqlx", feature = "file"))]
+pub(crate) use reconnect::RunPositions;
 #[cfg(test)]
 pub(crate) use reconnect::run_with_connect;
-#[cfg(any(feature = "sqlite", feature = "sqlx", feature = "file"))]
-pub(crate) use reconnect::{RUN_POSITIONS, RunPositions};
 pub use registry::{
     get_endpoint, get_route, list_routes, register_endpoint, route_outcome, route_status,
     stop_all_routes, stop_route, unregister_endpoint, with_endpoint_overrides,
