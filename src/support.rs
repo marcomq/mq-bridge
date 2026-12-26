@@ -53,7 +53,6 @@ pub(crate) mod pack;
 pub(crate) mod parallel;
 #[cfg(feature = "parquet")]
 pub(crate) mod parquet;
-/// The stable C ABI shared with dynamically loaded endpoint plugins.
 #[cfg(feature = "plugin-host")]
 pub mod plugin_abi;
 pub mod poll_job;

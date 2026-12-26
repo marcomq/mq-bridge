@@ -42,6 +42,7 @@ const ALLOWED: &[(&str, &str)] = &[
     ("src/support/crypto.rs", "var"),
     ("src/traits.rs", "\"MQ_BRIDGE_DRAIN_IDLE_TIMEOUT_MS\""),
 ];
+
 const TEST_FILES: &[&str] = &[
     "tests.rs",
     "test_utils.rs",
