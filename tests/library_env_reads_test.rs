@@ -43,7 +43,12 @@ const ALLOWED: &[(&str, &str)] = &[
     ("src/traits.rs", "\"MQ_BRIDGE_DRAIN_IDLE_TIMEOUT_MS\""),
 ];
 
-const TEST_FILES: &[&str] = &["tests.rs", "test_utils.rs", "test_support.rs"];
+const TEST_FILES: &[&str] = &[
+    "tests.rs",
+    "test_utils.rs",
+    "test_support.rs",
+    "random_tests.rs",
+];
 
 fn reads(dir: &Path, found: &mut Vec<(String, String)>) {
     for entry in std::fs::read_dir(dir).unwrap() {
