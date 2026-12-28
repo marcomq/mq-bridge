@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798463124200,
+  "lastUpdate": 1798463127309,
   "repoUrl": "https://github.com/marcomq/mq-bridge",
   "entries": {
     "Rust Benchmark": [
@@ -123108,6 +123108,403 @@ window.BENCHMARK_DATA = {
           {
             "name": "B9 JSONL → 3 payload readers → null b128 c1",
             "value": 0.2844017290000238,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "marco.mengelkoch",
+            "username": "marcomq",
+            "email": "Mmengelkoch@gmx.de"
+          },
+          "committer": {
+            "name": "marco.mengelkoch",
+            "username": "marcomq",
+            "email": "Mmengelkoch@gmx.de"
+          },
+          "id": "2acf8301c41b402aff50660eabd36fa7a3c20966",
+          "message": "Merge remote-tracking branch 'origin/main' into dev",
+          "timestamp": "2026-12-26T10:38:58Z",
+          "url": "https://github.com/marcomq/mq-bridge/commit/2acf8301c41b402aff50660eabd36fa7a3c20966"
+        },
+        "date": 1798463126827,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "B1 JSONL → JSONL b1 c1",
+            "value": 0.35273489899998367,
+            "unit": "s"
+          },
+          {
+            "name": "B1 JSONL → JSONL b1024 c1",
+            "value": 0.04239598599997407,
+            "unit": "s"
+          },
+          {
+            "name": "B1 JSONL → JSONL b128 c1",
+            "value": 0.07156419300008565,
+            "unit": "s"
+          },
+          {
+            "name": "B2 CSV → JSONL (narrow) b1 c1",
+            "value": 0.3521741119999433,
+            "unit": "s"
+          },
+          {
+            "name": "B2 CSV → JSONL (narrow) b1024 c1",
+            "value": 0.054089553000039814,
+            "unit": "s"
+          },
+          {
+            "name": "B2 CSV → JSONL (narrow) b128 c1",
+            "value": 0.0723887819999618,
+            "unit": "s"
+          },
+          {
+            "name": "B2 CSV → JSONL (wide) b1024 c1",
+            "value": 0.03480605200002174,
+            "unit": "s"
+          },
+          {
+            "name": "B3 CSV → CSV (narrow) b1 c1",
+            "value": 0.5763960719999659,
+            "unit": "s"
+          },
+          {
+            "name": "B3 CSV → CSV (narrow) b1024 c1",
+            "value": 0.1284300910000411,
+            "unit": "s"
+          },
+          {
+            "name": "B3 CSV → CSV (narrow) b128 c1",
+            "value": 0.2526690400000007,
+            "unit": "s"
+          },
+          {
+            "name": "B3 CSV → CSV (wide) b1024 c1",
+            "value": 0.07895403899999565,
+            "unit": "s"
+          },
+          {
+            "name": "B4 CSV → schema → JSONL (narrow) b1 c1",
+            "value": 0.39045817500004887,
+            "unit": "s"
+          },
+          {
+            "name": "B4 CSV → schema → JSONL (narrow) b1024 c1",
+            "value": 0.09293676100003267,
+            "unit": "s"
+          },
+          {
+            "name": "B4 CSV → schema → JSONL (narrow) b128 c1",
+            "value": 0.16729803399994125,
+            "unit": "s"
+          },
+          {
+            "name": "B4 CSV → schema → JSONL (wide) b1024 c1",
+            "value": 0.041867464000006294,
+            "unit": "s"
+          },
+          {
+            "name": "B4 JSONL → schema → JSONL (narrow) b1 c1",
+            "value": 0.3611738820000028,
+            "unit": "s"
+          },
+          {
+            "name": "B4 JSONL → schema → JSONL (narrow) b1024 c1",
+            "value": 0.10655280499997843,
+            "unit": "s"
+          },
+          {
+            "name": "B4 JSONL → schema → JSONL (narrow) b128 c1",
+            "value": 0.19840333699994517,
+            "unit": "s"
+          },
+          {
+            "name": "B4 JSONL → schema → JSONL (wide) b1024 c1",
+            "value": 0.06413198299992473,
+            "unit": "s"
+          },
+          {
+            "name": "B5 CSV → rename, cast, default → JSONL (narrow) b1 c1",
+            "value": 0.3711805259999892,
+            "unit": "s"
+          },
+          {
+            "name": "B5 CSV → rename, cast, default → JSONL (narrow) b1024 c1",
+            "value": 0.13506150399996386,
+            "unit": "s"
+          },
+          {
+            "name": "B5 CSV → rename, cast, default → JSONL (narrow) b128 c1",
+            "value": 0.24702120199992805,
+            "unit": "s"
+          },
+          {
+            "name": "B5 CSV → rename, cast, default → JSONL (wide) b1024 c1",
+            "value": 0.07504472300001908,
+            "unit": "s"
+          },
+          {
+            "name": "B5 same, one bad row to a DLQ (narrow) b1 c1",
+            "value": 0.3683173929999839,
+            "unit": "s"
+          },
+          {
+            "name": "B5 same, one bad row to a DLQ (narrow) b1024 c1",
+            "value": 0.1329634820000365,
+            "unit": "s"
+          },
+          {
+            "name": "B5 same, one bad row to a DLQ (narrow) b128 c1",
+            "value": 0.2481607790000453,
+            "unit": "s"
+          },
+          {
+            "name": "B5 same, one bad row to a DLQ (wide) b1024 c1",
+            "value": 0.07879111600004762,
+            "unit": "s"
+          },
+          {
+            "name": "B6 CSV → schema → Parquet (narrow) b1 c1",
+            "value": 0.028452648000097724,
+            "unit": "s"
+          },
+          {
+            "name": "B6 CSV → schema → Parquet (narrow) b1024 c1",
+            "value": 0.1081887639999195,
+            "unit": "s"
+          },
+          {
+            "name": "B6 CSV → schema → Parquet (narrow) b128 c1",
+            "value": 0.04633047599998008,
+            "unit": "s"
+          },
+          {
+            "name": "B6 CSV → schema → Parquet (wide) b1024 c1",
+            "value": 0.06968576099995971,
+            "unit": "s"
+          },
+          {
+            "name": "B6 JSONL → Parquet (narrow) b1 c1",
+            "value": 0.028684314999964045,
+            "unit": "s"
+          },
+          {
+            "name": "B6 JSONL → Parquet (narrow) b1024 c1",
+            "value": 0.41587481500005197,
+            "unit": "s"
+          },
+          {
+            "name": "B6 JSONL → Parquet (narrow) b128 c1",
+            "value": 0.07824765499992736,
+            "unit": "s"
+          },
+          {
+            "name": "B6 JSONL → Parquet (wide) b1024 c1",
+            "value": 0.22466483799996695,
+            "unit": "s"
+          },
+          {
+            "name": "B6 Parquet → JSONL (narrow) b1 c1",
+            "value": 0.016812104999985422,
+            "unit": "s"
+          },
+          {
+            "name": "B6 Parquet → JSONL (narrow) b1024 c1",
+            "value": 0.07450857000003452,
+            "unit": "s"
+          },
+          {
+            "name": "B6 Parquet → JSONL (narrow) b128 c1",
+            "value": 0.029607833999989452,
+            "unit": "s"
+          },
+          {
+            "name": "B6 Parquet → JSONL (wide) b1024 c1",
+            "value": 0.045513630000073135,
+            "unit": "s"
+          },
+          {
+            "name": "B7 JSONL → SQLite (narrow) b1 c1",
+            "value": 0.19271199999991495,
+            "unit": "s"
+          },
+          {
+            "name": "B7 JSONL → SQLite (narrow) b1024 c1",
+            "value": 0.12786882300008529,
+            "unit": "s"
+          },
+          {
+            "name": "B7 JSONL → SQLite (narrow) b128 c1",
+            "value": 0.12294072499992126,
+            "unit": "s"
+          },
+          {
+            "name": "B7 JSONL → SQLite (wide) b1024 c1",
+            "value": 0.20082179600001382,
+            "unit": "s"
+          },
+          {
+            "name": "B7 SQLite → JSONL (narrow) b1 c1",
+            "value": 0.18767376899995725,
+            "unit": "s"
+          },
+          {
+            "name": "B7 SQLite → JSONL (narrow) b1024 c1",
+            "value": 0.28087404899997637,
+            "unit": "s"
+          },
+          {
+            "name": "B7 SQLite → JSONL (narrow) b128 c1",
+            "value": 0.22197477299994262,
+            "unit": "s"
+          },
+          {
+            "name": "B7 SQLite → JSONL (wide) b1024 c1",
+            "value": 0.2089058039999827,
+            "unit": "s"
+          },
+          {
+            "name": "B7 SQLite → schema → JSONL (narrow) b1 c1",
+            "value": 0.1932357130000355,
+            "unit": "s"
+          },
+          {
+            "name": "B7 SQLite → schema → JSONL (narrow) b1024 c1",
+            "value": 0.3342893720000575,
+            "unit": "s"
+          },
+          {
+            "name": "B7 SQLite → schema → JSONL (narrow) b128 c1",
+            "value": 0.25878486800002065,
+            "unit": "s"
+          },
+          {
+            "name": "B7 SQLite → schema → JSONL (wide) b1024 c1",
+            "value": 0.2262266609999415,
+            "unit": "s"
+          },
+          {
+            "name": "B7 SQLite, mixed types → JSONL b1 c1",
+            "value": 0.18689977099995758,
+            "unit": "s"
+          },
+          {
+            "name": "B7 SQLite, mixed types → JSONL b1024 c1",
+            "value": 0.2304475270000239,
+            "unit": "s"
+          },
+          {
+            "name": "B7 SQLite, mixed types → JSONL b128 c1",
+            "value": 0.1940599929999962,
+            "unit": "s"
+          },
+          {
+            "name": "B8 JSONL → null, no metadata b1 c1",
+            "value": 0.06560066999998071,
+            "unit": "s"
+          },
+          {
+            "name": "B8 JSONL → null, no metadata b1 c8",
+            "value": 0.061165152999933525,
+            "unit": "s"
+          },
+          {
+            "name": "B8 JSONL → null, no metadata b1024 c1",
+            "value": 0.029187589000002845,
+            "unit": "s"
+          },
+          {
+            "name": "B8 JSONL → null, no metadata b1024 c8",
+            "value": 0.03387793799993233,
+            "unit": "s"
+          },
+          {
+            "name": "B8 JSONL → null, no metadata b128 c1",
+            "value": 0.030401652000023205,
+            "unit": "s"
+          },
+          {
+            "name": "B8 JSONL → null, no metadata b128 c8",
+            "value": 0.02935252000008859,
+            "unit": "s"
+          },
+          {
+            "name": "B8 JSONL → null, source metadata b1 c1",
+            "value": 0.05991273099994032,
+            "unit": "s"
+          },
+          {
+            "name": "B8 JSONL → null, source metadata b1 c8",
+            "value": 0.06437511200010704,
+            "unit": "s"
+          },
+          {
+            "name": "B8 JSONL → null, source metadata b1024 c1",
+            "value": 0.04199267699993925,
+            "unit": "s"
+          },
+          {
+            "name": "B8 JSONL → null, source metadata b1024 c8",
+            "value": 0.03704292899999473,
+            "unit": "s"
+          },
+          {
+            "name": "B8 JSONL → null, source metadata b128 c1",
+            "value": 0.041240420999997696,
+            "unit": "s"
+          },
+          {
+            "name": "B8 JSONL → null, source metadata b128 c8",
+            "value": 0.041512417000035384,
+            "unit": "s"
+          },
+          {
+            "name": "B9 JSONL → 1 payload readers → null b1 c1",
+            "value": 0.06714819800004079,
+            "unit": "s"
+          },
+          {
+            "name": "B9 JSONL → 1 payload readers → null b1024 c1",
+            "value": 0.07294418799995128,
+            "unit": "s"
+          },
+          {
+            "name": "B9 JSONL → 1 payload readers → null b128 c1",
+            "value": 0.10313495399998374,
+            "unit": "s"
+          },
+          {
+            "name": "B9 JSONL → 2 payload readers → null b1 c1",
+            "value": 0.07846712399998523,
+            "unit": "s"
+          },
+          {
+            "name": "B9 JSONL → 2 payload readers → null b1024 c1",
+            "value": 0.1348054069999307,
+            "unit": "s"
+          },
+          {
+            "name": "B9 JSONL → 2 payload readers → null b128 c1",
+            "value": 0.17443752799999857,
+            "unit": "s"
+          },
+          {
+            "name": "B9 JSONL → 3 payload readers → null b1 c1",
+            "value": 0.0824891250000519,
+            "unit": "s"
+          },
+          {
+            "name": "B9 JSONL → 3 payload readers → null b1024 c1",
+            "value": 0.1792730599999004,
+            "unit": "s"
+          },
+          {
+            "name": "B9 JSONL → 3 payload readers → null b128 c1",
+            "value": 0.2057039609999265,
             "unit": "s"
           }
         ]
