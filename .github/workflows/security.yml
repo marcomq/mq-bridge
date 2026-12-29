@@ -32,7 +32,7 @@ jobs:
           cache-workspace-crates: true
 
       - name: Install system dependencies
-        timeout-minutes: 5
+        timeout-minutes: 15
         run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev libssl-dev pkg-config zlib1g-dev protobuf-compiler libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf lsof
 
       - name: Scan

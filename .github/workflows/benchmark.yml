@@ -136,7 +136,8 @@ jobs:
       - name: Pre-pull docker images
         run: |
           for f in aws kafka amqp nats mqtt_performance; do
-            docker compose -f "tests/integration/docker-compose/${f}.yml" pull -q
+            pull=(docker compose -f "tests/integration/docker-compose/${f}.yml" pull -q)
+            "${pull[@]}" || { sleep 20; "${pull[@]}"; } || { sleep 60; "${pull[@]}"; }
           done
 
       - name: Run benchmarks
@@ -190,7 +191,8 @@ jobs:
       - name: Pre-pull docker images
         run: |
           for f in mongodb postgres; do
-            docker compose -f "tests/integration/docker-compose/${f}.yml" pull -q
+            pull=(docker compose -f "tests/integration/docker-compose/${f}.yml" pull -q)
+            "${pull[@]}" || { sleep 20; "${pull[@]}"; } || { sleep 60; "${pull[@]}"; }
           done
 
       - name: Run benchmarks
