@@ -506,6 +506,16 @@ impl EventStore {
             exit_on_empty: false,
         }
     }
+
+    /// Like [`Self::consumer`], but goes on after the last event this subscriber acked.
+    pub(crate) fn resume(self: &Arc<Self>, subscriber_id: String) -> EventStoreConsumer {
+        let acked = (self.subscribers.read().unwrap())
+            .get(&subscriber_id)
+            .map_or(0, |state| state.last_ack_offset.load(Ordering::SeqCst));
+        let consumer = self.consumer(subscriber_id);
+        consumer.position.last_offset.store(acked, Ordering::SeqCst);
+        consumer
+    }
 }
 
 /// Where a consumer reads on, shared with its commits.
@@ -570,9 +580,17 @@ impl MessageConsumer for EventStoreConsumer {
 
         let (stored_events, last_offset_val, new_offset, read_at) = loop {
             let last_offset = self.position.last_offset.load(Ordering::SeqCst);
-            let events = (self.store)
+            let read = (self.store)
                 .get_events_since(last_offset, max_messages)
-                .await?;
+                .await;
+            let events = match read {
+                // A new reader starts with the oldest event that is left.
+                Err(ConsumerError::Gap { base, .. }) if last_offset == 0 => {
+                    self.position.advance(0, base - 1);
+                    continue;
+                }
+                read => read?,
+            };
             let Some(new_offset) = events.last().map(|last| last.offset) else {
                 // Wait for new events or a nack; drain mode times out into an empty batch.
                 let wait = async {
@@ -893,6 +911,44 @@ mod tests {
         (batch.commit)(vec![MessageDisposition::Ack]).await.unwrap();
 
         producer_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_new_reader_starts_with_the_oldest_event_left() {
+        let store = Arc::new(EventStore::new(RetentionPolicy {
+            gc_interval: Duration::ZERO,
+            ..Default::default()
+        }));
+        for event in ["1", "2", "3"] {
+            store.append(CanonicalMessage::from(event)).await;
+        }
+        let mut first = store.consumer("first".to_string());
+        let batch = first.receive_batch(2).await.unwrap();
+        (batch.commit)(vec![MessageDisposition::Ack; 2])
+            .await
+            .unwrap();
+
+        let mut late = store.consumer("late".to_string());
+        let batch = late.receive_batch(10).await.unwrap();
+        assert_eq!(batch.messages.len(), 1);
+        assert_eq!(batch.messages[0].get_payload_str(), "3");
+    }
+
+    #[tokio::test]
+    async fn a_resumed_subscriber_gets_only_what_it_has_not_acked() {
+        let store = Arc::new(EventStore::new(RetentionPolicy::default()));
+        for event in ["1", "2", "3"] {
+            store.append(CanonicalMessage::from(event)).await;
+        }
+        let mut consumer = store.resume("sub".to_string());
+        let acked = consumer.receive_batch(1).await.unwrap();
+        (acked.commit)(vec![MessageDisposition::Ack]).await.unwrap();
+        let _unacked = consumer.receive_batch(1).await.unwrap();
+
+        let mut resumed = store.resume("sub".to_string());
+        let batch = resumed.receive_batch(10).await.unwrap();
+        let payloads: Vec<_> = batch.messages.iter().map(|m| m.get_payload_str()).collect();
+        assert_eq!(payloads, ["2", "3"]);
     }
 
     #[tokio::test]

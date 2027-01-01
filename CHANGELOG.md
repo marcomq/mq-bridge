@@ -2,6 +2,21 @@
 
 All notable changes to `mq-bridge`. Newest first.
 
+## Unreleased
+
+### Fixed
+
+- **`memory` with `subscribe_mode`: a slower route lost messages.** All routes on a topic counted as
+  one subscriber, so messages the fastest had acked were removed before the others read them. Each
+  route is now a subscriber of its own.
+- **`memory` with `subscribe_mode`: a route that restarted or was added later could stop receiving.**
+  If older messages had already been removed, it failed and reconnected forever. A new route now
+  starts with the oldest message that is still stored, and a restarted one goes on after its last ack.
+
+### Documentation
+
+- How a route feeds the channels of an existing Rust application.
+
 ## 2.2.0 (2026-12-22)
 
 Most fixes below come from a systematic search for rare failures: cancelled reads, lost and silent

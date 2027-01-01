@@ -796,11 +796,9 @@ impl MemoryConsumer {
                 ));
             }
             let store = get_or_create_event_store(&config.topic);
-            // For subscriber mode, we generate a unique ID if one isn't implicit in the usage.
-            // However, MemorySubscriber struct usually handles the ID.
-            // If MemoryConsumer is used directly with subscribe_mode=true, we assume a default ID or ephemeral.
+            // Shared by all consumers made this way. Routes and `MemorySubscriber` have their own.
             let subscriber_id = format!("{}-consumer", config.topic);
-            info!(topic = %config.topic, subscriber_id = %subscriber_id, "Memory consumer (Log mode) connected");
+            info!(topic = %config.topic, "Memory consumer (Log mode) connected");
             let consumer = store.consumer(subscriber_id);
             Ok(Self::Log {
                 consumer,
@@ -820,6 +818,17 @@ impl MemoryConsumer {
             let queue = MemoryQueueConsumer::new(&config)?;
             Ok(Self::Queue(queue))
         }
+    }
+
+    /// The input of a route. In `subscribe_mode` each route is a subscriber of its own, so one
+    /// that is ahead doesn't remove events another still has to read. A restarted one goes on
+    /// after its last ack.
+    pub(crate) async fn for_route(config: &MemoryConfig, route_name: &str) -> anyhow::Result<Self> {
+        let mut consumer = Self::new_async(config).await?;
+        if let Self::Log { consumer, topic } = &mut consumer {
+            *consumer = get_or_create_event_store(topic).resume(format!("{topic}-{route_name}"));
+        }
+        Ok(consumer)
     }
 
     pub async fn new_async(config: &MemoryConfig) -> anyhow::Result<Self> {
@@ -1500,7 +1509,7 @@ impl MessageConsumer for MemorySubscriber {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{Endpoint, Route};
+    use crate::models::{Endpoint, EndpointType, Route};
     use crate::outcomes::failure_reply;
     use crate::traits::Handled;
     use crate::{CanonicalMessage, msg};
@@ -2316,6 +2325,23 @@ mod tests {
 
         let msg2 = sub2.receive().await.unwrap();
         assert_eq!(msg2.message.get_payload_str(), "event1");
+    }
+
+    #[tokio::test]
+    async fn each_route_is_a_subscriber_of_its_own() {
+        let config = MemoryConfig {
+            topic: format!("route_subs_{}", fast_uuid_v7::gen_id_str()),
+            subscribe_mode: true,
+            ..Default::default()
+        };
+        let endpoint = Endpoint::new(EndpointType::Memory(config.clone()));
+        let mut targets = Vec::new();
+        for route in ["a", "b", "a"] {
+            let consumer = endpoint.create_consumer(route).await.unwrap();
+            targets.push(consumer.status().await.target);
+        }
+        assert_ne!(targets[0], targets[1]);
+        assert_eq!(targets[0], targets[2], "a restarted route keeps its id");
     }
 
     #[tokio::test]

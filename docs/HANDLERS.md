@@ -18,6 +18,64 @@ page are compiled as doctests.
 | An answer read token by token, without a route (since 1.7.0) | `StreamCaller` |
 | Your own source that produces the same tokens (since 1.7.0) | `StreamToken` |
 
+## Connect your application's channels
+
+A route brings messages from any input into an application that already works with channels. The
+application gets its own Rust types, and the route takes care of the connection, acks, reconnects and
+middlewares such as `deduplication`. Changing the broker changes only the input:
+
+```rust,no_run
+use mq_bridge::models::Endpoint;
+use mq_bridge::{CanonicalMessage, Handled, HandlerError, Route};
+
+#[derive(serde::Deserialize)]
+struct Job {
+    id: u64,
+}
+
+# async fn example() -> anyhow::Result<()> {
+let (jobs, mut queue) = tokio::sync::mpsc::channel::<Job>(1024);
+let input = Endpoint::new_memory("jobs", 1024); // or Kafka, NATS, HTTP, ...
+
+Route::new(input, Endpoint::null())
+    .with_handler(move |msg: CanonicalMessage| {
+        let jobs = jobs.clone();
+        async move {
+            let job = msg
+                .parse::<Job>()
+                .map_err(|e| HandlerError::NonRetryable(e.into()))?;
+            jobs.send(job)
+                .await
+                .map_err(|e| HandlerError::Retryable(e.into()))?;
+            Ok(Handled::Ack)
+        }
+    })
+    .deploy("jobs")
+    .await?;
+
+while let Some(job) = queue.recv().await {
+    println!("job {}", job.id);
+}
+# Ok(())
+# }
+```
+
+- **Wait when the channel is full**, as `send().await` does. An error there makes the route
+  reconnect, which pauses it for `reconnect_interval_ms` and can change the order.
+- **The input is acked once the value is in the channel.** A crash after that loses it.
+- **Stop the route before you drop the receiver.** With the receiver gone, every message fails and
+  the route keeps reconnecting.
+
+### Memory topics
+
+A `memory` topic belongs to the process, not to the route. What waits in it is still there after the
+route is stopped and deployed again. To start empty, call `drain_messages()` on the topic's
+`get_or_create_channel` first.
+
+With `subscribe_mode: true`, each route on the topic gets every message. A route that is added later
+starts with the oldest message that is still stored. One that restarts under the same name goes on
+after the last message it acked, if it is back within five minutes.
+
 ## Blocking handlers
 
 A `ThreadedHandler` runs a `BlockingHandler` on one dedicated OS thread. It needs no `Mutex` and

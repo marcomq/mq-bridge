@@ -953,7 +953,9 @@ async fn create_base_consumer(
         #[cfg(feature = "websocket")]
         EndpointType::WebSocket(cfg) => Ok(boxed(websocket::WebSocketConsumer::new(cfg).await?)),
         EndpointType::Static(cfg) => Ok(boxed(static_endpoint::StaticRequestConsumer::new(cfg)?)),
-        EndpointType::Memory(cfg) => Ok(boxed(memory::MemoryConsumer::new_async(cfg).await?)),
+        EndpointType::Memory(cfg) => Ok(boxed(
+            memory::MemoryConsumer::for_route(cfg, route_name).await?,
+        )),
         EndpointType::StreamBuffer(cfg) => {
             Ok(boxed(stream_buffer::StreamBufferConsumer::new(cfg)?))
         }
